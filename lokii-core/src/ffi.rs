@@ -1508,6 +1508,10 @@ impl LokiiCore {
 }
 
 #[cfg(test)]
+#[path = "ffi_volume_e2e.rs"]
+mod volume_e2e;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::compact_index::IndexError;
