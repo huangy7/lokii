@@ -246,7 +246,7 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(swSource.contains("toolbar.displayMode = .iconOnly"))
         XCTAssertTrue(swSource.contains("allowsDisplayModeCustomization = false"))
 
-        XCTAssertTrue(swSource.contains("static let maxRecentSearches = 8"))
+        XCTAssertEqual(RecentSearchHistory.capacity, 8)
         XCTAssertFalse(swSource.contains("searchModeSelected"))
         XCTAssertTrue(swSource.contains("L(\"search.history.empty\")"))
         XCTAssertTrue(swSource.contains("alternateItem.isAlternate = true"))

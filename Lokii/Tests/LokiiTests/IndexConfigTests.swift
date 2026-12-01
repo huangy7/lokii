@@ -413,46 +413,29 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertTrue(viewModel.pendingSaveRequiresRebuild)
         viewModel.discardIndexChanges()
 
-        // 5. 验证 startWatcher 专用 handler：source == "rebuild"，同时保留 onVolumeChanged 闭包并派发重建通知
-        let volumeExp = expectation(description: "watcher handler preserves onVolumeChanged callback")
-        volumeExp.expectedFulfillmentCount = 2 // onVolumeStatusesChanged + onIndexReady
-        let progressExp = expectation(description: "watcher handler posts rebuild progress")
-        let readyExp = expectation(description: "watcher handler posts rebuild ready")
+        // 5. 验证 startWatcher 专用 handler：以重建来源送出类型化事件，同时保留卷状态刷新
+        let watcherHandler = engine.makeEventHandler(source: .rebuild)
+        XCTAssertEqual(watcherHandler.source, .rebuild)
 
-        let watcherHandler = SearchEngine.makeWatcherEventHandler {
-            volumeExp.fulfill()
+        final class Recorder: @unchecked Sendable {
+            var events: [IndexEvent] = []
+            var volumeChanges = 0
         }
-        XCTAssertEqual(watcherHandler.source, "rebuild")
-
-        let progressObs = NotificationCenter.default.addObserver(
-            forName: SearchEngine.indexProgressNotification,
-            object: nil,
-            queue: .main
-        ) { note in
-            if note.userInfo?["source"] as? String == "rebuild",
-               note.userInfo?["scannedFiles"] as? UInt64 == 321 {
-                progressExp.fulfill()
-            }
-        }
-        let readyObs = NotificationCenter.default.addObserver(
-            forName: SearchEngine.indexReadyNotification,
-            object: nil,
-            queue: .main
-        ) { note in
-            if note.userInfo?["source"] as? String == "rebuild",
-               note.userInfo?["total"] as? UInt64 == 654 {
-                readyExp.fulfill()
-            }
-        }
-        defer {
-            NotificationCenter.default.removeObserver(progressObs)
-            NotificationCenter.default.removeObserver(readyObs)
-        }
-
-        watcherHandler.onVolumeStatusesChanged()
-        watcherHandler.onIndexProgress(phase: "rebuilding", scannedFiles: 321)
-        watcherHandler.onIndexReady(total: 654)
-        wait(for: [volumeExp, progressExp, readyExp], timeout: 2.0)
+        let recorder = Recorder()
+        let capturing = EngineEventHandler(
+            source: .rebuild,
+            onEvent: { recorder.events.append($0) },
+            onVolumeChanged: { recorder.volumeChanges += 1 }
+        )
+        capturing.onVolumeStatusesChanged()
+        capturing.onIndexProgress(phase: "rebuilding", scannedFiles: 321)
+        capturing.onIndexReady(total: 654)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(recorder.volumeChanges, 2, "卷状态变化与就绪都应触发卷状态刷新")
+        XCTAssertEqual(recorder.events, [
+            .progress(scanned: 321, source: .rebuild),
+            .ready(total: 654, source: .rebuild),
+        ])
 
         // 6. 静态契约：saveIndexChanges 单一路径仅调 updateConfig；startWatcher/startConfigWatcher 分离 handler
         let vmSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/PreferencesViewModel.swift")
@@ -958,10 +941,10 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertFalse(vm.pendingSaveRequiresRebuild)
 
         // 宽化草稿（开启隐藏文件或移除排除目录名）应立即刷新缓存的 pendingSaveRequiresRebuild
-        if !vm.savedIncludeHidden {
+        if !vm.savedIndex.includeHidden {
             vm.includeHidden = true
             XCTAssertTrue(vm.pendingSaveRequiresRebuild)
-        } else if !vm.savedExcludePatterns.isEmpty {
+        } else if !vm.savedIndex.excludePatterns.isEmpty {
             vm.excludePatterns.removeLast()
             XCTAssertTrue(vm.pendingSaveRequiresRebuild)
         }
@@ -970,24 +953,20 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertFalse(vm.isIndexDirty)
         XCTAssertFalse(vm.pendingSaveRequiresRebuild)
 
-        // 重建错误通知必须复位 isRebuildingIndex 并透传错误信息，非 rebuild 源不误清
-        vm.isRebuildingIndex = true
-        vm.rebuildScannedCount = 4200
+        // 重建错误必须复位 isRebuildingIndex 并透传错误信息，非重建来源不误清
+        engine.indexStatus.send(.ready(total: 0, source: .initialize))
+        XCTAssertTrue(engine.indexStatus.beginRebuild())
+        engine.indexStatus.send(.progress(scanned: 4200, source: .rebuild))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(vm.isRebuildingIndex)
+        XCTAssertEqual(vm.rebuildScannedCount, 4200)
         vm.indexSaveErrorMessage = nil
 
-        NotificationCenter.default.post(
-            name: SearchEngine.watcherErrorNotification,
-            object: nil,
-            userInfo: ["source": "initialize", "message": "ignore me"]
-        )
+        engine.indexStatus.send(.watcherError(message: "ignore me", source: .initialize))
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertTrue(vm.isRebuildingIndex)
 
-        NotificationCenter.default.post(
-            name: SearchEngine.watcherErrorNotification,
-            object: nil,
-            userInfo: ["source": "rebuild", "message": "full reconciliation failed: limit"]
-        )
+        engine.indexStatus.send(.watcherError(message: "full reconciliation failed: limit", source: .rebuild))
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertFalse(vm.isRebuildingIndex)
         XCTAssertEqual(vm.rebuildScannedCount, 0)
@@ -1107,10 +1086,10 @@ final class IndexConfigTests: XCTestCase {
             .path("~/Library/Mobile Documents/com~apple~CloudDocs")
         )
         XCTAssertEqual(
-            SearchWindow.extractDiagnosticPathCandidate(from: "in:\"~/Library/CloudStorage/My Drive\" report"),
+            SearchSession.diagnosticPathCandidate(from: "in:\"~/Library/CloudStorage/My Drive\" report"),
             "~/Library/CloudStorage/My Drive"
         )
-        XCTAssertNil(SearchWindow.extractDiagnosticPathCandidate(from: "report.pdf"))
+        XCTAssertNil(SearchSession.diagnosticPathCandidate(from: "report.pdf"))
 
         // 2. 云盘去重、增量穿透、恢复默认与 FFI 诊断联动
         let engine = SearchEngine()

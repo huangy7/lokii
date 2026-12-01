@@ -330,27 +330,9 @@ public final class FilterQuerySyncCoordinator {
 
     // MARK: - 辅助分类与数值解析器
 
-    /// 根据分类简写或别名解析 FfiFileType
+    /// 根据分类简写或别名解析 FfiFileType；别名表由核心唯一维护，保证胶囊状态与实际检索一致
     public static func fileType(fromCategory category: String) -> FfiFileType? {
-        let lower = category.trimmingCharacters(in: .whitespaces).lowercased()
-        switch lower {
-        case "all":
-            return .all
-        case "doc", "document":
-            return .document
-        case "code", "dev":
-            return .code
-        case "img", "image", "pic":
-            return .image
-        case "media", "video", "audio":
-            return .media
-        case "archive", "zip":
-            return .archive
-        case "folder", "dir":
-            return .folder
-        default:
-            return nil
-        }
+        parseFilterCategory(category: category)
     }
 
     /// 将 FfiFileType 映射为规范内联分类缩写
@@ -373,65 +355,9 @@ public final class FilterQuerySyncCoordinator {
         }
     }
 
-    /// 解析十进制容量单位并换算为标准字节数（支持 b/k/kb/m/mb/g/gb/t/tb）
+    /// 解析十进制容量单位并换算为标准字节数；单位表由核心唯一维护
     public static func parseSizeBytes(_ raw: String) -> UInt64? {
-        let s = raw.trimmingCharacters(in: .whitespaces).lowercased()
-        if s.isEmpty { return nil }
-
-        let multiplier: UInt64
-        let numStr: String
-        if s.hasSuffix("tb") {
-            multiplier = 1_000_000_000_000
-            numStr = String(s.dropLast(2))
-        } else if s.hasSuffix("gb") {
-            multiplier = 1_000_000_000
-            numStr = String(s.dropLast(2))
-        } else if s.hasSuffix("mb") {
-            multiplier = 1_000_000
-            numStr = String(s.dropLast(2))
-        } else if s.hasSuffix("kb") {
-            multiplier = 1_000
-            numStr = String(s.dropLast(2))
-        } else if s.hasSuffix("t") {
-            multiplier = 1_000_000_000_000
-            numStr = String(s.dropLast(1))
-        } else if s.hasSuffix("g") {
-            multiplier = 1_000_000_000
-            numStr = String(s.dropLast(1))
-        } else if s.hasSuffix("m") {
-            multiplier = 1_000_000
-            numStr = String(s.dropLast(1))
-        } else if s.hasSuffix("k") {
-            multiplier = 1_000
-            numStr = String(s.dropLast(1))
-        } else if s.hasSuffix("b") {
-            multiplier = 1
-            numStr = String(s.dropLast(1))
-        } else {
-            multiplier = 1
-            numStr = s
-        }
-
-        let trimmedNum = numStr.trimmingCharacters(in: .whitespaces)
-        if trimmedNum.isEmpty { return nil }
-
-        if let intVal = UInt64(trimmedNum) {
-            let (res, overflow) = intVal.multipliedReportingOverflow(by: multiplier)
-            return overflow ? UInt64.max : res
-        }
-
-        if let doubleVal = Double(trimmedNum) {
-            if doubleVal.isNaN || doubleVal.isInfinite || doubleVal < 0 {
-                return nil
-            }
-            let res = doubleVal * Double(multiplier)
-            if res >= Double(UInt64.max) {
-                return UInt64.max
-            }
-            return UInt64(res.rounded())
-        }
-
-        return nil
+        parseFilterSizeBytes(raw: raw)
     }
 
     /// 解析大小表达式负载（支持双端区间、大于/小于号以及等值数值）
@@ -536,113 +462,9 @@ public final class FilterQuerySyncCoordinator {
 
     // MARK: - 修改时间语法校验与预设映射
 
-    private static let modifiedDurationUnits: Set<String> = [
-        "min", "mins", "minute", "minutes",
-        "h", "hr", "hrs", "hour", "hours",
-        "d", "day", "days",
-        "w", "wk", "wks", "week", "weeks",
-        "m", "mo", "mos", "mon", "month", "months",
-        "y", "yr", "yrs", "year", "years",
-    ]
-
-    private static func isValidRelativeDuration(_ raw: String) -> Bool {
-        let s = raw.trimmingCharacters(in: .whitespaces)
-        guard !s.isEmpty else { return false }
-        guard let splitIdx = s.firstIndex(where: { !($0.isASCII && ($0.isNumber || $0 == ".")) }) else {
-            return false
-        }
-        guard splitIdx > s.startIndex else { return false }
-        let numStr = String(s[..<splitIdx])
-        let unit = String(s[splitIdx...]).trimmingCharacters(in: .whitespaces).lowercased()
-        guard modifiedDurationUnits.contains(unit) else { return false }
-        if UInt64(numStr) != nil {
-            return true
-        }
-        if let val = Double(numStr), !val.isNaN, !val.isInfinite, val >= 0 {
-            return true
-        }
-        return false
-    }
-
-    private static func isValidCalendarDate(_ raw: String) -> Bool {
-        let s = raw.trimmingCharacters(in: .whitespaces)
-        let lower = s.lowercased()
-        if lower == "today" || lower == "yesterday" {
-            return true
-        }
-        let parts = s.split(separator: "-", omittingEmptySubsequences: false)
-        switch parts.count {
-        case 1:
-            guard parts[0].count == 4, let year = Int(parts[0]), (1970...9999).contains(year) else {
-                return false
-            }
-            return parts[0].allSatisfy { $0.isASCII && $0.isNumber }
-        case 2:
-            guard parts[0].count == 4, parts[1].count == 2,
-                  parts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
-                  parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
-                  let year = Int(parts[0]), (1970...9999).contains(year),
-                  let month = Int(parts[1]), (1...12).contains(month) else {
-                return false
-            }
-            return true
-        case 3:
-            guard parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
-                  parts[0].allSatisfy({ $0.isASCII && $0.isNumber }),
-                  parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
-                  parts[2].allSatisfy({ $0.isASCII && $0.isNumber }),
-                  let year = Int(parts[0]), (1970...9999).contains(year),
-                  let month = Int(parts[1]), (1...12).contains(month),
-                  let day = Int(parts[2]) else {
-                return false
-            }
-            let maxDay: Int
-            switch month {
-            case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
-            case 4, 6, 9, 11: maxDay = 30
-            case 2:
-                let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-                maxDay = leap ? 29 : 28
-            default:
-                return false
-            }
-            return (1...maxDay).contains(day)
-        default:
-            return false
-        }
-    }
-
+    /// 修改时间表达式（相对时长、日历日期、区间与比较符）的合法性由核心解析器裁决
     public static func isValidModifiedTimePayload(_ payload: String) -> Bool {
-        let trimmed = payload.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return false }
-
-        if let dotRange = trimmed.range(of: "..") {
-            let left = String(trimmed[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-            let right = String(trimmed[dotRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-            guard !left.isEmpty || !right.isEmpty else { return false }
-            let leftRel = left.isEmpty || isValidRelativeDuration(left)
-            let rightRel = right.isEmpty || isValidRelativeDuration(right)
-            if leftRel && rightRel {
-                return true
-            }
-            let leftCal = left.isEmpty || isValidCalendarDate(left)
-            let rightCal = right.isEmpty || isValidCalendarDate(right)
-            return leftCal && rightCal
-        }
-
-        if trimmed.hasPrefix(">=") || trimmed.hasPrefix("<=") {
-            let rest = String(trimmed.dropFirst(2))
-            return isValidRelativeDuration(rest) || isValidCalendarDate(rest)
-        }
-        if trimmed.hasPrefix(">") || trimmed.hasPrefix("<") {
-            let rest = String(trimmed.dropFirst(1))
-            return isValidRelativeDuration(rest) || isValidCalendarDate(rest)
-        }
-        if trimmed.hasPrefix("=") {
-            let rest = String(trimmed.dropFirst(1))
-            return isValidCalendarDate(rest)
-        }
-        return isValidRelativeDuration(trimmed) || isValidCalendarDate(trimmed)
+        isValidModifiedFilter(payload: payload)
     }
 
     public static func modifiedTimePreset(forPayload payload: String) -> ModifiedTimePreset? {

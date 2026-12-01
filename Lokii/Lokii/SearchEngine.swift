@@ -267,17 +267,8 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
 
     private static let includeOfflineDefaultsKey = "lokii.includeOfflineResults"
 
-    /// Posted on main thread when index progress updates.
-    static let indexProgressNotification = Notification.Name("LokiiIndexProgress")
-    /// Posted on main thread when index is ready. userInfo: ["total": UInt64]
-    static let indexReadyNotification = Notification.Name("LokiiIndexReady")
-    /// Posted on main thread when index is updated. userInfo: ["total": UInt64]
-    static let indexUpdatedNotification = Notification.Name("LokiiIndexUpdated")
-    /// Posted on main thread when watcher or primary reconciliation fails. userInfo: ["message": String, "source": String]
-    static let watcherErrorNotification = Notification.Name("LokiiWatcherError")
-    /// Posted on main thread after initialize() determines startup mode. userInfo: ["isColdStart": Bool]
-    static let startupModeNotification = Notification.Name("LokiiStartupMode")
-    static let initializationFailedNotification = Notification.Name("LokiiInitializationFailed")
+    /// 索引生命周期状态：核心回调在主线程折叠为类型化状态，各界面只订阅渲染
+    let indexStatus = IndexStatusModel()
     /// Posted on main thread when config.toml is reloaded.
     static let configReloadedNotification = Notification.Name("LokiiConfigReloaded")
     /// Posted on main thread when mounted/offline volume statuses change.
@@ -325,25 +316,18 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         workspaceObservers.removeAll()
     }
 
-    /// Initialize the index on a background thread. Fires notifications for progress.
+    /// 在后台线程初始化索引，生命周期事件经 `indexStatus` 发布。
     ///
-    /// Notification ordering: `startupModeNotification` is dispatched to the main
-    /// thread **before** `core.initialize()` begins.  Because `initialize()` is a
-    /// blocking call, the Rust-side `on_index_ready` callback dispatches its own
-    /// `indexReadyNotification` to the main queue *during* that call.  By posting
-    /// the startup-mode notification first, the main-queue ordering is guaranteed:
-    ///   1. startupModeNotification  ->  UI decides cold-start vs hot-start
-    ///   2. indexReadyNotification   ->  UI dismisses the correct indicator
+    /// 事件顺序：`.startupMode` 在阻塞的 `core.initialize()` 开始前投递到主队列，
+    /// 核心在初始化过程中回调的 `.ready` 随后才入队，因此主队列上的顺序恒为：
+    ///   1. `.startupMode` → 界面决定呈现冷启动遮罩还是热启动文案
+    ///   2. `.ready`       → 界面收起对应的进度指示
     func initialize() {
         startWorkspaceMonitoring()
-        let initHandler = NotificationEventHandler(source: "initialize") { [weak self] in
-            self?.scheduleVolumeStatusesRefresh()
-        }
-        // watcher 负责配置宽化后的唯一全量重建与后台卷监控，需使用 source = "rebuild" 驱动进度与刷表，
-        // 同时保留 onVolumeChanged 闭包以刷新顶部横幅与设置页卷行。
-        let watcherHandler = Self.makeWatcherEventHandler { [weak self] in
-            self?.scheduleVolumeStatusesRefresh()
-        }
+        let initHandler = makeEventHandler(source: .initialize)
+        // watcher 负责配置宽化后的唯一全量重建与后台卷监控，需以重建来源驱动进度与刷表，
+        // 同时保留卷状态刷新以更新顶部横幅与设置页卷行。
+        let watcherHandler = makeEventHandler(source: .rebuild)
         queue.async { [weak self, core] in
             // Bind the CLI socket before the blocking initialize(): during a cold-start scan the
             // CLI then gets empty results instead of "cannot connect", and a failed init no longer
@@ -354,11 +338,7 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
             // covers both missing primary cache and uninitialized configured volume caches.
             let isColdStart = core.peekStartupIsColdStart()
             DispatchQueue.main.async {
-                NotificationCenter.default.post(
-                    name: SearchEngine.startupModeNotification,
-                    object: nil,
-                    userInfo: ["isColdStart": isColdStart]
-                )
+                self?.indexStatus.send(.startupMode(isColdStart: isColdStart))
             }
 
             let mode = core.initialize(eventHandler: initHandler)
@@ -369,11 +349,7 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
                 print("[Lokii] Cold start: scanned \(scannedCount) entries")
             case let .failed(message):
                 DispatchQueue.main.async {
-                    NotificationCenter.default.post(
-                        name: SearchEngine.initializationFailedNotification,
-                        object: nil,
-                        userInfo: ["message": message]
-                    )
+                    self?.indexStatus.send(.initializationFailed(message: message))
                 }
                 return
             }
@@ -383,10 +359,13 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    static func makeWatcherEventHandler(
-        onVolumeChanged: (@Sendable () -> Void)? = nil
-    ) -> NotificationEventHandler {
-        NotificationEventHandler(source: "rebuild", onVolumeChanged: onVolumeChanged)
+    /// 核心回调处理器：索引事件折叠进本引擎的索引状态，卷与配置变化触发状态刷新
+    func makeEventHandler(source: IndexEventSource) -> EngineEventHandler {
+        EngineEventHandler(
+            source: source,
+            onEvent: { [weak self] event in self?.indexStatus.send(event) },
+            onVolumeChanged: { [weak self] in self?.scheduleVolumeStatusesRefresh() }
+        )
     }
 
     /// Register NSWorkspace mount/unmount notifications and forward them to the Rust engine.
@@ -671,42 +650,24 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
 
     /// Rebuild both the local primary index and all online mounted external/network volumes.
     func rebuildIndex() {
-        let handler = NotificationEventHandler(source: "rebuild") { [weak self] in
-            self?.scheduleVolumeStatusesRefresh()
-        }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, core] in
-            let completed = core.rebuildIndex(eventHandler: handler)
-            // 若后端因并发扫描冲突或扫描失败提前返回 false（不会触发 on_index_ready），
-            // 主动广播重建结束通知，防止主视窗与偏好设置页永久卡在 rebuilding 状态。
-            if !completed {
-                let total = core.getStats().totalCount
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(
-                        name: SearchEngine.indexReadyNotification,
-                        object: nil,
-                        userInfo: ["total": total, "source": "rebuild"]
-                    )
-                }
-            }
-            self?.scheduleVolumeStatusesRefresh()
-        }
+        runRebuild { core, handler in core.rebuildIndex(eventHandler: handler) }
     }
 
     /// Rebuild only the local primary index without triggering any external/network volume rescan.
     func rebuildPrimaryIndex() {
-        let handler = NotificationEventHandler(source: "rebuild") { [weak self] in
-            self?.scheduleVolumeStatusesRefresh()
-        }
+        runRebuild { core, handler in core.rebuildPrimaryIndex(eventHandler: handler) }
+    }
+
+    /// 后端因并发扫描冲突或扫描失败提前返回 false 时不会触发 on_index_ready，
+    /// 此时显式送出「重建中止」结束重建阶段，防止各界面永久停留在重建中。
+    private func runRebuild(_ start: @escaping (LokiiCore, EngineEventHandler) -> Bool) {
+        let handler = makeEventHandler(source: .rebuild)
         DispatchQueue.global(qos: .userInitiated).async { [weak self, core] in
-            let completed = core.rebuildPrimaryIndex(eventHandler: handler)
+            let completed = start(core, handler)
             if !completed {
                 let total = core.getStats().totalCount
                 DispatchQueue.main.async {
-                    NotificationCenter.default.post(
-                        name: SearchEngine.indexReadyNotification,
-                        object: nil,
-                        userInfo: ["total": total, "source": "rebuild"]
-                    )
+                    self?.indexStatus.send(.rebuildAborted(total: total))
                 }
             }
             self?.scheduleVolumeStatusesRefresh()
@@ -955,57 +916,42 @@ enum VolumeBannerResolver {
 
 // MARK: - Event Handler (Rust -> Swift callbacks)
 
-final class NotificationEventHandler: EventHandler, @unchecked Sendable {
-    /// Source tag included in notifications so the UI can distinguish
-    /// events from initialize vs rebuild.
-    let source: String
+final class EngineEventHandler: EventHandler, @unchecked Sendable {
+    /// 事件来源，用于区分初始化与重建 / 运行期对账的完成与进度
+    let source: IndexEventSource
+    private let onEvent: @Sendable (IndexEvent) -> Void
     private let volumeChangedCallback: (@Sendable () -> Void)?
 
-    init(source: String = "initialize", onVolumeChanged: (@Sendable () -> Void)? = nil) {
+    init(
+        source: IndexEventSource,
+        onEvent: @escaping @Sendable (IndexEvent) -> Void,
+        onVolumeChanged: (@Sendable () -> Void)? = nil
+    ) {
         self.source = source
+        self.onEvent = onEvent
         self.volumeChangedCallback = onVolumeChanged
     }
 
+    private func deliver(_ event: IndexEvent) {
+        DispatchQueue.main.async { [onEvent] in onEvent(event) }
+    }
+
     func onIndexProgress(phase: String, scannedFiles: UInt64) {
-        DispatchQueue.main.async { [source] in
-            NotificationCenter.default.post(
-                name: SearchEngine.indexProgressNotification,
-                object: nil,
-                userInfo: ["phase": phase, "scannedFiles": scannedFiles, "source": source]
-            )
-        }
+        deliver(.progress(scanned: scannedFiles, source: source))
     }
 
     func onIndexReady(total: UInt64) {
         volumeChangedCallback?()
-        DispatchQueue.main.async { [source] in
-            NotificationCenter.default.post(
-                name: SearchEngine.indexReadyNotification,
-                object: nil,
-                userInfo: ["total": total, "source": source]
-            )
-        }
+        deliver(.ready(total: total, source: source))
     }
 
     func onIndexUpdated(newTotal: UInt64) {
-        DispatchQueue.main.async { [source] in
-            NotificationCenter.default.post(
-                name: SearchEngine.indexUpdatedNotification,
-                object: nil,
-                userInfo: ["total": newTotal, "source": source]
-            )
-        }
+        deliver(.updated(total: newTotal))
     }
 
     func onWatcherError(msg: String) {
         print("[Lokii] Watcher error: \(msg)")
-        DispatchQueue.main.async { [source] in
-            NotificationCenter.default.post(
-                name: SearchEngine.watcherErrorNotification,
-                object: nil,
-                userInfo: ["message": msg, "source": source]
-            )
-        }
+        deliver(.watcherError(message: msg, source: source))
     }
 
     func onConfigReloaded() {

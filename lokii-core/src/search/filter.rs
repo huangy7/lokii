@@ -365,38 +365,14 @@ fn has_pasted_path_signature(inner: &str) -> bool {
     false
 }
 
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
 
 /// 仅在剥离 `file://` 后解码 `%XX` UTF-8 字节；非合法十六进制转义原样保留，非法 UTF-8 整体回退原文。
 fn percent_decode_utf8_or_verbatim(s: &str) -> Cow<'_, str> {
-    let bytes = s.as_bytes();
-    if !bytes.contains(&b'%') {
+    if !s.as_bytes().contains(&b'%') {
         return Cow::Borrowed(s);
     }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) =
-                (decode_hex_nibble(bytes[idx + 1]), decode_hex_nibble(bytes[idx + 2]))
-            {
-                out.push((hi << 4) | lo);
-                idx += 3;
-                continue;
-            }
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    match std::str::from_utf8(&out) {
-        Ok(decoded) => Cow::Owned(decoded.to_string()),
+    match String::from_utf8(crate::path_utils::percent_decode_bytes(s)) {
+        Ok(decoded) => Cow::Owned(decoded),
         Err(_) => Cow::Borrowed(s),
     }
 }

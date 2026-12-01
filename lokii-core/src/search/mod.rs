@@ -595,6 +595,41 @@ pub fn resolve_case_sensitive(
     }
 }
 
+/// 未被否定、引号或粘贴路径清洗保护的 `regex:` 前缀词元：整句按正则派发。
+fn is_regex_prefix_token(token: &QueryToken) -> bool {
+    !token.negated
+        && !token.quoted
+        && !token.was_sanitized_pasted_path
+        && token.text.starts_with("regex:")
+}
+
+fn has_regex_prefix(tokens: &[QueryToken]) -> bool {
+    tokens.iter().any(is_regex_prefix_token)
+}
+
+/// 顶层正则：显式锁定 Regex、`regex:` 前缀或整句行内语法糖（`/pattern/flags`）。
+/// 顶层正则优先于 `|` 并集切分，因为正则自身的 `|` 是交替而非子句分隔。
+fn is_top_level_regex(tokens: &[QueryToken], mode: SearchMode) -> bool {
+    mode == SearchMode::Regex
+        || has_regex_prefix(tokens)
+        || extract_regex_sugar_from_tokens(tokens).is_some()
+}
+
+/// 并集检索仅在自动模式、非顶层正则且存在未转义 `|` 时启用。
+fn routes_to_disjunction(query: &str, tokens: &[QueryToken], mode: SearchMode) -> bool {
+    mode == SearchMode::Auto && !is_top_level_regex(tokens, mode) && has_unescaped_pipe(query)
+}
+
+/// 单子句路径的权威生效模式：显式锁定直接生效；自动模式下语法糖或 `regex:` 前缀派发正则，
+/// 否则按词元形态识别（单个词元的语法糖、通配符等）。
+fn resolve_effective_mode(tokens: &[QueryToken], mode: SearchMode) -> SearchMode {
+    match mode {
+        SearchMode::Auto if is_top_level_regex(tokens, mode) => SearchMode::Regex,
+        SearchMode::Auto => detect_mode_from_tokens(tokens),
+        other => other,
+    }
+}
+
 /// 供前端工具栏实时预览的查询语义标志，与检索分发路径共用词法与模式裁决逻辑。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryPreview {
@@ -603,16 +638,16 @@ pub struct QueryPreview {
 }
 
 /// 基于核心词法与正则语法糖解析器预判查询的 Smart Case 与行内正则激活状态。
+///
+/// 预览与派发走同一组路由判定（顶层正则 → 并集切分 → 单子句生效模式），
+/// 因此工具栏胶囊在发起检索前给出的提示与检索返回的实际生效模式一致。
 pub fn preview_query_flags(query: &str, mode: SearchMode) -> QueryPreview {
     let parsed = parse_query_structured(query);
-    let regex_sugar = extract_regex_sugar_from_tokens(&parsed.positive_tokens);
-    let has_regex_prefix = parsed.positive_tokens.iter().any(|t| {
-        !t.negated
-            && !t.quoted
-            && !t.was_sanitized_pasted_path
-            && t.text.starts_with("regex:")
-    });
-    let has_regex_sugar = regex_sugar.is_some() || has_regex_prefix;
+    let tokens = &parsed.positive_tokens;
+    let regex_sugar = extract_regex_sugar_from_tokens(tokens);
+    let auto_routes_regex = !routes_to_disjunction(query, tokens, SearchMode::Auto)
+        && resolve_effective_mode(tokens, SearchMode::Auto) == SearchMode::Regex;
+    let has_regex_sugar = auto_routes_regex;
     let is_regex = mode == SearchMode::Regex || has_regex_sugar;
 
     let has_effective_uppercase = if mode == SearchMode::Auto {
@@ -622,13 +657,9 @@ pub fn preview_query_flags(query: &str, mode: SearchMode) -> QueryPreview {
             } else {
                 has_effective_uppercase(&sugar.pattern, true)
             }
-        } else if has_regex_prefix {
-            resolve_case_sensitive_tokens(
-                &parsed.positive_tokens,
-                CaseSensitivity::Auto,
-                SearchMode::Regex,
-            )
-        } else if has_unescaped_pipe(query) {
+        } else if auto_routes_regex {
+            resolve_case_sensitive_tokens(tokens, CaseSensitivity::Auto, SearchMode::Regex)
+        } else if routes_to_disjunction(query, tokens, SearchMode::Auto) {
             split_query_pipes(query).into_iter().any(|raw| {
                 let clause = parse_query_structured(&raw);
                 resolve_case_sensitive_tokens(
@@ -681,10 +712,11 @@ pub(crate) fn detect_mode_from_tokens(tokens: &[QueryToken]) -> SearchMode {
     }
 
     if tokens.iter().any(|t| {
-        !t.negated
-            && !t.quoted
-            && !t.was_sanitized_pasted_path
-            && (t.text.starts_with("regex:") || parse_regex_sugar(&t.text).is_some())
+        is_regex_prefix_token(t)
+            || (!t.negated
+                && !t.quoted
+                && !t.was_sanitized_pasted_path
+                && parse_regex_sugar(&t.text).is_some())
     }) {
         return SearchMode::Regex;
     }
@@ -1156,18 +1188,9 @@ fn prepare_search(
     has_extension: impl Fn(&str) -> bool,
 ) -> PreparedSearch {
     let mut parsed = parse_query_structured(query);
-    let has_regex_prefix = parsed.positive_tokens.iter().any(|t| {
-        !t.negated
-            && !t.quoted
-            && !t.was_sanitized_pasted_path
-            && t.text.starts_with("regex:")
-    });
-    let top_level_regex = mode == SearchMode::Regex
-        || has_regex_prefix
-        || extract_regex_sugar_from_tokens(&parsed.positive_tokens).is_some();
 
     // 并集检索（OR 查询）路由：在自动且非顶层正则模式下，先按双引号/转义感知的 `|` 切分，再逐子句解析过滤器。
-    let disjunction = if mode == SearchMode::Auto && !top_level_regex && has_unescaped_pipe(query) {
+    let disjunction = if routes_to_disjunction(query, &parsed.positive_tokens, mode) {
         let global_case = match case_sensitivity {
             CaseSensitivity::Auto => None,
             CaseSensitivity::Sensitive => Some(true),
@@ -1290,23 +1313,7 @@ fn dispatch_with_filter_inner(
     };
 
     // 权威裁决实际生效模式：显式 Regex 锁定或非引号正则语法糖命中均派发至 Regex 模式
-    let effective_mode = match mode {
-        SearchMode::Auto => {
-            if regex_sugar.is_some()
-                || parsed.positive_tokens.iter().any(|t| {
-                    !t.negated
-                        && !t.quoted
-                        && !t.was_sanitized_pasted_path
-                        && t.text.starts_with("regex:")
-                })
-            {
-                SearchMode::Regex
-            } else {
-                detect_mode_from_tokens(&parsed.positive_tokens)
-            }
-        }
-        other => other,
-    };
+    let effective_mode = resolve_effective_mode(&parsed.positive_tokens, mode);
 
     // 提取参与底层编译的纯模式文本与三级大小写仲裁策略：
     // 第 1 级（最高）：行内语法糖显式标志（如 /pattern/i 强制不敏感）

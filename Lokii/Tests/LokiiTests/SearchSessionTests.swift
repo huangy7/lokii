@@ -1,0 +1,225 @@
+import Foundation
+import XCTest
+@testable import LokiiAppLib
+
+/// 检索会话行为测试：以同步调度器替换 GCD，使防抖、代际淘汰与移交在测试中具备确定性时序
+final class SearchSessionTests: XCTestCase {
+    private final class ManualClock {
+        var pendingDebounce: [DispatchWorkItem] = []
+        var deferredBackground: [() -> Void] = []
+        var holdBackground = false
+
+        var scheduler: SearchSession.Scheduler {
+            SearchSession.Scheduler(
+                background: { [unowned self] work in
+                    if self.holdBackground { self.deferredBackground.append(work) } else { work() }
+                },
+                main: { $0() },
+                mainAfter: { [unowned self] _, item in self.pendingDebounce.append(item) }
+            )
+        }
+
+        func fireDebounce() {
+            let items = pendingDebounce
+            pendingDebounce = []
+            items.filter { !$0.isCancelled }.forEach { $0.perform() }
+        }
+
+        func drainBackground() {
+            let work = deferredBackground
+            deferredBackground = []
+            work.forEach { $0() }
+        }
+    }
+
+    private var defaults: UserDefaults!
+    private var suiteName: String!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "SearchSessionTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: suiteName)
+        super.tearDown()
+    }
+
+    private func response(_ names: [String], caseSensitive: Bool = false, mode: FfiSearchMode = .auto) -> FfiSearchResponse {
+        FfiSearchResponse(
+            results: names.map { TestFixture.searchResult(name: $0, path: "/tmp/\($0)") },
+            error: nil,
+            isCaseSensitive: caseSensitive,
+            effectiveMode: mode,
+            hint: nil
+        )
+    }
+
+    private func makeSession(
+        clock: ManualClock,
+        onSearch: @escaping (SearchSession.Request) -> FfiSearchResponse
+    ) -> SearchSession {
+        SearchSession(search: onSearch, history: RecentSearchHistory(defaults: defaults), scheduler: clock.scheduler)
+    }
+
+    func testDebouncedKeystrokesCollapseIntoLatestQuery() {
+        let clock = ManualClock()
+        var searched: [String] = []
+        let session = makeSession(clock: clock) { [unowned self] request in
+            searched.append(request.query)
+            return self.response([request.query])
+        }
+        var delivered: [String] = []
+
+        for query in ["r", "re", "rep"] {
+            XCTAssertTrue(session.noteQuery(query))
+            session.run(session.request(for: query), debounce: true) { delivered.append($0.results.first?.name ?? "") }
+        }
+        XCTAssertTrue(searched.isEmpty, "防抖窗口内不应发起检索")
+
+        clock.fireDebounce()
+        XCTAssertEqual(searched, ["rep"])
+        XCTAssertEqual(delivered, ["rep"])
+    }
+
+    func testStaleBackgroundResultIsDropped() {
+        let clock = ManualClock()
+        clock.holdBackground = true
+        let session = makeSession(clock: clock) { [unowned self] in self.response([$0.query]) }
+        var delivered: [String] = []
+
+        session.run(session.request(for: "old")) { delivered.append($0.results[0].name) }
+        session.run(session.request(for: "new")) { delivered.append($0.results[0].name) }
+        clock.drainBackground()
+
+        XCTAssertEqual(delivered, ["new"], "被后续请求取代的结果不得回到主线程")
+    }
+
+    func testInvalidateDropsInFlightAndPendingSearches() {
+        let clock = ManualClock()
+        clock.holdBackground = true
+        let session = makeSession(clock: clock) { [unowned self] in self.response([$0.query]) }
+        var delivered = 0
+
+        session.run(session.request(for: "a")) { _ in delivered += 1 }
+        session.run(session.request(for: "ab"), debounce: true) { _ in delivered += 1 }
+        session.invalidate()
+        clock.fireDebounce()
+        clock.drainBackground()
+
+        XCTAssertEqual(delivered, 0)
+    }
+
+    func testPrepareCanAbandonWhenSupersededMidway() {
+        let clock = ManualClock()
+        let session = makeSession(clock: clock) { [unowned self] in self.response([$0.query]) }
+        var delivered = 0
+
+        session.run(session.request(for: "a"), prepare: { _, isCurrent -> Int? in
+            session.invalidate()
+            return isCurrent() ? 1 : nil
+        }, deliver: { _ in delivered += 1 })
+
+        XCTAssertEqual(delivered, 0)
+    }
+
+    func testNoteQueryResetsSortAndIgnoresUnchangedText() {
+        let session = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        XCTAssertTrue(session.noteQuery("a"))
+        session.sort = .modifiedAsc
+        XCTAssertFalse(session.noteQuery("a"))
+        XCTAssertEqual(session.sort, .modifiedAsc, "文本未变化时保留用户选择的排序")
+        XCTAssertTrue(session.noteQuery("ab"))
+        XCTAssertEqual(session.sort, .relevance)
+    }
+
+    func testCaseCycleAndIndicators() {
+        let session = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+
+        XCTAssertEqual(session.caseIndicator(query: "report"), .inactive)
+        XCTAssertEqual(session.caseIndicator(query: "Report"), .autoActive)
+        XCTAssertEqual(session.caseIndicator(query: "Report", responseCaseSensitive: false), .inactive, "后端实际判定优先于本地预判")
+
+        session.cycleCaseSensitivity()
+        XCTAssertEqual(session.caseSensitivity, .sensitive)
+        XCTAssertEqual(session.caseIndicator(query: "report"), .locked)
+        session.cycleCaseSensitivity()
+        XCTAssertEqual(session.caseIndicator(query: "Report"), .inactiveSlashed)
+        session.cycleCaseSensitivity()
+        XCTAssertEqual(session.caseSensitivity, .auto)
+    }
+
+    func testModeToggleIsExclusiveAndDrivesIndicators() {
+        let session = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+
+        XCTAssertEqual(session.regexIndicator(query: "/[a-z]+/"), .autoActive)
+        XCTAssertEqual(session.regexIndicator(query: "/[a-z]+/", effectiveMode: .substring), .inactive)
+
+        session.toggleMode(.fuzzy)
+        XCTAssertEqual(session.fuzzyIndicator, .locked)
+        session.toggleMode(.regex)
+        XCTAssertEqual(session.mode, .regex)
+        XCTAssertEqual(session.fuzzyIndicator, .inactive)
+        XCTAssertEqual(session.regexIndicator(query: "plain"), .locked)
+        session.toggleMode(.regex)
+        XCTAssertEqual(session.mode, .auto)
+    }
+
+    func testRequestCarriesSessionIntent() {
+        let session = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        session.toggleMode(.fuzzy)
+        session.cycleCaseSensitivity()
+        session.sort = .sizeDesc
+        XCTAssertEqual(
+            session.request(for: "x"),
+            SearchSession.Request(query: "x", mode: .fuzzy, caseSensitivity: .sensitive, sort: .sizeDesc)
+        )
+    }
+
+    func testHandoffRoundTripBetweenSessions() {
+        let source = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        source.toggleMode(.regex)
+        source.cycleCaseSensitivity()
+        let state = source.handoffState(query: "foo")
+
+        let target = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        target.sort = .modifiedAsc
+        target.apply(state)
+        XCTAssertEqual(target.mode, .regex)
+        XCTAssertEqual(target.caseSensitivity, .sensitive)
+        XCTAssertEqual(target.sort, .relevance)
+        XCTAssertFalse(target.noteQuery("foo"), "移交写入的查询不应再次触发检索")
+    }
+
+    func testRecentHistoryPrefixMergeAndGuards() {
+        let history = RecentSearchHistory(defaults: defaults)
+
+        XCTAssertFalse(history.record("v2ray", hasResults: false), "零命中不归档")
+        XCTAssertFalse(history.record(" a ", hasResults: true), "单字符碎片不归档")
+        XCTAssertTrue(history.record("v2ray", hasResults: true))
+        XCTAssertTrue(history.record("v2rayn", hasResults: true))
+        XCTAssertEqual(history.entries, ["v2rayn"], "更短前缀被新词合并")
+        XCTAssertTrue(history.record("v2", hasResults: true))
+        XCTAssertEqual(history.entries, ["v2", "v2rayn"], "更长的已归档词不被短词删除")
+        XCTAssertFalse(history.record("v2", hasResults: true), "队列未变化时报告无变更")
+
+        for i in 0..<12 { history.record("query\(i)xx", hasResults: true) }
+        XCTAssertEqual(history.entries.count, RecentSearchHistory.capacity)
+
+        history.remove("QUERY11XX")
+        XCTAssertFalse(history.entries.contains("query11xx"))
+        history.clear()
+        XCTAssertTrue(history.entries.isEmpty)
+    }
+
+    func testHistoryDisplayTitleKeepsHeadAndTail() {
+        XCTAssertEqual(RecentSearchHistory.truncatedDisplayTitle("short"), "short")
+        let long = String(repeating: "a", count: 20) + String(repeating: "b", count: 30)
+        let title = RecentSearchHistory.truncatedDisplayTitle(long)
+        XCTAssertEqual(title.count, RecentSearchHistory.maxDisplayLength)
+        XCTAssertTrue(title.hasPrefix("aaaa"))
+        XCTAssertTrue(title.hasSuffix("bbbb"))
+        XCTAssertTrue(title.contains("…"))
+    }
+}
