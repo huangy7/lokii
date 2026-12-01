@@ -382,6 +382,7 @@ impl VolumeSlot {
             cache_path: volumes_dir.join(format!("{}.cache", self.volume_id)),
             store: self.store.clone(),
             checkpoint: self.checkpoint(),
+            then: AfterSave::MarkSaved,
         }
     }
 
@@ -528,10 +529,16 @@ impl WorkerQueue {
         }
         let vid = task.volume_id();
         let incoming_gen = task.generation();
+        let incoming_is_attach = matches!(task, WorkerTask::AttachStream(_));
         if guard.queue.iter().any(|existing| {
             existing.volume_id() == vid
                 && !existing.is_cancelled()
-                && existing.generation() > incoming_gen
+                && (existing.generation() > incoming_gen
+                    // 挂接事件流不得顶掉同代际的扫描或裁剪：被顶掉的裁剪不会再被排入（在途快照仍在），
+                    // 而扫描与裁剪完成后都会按需重新挂接事件流
+                    || (incoming_is_attach
+                        && existing.generation() == incoming_gen
+                        && !matches!(existing, WorkerTask::AttachStream(_))))
         }) {
             return;
         }
@@ -608,6 +615,7 @@ struct CacheSave {
     cache_path: PathBuf,
     store: IndexStore,
     checkpoint: Option<cache::Checkpoint>,
+    then: AfterSave,
 }
 
 struct ShardSnapshot {
@@ -701,60 +709,55 @@ impl TransitionEffects {
     }
 }
 
-fn save_dirty_caches_and_mark(
-    inner: &Arc<RwLock<CoordinatorInner>>,
-    saves: Vec<CacheSave>,
-) -> HashSet<String> {
-    let mut saved_ids = HashSet::new();
-    for save in saves {
-        let path_lock = cache::path_write_lock(&save.cache_path);
-        let _path_guard = path_lock.lock();
-        let snapshot_meta = {
-            let guard = inner.read();
-            guard
-                .slots
-                .iter()
-                .find(|s| s.volume_id == save.volume_id && s.generation == save.generation)
-                .map(|s| (s.cache_seq, s.saved_cache_seq, s.dirty_cache, s.checkpoint()))
-        };
-        let (target_seq, target_cp) = match snapshot_meta {
-            // Drop saves whose slot was removed or moved to a newer generation so stale
-            // snapshots can never overwrite a newer generation's .cache file.
-            None => continue,
-            Some((current_seq, saved_seq, dirty_cache, current_cp)) => {
-                if !dirty_cache && saved_seq >= save.cache_seq && saved_seq >= current_seq {
-                    // Another concurrent saver already persisted a snapshot covering this seq.
-                    saved_ids.insert(save.volume_id.clone());
-                    continue;
+/// 在路径锁内写缓存文件，返回每次保存的结果交回转移处理；写盘与编码都不持有协调器写锁
+fn save_caches(inner: &Arc<RwLock<CoordinatorInner>>, saves: Vec<CacheSave>) -> Vec<CacheSaveFinished> {
+    saves
+        .into_iter()
+        .map(|save| {
+            let path_lock = cache::path_write_lock(&save.cache_path);
+            let _path_guard = path_lock.lock();
+            let snapshot_meta = {
+                let guard = inner.read();
+                guard
+                    .slots
+                    .iter()
+                    .find(|s| s.volume_id == save.volume_id && s.generation == save.generation)
+                    .map(|s| (s.cache_seq, s.saved_cache_seq, s.dirty_cache, s.checkpoint()))
+            };
+            let outcome = match snapshot_meta {
+                None => SaveOutcome::Skipped,
+                Some((current_seq, saved_seq, dirty_cache, _))
+                    if !dirty_cache && saved_seq >= save.cache_seq && saved_seq >= current_seq =>
+                {
+                    SaveOutcome::AlreadySaved
                 }
-                (
-                    current_seq.max(save.cache_seq),
-                    current_cp.or(save.checkpoint),
-                )
-            }
-        };
-        // 仅在短读锁内完成内存字节编码，立即释放读锁后再落盘与 sync_data()，避免阻塞增量写入与并发搜索
-        let encoded = {
-            let guard = save.store.read();
-            cache::encode_compact(&guard)
-        };
-        if cache::save_encoded_compact_unlocked(&encoded, target_cp, &save.cache_path).is_ok() {
-            saved_ids.insert(save.volume_id.clone());
-            let mut guard = inner.write();
-            if let Some(slot) = guard.slots.iter_mut().find(|s| {
-                s.volume_id == save.volume_id && s.generation == save.generation
-            }) {
-                slot.cache_persistence.saved_events =
-                    slot.cache_persistence.saved_events.max(save.applied_events);
-                slot.cache_persistence.last_save = Instant::now();
-                slot.saved_cache_seq = slot.saved_cache_seq.max(target_seq);
-                if slot.cache_seq <= target_seq {
-                    slot.dirty_cache = false;
+                Some((current_seq, _, _, current_cp)) => {
+                    let target_seq = current_seq.max(save.cache_seq);
+                    // 仅在短读锁内完成内存字节编码，立即释放读锁后再落盘与 sync_data()，避免阻塞增量写入与并发搜索
+                    let encoded = {
+                        let guard = save.store.read();
+                        cache::encode_compact(&guard)
+                    };
+                    match cache::save_encoded_compact_unlocked(
+                        &encoded,
+                        current_cp.or(save.checkpoint),
+                        &save.cache_path,
+                    ) {
+                        Ok(()) => SaveOutcome::Saved { cache_seq: target_seq },
+                        Err(_) => SaveOutcome::Failed,
+                    }
                 }
+            };
+            CacheSaveFinished {
+                volume_id: save.volume_id,
+                generation: save.generation,
+                applied_events: save.applied_events,
+                cache_path: save.cache_path,
+                outcome,
+                then: save.then,
             }
-        }
-    }
-    saved_ids
+        })
+        .collect()
 }
 
 /// Removes an orphan shard cache file under its per-path lock only after re-verifying
@@ -785,8 +788,7 @@ fn save_latest_manifest_locked(
     manifest_save_lock: &Mutex<()>,
     volumes_dir: &Path,
 ) {
-    // Acquire manifest_save_lock before reading inner so the newest in-memory
-    // manifest is always serialized in commit order onto disk.
+    // 先取文件写入锁再读内存快照：并发写盘时后写的一方必然写出更新的快照，不会被旧快照覆盖
     let _guard = manifest_save_lock.lock();
     let latest_manifest = inner.read().manifest.clone();
     let _ = latest_manifest.save_atomic(volumes_dir);
@@ -794,7 +796,8 @@ fn save_latest_manifest_locked(
 
 impl TransitionEffects {
     /// 按固定顺序执行：通知在途 worker 停止 → 撤回排队任务 → 释放事件流 → 删除孤儿缓存
-    /// → 保存分片缓存 → 保存 manifest（必须晚于缓存，manifest 不得领先于磁盘上的分片）→ 入队新任务 → 通知界面。
+    /// → 保存分片缓存，并就地执行写盘后续动作产生的副作用（其中的 manifest 写入并入下一步，只写一次）
+    /// → 保存 manifest（必须晚于缓存，manifest 不得领先于磁盘上的分片）→ 入队新任务 → 通知界面。
     fn execute(
         mut self,
         inner: &Arc<RwLock<CoordinatorInner>>,
@@ -817,7 +820,13 @@ impl TransitionEffects {
         for (volume_id, path) in std::mem::take(&mut self.files_to_delete) {
             unlink_orphan_cache_if_still_absent(inner, &volume_id, &path);
         }
-        save_dirty_caches_and_mark(inner, std::mem::take(&mut self.cache_saves));
+        // 缓存写盘结果交回转移：需要等缓存落盘的决策（推进记录、扫描上线、裁剪提交）在这里完成
+        for finished in save_caches(inner, std::mem::take(&mut self.cache_saves)) {
+            let event = WorkerEvent::CacheSaveFinished(Box::new(finished));
+            let mut follow_up = on_completion(&mut inner.write(), event, volumes_dir, Instant::now()).effects;
+            self.save_manifest |= std::mem::take(&mut follow_up.save_manifest);
+            follow_up.execute(inner, manifest_save_lock, volumes_dir, queue);
+        }
         if self.save_manifest {
             save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
         }
@@ -844,6 +853,8 @@ impl Drop for TransitionEffects {
 pub struct VolumeCoordinator {
     cache_dir: PathBuf,
     inner: Arc<RwLock<CoordinatorInner>>,
+    /// 只串行化 manifest 文件写入：多个线程同时写盘时，后写的一方总是写出最新的内存快照。
+    /// 「缓存先于 manifest」由缓存保存的后续动作保证，不依赖这把锁
     manifest_save_lock: Arc<Mutex<()>>,
     mount_lister: Arc<dyn Fn() -> Vec<MountedFsInfo> + Send + Sync>,
     fast_mount_lister: Arc<dyn Fn() -> Vec<MountedFsInfo> + Send + Sync>,
@@ -1220,7 +1231,7 @@ impl VolumeCoordinator {
                         }
                     }
 
-                    persist_dirty_caches(&inner, &manifest_save_lock, &volumes_dir);
+                    persist_dirty_caches(&inner, &manifest_save_lock, &volumes_dir, &worker_queue);
                 }
             })
             .expect("spawn volume-monitor");
@@ -1399,57 +1410,11 @@ impl VolumeCoordinator {
         }
     }
 
+    /// 退出前落盘：先写全部脏分片缓存，记录只在对应缓存确实落盘后推进，manifest 最后写入
     pub fn persist_all(&self) {
         let volumes_dir = self.volumes_dir();
-        let (to_save, clean_records, dirty_records) = {
-            let mut inner = self.inner.write();
-            let mut clean_records = Vec::new();
-            let mut dirty_records = Vec::new();
-            let mut saves = Vec::new();
-            for slot in &mut inner.slots {
-                if matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                    continue;
-                }
-                slot.entry_count = slot.store.len() as u64;
-                if slot.dirty_cache {
-                    saves.push(slot.cache_save(&volumes_dir));
-                    dirty_records.push((slot.generation, slot.to_record()));
-                } else {
-                    clean_records.push((slot.generation, slot.to_record()));
-                }
-            }
-            (saves, clean_records, dirty_records)
-        };
-
-        // 先落盘 .cache，仅将未脏或 .cache 确实落盘成功的同代次槽位记录写入 manifest，
-        // 避免 manifest.last_event_id 超前于磁盘 .cache 快照或旧代次覆盖新代次记录。
-        let saved_ids = save_dirty_caches_and_mark(&self.inner, to_save);
-        {
-            let mut inner = self.inner.write();
-            for (expected_gen, rec) in clean_records {
-                let same_gen = inner
-                    .slots
-                    .iter()
-                    .any(|s| s.volume_id == rec.volume_id && s.generation == expected_gen);
-                if same_gen {
-                    inner.manifest.upsert(rec);
-                }
-            }
-            for (expected_gen, rec) in dirty_records {
-                if !saved_ids.contains(&rec.volume_id) {
-                    continue;
-                }
-                let latest_clean = inner
-                    .slots
-                    .iter()
-                    .find(|s| s.volume_id == rec.volume_id && s.generation == expected_gen)
-                    .map(|s| if s.dirty_cache { rec.clone() } else { s.to_record() });
-                if let Some(record_to_upsert) = latest_clean {
-                    inner.manifest.upsert(record_to_upsert);
-                }
-            }
-        }
-        save_latest_manifest_locked(&self.inner, &self.manifest_save_lock, &volumes_dir);
+        let effects = plan_persist(&mut self.inner.write(), &volumes_dir, Instant::now(), false);
+        self.execute_effects(effects);
     }
 
     #[cfg(test)]
@@ -2551,10 +2516,11 @@ fn decide_mounted(
             target_snapshot,
             same_missing_mount,
             prev,
+            ctx,
             effects,
         );
     } else {
-        outcome.manifest_changed |= decide_unclaimed_cache(inner, slot, target_snapshot, effects);
+        outcome.manifest_changed |= decide_unclaimed_cache(inner, slot, target_snapshot, ctx, effects);
     }
     outcome
 }
@@ -2589,13 +2555,14 @@ fn decide_uncached(
             VolumeConfirmReason::InitialScan,
         ));
         slot.state = VolumeState::NeedsConfirmation;
-        manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+        manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
     }
 
     manifest_changed
 }
 
 /// 已挂载且分片缓存带有范围快照：按新旧范围差异决定继续在线、裁剪、挂接事件流或等待用户确认重扫
+#[allow(clippy::too_many_arguments)]
 fn decide_cached_scope(
     inner: &mut CoordinatorInner,
     slot: &mut VolumeSlot,
@@ -2603,6 +2570,7 @@ fn decide_cached_scope(
     target_snapshot: VolumeScopeSnapshot,
     same_missing_mount: bool,
     prev: &PrevSlot,
+    ctx: &ReconcileCtx<'_>,
     effects: &mut TransitionEffects,
 ) -> bool {
     let mut manifest_changed = false;
@@ -2626,7 +2594,7 @@ fn decide_cached_scope(
                     {
                         slot.pending_confirm_reason = None;
                     }
-                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                    manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
                 } else {
                     enqueue_prune_for_slot(
                         slot,
@@ -2644,7 +2612,7 @@ fn decide_cached_scope(
                     reason,
                 ));
                 slot.state = VolumeState::NeedsConfirmation;
-                manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
             }
         }
     } else {
@@ -2676,7 +2644,7 @@ fn decide_cached_scope(
                     slot.stream_snapshot = None;
                 }
 
-                manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
             }
             VolumeScopeAction::PruneOnly => {
                 let blocked_by_higher = slot
@@ -2708,7 +2676,7 @@ fn decide_cached_scope(
                         stop_attached_stream(slot, effects);
                         slot.stream_snapshot = None;
                     }
-                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                    manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
                 } else {
                     slot.state = if blocked_by_higher
                         || prev.state == VolumeState::NeedsConfirmation
@@ -2738,10 +2706,10 @@ fn decide_cached_scope(
                     slot.state = VolumeState::NeedsConfirmation;
                     stop_attached_stream(slot, effects);
                     slot.stream_snapshot = None;
-                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                    manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
                 } else {
                     slot.state = VolumeState::Online;
-                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                    manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
                     if slot.kind == VolumeKind::LocalExternal
                         && slot.attached_stream.is_none()
                     {
@@ -2765,6 +2733,7 @@ fn decide_unclaimed_cache(
     inner: &mut CoordinatorInner,
     slot: &mut VolumeSlot,
     target_snapshot: VolumeScopeSnapshot,
+    ctx: &ReconcileCtx<'_>,
     effects: &mut TransitionEffects,
 ) -> bool {
     let mut manifest_changed = false;
@@ -2790,7 +2759,7 @@ fn decide_unclaimed_cache(
         slot.stream_snapshot = None;
     }
 
-    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+    manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
 
     manifest_changed
 }
@@ -2828,10 +2797,7 @@ fn decide_unmounted(
     if (prev.state != VolumeState::Offline || slot_manifest_dirty)
         && !matches!(slot.identity, VolumeIdentity::PendingPath { .. })
     {
-        if slot.dirty_cache {
-            effects.cache_saves.push(slot.cache_save(ctx.volumes_dir));
-        }
-        outcome.manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+        outcome.manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, true, effects);
     }
     outcome
 }
@@ -3067,7 +3033,7 @@ fn transition(
         SlotEvent::Rescan { path_or_id } => on_start_scan(inner, path_or_id, false, &ctx),
         SlotEvent::Confirm { path_or_id } => on_start_scan(inner, path_or_id, true, &ctx),
         SlotEvent::ConfirmAll => on_confirm_all(inner, &ctx),
-        SlotEvent::Cancel { path_or_id } => on_cancel_scan(inner, path_or_id),
+        SlotEvent::Cancel { path_or_id } => on_cancel_scan(inner, path_or_id, &ctx),
         SlotEvent::ClearCache { path_or_id } => on_clear_cache(inner, path_or_id, &ctx),
         SlotEvent::RescanTick { now_unix } => Transition::new(network_rescan_tick(inner, ctx.now, now_unix)),
         SlotEvent::Mounted { .. }
@@ -3182,7 +3148,6 @@ fn on_will_unmount(inner: &mut CoordinatorInner, mount_path: &Path, ctx: &Transi
     let unmount_deadline = ctx.now + UNMOUNT_GRACE_PERIOD;
     let cfg_snap = inner.config.clone();
     let mut effects = TransitionEffects::default();
-    let mut changed_records = Vec::new();
     let mut matched = 0u32;
     for slot in &mut inner.slots {
         if slot.matches_mount_path(mount_path) {
@@ -3194,23 +3159,13 @@ fn on_will_unmount(inner: &mut CoordinatorInner, mount_path: &Path, ctx: &Transi
             slot.skip_missing_rescan = false;
             reconcile_offline_slot_scope(slot, &cfg_snap, &mut effects);
             slot.entry_count = slot.store.len() as u64;
-            if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                if slot.dirty_cache {
-                    effects.cache_saves.push(slot.cache_save(ctx.volumes_dir));
-                }
-                changed_records.push(slot.to_record());
-            }
+            // 拔出前把内存中的改动写入缓存；记录随缓存落盘推进，避免 manifest 领先于磁盘上的分片
+            effects.save_manifest |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, true, &mut effects);
             matched += 1;
         }
     }
     if matched > 0 {
         effects.notify = inner.on_status_change.clone();
-    }
-    if !changed_records.is_empty() {
-        for rec in changed_records {
-            inner.manifest.upsert(rec);
-        }
-        effects.save_manifest = true;
     }
     Transition::accepted(effects, matched)
 }
@@ -3367,7 +3322,7 @@ fn on_confirm_all(inner: &mut CoordinatorInner, ctx: &TransitionCtx<'_>) -> Tran
 }
 
 /// 取消扫描并无损回退：没有缓存回到待确认（首次扫描），有缓存则回到扫描前的待确认或在线，并重新挂接事件流
-fn on_cancel_scan(inner: &mut CoordinatorInner, path_or_id: &str) -> Transition {
+fn on_cancel_scan(inner: &mut CoordinatorInner, path_or_id: &str, ctx: &TransitionCtx<'_>) -> Transition {
     let cfg_snap = inner.config.clone();
     let mut effects = TransitionEffects::default();
     let Some(slot) = inner
@@ -3403,12 +3358,7 @@ fn on_cancel_scan(inner: &mut CoordinatorInner, path_or_id: &str) -> Transition 
         }
     }
 
-    let record = (!matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
-        .then(|| slot.to_record());
-    if let Some(rec) = record {
-        inner.manifest.upsert(rec);
-        effects.save_manifest = true;
-    }
+    effects.save_manifest |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, &mut effects);
     effects.notify = inner.on_status_change.clone();
     Transition::accepted(effects, 1)
 }
@@ -3448,56 +3398,805 @@ fn on_clear_cache(inner: &mut CoordinatorInner, path_or_id: &str, ctx: &Transiti
     Transition::accepted(effects, u32::from(removed))
 }
 
-/// 在后台 `worker_queue` 执行已缓存卷分片的内存裁剪与落盘（允许作用于 Online / NeedsConfirmation / Offline / Missing，
-/// 仅跳过 Syncing），并在 `.cache` 安全刷盘后再原子推进 `scope_snapshot` 与持久化 `manifest.json`。
-#[allow(clippy::too_many_arguments)]
+// ---- 后台任务完成事件 ----
+//
+// worker 只做耗时的 I/O（扫描目录、裁剪分片、等待事件日志、写缓存文件），结果一律作为完成事件交回协调器，
+// 由 `on_completion` 在单次写锁内按卷 ID 与代际复核后决策，产出的副作用与外部事件共用同一执行器。
+// 需要「缓存先落盘、再推进 manifest」的决策，不再依赖锁的临界区，而是把后半段写成缓存保存的后续动作：
+// 执行器写完缓存文件后把结果作为 `CacheSaveFinished` 再交回转移，由它决定能否推进记录。
+
+/// 缓存写盘之后要继续完成的决策
+enum AfterSave {
+    /// 只记录缓存已落盘
+    MarkSaved,
+    /// 缓存落盘后把 manifest 记录推进到与磁盘一致；槽位在此期间又有新改动时写入备料时的记录，
+    /// 它对应的正是刚写入的缓存，manifest 因此永远不会领先于磁盘上的分片
+    UpsertRecord { record: Box<VolumeRecord> },
+    /// 扫描结果落盘后上线并挂接事件流
+    CommitScan(Box<ScanCommit>),
+    /// 裁剪结果落盘后推进范围快照
+    CommitPrune(Box<PruneCommit>),
+}
+
+struct ScanCommit {
+    kind: VolumeKind,
+    mount_root: PathBuf,
+    subpath: String,
+    fstype: String,
+    active_path: PathBuf,
+    target_snapshot: VolumeScopeSnapshot,
+    journal_uuid: Option<String>,
+    checkpoint: Option<cache::Checkpoint>,
+    store: IndexStore,
+}
+
+struct PruneCommit {
+    volume_id: String,
+    generation: u64,
+    target_snapshot: VolumeScopeSnapshot,
+    removed: usize,
+    clear_filter_widened: bool,
+    reattach_stream_after: bool,
+}
+
+enum SaveOutcome {
+    Saved { cache_seq: u64 },
+    /// 并发的另一次保存已覆盖这个序号
+    AlreadySaved,
+    Failed,
+    /// 槽位已被移除或代际已推进，旧快照绝不能覆盖新代际的缓存文件
+    Skipped,
+}
+
+impl SaveOutcome {
+    fn on_disk(&self) -> bool {
+        matches!(self, SaveOutcome::Saved { .. } | SaveOutcome::AlreadySaved)
+    }
+}
+
+struct CacheSaveFinished {
+    volume_id: String,
+    generation: u64,
+    applied_events: usize,
+    cache_path: PathBuf,
+    outcome: SaveOutcome,
+    then: AfterSave,
+}
+
+struct ScanSuccess {
+    job: ScanJob,
+    compact: CompactIndex,
+    scan_duration: Duration,
+    event_id: u64,
+    journal_uuid: Option<String>,
+}
+
+struct PruneApplied {
+    job: PruneJob,
+    removed: usize,
+}
+
+struct StreamAttached {
+    volume_id: String,
+    generation: u64,
+    journal_uuid: Option<String>,
+    persist_manifest: bool,
+    target_snapshot: VolumeScopeSnapshot,
+    handle: VolumeStreamHandle,
+}
+
+enum WorkerEvent {
+    ScanSucceeded(Box<ScanSuccess>),
+    /// 扫描途中卷断开：离线并在退避后重试
+    ScanDisconnected { volume_id: String, generation: u64 },
+    /// 扫描根不可用或条目超限：标记子路径缺失，等待挂载变化
+    ScanRootUnavailable { volume_id: String, generation: u64 },
+    /// 裁剪开始前发现已不需要（范围又变了、卷开始扫描等）
+    PruneAbandoned { volume_id: String, generation: u64, target_snapshot: VolumeScopeSnapshot },
+    PruneApplied(Box<PruneApplied>),
+    StreamAttached(Box<StreamAttached>),
+    /// 没有可用的实时事件流：只更新日志元数据，改由定时重扫保持最新
+    StreamUnavailable {
+        volume_id: String,
+        generation: u64,
+        journal_uuid: Option<String>,
+        persist_manifest: bool,
+    },
+    JournalInvalidated { volume_id: String, generation: u64 },
+    EventsApplied { volume_id: String, generation: u64, applied_id: u64, applied_events: usize, changed: bool },
+    CacheSaveFinished(Box<CacheSaveFinished>),
+}
+
+impl CacheSave {
+    fn then(mut self, after: AfterSave) -> Self {
+        self.then = after;
+        self
+    }
+}
+
+/// manifest 中与缓存内容绑定的字段（检查点、同步时间、条目数、范围快照、日志 UUID）沿用已落盘的记录，
+/// 其余状态字段（待确认原因、脏上界、挂载路径等）取槽位当前值
+fn record_keeping_persisted_contents(slot: &VolumeSlot, persisted: &VolumeRecord) -> VolumeRecord {
+    VolumeRecord {
+        last_sync_at: persisted.last_sync_at,
+        last_event_id: persisted.last_event_id,
+        journal_uuid: persisted.journal_uuid.clone(),
+        entry_count: persisted.entry_count,
+        scope_snapshot: persisted.scope_snapshot.clone(),
+        ..slot.to_record()
+    }
+}
+
+/// 记录槽位的持久化状态，返回 manifest 是否已在本次转移中改变。
+///
+/// 缓存干净时直接写完整记录。缓存仍有未落盘的改动时，与缓存内容绑定的字段不得领先于磁盘上的分片，
+/// 只写状态字段：待确认原因等安全标记因此不依赖写盘成败，重启后仍会提示；状态没变就不写，对账不会反复写盘。
+/// `flush_cache` 为真（卸载、断连、定时与退出前落盘）时同时安排写缓存，写盘后再补齐完整记录；
+/// 尚无记录的新卷也必须等缓存落盘后才写入第一条记录。
+fn persist_slot_record(
+    manifest: &mut VolumeManifest,
+    slot: &VolumeSlot,
+    volumes_dir: &Path,
+    flush_cache: bool,
+    effects: &mut TransitionEffects,
+) -> bool {
+    if matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
+        return false;
+    }
+    if !slot.dirty_cache {
+        return upsert_slot_record(manifest, slot);
+    }
+    let persisted = manifest.records.iter().find(|r| r.volume_id == slot.volume_id).cloned();
+    let changed = persisted.as_ref().is_some_and(|persisted| {
+        let record = record_keeping_persisted_contents(slot, persisted);
+        let changed = record != *persisted;
+        if changed {
+            manifest.upsert(record);
+        }
+        changed
+    });
+    if flush_cache || persisted.is_none() {
+        let after = AfterSave::UpsertRecord { record: Box::new(slot.to_record()) };
+        match effects.cache_saves.iter_mut().find(|s| s.volume_id == slot.volume_id) {
+            Some(save) if matches!(save.then, AfterSave::MarkSaved) => {
+                *save = slot.cache_save(volumes_dir).then(after);
+            }
+            // 同一转移里已安排了扫描或裁剪提交的写盘：提交本身会在落盘后写入完整记录
+            Some(_) => {}
+            None => effects.cache_saves.push(slot.cache_save(volumes_dir).then(after)),
+        }
+    }
+    changed
+}
+
+/// 仍是该代际且未被取消的槽位：代际已推进的旧 worker 结果一律丢弃
+fn live_slot_index(inner: &CoordinatorInner, volume_id: &str, generation: u64) -> Option<usize> {
+    inner.slots.iter().position(|s| {
+        s.volume_id == volume_id && s.generation == generation && !s.cancel_token.load(Ordering::SeqCst)
+    })
+}
+
+fn find_live_slot<'a>(inner: &'a mut CoordinatorInner, volume_id: &str, generation: u64) -> Option<&'a mut VolumeSlot> {
+    live_slot_index(inner, volume_id, generation).map(move |idx| &mut inner.slots[idx])
+}
+
+/// 卷的槽位与 manifest 记录都已不存在：残留的缓存文件按孤儿处理，删除前执行器还会在路径锁内复核
+fn push_orphan_cache_if_unclaimed(inner: &CoordinatorInner, volume_id: &str, cache_path: PathBuf, effects: &mut TransitionEffects) {
+    let claimed = inner.slots.iter().any(|s| s.volume_id == volume_id)
+        || inner.manifest.records.iter().any(|r| r.volume_id == volume_id);
+    if !claimed {
+        effects.push_cache_delete(volume_id.to_string(), cache_path);
+    }
+}
+
+/// 后台任务完成事件的纯同步转移：只读写协调器内存状态并产出副作用
+fn on_completion(inner: &mut CoordinatorInner, event: WorkerEvent, volumes_dir: &Path, now: Instant) -> Transition {
+    let effects = match event {
+        WorkerEvent::ScanSucceeded(success) => on_scan_succeeded(inner, *success, volumes_dir),
+        WorkerEvent::ScanDisconnected { volume_id, generation } => {
+            on_scan_disconnected(inner, &volume_id, generation, volumes_dir, now)
+        }
+        WorkerEvent::ScanRootUnavailable { volume_id, generation } => {
+            on_scan_root_unavailable(inner, &volume_id, generation)
+        }
+        WorkerEvent::PruneAbandoned { volume_id, generation, target_snapshot } => {
+            clear_in_flight_prune(inner, &volume_id, generation, &target_snapshot);
+            TransitionEffects::default()
+        }
+        WorkerEvent::PruneApplied(applied) => on_prune_applied(inner, *applied, volumes_dir),
+        WorkerEvent::StreamAttached(attached) => on_stream_attached(inner, *attached, volumes_dir),
+        WorkerEvent::StreamUnavailable { volume_id, generation, journal_uuid, persist_manifest } => {
+            on_stream_unavailable(inner, &volume_id, generation, journal_uuid, persist_manifest, volumes_dir)
+        }
+        WorkerEvent::JournalInvalidated { volume_id, generation } => {
+            on_journal_invalidated(inner, &volume_id, generation, volumes_dir)
+        }
+        WorkerEvent::EventsApplied { volume_id, generation, applied_id, applied_events, changed } => {
+            on_events_applied(inner, &volume_id, generation, applied_id, applied_events, changed)
+        }
+        WorkerEvent::CacheSaveFinished(finished) => on_cache_save_finished(inner, *finished, volumes_dir, now),
+    };
+    Transition::new(effects)
+}
+
+/// 完成事件的适配层：上锁转移，在锁外执行副作用
+fn complete(
+    inner: &Arc<RwLock<CoordinatorInner>>,
+    manifest_save_lock: &Mutex<()>,
+    volumes_dir: &Path,
+    queue: &WorkerQueue,
+    event: WorkerEvent,
+) {
+    let applied = on_completion(&mut inner.write(), event, volumes_dir, Instant::now());
+    applied.effects.execute(inner, manifest_save_lock, volumes_dir, queue);
+}
+
+fn on_scan_succeeded(inner: &mut CoordinatorInner, success: ScanSuccess, volumes_dir: &Path) -> TransitionEffects {
+    let ScanSuccess { job, compact, scan_duration, event_id, journal_uuid } = success;
+    let mut effects = TransitionEffects::default();
+    // 扫描期间若有事件流仍挂着，它对应的是旧分片，换入新结果前一并摘下
+    let stale_stream = inner.streams.remove(&job.volume_id);
+    let Some(slot) = find_live_slot(inner, &job.volume_id, job.generation) else {
+        if let Some(stale) = stale_stream {
+            inner.streams.insert(job.volume_id.clone(), stale);
+        }
+        return effects;
+    };
+    if let Some(stale) = stale_stream {
+        effects.handles_to_drop.push(stale.handle);
+    }
+    slot.attached_stream = None;
+    slot.stream_snapshot = None;
+    slot.in_flight_scan_snapshot = None;
+    slot.in_flight_prune_snapshot = None;
+    slot.scanned_count.store(0, Ordering::Relaxed);
+    slot.store.replace_compact(compact);
+    slot.scope_snapshot = Some(job.target_snapshot.clone());
+    slot.dirty_upper_bound = false;
+    slot.pending_confirm_reason = None;
+    // 新结果先在内存中可搜；缓存落盘之前 manifest 保持原样，状态也保持扫描中
+    slot.dirty_cache = true;
+    slot.cache_seq = slot.cache_seq.wrapping_add(1);
+    slot.has_cache = true;
+    slot.skip_missing_rescan = false;
+    slot.entry_count = slot.store.len() as u64;
+    slot.last_sync_at = Some(current_unix_secs());
+    slot.last_scan_duration = Some(scan_duration);
+    slot.last_event_id = (event_id != 0).then_some(event_id);
+    slot.journal_uuid = journal_uuid.clone();
+    let commit = ScanCommit {
+        kind: job.kind,
+        mount_root: job.mount_root,
+        subpath: job.subpath,
+        fstype: job.fstype,
+        active_path: job.root,
+        target_snapshot: job.target_snapshot,
+        journal_uuid,
+        checkpoint: slot.checkpoint(),
+        store: slot.store.clone(),
+    };
+    effects
+        .cache_saves
+        .push(slot.cache_save(volumes_dir).then(AfterSave::CommitScan(Box::new(commit))));
+    effects
+}
+
+/// 扫描结果的缓存写盘结束（无论成败）：卷上线；缓存确已落盘才推进 manifest，否则留待定时落盘补写
+fn on_commit_scan(
+    inner: &mut CoordinatorInner,
+    finished: &CacheSaveFinished,
+    commit: ScanCommit,
+    effects: &mut TransitionEffects,
+) {
+    let Some(slot) = find_live_slot(inner, &finished.volume_id, finished.generation) else {
+        push_orphan_cache_if_unclaimed(inner, &finished.volume_id, finished.cache_path.clone(), effects);
+        return;
+    };
+    slot.state = VolumeState::Online;
+    let attach = (commit.kind == VolumeKind::LocalExternal).then(|| AttachStreamJob {
+        volume_id: slot.volume_id.clone(),
+        generation: slot.generation,
+        mount_root: commit.mount_root,
+        subpath: commit.subpath,
+        fstype: commit.fstype,
+        active_path: commit.active_path,
+        since_event_id: commit.checkpoint.map(|c| c.event_id),
+        stored_journal_uuid: commit.journal_uuid,
+        require_journal_verify: false,
+        target_snapshot: commit.target_snapshot,
+        cancel: Arc::clone(&slot.cancel_token),
+        store: commit.store,
+    });
+    let record = (!slot.dirty_cache && !matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
+        .then(|| slot.to_record());
+    if let Some(rec) = record {
+        inner.manifest.upsert(rec);
+        effects.save_manifest = true;
+    }
+    if let Some(job) = attach {
+        effects.tasks.push(WorkerTask::AttachStream(job));
+    }
+    effects.notify = inner.on_status_change.clone();
+}
+
+fn on_scan_disconnected(
+    inner: &mut CoordinatorInner,
+    volume_id: &str,
+    generation: u64,
+    volumes_dir: &Path,
+    now: Instant,
+) -> TransitionEffects {
+    let cfg_snap = inner.config.clone();
+    let mut effects = TransitionEffects::default();
+    let Some(idx) = live_slot_index(inner, volume_id, generation) else {
+        return effects;
+    };
+    let slot = &mut inner.slots[idx];
+    cancel_slot_work(slot, &mut effects);
+    slot.state = VolumeState::Offline;
+    slot.active_mount_root = None;
+    slot.is_remounted = false;
+    slot.skip_missing_rescan = false;
+    // 扫描期间遇到临时断连时设置 30 秒退避重试，避免网络恢复后永远停留在 Offline，也避免死挂载高频打扰
+    slot.next_reconnect_retry = Some(now + Duration::from_secs(30));
+    slot.entry_count = slot.store.len() as u64;
+    reconcile_offline_slot_scope(slot, &cfg_snap, &mut effects);
+    effects.save_manifest |= persist_slot_record(&mut inner.manifest, &inner.slots[idx], volumes_dir, true, &mut effects);
+    effects.notify = inner.on_status_change.clone();
+    effects
+}
+
+fn on_scan_root_unavailable(inner: &mut CoordinatorInner, volume_id: &str, generation: u64) -> TransitionEffects {
+    let cfg_snap = inner.config.clone();
+    let mut effects = TransitionEffects::default();
+    let Some(slot) = find_live_slot(inner, volume_id, generation) else {
+        return effects;
+    };
+    stop_attached_stream(slot, &mut effects);
+    slot.in_flight_scan_snapshot = None;
+    slot.stream_snapshot = None;
+    slot.scanned_count.store(0, Ordering::Relaxed);
+    slot.state = VolumeState::Missing;
+    slot.skip_missing_rescan = true;
+    reconcile_offline_slot_scope(slot, &cfg_snap, &mut effects);
+    effects.notify = inner.on_status_change.clone();
+    effects
+}
+
+fn clear_in_flight_prune(inner: &mut CoordinatorInner, volume_id: &str, generation: u64, target: &VolumeScopeSnapshot) {
+    if let Some(slot) = inner.slots.iter_mut().find(|slot| {
+        slot.volume_id == volume_id
+            && slot.generation == generation
+            && slot.in_flight_prune_snapshot.as_ref().is_some_and(|s| s.semantically_eq(target))
+    }) {
+        slot.in_flight_prune_snapshot = None;
+    }
+}
+
+/// 裁剪前的复核：卷仍是同一代际、同一路径、有缓存且不在扫描中，且当前配置推导的范围与任务一致
+fn prune_still_wanted(inner: &CoordinatorInner, job: &PruneJob) -> bool {
+    inner.slots.iter().any(|slot| {
+        if slot.volume_id != job.volume_id
+            || slot.generation != job.generation
+            || slot.cancel_token.load(Ordering::SeqCst)
+            || !str_paths_equal_ci(&slot.configured_path, &job.configured_path)
+            || !str_paths_equal_ci(&slot.active_configured_path, &job.active_configured_path)
+            || !slot.has_cache
+            || slot.store.is_empty()
+            || slot.state == VolumeState::Syncing
+        {
+            return false;
+        }
+        VolumeScopeSnapshot::from_config(
+            &inner.config,
+            Path::new(&slot.configured_path),
+            Path::new(&slot.active_configured_path),
+        )
+        .semantically_eq(&job.target_snapshot)
+    })
+}
+
+/// 内存分片已按任务范围裁剪：有删减先写缓存，落盘后再推进范围快照；没有删减直接推进
+fn on_prune_applied(inner: &mut CoordinatorInner, applied: PruneApplied, volumes_dir: &Path) -> TransitionEffects {
+    let PruneApplied { job, removed } = applied;
+    let mut effects = TransitionEffects::default();
+    let cfg_snap = inner.config.clone();
+    let Some(slot) = inner.slots.iter_mut().find(|slot| {
+        slot.volume_id == job.volume_id
+            && slot.generation == job.generation
+            && !slot.cancel_token.load(Ordering::SeqCst)
+            && str_paths_equal_ci(&slot.configured_path, &job.configured_path)
+            && str_paths_equal_ci(&slot.active_configured_path, &job.active_configured_path)
+            && slot.has_cache
+            && slot.state != VolumeState::Syncing
+    }) else {
+        clear_in_flight_prune(inner, &job.volume_id, job.generation, &job.target_snapshot);
+        return effects;
+    };
+    let live_target = VolumeScopeSnapshot::from_config(
+        &cfg_snap,
+        Path::new(&slot.configured_path),
+        Path::new(&slot.active_configured_path),
+    );
+    if !live_target.semantically_eq(&job.target_snapshot) && removed == 0 {
+        // 内存索引未发生删减，直接安全放弃且不写盘
+        slot.in_flight_prune_snapshot = None;
+        return effects;
+    }
+    slot.entry_count = slot.store.len() as u64;
+    let commit = PruneCommit {
+        volume_id: job.volume_id,
+        generation: job.generation,
+        target_snapshot: job.target_snapshot,
+        removed,
+        clear_filter_widened: job.clear_filter_widened,
+        reattach_stream_after: job.reattach_stream_after,
+    };
+    if removed > 0 {
+        slot.dirty_cache = true;
+        slot.cache_seq = slot.cache_seq.wrapping_add(1);
+        if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
+            effects
+                .cache_saves
+                .push(slot.cache_save(volumes_dir).then(AfterSave::CommitPrune(Box::new(commit))));
+            return effects;
+        }
+    }
+    on_commit_prune(inner, commit, volumes_dir, &mut effects);
+    effects
+}
+
+fn stream_job_for_slot(slot: &VolumeSlot, target_snapshot: VolumeScopeSnapshot) -> Option<AttachStreamJob> {
+    let mount_root = slot.active_mount_root.as_deref()?;
+    Some(AttachStreamJob {
+        volume_id: slot.volume_id.clone(),
+        generation: slot.generation,
+        mount_root: PathBuf::from(mount_root),
+        subpath: slot.subpath.clone(),
+        fstype: slot.fstype.clone(),
+        active_path: PathBuf::from(&slot.active_configured_path),
+        since_event_id: slot.last_event_id,
+        stored_journal_uuid: slot.journal_uuid.clone(),
+        require_journal_verify: true,
+        target_snapshot,
+        cancel: Arc::clone(&slot.cancel_token),
+        store: slot.store.clone(),
+    })
+}
+
+/// 裁剪结果已落盘（或无需落盘）：推进范围快照、解除 FilterWidened 并续接事件流；
+/// 期间配置又变了则基于已落盘的任务范围重新对账，绝不在改回宽配置后静默丢条目
+fn on_commit_prune(inner: &mut CoordinatorInner, commit: PruneCommit, volumes_dir: &Path, effects: &mut TransitionEffects) {
+    let cfg_snap = inner.config.clone();
+    let Some(idx) = inner.slots.iter().position(|slot| {
+        slot.volume_id == commit.volume_id
+            && slot.generation == commit.generation
+            && !slot.cancel_token.load(Ordering::SeqCst)
+            && slot.state != VolumeState::Syncing
+    }) else {
+        let cache_path = volumes_dir.join(format!("{}.cache", commit.volume_id));
+        push_orphan_cache_if_unclaimed(inner, &commit.volume_id, cache_path, effects);
+        return;
+    };
+    let removed = commit.removed;
+    let live_target = VolumeScopeSnapshot::from_config(
+        &cfg_snap,
+        Path::new(&inner.slots[idx].configured_path),
+        Path::new(&inner.slots[idx].active_configured_path),
+    );
+    let target_matches_live = live_target.semantically_eq(&commit.target_snapshot);
+    if !target_matches_live && removed == 0 {
+        inner.slots[idx].in_flight_prune_snapshot = None;
+        return;
+    }
+    let mut state_changed = false;
+    let can_advance_manifest = !inner.slots[idx].dirty_cache;
+    let mut should_upsert_manifest = can_advance_manifest;
+    let slot = &mut inner.slots[idx];
+    slot.in_flight_prune_snapshot = None;
+
+    if can_advance_manifest {
+        slot.scope_snapshot = Some(commit.target_snapshot.clone());
+        slot.dirty_upper_bound = false;
+        if target_matches_live {
+            if commit.clear_filter_widened && slot.pending_confirm_reason == Some(VolumeConfirmReason::FilterWidened) {
+                slot.pending_confirm_reason = None;
+                if slot.state == VolumeState::NeedsConfirmation {
+                    slot.state = VolumeState::Online;
+                    state_changed = true;
+                }
+            }
+            if commit.reattach_stream_after
+                && slot.state == VolumeState::Online
+                && slot.kind == VolumeKind::LocalExternal
+                && slot.attached_stream.is_none()
+            {
+                if let Some(job) = stream_job_for_slot(slot, commit.target_snapshot.clone()) {
+                    slot.stream_snapshot = Some(commit.target_snapshot.clone());
+                    effects.tasks.push(WorkerTask::AttachStream(job));
+                }
+            }
+        } else {
+            match diff_volume_scope(&commit.target_snapshot, &live_target, false) {
+                VolumeScopeAction::FullRebuild { reason } => {
+                    let merged = VolumeConfirmReason::merge(slot.pending_confirm_reason, reason);
+                    if slot.pending_confirm_reason != Some(merged) {
+                        slot.pending_confirm_reason = Some(merged);
+                        state_changed = true;
+                    }
+                    if slot.state == VolumeState::Online {
+                        slot.state = VolumeState::NeedsConfirmation;
+                        state_changed = true;
+                    }
+                    if slot.state == VolumeState::NeedsConfirmation
+                        && merged.allows_live_stream()
+                        && slot.kind == VolumeKind::LocalExternal
+                        && slot.attached_stream.is_none()
+                    {
+                        if let Some(job) = stream_job_for_slot(slot, live_target.clone()) {
+                            slot.stream_snapshot = Some(live_target.clone());
+                            effects.tasks.push(WorkerTask::AttachStream(job));
+                        }
+                    }
+                }
+                VolumeScopeAction::PruneOnly => {
+                    let blocked_by_higher = slot
+                        .pending_confirm_reason
+                        .is_some_and(|r| r != VolumeConfirmReason::FilterWidened);
+                    let reattach_after = !blocked_by_higher
+                        && slot.state == VolumeState::Online
+                        && slot.kind == VolumeKind::LocalExternal;
+                    enqueue_prune_for_slot(slot, live_target, !blocked_by_higher, reattach_after, effects);
+                }
+                VolumeScopeAction::NoOp => {}
+            }
+        }
+    } else if !target_matches_live && removed > 0 {
+        // 本次缓存未能落盘而内存已被裁减：标记脏上界并升格待确认，防止改回宽配置后永久漏文件。
+        // 这里写入的记录不推进范围快照，只让重启后也知道需要用户确认，因此缓存未落盘时也照常写
+        slot.dirty_upper_bound = true;
+        if let VolumeScopeAction::FullRebuild { reason } =
+            diff_volume_scope(&commit.target_snapshot, &live_target, true)
+        {
+            let merged = VolumeConfirmReason::merge(slot.pending_confirm_reason, reason);
+            if slot.pending_confirm_reason != Some(merged) {
+                slot.pending_confirm_reason = Some(merged);
+                state_changed = true;
+            }
+            if slot.state == VolumeState::Online {
+                slot.state = VolumeState::NeedsConfirmation;
+                state_changed = true;
+            }
+            should_upsert_manifest = true;
+        }
+    }
+
+    #[cfg(test)]
+    if can_advance_manifest {
+        inner.prune_runs += 1;
+    }
+
+    if should_upsert_manifest && !matches!(inner.slots[idx].identity, VolumeIdentity::PendingPath { .. }) {
+        let rec = inner.slots[idx].to_record();
+        inner.manifest.upsert(rec);
+        effects.save_manifest = true;
+    }
+    if removed > 0 || state_changed {
+        effects.notify = inner.on_status_change.clone();
+    }
+}
+
+fn on_stream_attached(inner: &mut CoordinatorInner, attached: StreamAttached, volumes_dir: &Path) -> TransitionEffects {
+    let StreamAttached { volume_id, generation, journal_uuid, mut persist_manifest, target_snapshot, handle } = attached;
+    let mut effects = TransitionEffects::default();
+    let Some(idx) = inner.slots.iter().position(|s| {
+        s.volume_id == volume_id
+            && s.generation == generation
+            && s.live_stream_allowed()
+            && !s.cancel_token.load(Ordering::SeqCst)
+    }) else {
+        // 挂接期间卷已换代或离线：新流直接释放
+        effects.handles_to_drop.push(handle);
+        return effects;
+    };
+    let slot = &mut inner.slots[idx];
+    if slot.journal_uuid != journal_uuid {
+        slot.journal_uuid = journal_uuid;
+        persist_manifest = true;
+    }
+    slot.stream_snapshot = Some(target_snapshot);
+    if slot.state == VolumeState::NeedsConfirmation && !slot.dirty_upper_bound {
+        slot.dirty_upper_bound = true;
+        persist_manifest = true;
+    }
+    slot.attached_stream = Some(generation);
+    slot.stream_unavailable = false;
+    if persist_manifest {
+        effects.save_manifest |= persist_slot_record(&mut inner.manifest, &inner.slots[idx], volumes_dir, false, &mut effects);
+    }
+    if let Some(stale) = inner.streams.insert(volume_id, AttachedStream { generation, handle }) {
+        effects.handles_to_drop.push(stale.handle);
+    }
+    effects
+}
+
+fn on_stream_unavailable(
+    inner: &mut CoordinatorInner,
+    volume_id: &str,
+    generation: u64,
+    journal_uuid: Option<String>,
+    persist_manifest: bool,
+    volumes_dir: &Path,
+) -> TransitionEffects {
+    let mut effects = TransitionEffects::default();
+    let Some(idx) = inner.slots.iter().position(|s| {
+        s.volume_id == volume_id
+            && s.generation == generation
+            && s.live_stream_allowed()
+            && !s.cancel_token.load(Ordering::SeqCst)
+    }) else {
+        return effects;
+    };
+    let slot = &mut inner.slots[idx];
+    let changed = slot.journal_uuid != journal_uuid;
+    slot.journal_uuid = journal_uuid;
+    slot.stream_snapshot = None;
+    slot.stream_unavailable = true;
+    if persist_manifest || changed {
+        effects.save_manifest |= persist_slot_record(&mut inner.manifest, &inner.slots[idx], volumes_dir, false, &mut effects);
+    }
+    effects
+}
+
+/// 事件日志失效（持久日志卷 UUID 不符，或运行期出现不可恢复的丢事件）：停止实时流、保留旧缓存只读可搜，
+/// 并升格为 `NeedsConfirmation(JournalInvalidated)`，绝不静默排入扫描
+fn on_journal_invalidated(inner: &mut CoordinatorInner, volume_id: &str, generation: u64, volumes_dir: &Path) -> TransitionEffects {
+    let mut effects = TransitionEffects::default();
+    let Some(idx) = inner.slots.iter().position(|s| {
+        s.volume_id == volume_id
+            && s.generation == generation
+            && matches!(s.state, VolumeState::Online | VolumeState::NeedsConfirmation)
+            && !s.cancel_token.load(Ordering::SeqCst)
+    }) else {
+        return effects;
+    };
+    let slot = &mut inner.slots[idx];
+    cancel_slot_work(slot, &mut effects);
+    slot.pending_confirm_reason = Some(VolumeConfirmReason::merge(
+        slot.pending_confirm_reason,
+        VolumeConfirmReason::JournalInvalidated,
+    ));
+    slot.state = VolumeState::NeedsConfirmation;
+    // 事件流可能已在挂接中途被换下，按卷摘下当前挂着的流；在流自身线程上释放句柄是安全的
+    effects.streams_to_stop.retain(|stop| stop.volume_id != volume_id);
+    if let Some(stale) = inner.streams.remove(volume_id) {
+        effects.handles_to_drop.push(stale.handle);
+    }
+    effects.save_manifest |= persist_slot_record(&mut inner.manifest, &inner.slots[idx], volumes_dir, false, &mut effects);
+    effects.notify = inner.on_status_change.clone();
+    effects
+}
+
+/// 一批事件已写入卷分片：推进检查点并标记缓存待落盘
+fn on_events_applied(
+    inner: &mut CoordinatorInner,
+    volume_id: &str,
+    generation: u64,
+    applied_id: u64,
+    applied_events: usize,
+    changed: bool,
+) -> TransitionEffects {
+    let mut effects = TransitionEffects::default();
+    if let Some(slot) = inner
+        .slots
+        .iter_mut()
+        .find(|s| s.volume_id == volume_id && s.generation == generation && s.live_stream_allowed())
+    {
+        slot.last_event_id = Some(applied_id);
+        slot.entry_count = slot.store.len() as u64;
+        slot.dirty_cache = true;
+        slot.cache_seq = slot.cache_seq.wrapping_add(1);
+        slot.cache_persistence.applied_events =
+            slot.cache_persistence.applied_events.saturating_add(applied_events);
+        if slot.state == VolumeState::NeedsConfirmation {
+            slot.dirty_upper_bound = true;
+        }
+    }
+    if changed {
+        effects.notify = inner.on_status_change.clone();
+    }
+    effects
+}
+
+fn on_cache_save_finished(
+    inner: &mut CoordinatorInner,
+    finished: CacheSaveFinished,
+    volumes_dir: &Path,
+    now: Instant,
+) -> TransitionEffects {
+    let mut effects = TransitionEffects::default();
+    if let SaveOutcome::Saved { cache_seq } = finished.outcome {
+        if let Some(slot) = inner
+            .slots
+            .iter_mut()
+            .find(|s| s.volume_id == finished.volume_id && s.generation == finished.generation)
+        {
+            slot.cache_persistence.saved_events = slot.cache_persistence.saved_events.max(finished.applied_events);
+            slot.cache_persistence.last_save = now;
+            slot.saved_cache_seq = slot.saved_cache_seq.max(cache_seq);
+            if slot.cache_seq <= cache_seq {
+                slot.dirty_cache = false;
+            }
+        }
+    }
+    let mut finished = finished;
+    let then = std::mem::replace(&mut finished.then, AfterSave::MarkSaved);
+    match then {
+        AfterSave::MarkSaved => {}
+        AfterSave::UpsertRecord { record } => {
+            if finished.outcome.on_disk() {
+                let current = inner
+                    .slots
+                    .iter()
+                    .find(|s| s.volume_id == finished.volume_id && s.generation == finished.generation)
+                    .map(|s| if s.dirty_cache { (*record).clone() } else { s.to_record() });
+                if let Some(rec) = current {
+                    if !inner.manifest.records.contains(&rec) {
+                        inner.manifest.upsert(rec);
+                        effects.save_manifest = true;
+                    }
+                }
+            }
+        }
+        AfterSave::CommitScan(commit) => on_commit_scan(inner, &finished, *commit, &mut effects),
+        AfterSave::CommitPrune(commit) => on_commit_prune(inner, *commit, volumes_dir, &mut effects),
+    }
+    effects
+}
+
+/// 落盘计划：`only_due` 为真时只保存实时流写入后已到期的脏分片（定时落盘），否则保存全部（退出前）。
+/// 干净的槽位直接写记录，脏槽位的记录随缓存落盘再写入
+fn plan_persist(inner: &mut CoordinatorInner, volumes_dir: &Path, now: Instant, only_due: bool) -> TransitionEffects {
+    let mut effects = TransitionEffects::default();
+    let mut manifest_changed = false;
+    for idx in 0..inner.slots.len() {
+        let slot = &mut inner.slots[idx];
+        if only_due {
+            if !(slot.dirty_cache && slot.live_stream_allowed() && slot.cache_persistence.is_due(now)) {
+                continue;
+            }
+        } else {
+            if matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
+                continue;
+            }
+            slot.entry_count = slot.store.len() as u64;
+        }
+        manifest_changed |= persist_slot_record(&mut inner.manifest, &inner.slots[idx], volumes_dir, true, &mut effects);
+    }
+    // 退出前即使记录没有变化也写一次 manifest，保证磁盘与内存一致
+    effects.save_manifest = manifest_changed || !only_due;
+    effects
+}
+
+/// 在后台 `worker_queue` 执行已缓存卷分片的内存裁剪（允许作用于 Online / NeedsConfirmation / Offline / Missing，
+/// 仅跳过 Syncing）。提交与落盘顺序由完成事件决定：`.cache` 写盘之后才推进 `scope_snapshot` 与 manifest。
 fn execute_prune_job(
     inner: &Arc<RwLock<CoordinatorInner>>,
-    manifest_save_lock: &Arc<Mutex<()>>,
-    queue: &Arc<WorkerQueue>,
-    journal_uuid_provider: &JournalUuidProvider,
-    journal_ready_wait: Duration,
+    manifest_save_lock: &Mutex<()>,
+    queue: &WorkerQueue,
     volumes_dir: &Path,
     job: PruneJob,
 ) {
     if job.cancel.load(Ordering::SeqCst) {
         return;
     }
-
-    let should_prune = {
-        let guard = inner.read();
-        guard.slots.iter().any(|slot| {
-            if slot.volume_id != job.volume_id
-                || slot.generation != job.generation
-                || slot.cancel_token.load(Ordering::SeqCst)
-                || !str_paths_equal_ci(&slot.configured_path, &job.configured_path)
-                || !str_paths_equal_ci(&slot.active_configured_path, &job.active_configured_path)
-                || !slot.has_cache
-                || slot.store.is_empty()
-                || slot.state == VolumeState::Syncing
-            {
-                return false;
-            }
-            let live_target = VolumeScopeSnapshot::from_config(
-                &guard.config,
-                Path::new(&slot.configured_path),
-                Path::new(&slot.active_configured_path),
-            );
-            live_target.semantically_eq(&job.target_snapshot)
-        })
-    };
-    if !should_prune {
-        let mut guard = inner.write();
-        if let Some(slot) = guard.slots.iter_mut().find(|slot| {
-            slot.volume_id == job.volume_id
-                && slot.generation == job.generation
-                && slot
-                    .in_flight_prune_snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.semantically_eq(&job.target_snapshot))
-        }) {
-            slot.in_flight_prune_snapshot = None;
-        }
+    if !prune_still_wanted(&inner.read(), &job) {
+        let event = WorkerEvent::PruneAbandoned {
+            volume_id: job.volume_id.clone(),
+            generation: job.generation,
+            target_snapshot: job.target_snapshot,
+        };
+        complete(inner, manifest_save_lock, volumes_dir, queue, event);
         return;
     }
 
@@ -3513,303 +4212,16 @@ fn execute_prune_job(
         filter.evaluate_with_hidden(Path::new(path), is_dir, include_hidden)
             != crate::filter::ScopeDecision::HardDrop
     });
-
-    let cache_save = {
-        let mut guard = inner.write();
-        let cfg_snap = guard.config.clone();
-        let Some(slot) = guard.slots.iter_mut().find(|slot| {
-            slot.volume_id == job.volume_id
-                && slot.generation == job.generation
-                && !slot.cancel_token.load(Ordering::SeqCst)
-                && str_paths_equal_ci(&slot.configured_path, &job.configured_path)
-                && str_paths_equal_ci(&slot.active_configured_path, &job.active_configured_path)
-                && slot.has_cache
-                && slot.state != VolumeState::Syncing
-        }) else {
-            if let Some(stale_slot) = guard.slots.iter_mut().find(|slot| {
-                slot.volume_id == job.volume_id
-                    && slot.generation == job.generation
-                    && slot
-                        .in_flight_prune_snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.semantically_eq(&job.target_snapshot))
-            }) {
-                stale_slot.in_flight_prune_snapshot = None;
-            }
-            return;
-        };
-        let live_target = VolumeScopeSnapshot::from_config(
-            &cfg_snap,
-            Path::new(&slot.configured_path),
-            Path::new(&slot.active_configured_path),
-        );
-        if !live_target.semantically_eq(&job.target_snapshot) && removed == 0 {
-            // 内存索引未发生删减，直接安全放弃且不写盘
-            slot.in_flight_prune_snapshot = None;
-            return;
-        }
-        slot.entry_count = slot.store.len() as u64;
-        if removed > 0 {
-            slot.dirty_cache = true;
-            slot.cache_seq = slot.cache_seq.wrapping_add(1);
-            (!matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
-                .then(|| slot.cache_save(volumes_dir))
-        } else {
-            None
-        }
-    };
-
-    // 先刷盘裁剪后的分片 .cache，确认落盘后再推进 manifest 中的 scope_snapshot
-    if let Some(save) = cache_save {
-        save_dirty_caches_and_mark(inner, vec![save]);
-    }
-
-    enum PruneCommitState {
-        Ready {
-            manifest_to_save: Option<VolumeManifest>,
-            reattach_job: Option<AttachStreamJob>,
-            follow_up_handles: Vec<VolumeStreamHandle>,
-            follow_up_tasks: Vec<WorkerTask>,
-            notify: Option<Arc<dyn Fn() + Send + Sync>>,
-        },
-        UnlinkOrphan,
-        Aborted,
-    }
-
-    let _mguard = manifest_save_lock.lock();
-    let commit = {
-        let mut guard = inner.write();
-        let cfg_snap = guard.config.clone();
-        let slot_idx = guard.slots.iter().position(|slot| {
-            slot.volume_id == job.volume_id
-                && slot.generation == job.generation
-                && !slot.cancel_token.load(Ordering::SeqCst)
-                && slot.state != VolumeState::Syncing
-        });
-        if let Some(idx) = slot_idx {
-            let live_target = VolumeScopeSnapshot::from_config(
-                &cfg_snap,
-                Path::new(&guard.slots[idx].configured_path),
-                Path::new(&guard.slots[idx].active_configured_path),
-            );
-            let target_matches_live = live_target.semantically_eq(&job.target_snapshot);
-            if !target_matches_live && removed == 0 {
-                guard.slots[idx].in_flight_prune_snapshot = None;
-                PruneCommitState::Aborted
-            } else {
-                let mut state_changed = false;
-                let mut reattach_job = None;
-                let mut follow_up_eff = TransitionEffects::default();
-                let can_advance_manifest = !guard.slots[idx].dirty_cache;
-                let mut should_upsert_manifest = can_advance_manifest;
-
-                if can_advance_manifest {
-                    let slot = &mut guard.slots[idx];
-                    slot.scope_snapshot = Some(job.target_snapshot.clone());
-                    slot.dirty_upper_bound = false;
-                    slot.in_flight_prune_snapshot = None;
-
-                    if target_matches_live {
-                        if job.clear_filter_widened
-                            && slot.pending_confirm_reason == Some(VolumeConfirmReason::FilterWidened)
-                        {
-                            slot.pending_confirm_reason = None;
-                            if slot.state == VolumeState::NeedsConfirmation {
-                                slot.state = VolumeState::Online;
-                                state_changed = true;
-                            }
-                        }
-                        if job.reattach_stream_after
-                            && slot.state == VolumeState::Online
-                            && slot.kind == VolumeKind::LocalExternal
-                            && slot.attached_stream.is_none()
-                        {
-                            if let Some(mr) = slot.active_mount_root.as_deref() {
-                                slot.stream_snapshot = Some(job.target_snapshot.clone());
-                                reattach_job = Some(AttachStreamJob {
-                                    volume_id: slot.volume_id.clone(),
-                                    generation: slot.generation,
-                                    mount_root: PathBuf::from(mr),
-                                    subpath: slot.subpath.clone(),
-                                    fstype: slot.fstype.clone(),
-                                    active_path: PathBuf::from(&slot.active_configured_path),
-                                    since_event_id: slot.last_event_id,
-                                    stored_journal_uuid: slot.journal_uuid.clone(),
-                                    require_journal_verify: true,
-                                    target_snapshot: job.target_snapshot.clone(),
-                                    cancel: Arc::clone(&slot.cancel_token),
-                                    store: slot.store.clone(),
-                                });
-                            }
-                        }
-                    } else {
-                        // 裁剪期间配置发生变更且内存/磁盘已按 job.target_snapshot 删减条目：
-                        // 基于已落盘的 job.target_snapshot 与最新 live_target 重新对账，杜绝改回宽配置后静默丢条目。
-                        match diff_volume_scope(&job.target_snapshot, &live_target, false) {
-                            VolumeScopeAction::FullRebuild { reason } => {
-                                let merged =
-                                    VolumeConfirmReason::merge(slot.pending_confirm_reason, reason);
-                                if slot.pending_confirm_reason != Some(merged) {
-                                    slot.pending_confirm_reason = Some(merged);
-                                    state_changed = true;
-                                }
-                                if slot.state == VolumeState::Online {
-                                    slot.state = VolumeState::NeedsConfirmation;
-                                    state_changed = true;
-                                }
-                                if slot.state == VolumeState::NeedsConfirmation
-                                    && merged.allows_live_stream()
-                                    && slot.kind == VolumeKind::LocalExternal
-                                    && slot.attached_stream.is_none()
-                                {
-                                    if let Some(mr) = slot.active_mount_root.as_deref() {
-                                        slot.stream_snapshot = Some(live_target.clone());
-                                        reattach_job = Some(AttachStreamJob {
-                                            volume_id: slot.volume_id.clone(),
-                                            generation: slot.generation,
-                                            mount_root: PathBuf::from(mr),
-                                            subpath: slot.subpath.clone(),
-                                            fstype: slot.fstype.clone(),
-                                            active_path: PathBuf::from(&slot.active_configured_path),
-                                            since_event_id: slot.last_event_id,
-                                            stored_journal_uuid: slot.journal_uuid.clone(),
-                                            require_journal_verify: true,
-                                            target_snapshot: live_target,
-                                            cancel: Arc::clone(&slot.cancel_token),
-                                            store: slot.store.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                            VolumeScopeAction::PruneOnly => {
-                                let blocked_by_higher = slot
-                                    .pending_confirm_reason
-                                    .is_some_and(|r| r != VolumeConfirmReason::FilterWidened);
-                                let clear_widened = !blocked_by_higher;
-                                let reattach_after = !blocked_by_higher
-                                    && slot.state == VolumeState::Online
-                                    && slot.kind == VolumeKind::LocalExternal;
-                                enqueue_prune_for_slot(
-                                    slot,
-                                    live_target,
-                                    clear_widened,
-                                    reattach_after,
-                                    &mut follow_up_eff,
-                                );
-                            }
-                            VolumeScopeAction::NoOp => {}
-                        }
-                    }
-                } else {
-                    let slot = &mut guard.slots[idx];
-                    slot.in_flight_prune_snapshot = None;
-                    if !target_matches_live && removed > 0 {
-                        // 即使本次 .cache 未能推进落盘，内存已被裁减，必须标记脏上界/待确认防止永久漏文件
-                        slot.dirty_upper_bound = true;
-                        if let VolumeScopeAction::FullRebuild { reason } =
-                            diff_volume_scope(&job.target_snapshot, &live_target, true)
-                        {
-                            let merged =
-                                VolumeConfirmReason::merge(slot.pending_confirm_reason, reason);
-                            if slot.pending_confirm_reason != Some(merged) {
-                                slot.pending_confirm_reason = Some(merged);
-                                state_changed = true;
-                            }
-                            if slot.state == VolumeState::Online {
-                                slot.state = VolumeState::NeedsConfirmation;
-                                state_changed = true;
-                            }
-                            should_upsert_manifest = true;
-                        }
-                    }
-                }
-
-                #[cfg(test)]
-                if can_advance_manifest {
-                    guard.prune_runs += 1;
-                }
-
-                let manifest_to_save = if should_upsert_manifest
-                    && !matches!(guard.slots[idx].identity, VolumeIdentity::PendingPath { .. })
-                {
-                    let rec = guard.slots[idx].to_record();
-                    guard.manifest.upsert(rec);
-                    Some(guard.manifest.clone())
-                } else {
-                    None
-                };
-                let notify = (removed > 0 || state_changed)
-                    .then(|| guard.on_status_change.clone())
-                    .flatten();
-                PruneCommitState::Ready {
-                    manifest_to_save,
-                    reattach_job,
-                    follow_up_handles: {
-                        let mut handles = std::mem::take(&mut follow_up_eff.handles_to_drop);
-                        handles.extend(guard.detach_streams(std::mem::take(&mut follow_up_eff.streams_to_stop)));
-                        handles
-                    },
-                    follow_up_tasks: std::mem::take(&mut follow_up_eff.tasks),
-                    notify,
-                }
-            }
-        } else {
-            let has_slot = guard.slots.iter().any(|s| s.volume_id == job.volume_id);
-            let has_record = guard
-                .manifest
-                .records
-                .iter()
-                .any(|r| r.volume_id == job.volume_id);
-            if !has_slot && !has_record {
-                PruneCommitState::UnlinkOrphan
-            } else {
-                PruneCommitState::Aborted
-            }
-        }
-    };
-
-    match commit {
-        PruneCommitState::Ready {
-            manifest_to_save,
-            reattach_job,
-            follow_up_handles,
-            follow_up_tasks,
-            notify,
-        } => {
-            if let Some(manifest) = manifest_to_save {
-                let _ = manifest.save_atomic(volumes_dir);
-            }
-            drop(_mguard);
-            drop(follow_up_handles);
-            for task in follow_up_tasks {
-                queue.enqueue(task);
-            }
-            if let Some(attach_job) = reattach_job {
-                attach_stream_for_job(
-                    inner,
-                    manifest_save_lock,
-                    queue,
-                    journal_uuid_provider,
-                    journal_ready_wait,
-                    volumes_dir,
-                    attach_job,
-                );
-            }
-            if let Some(cb) = notify {
-                cb();
-            }
-        }
-        PruneCommitState::UnlinkOrphan => {
-            drop(_mguard);
-            let cache_path = volumes_dir.join(format!("{}.cache", job.volume_id));
-            unlink_orphan_cache_if_still_absent(inner, &job.volume_id, &cache_path);
-        }
-        PruneCommitState::Aborted => {}
-    }
+    complete(
+        inner,
+        manifest_save_lock,
+        volumes_dir,
+        queue,
+        WorkerEvent::PruneApplied(Box::new(PruneApplied { job, removed })),
+    );
 }
 
-/// 统一处理索引配置变更对卷协调器的影响：按卷独立计算 `VolumeScopeSnapshot` 三分法 Diff、
-/// 识别主动新加卷、回收已移除卷槽位与缓存文件，更新 `inner.config` 并对账分片。
+/// 后台 worker：取出所属卷当前不在执行的任务，只做 I/O，结果作为完成事件交回协调器
 fn run_worker_loop(
     inner: Arc<RwLock<CoordinatorInner>>,
     manifest_save_lock: Arc<Mutex<()>>,
@@ -3845,15 +4257,7 @@ fn run_worker_loop(
                 );
             }
             WorkerTask::Prune(job) => {
-                execute_prune_job(
-                    &inner,
-                    &manifest_save_lock,
-                    &queue,
-                    &journal_uuid_provider,
-                    journal_ready_wait,
-                    &volumes_dir,
-                    job,
-                );
+                execute_prune_job(&inner, &manifest_save_lock, &queue, &volumes_dir, job);
             }
         }
     }
@@ -3868,119 +4272,6 @@ struct RunningTaskGuard<'a> {
 impl Drop for RunningTaskGuard<'_> {
     fn drop(&mut self) {
         self.queue.finish(&self.volume_id);
-    }
-}
-
-enum ScanFinalizeResult {
-    Committed {
-        notify: Option<Arc<dyn Fn() + Send + Sync>>,
-    },
-    Aborted,
-}
-
-fn finalize_scan_commit(
-    inner: &Arc<RwLock<CoordinatorInner>>,
-    manifest_save_lock: &Mutex<()>,
-    volumes_dir: &Path,
-    volume_id: &str,
-    generation: u64,
-    cache_save: CacheSave,
-) -> ScanFinalizeResult {
-    let still_before_save = {
-        let guard = inner.read();
-        guard.slots.iter().any(|s| {
-            s.volume_id == volume_id
-                && s.generation == generation
-                && !s.cancel_token.load(Ordering::SeqCst)
-        })
-    };
-    if !still_before_save {
-        return ScanFinalizeResult::Aborted;
-    }
-
-    let cache_path = cache_save.cache_path.clone();
-    save_dirty_caches_and_mark(inner, vec![cache_save]);
-
-    commit_scan_phase3(
-        inner,
-        manifest_save_lock,
-        volumes_dir,
-        volume_id,
-        generation,
-        &cache_path,
-    )
-}
-
-fn commit_scan_phase3(
-    inner: &Arc<RwLock<CoordinatorInner>>,
-    manifest_save_lock: &Mutex<()>,
-    volumes_dir: &Path,
-    volume_id: &str,
-    generation: u64,
-    cache_path: &Path,
-) -> ScanFinalizeResult {
-    let _mguard = manifest_save_lock.lock();
-    enum Phase3State {
-        Ready(Option<VolumeManifest>),
-        UnlinkOrphan,
-        Aborted,
-    }
-    let phase3 = {
-        let mut guard = inner.write();
-        if let Some(slot) = guard.slots.iter().find(|s| {
-            s.volume_id == volume_id
-                && s.generation == generation
-                && !s.cancel_token.load(Ordering::SeqCst)
-        }) {
-            let pending_rec = (!slot.dirty_cache
-                && !matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
-            .then(|| slot.to_record());
-            if let Some(rec) = pending_rec {
-                guard.manifest.upsert(rec);
-                Phase3State::Ready(Some(guard.manifest.clone()))
-            } else {
-                Phase3State::Ready(None)
-            }
-        } else {
-            let has_slot = guard.slots.iter().any(|s| s.volume_id == volume_id);
-            let has_record = guard
-                .manifest
-                .records
-                .iter()
-                .any(|r| r.volume_id == volume_id);
-            if !has_slot && !has_record {
-                Phase3State::UnlinkOrphan
-            } else {
-                Phase3State::Aborted
-            }
-        }
-    };
-
-    match phase3 {
-        Phase3State::Ready(manifest_to_save) => {
-            if let Some(manifest) = manifest_to_save {
-                let _ = manifest.save_atomic(volumes_dir);
-            }
-            let notify = {
-                let mut guard = inner.write();
-                let Some(slot) = guard.slots.iter_mut().find(|s| {
-                    s.volume_id == volume_id
-                        && s.generation == generation
-                        && !s.cancel_token.load(Ordering::SeqCst)
-                }) else {
-                    return ScanFinalizeResult::Aborted;
-                };
-                slot.state = VolumeState::Online;
-                guard.on_status_change.clone()
-            };
-            ScanFinalizeResult::Committed { notify }
-        }
-        Phase3State::UnlinkOrphan => {
-            drop(_mguard);
-            unlink_orphan_cache_if_still_absent(inner, volume_id, cache_path);
-            ScanFinalizeResult::Aborted
-        }
-        Phase3State::Aborted => ScanFinalizeResult::Aborted,
     }
 }
 
@@ -4070,7 +4361,7 @@ fn execute_scan_job(
         other => other,
     };
 
-    match scan_result {
+    let event = match scan_result {
         Ok(compact) => {
             let scan_duration = scan_started.elapsed();
             if job.cancel.load(Ordering::SeqCst) {
@@ -4078,182 +4369,27 @@ fn execute_scan_job(
             }
             // Pre-build search query structures off-lock before touching the slot.
             compact.warm_query_index();
-
-            let commit = {
-                let mut guard = inner.write();
-                let Some(slot) = guard.slots.iter_mut().find(|s| {
-                    s.volume_id == job.volume_id
-                        && s.generation == job.generation
-                        && !s.cancel_token.load(Ordering::SeqCst)
-                }) else {
-                    return;
-                };
-
-                slot.attached_stream = None;
-                slot.stream_snapshot = None;
-                slot.in_flight_scan_snapshot = None;
-                slot.in_flight_prune_snapshot = None;
-                slot.scanned_count.store(0, Ordering::Relaxed);
-                slot.store.replace_compact(compact);
-                slot.scope_snapshot = Some(job.target_snapshot.clone());
-                slot.dirty_upper_bound = false;
-                slot.pending_confirm_reason = None;
-                // Retain dirty_cache = true and leave manifest untouched until .cache is saved on disk.
-                slot.dirty_cache = true;
-                slot.cache_seq = slot.cache_seq.wrapping_add(1);
-                slot.has_cache = true;
-                slot.skip_missing_rescan = false;
-                slot.entry_count = slot.store.len() as u64;
-                slot.last_sync_at = Some(current_unix_secs());
-                slot.last_scan_duration = Some(scan_duration);
-                slot.last_event_id = (event_id != 0).then_some(event_id);
-                slot.journal_uuid = journal_uuid.clone();
-                let cp = slot.checkpoint();
-                let cache_save = slot.cache_save(volumes_dir);
-                let store_clone = slot.store.clone();
-                let stale_handle = guard.streams.remove(&job.volume_id).map(|a| a.handle);
-                (stale_handle, cache_save, store_clone, cp)
-            };
-
-            let (stale_handle, cache_save, store, checkpoint) = commit;
-            drop(stale_handle);
-
-            let ScanFinalizeResult::Committed { notify } = finalize_scan_commit(
-                inner,
-                manifest_save_lock,
-                volumes_dir,
-                &job.volume_id,
-                job.generation,
-                cache_save,
-            ) else {
-                return;
-            };
-
-            if job.kind == VolumeKind::LocalExternal && !job.cancel.load(Ordering::SeqCst) {
-                attach_stream_for_job(
-                    inner,
-                    manifest_save_lock,
-                    queue,
-                    journal_uuid_provider,
-                    journal_ready_wait,
-                    volumes_dir,
-                    AttachStreamJob {
-                        volume_id: job.volume_id,
-                        generation: job.generation,
-                        mount_root: job.mount_root,
-                        subpath: job.subpath,
-                        fstype: job.fstype,
-                        active_path: job.root,
-                        since_event_id: checkpoint.map(|c| c.event_id),
-                        stored_journal_uuid: journal_uuid,
-                        require_journal_verify: false,
-                        target_snapshot: job.target_snapshot,
-                        cancel: job.cancel,
-                        store,
-                    },
-                );
-            }
-            if let Some(cb) = notify {
-                cb();
-            }
+            WorkerEvent::ScanSucceeded(Box::new(ScanSuccess {
+                job,
+                compact,
+                scan_duration,
+                event_id,
+                journal_uuid,
+            }))
         }
-        Err(VolumeScanError::Cancelled) => {}
-        Err(VolumeScanError::Disconnected(_)) => {
-            if job.cancel.load(Ordering::SeqCst) {
-                return;
-            }
-            let (dropped_handles, pending_save, pending_prune, notify) = {
-                let mut guard = inner.write();
-                let cfg_snap = guard.config.clone();
-                let Some(slot) = guard.slots.iter_mut().find(|s| {
-                    s.volume_id == job.volume_id
-                        && s.generation == job.generation
-                        && !s.cancel_token.load(Ordering::SeqCst)
-                }) else {
-                    return;
-                };
-                let mut eff = TransitionEffects::default();
-                cancel_slot_work(slot, &mut eff);
-                slot.state = VolumeState::Offline;
-                slot.active_mount_root = None;
-                slot.is_remounted = false;
-                slot.skip_missing_rescan = false;
-                // 扫描期间遇到临时断连时设置 30 秒退避重试，避免网络恢复后永远停留在 Offline，也避免死挂载高频打扰
-                slot.next_reconnect_retry = Some(Instant::now() + Duration::from_secs(30));
-                slot.entry_count = slot.store.len() as u64;
-                reconcile_offline_slot_scope(slot, &cfg_snap, &mut eff);
-                let save = (slot.dirty_cache
-                    && !matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
-                .then(|| slot.cache_save(volumes_dir));
-                let rec = (!matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
-                    .then(|| slot.to_record());
-                if let Some(rec) = rec {
-                    guard.manifest.upsert(rec);
-                }
-                (
-                    {
-                        let mut handles = std::mem::take(&mut eff.handles_to_drop);
-                        handles.extend(guard.detach_streams(std::mem::take(&mut eff.streams_to_stop)));
-                        handles
-                    },
-                    save,
-                    std::mem::take(&mut eff.tasks),
-                    guard.on_status_change.clone(),
-                )
-            };
-            drop(dropped_handles);
-            if let Some(save) = pending_save {
-                save_dirty_caches_and_mark(inner, vec![save]);
-            }
-            save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
-            for task in pending_prune {
-                queue.enqueue(task);
-            }
-            if let Some(cb) = notify {
-                cb();
-            }
-        }
+        Err(VolumeScanError::Cancelled) => return,
+        Err(VolumeScanError::Disconnected(_)) => WorkerEvent::ScanDisconnected {
+            volume_id: job.volume_id,
+            generation: job.generation,
+        },
         Err(VolumeScanError::RootUnavailable(_)) | Err(VolumeScanError::IndexLimit(_)) => {
-            if job.cancel.load(Ordering::SeqCst) {
-                return;
-            }
-            let (stale_handles, pending_prune, notify) = {
-                let mut guard = inner.write();
-                let cfg_snap = guard.config.clone();
-                let Some(slot) = guard.slots.iter_mut().find(|s| {
-                    s.volume_id == job.volume_id
-                        && s.generation == job.generation
-                        && !s.cancel_token.load(Ordering::SeqCst)
-                }) else {
-                    return;
-                };
-                let mut eff = TransitionEffects::default();
-                stop_attached_stream(slot, &mut eff);
-                slot.in_flight_scan_snapshot = None;
-                slot.stream_snapshot = None;
-                slot.scanned_count.store(0, Ordering::Relaxed);
-                slot.state = VolumeState::Missing;
-                slot.skip_missing_rescan = true;
-                reconcile_offline_slot_scope(slot, &cfg_snap, &mut eff);
-                (
-                    {
-                        let mut handles = std::mem::take(&mut eff.handles_to_drop);
-                        handles.extend(guard.detach_streams(std::mem::take(&mut eff.streams_to_stop)));
-                        handles
-                    },
-                    std::mem::take(&mut eff.tasks),
-                    guard.on_status_change.clone(),
-                )
-            };
-            drop(stale_handles);
-            for task in pending_prune {
-                queue.enqueue(task);
-            }
-            if let Some(cb) = notify {
-                cb();
+            WorkerEvent::ScanRootUnavailable {
+                volume_id: job.volume_id,
+                generation: job.generation,
             }
         }
-    }
+    };
+    complete(inner, manifest_save_lock, volumes_dir, queue, event);
 }
 
 fn open_volume_stream(
@@ -4391,7 +4527,7 @@ fn poll_live_journal_uuid(
 fn attach_stream_for_job(
     inner: &Arc<RwLock<CoordinatorInner>>,
     manifest_save_lock: &Arc<Mutex<()>>,
-    _queue: &Arc<WorkerQueue>,
+    queue: &Arc<WorkerQueue>,
     journal_uuid_provider: &JournalUuidProvider,
     journal_ready_wait: Duration,
     volumes_dir: &Path,
@@ -4413,7 +4549,17 @@ fn attach_stream_for_job(
     }
     let now_id = fsevents::current_event_id();
 
-    let (since, new_journal_uuid, mut persist_manifest) = match plan_stream_start(
+    let unavailable = |journal_uuid, persist_manifest| WorkerEvent::StreamUnavailable {
+        volume_id: job.volume_id.clone(),
+        generation: job.generation,
+        journal_uuid,
+        persist_manifest,
+    };
+    let invalidated = || WorkerEvent::JournalInvalidated {
+        volume_id: job.volume_id.clone(),
+        generation: job.generation,
+    };
+    let (since, new_journal_uuid, persist_manifest) = match plan_stream_start(
         persistent,
         job.require_journal_verify,
         job.stored_journal_uuid.as_deref(),
@@ -4430,25 +4576,11 @@ fn attach_stream_for_job(
             new_journal_uuid,
             persist_manifest,
         } => {
-            update_slot_journal_metadata_only(
-                inner,
-                manifest_save_lock,
-                volumes_dir,
-                &job.volume_id,
-                job.generation,
-                new_journal_uuid,
-                persist_manifest,
-            );
+            complete(inner, manifest_save_lock, volumes_dir, queue, unavailable(new_journal_uuid, persist_manifest));
             return;
         }
         StreamStartPlan::InvalidateJournal => {
-            mark_journal_invalidated_from_stream(
-                inner,
-                manifest_save_lock,
-                volumes_dir,
-                &job.volume_id,
-                job.generation,
-            );
+            complete(inner, manifest_save_lock, volumes_dir, queue, invalidated());
             return;
         }
     };
@@ -4456,25 +4588,12 @@ fn attach_stream_for_job(
     let (tx, rx) = mpsc::channel();
     let stream_opt = open_volume_stream(&job.mount_root, &job.subpath, &job.active_path, since, tx);
     let Some(stream) = stream_opt else {
-        if persistent && job.require_journal_verify {
-            mark_journal_invalidated_from_stream(
-                inner,
-                manifest_save_lock,
-                volumes_dir,
-                &job.volume_id,
-                job.generation,
-            );
+        let event = if persistent && job.require_journal_verify {
+            invalidated()
         } else {
-            update_slot_journal_metadata_only(
-                inner,
-                manifest_save_lock,
-                volumes_dir,
-                &job.volume_id,
-                job.generation,
-                new_journal_uuid,
-                persist_manifest,
-            );
-        }
+            unavailable(new_journal_uuid, persist_manifest)
+        };
+        complete(inner, manifest_save_lock, volumes_dir, queue, event);
         return;
     };
 
@@ -4483,6 +4602,7 @@ fn attach_stream_for_job(
     let stream_slot = Arc::new(Mutex::new(Some(stream)));
     let stream_slot_loop = Arc::clone(&stream_slot);
     let weak_inner = Arc::downgrade(inner);
+    let weak_queue = Arc::downgrade(queue);
     let manifest_lock_loop = Arc::clone(manifest_save_lock);
     let volumes_dir_loop = volumes_dir.to_path_buf();
     let volume_id = job.volume_id.clone();
@@ -4494,7 +4614,6 @@ fn attach_stream_for_job(
     let filter = CompiledFilter::for_volume_snapshot(&job.target_snapshot, &job.active_path);
     let include_hidden = job.target_snapshot.include_hidden;
     let store = job.store.clone();
-    let notify = inner.read().on_status_change.clone();
     let initial_seen = if since == fsevents::SINCE_NOW {
         now_id
     } else {
@@ -4512,11 +4631,11 @@ fn attach_stream_for_job(
                 VolumeStreamTask {
                     target: VolumeStreamTarget {
                         inner: weak_inner,
+                        queue: weak_queue,
                         manifest_save_lock: manifest_lock_loop,
                         volumes_dir: volumes_dir_loop,
                         volume_id,
                         generation,
-                        notify,
                     },
                     scope: VolumeStreamScope {
                         mount_root: loop_mount_root,
@@ -4548,94 +4667,15 @@ fn attach_stream_for_job(
         stop,
         thread,
     };
-
-    let (stale, should_save_manifest) = {
-        let mut guard = inner.write();
-        if let Some(idx) = guard.slots.iter().position(|s| {
-            s.volume_id == job.volume_id
-                && s.generation == job.generation
-                && s.live_stream_allowed()
-                && !s.cancel_token.load(Ordering::SeqCst)
-        }) {
-            let slot = &mut guard.slots[idx];
-            if slot.journal_uuid != new_journal_uuid {
-                slot.journal_uuid = new_journal_uuid;
-                persist_manifest = true;
-            }
-            slot.stream_snapshot = Some(job.target_snapshot);
-            if slot.state == VolumeState::NeedsConfirmation && !slot.dirty_upper_bound {
-                slot.dirty_upper_bound = true;
-                persist_manifest = true;
-            }
-            slot.attached_stream = Some(job.generation);
-            slot.stream_unavailable = false;
-            let save = if persist_manifest
-                && !matches!(slot.identity, VolumeIdentity::PendingPath { .. })
-            {
-                let rec = slot.to_record();
-                guard.manifest.upsert(rec);
-                true
-            } else {
-                false
-            };
-            let stale_handle = guard
-                .streams
-                .insert(
-                    job.volume_id.clone(),
-                    AttachedStream {
-                        generation: job.generation,
-                        handle,
-                    },
-                )
-                .map(|a| a.handle);
-            (stale_handle, save)
-        } else {
-            (Some(handle), false)
-        }
+    let attached = StreamAttached {
+        volume_id: job.volume_id,
+        generation: job.generation,
+        journal_uuid: new_journal_uuid,
+        persist_manifest,
+        target_snapshot: job.target_snapshot,
+        handle,
     };
-    drop(stale);
-    if should_save_manifest {
-        save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
-    }
-}
-
-fn update_slot_journal_metadata_only(
-    inner: &Arc<RwLock<CoordinatorInner>>,
-    manifest_save_lock: &Mutex<()>,
-    volumes_dir: &Path,
-    volume_id: &str,
-    generation: u64,
-    new_journal_uuid: Option<String>,
-    persist_manifest: bool,
-) {
-    let should_save = {
-        let mut guard = inner.write();
-        if let Some(idx) = guard.slots.iter().position(|s| {
-            s.volume_id == volume_id
-                && s.generation == generation
-                && s.live_stream_allowed()
-                && !s.cancel_token.load(Ordering::SeqCst)
-        }) {
-            let changed = guard.slots[idx].journal_uuid != new_journal_uuid;
-            guard.slots[idx].journal_uuid = new_journal_uuid;
-            guard.slots[idx].stream_snapshot = None;
-            guard.slots[idx].stream_unavailable = true;
-            if (persist_manifest || changed)
-                && !matches!(guard.slots[idx].identity, VolumeIdentity::PendingPath { .. })
-            {
-                let rec = guard.slots[idx].to_record();
-                guard.manifest.upsert(rec);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    };
-    if should_save {
-        save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
-    }
+    complete(inner, manifest_save_lock, volumes_dir, queue, WorkerEvent::StreamAttached(Box::new(attached)));
 }
 
 /// 外置卷事件流的监听范围：事件是否进入索引只取决于这里的根路径与过滤规则。
@@ -4767,53 +4807,40 @@ fn classify_volume_change(
 /// 事件流回写的目标槽位：按卷 ID 与代际定位，代际变化后（重挂载、重扫）旧流的写入自动失效。
 struct VolumeStreamTarget {
     inner: Weak<RwLock<CoordinatorInner>>,
+    queue: Weak<WorkerQueue>,
     manifest_save_lock: Arc<Mutex<()>>,
     volumes_dir: PathBuf,
     volume_id: String,
     generation: u64,
-    notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl VolumeStreamTarget {
+    /// 协调器已析构时事件流的结果直接丢弃
+    fn complete(&self, event: WorkerEvent) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        // 队列随协调器一起析构；此时只剩不入队的副作用要执行，用一个空队列承接即可
+        let queue = self.queue.upgrade().unwrap_or_else(|| Arc::new(WorkerQueue::new()));
+        complete(&inner, &self.manifest_save_lock, &self.volumes_dir, &queue, event);
+    }
+
     /// 一批事件已写入卷分片：推进检查点并标记缓存待落盘
     fn record_applied(&self, applied_id: u64, applied_events: usize, changed: bool) {
-        if let Some(arc) = self.inner.upgrade() {
-            let mut guard = arc.write();
-            if let Some(slot) = guard.slots.iter_mut().find(|s| {
-                s.volume_id == self.volume_id
-                    && s.generation == self.generation
-                    && s.live_stream_allowed()
-            }) {
-                slot.last_event_id = Some(applied_id);
-                slot.entry_count = slot.store.len() as u64;
-                slot.dirty_cache = true;
-                slot.cache_seq = slot.cache_seq.wrapping_add(1);
-                slot.cache_persistence.applied_events = slot
-                    .cache_persistence
-                    .applied_events
-                    .saturating_add(applied_events);
-                if slot.state == VolumeState::NeedsConfirmation {
-                    slot.dirty_upper_bound = true;
-                }
-            }
-        }
-        if changed {
-            if let Some(ref cb) = self.notify {
-                cb();
-            }
-        }
+        self.complete(WorkerEvent::EventsApplied {
+            volume_id: self.volume_id.clone(),
+            generation: self.generation,
+            applied_id,
+            applied_events,
+            changed,
+        });
     }
 
     fn invalidate_journal(&self) {
-        if let Some(arc) = self.inner.upgrade() {
-            mark_journal_invalidated_from_stream(
-                &arc,
-                &self.manifest_save_lock,
-                &self.volumes_dir,
-                &self.volume_id,
-                self.generation,
-            );
-        }
+        self.complete(WorkerEvent::JournalInvalidated {
+            volume_id: self.volume_id.clone(),
+            generation: self.generation,
+        });
     }
 }
 
@@ -4941,58 +4968,6 @@ fn run_volume_stream_loop<R>(
     }
 }
 
-/// 当持久日志卷 UUID 失效或运行期发生不可恢复丢事件（根级 MUST_SCAN_SUBDIRS / KERNEL_DROPPED /
-/// IDS_WRAPPED / 连续 3 次 USER_DROPPED 重放失败）时，停止实时流、保留旧缓存只读可搜，
-/// 并按优先级升格为 `NeedsConfirmation(JournalInvalidated)`，绝不静默排入 `ScanJob`。
-fn mark_journal_invalidated_from_stream(
-    inner: &Arc<RwLock<CoordinatorInner>>,
-    manifest_save_lock: &Mutex<()>,
-    volumes_dir: &Path,
-    volume_id: &str,
-    generation: u64,
-) {
-    let (stale_handle, should_save_manifest, notify) = {
-        let mut guard = inner.write();
-        let Some(idx) = guard.slots.iter().position(|s| {
-            s.volume_id == volume_id
-                && s.generation == generation
-                && matches!(s.state, VolumeState::Online | VolumeState::NeedsConfirmation)
-                && !s.cancel_token.load(Ordering::SeqCst)
-        }) else {
-            return;
-        };
-        let slot = &mut guard.slots[idx];
-        slot.cancel_token.store(true, Ordering::SeqCst);
-        slot.generation = slot.generation.wrapping_add(1);
-        slot.cancel_token = Arc::new(AtomicBool::new(false));
-        slot.stream_snapshot = None;
-        slot.in_flight_prune_snapshot = None;
-        slot.attached_stream = None;
-        slot.pending_confirm_reason = Some(VolumeConfirmReason::merge(
-            slot.pending_confirm_reason,
-            VolumeConfirmReason::JournalInvalidated,
-        ));
-        slot.state = VolumeState::NeedsConfirmation;
-        let save = if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-            let rec = slot.to_record();
-            guard.manifest.upsert(rec);
-            true
-        } else {
-            false
-        };
-        let stale = guard.streams.remove(volume_id).map(|a| a.handle);
-        (stale, save, guard.on_status_change.clone())
-    };
-    // VolumeStreamHandle::drop 内已规避当前线程 self-join，可安全在 vol-fs-* 线程上释放流句柄
-    drop(stale_handle);
-    if should_save_manifest {
-        save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
-    }
-    if let Some(cb) = notify {
-        cb();
-    }
-}
-
 fn is_under_hidden_dir(root: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.parent().is_some_and(|dirs| {
@@ -5093,62 +5068,21 @@ fn network_slot_rescan_due(
     elapsed_since_sync && !recently_triggered
 }
 
+/// 定时落盘：实时流写入后到期的脏分片写入缓存，manifest 记录随缓存落盘推进
 fn persist_dirty_caches(
     inner: &Arc<RwLock<CoordinatorInner>>,
     manifest_save_lock: &Mutex<()>,
     volumes_dir: &Path,
+    queue: &WorkerQueue,
 ) {
     let now = Instant::now();
     // 先持读锁快速检查，绝大多数周期内无待落盘脏分片，避免无谓抢占 CoordinatorInner 写锁阻塞搜索
-    let any_due = {
-        let guard = inner.read();
-        guard.slots.iter().any(|slot| {
-            slot.dirty_cache && slot.live_stream_allowed() && slot.cache_persistence.is_due(now)
-        })
-    };
-    if !any_due {
-        return;
-    }
-
-    let (saves, pending_records) = {
-        let guard = inner.read();
-        let mut saves = Vec::new();
-        let mut records = Vec::new();
-        for slot in &guard.slots {
-            if slot.dirty_cache && slot.live_stream_allowed() && slot.cache_persistence.is_due(now)
-            {
-                saves.push(slot.cache_save(volumes_dir));
-                records.push((slot.generation, slot.to_record()));
-            }
-        }
-        (saves, records)
-    };
-
-    // 仅在对应 .cache 实际写盘成功后再更新 manifest，确保 manifest 检查点不超前于磁盘快照
-    let saved_ids = save_dirty_caches_and_mark(inner, saves);
-    if saved_ids.is_empty() {
-        return;
-    }
-    let mut updated = false;
-    {
-        let mut guard = inner.write();
-        for (expected_gen, rec) in pending_records {
-            if !saved_ids.contains(&rec.volume_id) {
-                continue;
-            }
-            if let Some(slot) = guard
-                .slots
-                .iter()
-                .find(|s| s.volume_id == rec.volume_id && s.generation == expected_gen)
-            {
-                let record = if slot.dirty_cache { rec } else { slot.to_record() };
-                guard.manifest.upsert(record);
-                updated = true;
-            }
-        }
-    }
-    if updated {
-        save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
+    let any_due = inner.read().slots.iter().any(|slot| {
+        slot.dirty_cache && slot.live_stream_allowed() && slot.cache_persistence.is_due(now)
+    });
+    if any_due {
+        let effects = plan_persist(&mut inner.write(), volumes_dir, now, true);
+        effects.execute(inner, manifest_save_lock, volumes_dir, queue);
     }
 }
 
@@ -5572,7 +5506,7 @@ mod tests {
                 .1
                 .map(|checkpoint| checkpoint.event_id)
         };
-        let autosave = || persist_dirty_caches(&coord.inner, &coord.manifest_save_lock, &volumes_dir);
+        let autosave = || persist_dirty_caches(&coord.inner, &coord.manifest_save_lock, &volumes_dir, &coord.worker_queue);
 
         mark_dirty(101, PERSIST_EVENTS - 1, Duration::ZERO);
         autosave();
@@ -6943,9 +6877,8 @@ mod tests {
     }
 
     #[test]
-    fn finalize_scan_commit_unlinks_orphaned_cache_and_flushes_on_interleaved_will_unmount() {
-        // Case A: Phase 2 writes .cache concurrently as clear_volume_cache removes slot & manifest ->
-        // Phase 3 detects missing slot & manifest and unlinks orphaned .cache.
+    fn scan_commit_after_cache_save_unlinks_orphan_and_never_reonlines_an_unmounted_volume() {
+        // 情形 A：扫描结果写缓存期间卷被清除缓存（槽位与记录都已移除）-> 写盘后续动作发现无人认领，删除孤儿缓存
         let cache_dir = TempDir::new().unwrap();
         let volumes_dir = cache_dir.path().join("volumes");
         let vid = VolumeIdentity::Network {
@@ -6995,29 +6928,26 @@ mod tests {
             });
         }
 
-        // Remove slot via clear_volume_cache, then simulate Phase 2 finishing disk write late
+        // 先清除缓存移除槽位，再模拟扫描结果的缓存写盘迟到完成
         assert_eq!(coord.clear_volume_cache(&vid), Ok(true));
         cache::save_compact(&store.read(), None, &cache_path).unwrap();
         assert!(cache_path.exists());
 
-        let outcome = commit_scan_phase3(
+        complete(
             &coord.inner,
             &coord.manifest_save_lock,
             &volumes_dir,
-            &vid,
-            1,
-            &cache_path,
+            &coord.worker_queue,
+            scan_commit_finished(&vid, 1, cache_path.clone(), &store),
         );
-        assert!(matches!(outcome, ScanFinalizeResult::Aborted));
         assert!(
             !cache_path.exists(),
             "orphaned .cache written during clear_volume_cache race must be unlinked"
         );
         assert!(VolumeManifest::load_from_dir(&volumes_dir).records.is_empty());
 
-        // Case B: willUnmount interleaves right after Phase 1 while dirty_cache == true ->
-        // willUnmount flushes the newly scanned store to .cache and saves manifest;
-        // Phase 2/3 aborts without flipping state back to Online.
+        // 情形 B：扫描结果已换入内存、缓存尚未落盘时卷即将卸载 -> 即将卸载自行把新结果写入缓存，
+        // 迟到的扫描写盘后续动作因代际已推进而放弃，卷保持离线
         let cache_dir2 = TempDir::new().unwrap();
         let volumes_dir2 = cache_dir2.path().join("volumes");
         let vid2 = VolumeIdentity::Network {
@@ -7040,7 +6970,7 @@ mod tests {
             cache_dir2.path().to_path_buf(),
             Arc::new(base_mounts),
         );
-        let cache_save2 = {
+        {
             let mut inner = coord2.inner.write();
             inner.slots.push(VolumeSlot {
                 display_name: "Race".to_string(),
@@ -7065,26 +6995,47 @@ mod tests {
                     store2.clone(),
                 )
             });
-            inner.slots[0].cache_save(&volumes_dir2)
-        };
+        }
 
         coord2.notify_volume_will_unmount(Path::new("/Volumes/Race"));
         assert_eq!(coord2.statuses()[0].state, VolumeState::Offline);
 
-        let finalize_res = finalize_scan_commit(
+        // 扫描结果的缓存写盘晚于即将卸载才结束：代际已推进，不得把卷重新标为在线
+        complete(
             &coord2.inner,
             &coord2.manifest_save_lock,
             &volumes_dir2,
-            &vid2,
-            1,
-            cache_save2,
+            &coord2.worker_queue,
+            scan_commit_finished(&vid2, 1, cache_path2.clone(), &store2),
         );
-        assert!(matches!(finalize_res, ScanFinalizeResult::Aborted));
         assert_eq!(coord2.statuses()[0].state, VolumeState::Offline);
-        assert!(cache_path2.exists(), "willUnmount must flush phase-1 store to .cache");
+        assert!(cache_path2.exists(), "willUnmount must flush the freshly scanned store to .cache");
         let (reloaded, cp) = cache::load_compact(&cache_path2).unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(cp.map(|c| c.event_id), Some(77));
+    }
+
+    /// 扫描结果缓存写盘结束的完成事件
+    fn scan_commit_finished(volume_id: &str, generation: u64, cache_path: PathBuf, store: &IndexStore) -> WorkerEvent {
+        let root = PathBuf::from("/Volumes/Commit");
+        WorkerEvent::CacheSaveFinished(Box::new(CacheSaveFinished {
+            volume_id: volume_id.to_string(),
+            generation,
+            applied_events: 0,
+            cache_path,
+            outcome: SaveOutcome::Saved { cache_seq: 1 },
+            then: AfterSave::CommitScan(Box::new(ScanCommit {
+                kind: VolumeKind::Network,
+                mount_root: root.clone(),
+                subpath: String::new(),
+                fstype: "smbfs".to_string(),
+                active_path: root.clone(),
+                target_snapshot: VolumeScopeSnapshot::from_config(&AppConfig::default(), &root, &root),
+                journal_uuid: None,
+                checkpoint: None,
+                store: store.clone(),
+            })),
+        }))
     }
 
     fn attach_task(volume_id: &str, generation: u64) -> WorkerTask {
@@ -8689,10 +8640,22 @@ mod tests {
         }
 
         // First persist the current generation (gen=2) snapshot.
+        // 写盘并把结果交回转移，返回缓存是否确实在盘上
+        let settle = |save: CacheSave| {
+            let finished = save_caches(&coord.inner, vec![save]).pop().unwrap();
+            let on_disk = finished.outcome.on_disk();
+            let _ = on_completion(
+                &mut coord.inner.write(),
+                WorkerEvent::CacheSaveFinished(Box::new(finished)),
+                &volumes_dir,
+                Instant::now(),
+            );
+            on_disk
+        };
         let fresh_save = coord.inner.read().slots[0].cache_save(&volumes_dir);
         let redundant_save = coord.inner.read().slots[0].cache_save(&volumes_dir);
-        let saved_fresh = save_dirty_caches_and_mark(&coord.inner, vec![fresh_save]);
-        assert!(saved_fresh.contains(&vid));
+        assert!(settle(fresh_save));
+        assert!(!coord.inner.read().slots[0].dirty_cache, "写盘成功后缓存标记为干净");
 
         // A stale generation (gen=1) save arriving late must be ignored and must not overwrite disk.
         let stale_save = CacheSave {
@@ -8706,18 +8669,17 @@ mod tests {
                 event_id: 10,
                 fingerprint: 1,
             }),
+            then: AfterSave::MarkSaved,
         };
-        let saved_stale = save_dirty_caches_and_mark(&coord.inner, vec![stale_save]);
-        assert!(saved_stale.is_empty(), "stale generation save must not report saved");
+        assert!(!settle(stale_save), "stale generation save must not report saved");
         let (reloaded, cp) = cache::load_compact(&cache_path).unwrap();
         assert_eq!(reloaded.len(), 2, "newer generation cache must remain intact");
         assert_eq!(cp.unwrap().event_id, 200);
 
         // A redundant same-generation save after another saver already persisted seq=3
         // skips disk I/O while still reporting the volume as safely saved.
-        let redundant_saved = save_dirty_caches_and_mark(&coord.inner, vec![redundant_save]);
         assert!(
-            redundant_saved.contains(&vid),
+            settle(redundant_save),
             "already-persisted snapshot must report saved so persist_all updates manifest"
         );
     }
@@ -9461,6 +9423,7 @@ mod tests {
             let stop_loop = Arc::clone(&stop);
             let stream_slot = Arc::new(Mutex::new(None));
             let weak_inner = Arc::downgrade(&coord.inner);
+            let weak_queue = Arc::downgrade(&coord.worker_queue);
             let manifest_lock = Arc::clone(&coord.manifest_save_lock);
             let vdir = volumes_dir.clone();
             let vid_loop = vid.clone();
@@ -9477,11 +9440,11 @@ mod tests {
                     VolumeStreamTask {
                         target: VolumeStreamTarget {
                             inner: weak_inner,
+                            queue: weak_queue,
                             manifest_save_lock: manifest_lock,
                             volumes_dir: vdir,
                             volume_id: vid_loop,
                             generation: 1,
-                            notify: None,
                         },
                         scope: VolumeStreamScope {
                             mount_root: mount_loop,
@@ -9642,11 +9605,11 @@ mod tests {
                 VolumeStreamTask {
                     target: VolumeStreamTarget {
                         inner: Arc::downgrade(&coord.inner),
+                        queue: Arc::downgrade(&coord.worker_queue),
                         manifest_save_lock: Arc::clone(&coord.manifest_save_lock),
                         volumes_dir: volumes_dir,
                         volume_id: vid,
                         generation: 1,
-                        notify: None,
                     },
                     scope: VolumeStreamScope {
                         mount_root: disk_root.clone(),
@@ -10361,15 +10324,7 @@ mod tests {
 
         // 2. 在 job_s1 执行前配置改为 S2（live_target != S1），令其命中 !should_prune 早退
         coord.inner.write().config = cfg_s2;
-        execute_prune_job(
-            &coord.inner,
-            &coord.manifest_save_lock,
-            &coord.worker_queue,
-            &coord.journal_uuid_provider,
-            Duration::ZERO,
-            &coord.volumes_dir(),
-            job_s1,
-        );
+        execute_prune_job(&coord.inner, &coord.manifest_save_lock, &coord.worker_queue, &coord.volumes_dir(), job_s1);
         assert!(
             coord.inner.read().slots[0]
                 .in_flight_prune_snapshot
@@ -10388,15 +10343,7 @@ mod tests {
             Some(WorkerTask::Prune(job)) => job,
             _ => panic!("re-enqueue after aborted prune must produce a fresh PruneJob"),
         };
-        execute_prune_job(
-            &coord.inner,
-            &coord.manifest_save_lock,
-            &coord.worker_queue,
-            &coord.journal_uuid_provider,
-            Duration::ZERO,
-            &coord.volumes_dir(),
-            job_s1_retry,
-        );
+        execute_prune_job(&coord.inner, &coord.manifest_save_lock, &coord.worker_queue, &coord.volumes_dir(), job_s1_retry);
         let guard = coord.inner.read();
         assert_eq!(guard.slots[0].scope_snapshot.as_ref(), Some(&snap_s1));
         assert!(guard.slots[0].in_flight_prune_snapshot.is_none());
@@ -10444,11 +10391,11 @@ mod tests {
                 VolumeStreamTask {
                     target: VolumeStreamTarget {
                         inner: Arc::downgrade(&coord.inner),
+                        queue: Arc::downgrade(&coord.worker_queue),
                         manifest_save_lock: Arc::clone(&coord.manifest_save_lock),
                         volumes_dir: volumes_dir,
                         volume_id: "subpath-vid".to_string(),
                         generation: 1,
-                        notify: None,
                     },
                     scope: VolumeStreamScope {
                         mount_root: mount_root,
@@ -10561,8 +10508,6 @@ mod tests {
                 &coord_worker.inner,
                 &coord_worker.manifest_save_lock,
                 &coord_worker.worker_queue,
-                &coord_worker.journal_uuid_provider,
-                Duration::ZERO,
                 &coord_worker.volumes_dir(),
                 job_a,
             );
@@ -10868,5 +10813,229 @@ mod tests {
         // 重试用尽后不再复核，事件照常生效
         let last = pure_inputs(&inner, &config, &mounts);
         assert!(transition(&mut inner, SlotEvent::MountsRefreshed, ctx(last, false)).is_ok());
+    }
+
+    #[test]
+    fn queued_attach_never_evicts_a_same_generation_prune_or_scan() {
+        let queue = WorkerQueue::new();
+        let snapshot = VolumeScopeSnapshot::from_config(&AppConfig::default(), Path::new("/tmp"), Path::new("/tmp"));
+        let prune = |generation| {
+            WorkerTask::Prune(PruneJob {
+                volume_id: "v".to_string(),
+                generation,
+                configured_path: "/tmp".to_string(),
+                active_configured_path: "/tmp".to_string(),
+                target_snapshot: snapshot.clone(),
+                clear_filter_widened: false,
+                reattach_stream_after: true,
+                cancel: Arc::new(AtomicBool::new(false)),
+                store: IndexStore::new(),
+            })
+        };
+        let kinds = |queue: &WorkerQueue| {
+            queue
+                .state
+                .lock()
+                .queue
+                .iter()
+                .map(|t| matches!(t, WorkerTask::Prune(_)))
+                .collect::<Vec<_>>()
+        };
+
+        queue.enqueue(prune(2));
+        queue.enqueue(attach_task("v", 2));
+        assert_eq!(kinds(&queue), [true], "同代际的裁剪保留，完成后会按需重新挂接事件流");
+
+        queue.enqueue(attach_task("v", 3));
+        assert_eq!(kinds(&queue), [false], "更新代际的挂接照常替换旧任务");
+
+        queue.enqueue(prune(3));
+        assert_eq!(kinds(&queue), [true], "裁剪可以替换同代际的挂接");
+    }
+
+    #[test]
+    fn reconcile_of_an_unchanged_dirty_volume_schedules_no_cache_write() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let slot = VolumeSlot { dirty_cache: true, cache_seq: 4, last_event_id: Some(7), ..pure_cached_disk_slot(&config) };
+        let mut inner = pure_inner(config, vec![slot]);
+        inner.manifest.upsert(inner.slots[0].to_record());
+        let mounts = [base_mounts(), vec![pure_disk_mount()]].concat();
+
+        for _ in 0..2 {
+            let applied = pure_transition(&mut inner, SlotEvent::MountsRefreshed, &mounts, now);
+            assert!(applied.effects.cache_saves.is_empty(), "实时流写入的脏分片交给定时落盘，对账不重写整片缓存");
+        }
+    }
+
+    #[test]
+    fn confirmation_flags_reach_the_manifest_even_while_the_cache_is_dirty() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let persisted = VolumeSlot { last_event_id: Some(10), entry_count: 1, ..pure_cached_disk_slot(&config) };
+        let vid = persisted.volume_id.clone();
+        let dirty = VolumeSlot {
+            dirty_cache: true,
+            cache_seq: 9,
+            last_event_id: Some(55),
+            entry_count: 3,
+            ..persisted.clone()
+        };
+        let mut inner = pure_inner(config, vec![dirty]);
+        inner.manifest.upsert(persisted.to_record());
+
+        let effects = pure_complete(&mut inner, WorkerEvent::JournalInvalidated { volume_id: vid.clone(), generation: 1 }, now);
+        let record = manifest_record_for(&inner, &vid).unwrap();
+        assert_eq!(record.pending_confirm_reason, Some(VolumeConfirmReason::JournalInvalidated), "待确认原因立即落盘，不依赖缓存写盘成败");
+        assert_eq!(record.last_event_id, Some(10), "与缓存内容绑定的检查点仍停在已落盘的位置");
+        assert_eq!(record.entry_count, 1);
+        assert!(effects.save_manifest);
+    }
+
+    // ---- 后台任务完成事件的纯转移 ----
+
+    fn pure_save_finished(save: CacheSave, outcome: SaveOutcome) -> WorkerEvent {
+        WorkerEvent::CacheSaveFinished(Box::new(CacheSaveFinished {
+            volume_id: save.volume_id,
+            generation: save.generation,
+            applied_events: save.applied_events,
+            cache_path: save.cache_path,
+            outcome,
+            then: save.then,
+        }))
+    }
+
+    fn pure_complete(inner: &mut CoordinatorInner, event: WorkerEvent, now: Instant) -> TransitionEffects {
+        on_completion(inner, event, Path::new(PURE_VOLUMES_DIR), now).effects
+    }
+
+    fn manifest_record_for<'a>(inner: &'a CoordinatorInner, volume_id: &str) -> Option<&'a VolumeRecord> {
+        inner.manifest.records.iter().find(|r| r.volume_id == volume_id)
+    }
+
+    #[test]
+    fn completion_manifest_never_runs_ahead_of_the_cache_on_disk() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        for (outcome, expect_record) in [
+            (SaveOutcome::Saved { cache_seq: 5 }, true),
+            (SaveOutcome::AlreadySaved, true),
+            (SaveOutcome::Failed, false),
+            (SaveOutcome::Skipped, false),
+        ] {
+            let dirty = VolumeSlot {
+                dirty_cache: true,
+                cache_seq: 5,
+                last_event_id: Some(42),
+                ..pure_cached_disk_slot(&config)
+            };
+            let vid = dirty.volume_id.clone();
+            let mut inner = pure_inner(config.clone(), vec![dirty]);
+
+            // 即将卸载：脏分片先排队写缓存，manifest 在本次转移中保持不动
+            let mut applied = pure_transition(&mut inner, SlotEvent::WillUnmount { mount_path: Path::new("/Volumes/Disk") }, &[], now);
+            assert!(manifest_record_for(&inner, &vid).is_none(), "缓存未落盘前不写记录");
+            assert!(!applied.effects.save_manifest);
+            let save = applied.effects.cache_saves.pop().expect("脏分片排队写缓存");
+            assert!(matches!(save.then, AfterSave::UpsertRecord { .. }));
+
+            // 写盘结果交回：只有确实在盘上才推进记录
+            let effects = pure_complete(&mut inner, pure_save_finished(save, outcome), now);
+            assert_eq!(manifest_record_for(&inner, &vid).is_some(), expect_record);
+            assert_eq!(effects.save_manifest, expect_record);
+            if expect_record {
+                assert_eq!(manifest_record_for(&inner, &vid).unwrap().last_event_id, Some(42));
+            }
+        }
+    }
+
+    #[test]
+    fn completion_scan_goes_online_after_the_cache_save_and_records_only_when_saved() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        for (outcome, expect_record) in [(SaveOutcome::Saved { cache_seq: 1 }, true), (SaveOutcome::Failed, false)] {
+            let syncing = VolumeSlot {
+                state: VolumeState::Syncing,
+                has_cache: false,
+                scope_snapshot: None,
+                cache_seq: 0,
+                ..pure_cached_disk_slot(&config)
+            };
+            let vid = syncing.volume_id.clone();
+            let mut inner = pure_inner(config.clone(), vec![syncing]);
+            let mut effects = TransitionEffects::default();
+            prepare_slot_for_scan(&mut inner.slots[0], &config, VolumeScopeSnapshot::from_config(&config, Path::new("/Volumes/Disk"), Path::new("/Volumes/Disk")), now, &mut effects);
+            let Some(WorkerTask::Scan(job)) = effects.tasks.pop() else { panic!("expected a scan task") };
+            drop(effects);
+            let compact = CompactIndex::from_entries(vec![
+                make_entry("a.txt", "/Volumes/Disk/a.txt", false),
+                make_entry("b.txt", "/Volumes/Disk/b.txt", false),
+            ])
+            .unwrap();
+
+            let mut scanned = pure_complete(
+                &mut inner,
+                WorkerEvent::ScanSucceeded(Box::new(ScanSuccess { job, compact, scan_duration: Duration::from_secs(1), event_id: 9, journal_uuid: None })),
+                now,
+            );
+            let slot = &inner.slots[0];
+            assert_eq!(slot.state, VolumeState::Syncing, "缓存落盘前仍是扫描中");
+            assert_eq!(slot.store.len(), 2, "新结果已在内存中可搜");
+            assert!(manifest_record_for(&inner, &vid).is_none());
+            let save = scanned.cache_saves.pop().expect("扫描结果排队写缓存");
+            assert!(matches!(save.then, AfterSave::CommitScan(_)));
+
+            let committed = pure_complete(&mut inner, pure_save_finished(save, outcome), now);
+            assert_eq!(inner.slots[0].state, VolumeState::Online, "写盘成败都上线，失败的缓存留待定时落盘补写");
+            assert_eq!(manifest_record_for(&inner, &vid).is_some(), expect_record);
+            assert_eq!(task_kinds(&committed), ["attach"], "本地外置盘上线后挂接事件流");
+            assert!(committed.notify.is_some());
+        }
+    }
+
+    #[test]
+    fn completion_events_from_an_older_generation_are_ignored() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let slot = VolumeSlot { generation: 3, ..pure_cached_disk_slot(&config) };
+        let vid = slot.volume_id.clone();
+        let stale_gen = 2;
+        let events: Vec<(&str, WorkerEvent)> = vec![
+            ("事件已写入", WorkerEvent::EventsApplied { volume_id: vid.clone(), generation: stale_gen, applied_id: 99, applied_events: 3, changed: false }),
+            ("日志失效", WorkerEvent::JournalInvalidated { volume_id: vid.clone(), generation: stale_gen }),
+            ("扫描断连", WorkerEvent::ScanDisconnected { volume_id: vid.clone(), generation: stale_gen }),
+            ("扫描根不可用", WorkerEvent::ScanRootUnavailable { volume_id: vid.clone(), generation: stale_gen }),
+            ("无实时流", WorkerEvent::StreamUnavailable { volume_id: vid.clone(), generation: stale_gen, journal_uuid: Some("X".into()), persist_manifest: true }),
+        ];
+        for (name, event) in events {
+            let mut inner = pure_inner(config.clone(), vec![slot.clone()]);
+            let effects = pure_complete(&mut inner, event, now);
+            let after = &inner.slots[0];
+            assert_eq!(after.state, VolumeState::Online, "{name}");
+            assert_eq!(after.generation, 3, "{name}");
+            assert!(!after.dirty_cache && after.last_event_id.is_none() && after.journal_uuid.is_none(), "{name}");
+            assert!(effects.tasks.is_empty() && effects.cache_saves.is_empty() && !effects.save_manifest, "{name}");
+            assert!(inner.manifest.records.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn completion_journal_invalidation_stops_live_work_and_asks_for_confirmation() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let slot = VolumeSlot { attached_stream: Some(1), ..pure_cached_disk_slot(&config) };
+        let vid = slot.volume_id.clone();
+        let old_token = Arc::clone(&slot.cancel_token);
+        let mut inner = pure_inner(config, vec![slot]);
+
+        let effects = pure_complete(&mut inner, WorkerEvent::JournalInvalidated { volume_id: vid.clone(), generation: 1 }, now);
+        let slot = &inner.slots[0];
+        assert_eq!(slot.state, VolumeState::NeedsConfirmation);
+        assert_eq!(slot.pending_confirm_reason, Some(VolumeConfirmReason::JournalInvalidated));
+        assert_eq!(slot.generation, 2, "推进代际，在途工作的结果作废");
+        assert!(slot.attached_stream.is_none());
+        assert!(effects.cancelled.iter().any(|c| Arc::ptr_eq(&c.token, &old_token)), "旧令牌在锁外置位");
+        assert!(effects.save_manifest && manifest_record_for(&inner, &vid).is_some(), "待确认原因持久化，重启后仍提示");
+        assert!(effects.notify.is_some());
     }
 }
