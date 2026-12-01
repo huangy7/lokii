@@ -1060,53 +1060,22 @@ impl VolumeCoordinator {
         let volumes_dir = self.volumes_dir();
         let manifest = VolumeManifest::load_from_dir(&volumes_dir);
         let mounts = (self.mount_lister)();
-        let partition = partition_index_paths(config, &manifest, &mounts);
 
-        let (loaded_count, effects) = {
-            let (old_handles, manifest_snapshot) = {
-                let mut inner = self.inner.write();
-                for slot in inner.slots.drain(..) {
-                    slot.cancel_token.store(true, Ordering::SeqCst);
-                }
-                let handles = inner.drain_streams();
-                inner.config = config.clone();
-                inner.manifest = manifest;
-                inner.on_status_change = Some(on_status_change);
-                let snap = inner.manifest.clone();
-                (handles, snap)
-            };
-
-            // Pre-load local volume caches outside the coordinator lock using the cloned
-            // manifest snapshot so inner.read() is never entered re-entrantly.
-            let mut preloaded = preload_missing_target_caches(
-                &self.inner,
-                &manifest_snapshot,
-                &partition.mounted_targets,
-                &mounts,
-                &volumes_dir,
-            );
-
+        let old_handles = {
             let mut inner = self.inner.write();
-            let mut effects = TransitionEffects::default();
-            effects.handles_to_drop = old_handles;
-
-            let empty_added = HashSet::new();
-            let loaded = reconcile_partition_locked(
-                &mut inner,
-                &partition.mounted_targets,
-                &mounts,
-                &volumes_dir,
-                &mut preloaded,
-                false,
-                &empty_added,
-                Instant::now(),
-                &mut effects,
-            );
-            (loaded, effects)
+            for slot in inner.slots.drain(..) {
+                slot.cancel_token.store(true, Ordering::SeqCst);
+            }
+            let handles = inner.drain_streams();
+            inner.config = config.clone();
+            inner.manifest = manifest;
+            inner.on_status_change = Some(on_status_change);
+            handles
         };
-
-        self.execute_effects(effects);
-        loaded_count
+        let mut applied = apply_event(&self.inner, &mounts, &volumes_dir, SlotEvent::MountsRefreshed, Instant::now());
+        applied.effects.handles_to_drop.extend(old_handles);
+        self.execute_effects(applied.effects);
+        applied.outcome.loaded_entries
     }
 
     pub fn start_monitor(
@@ -1178,7 +1147,10 @@ impl VolumeCoordinator {
                             )
                         })
                         .collect();
-                    let fast_changed = last_fast_sig.as_ref() != Some(&fast_sig);
+                    // 只比较本线程上次看到的挂载表不够：两次轮询之间经通知插回、又无通知拔掉的盘，
+                    // 挂载表看起来没变，协调器却仍认为它在线
+                    let slots_out_of_sync = slots_believe_vanished_mounts(&inner.read().slots, &fast_mounts);
+                    let fast_changed = last_fast_sig.as_ref() != Some(&fast_sig) || slots_out_of_sync;
 
                     let now = Instant::now();
                     let has_pending_grace_or_retry = {
@@ -1196,8 +1168,9 @@ impl VolumeCoordinator {
                         last_index_cfg = Some(cfg.index.clone());
                         last_fast_sig = Some(fast_sig);
                         last_mounts = Some(mounts.clone());
-                        let effects = apply_config_update(&inner, &mounts, &volumes_dir, &cfg, now);
-                        effects.execute(&inner, &manifest_save_lock, &volumes_dir, &worker_queue);
+                        apply_event(&inner, &mounts, &volumes_dir, SlotEvent::ConfigUpdated { config: &cfg }, now)
+                            .effects
+                            .execute(&inner, &manifest_save_lock, &volumes_dir, &worker_queue);
                     } else if fast_changed || has_pending_grace_or_retry {
                         let mounts = (mount_lister)();
                         let mounts_changed = last_mounts.as_ref() != Some(&mounts);
@@ -1213,11 +1186,11 @@ impl VolumeCoordinator {
                                         && resolve_slot_mount(slot, &mounts).is_some())
                             })
                         };
-                        if mounts_changed || needs_slot_reconcile {
+                        if mounts_changed || needs_slot_reconcile || slots_out_of_sync {
                             last_mounts = Some(mounts.clone());
-                            let effects =
-                                refresh_mounts_locked(&inner, &mounts, &volumes_dir, false, now);
-                            effects.execute(
+                            apply_event(&inner, &mounts, &volumes_dir, SlotEvent::MountsRefreshed, now)
+                                .effects
+                                .execute(
                                 &inner,
                                 &manifest_save_lock,
                                 &volumes_dir,
@@ -1236,8 +1209,9 @@ impl VolumeCoordinator {
                             })
                         };
                         if any_due {
-                            let rescan_effects = network_rescan_tick(&mut inner.write(), now, now_unix);
-                            rescan_effects.execute(
+                            apply_event(&inner, &[], &volumes_dir, SlotEvent::RescanTick { now_unix }, now)
+                                .effects
+                                .execute(
                                 &inner,
                                 &manifest_save_lock,
                                 &volumes_dir,
@@ -1322,291 +1296,56 @@ impl VolumeCoordinator {
         search::search_shards(&shards, request, include_offline)
     }
 
+    /// 挂载表探测与执行副作用由适配层负责，决策统一交给 `transition`
+    fn handle_event(&self, event: SlotEvent<'_>) -> EventOutcome {
+        let mounts = if event.needs_mounts() { (self.mount_lister)() } else { Vec::new() };
+        let applied = apply_event(&self.inner, &mounts, &self.volumes_dir(), event, Instant::now());
+        self.execute_effects(applied.effects);
+        applied.outcome
+    }
+
     pub fn notify_volume_mounted(&self, mount_path: &Path) {
-        let volumes_dir = self.volumes_dir();
-        let mounts = (self.mount_lister)();
-        {
-            let mut inner = self.inner.write();
-            let mounted_fs = mounts
-                .iter()
-                .find(|m| paths_equal_ci(Path::new(&m.mount_point), mount_path));
-            for slot in &mut inner.slots {
-                let mount_matches_identity = mounted_fs.is_some_and(|m| {
-                    match_mount_for_identity(&slot.identity, std::slice::from_ref(m)).is_some()
-                });
-                if slot.matches_mount_path(mount_path)
-                    || path_starts_with_ci(Path::new(&slot.configured_path), mount_path)
-                    || mount_matches_identity
-                {
-                    slot.unmounting_until = None;
-                    slot.next_reconnect_retry = None;
-                    slot.skip_missing_rescan = false;
-                }
-            }
-        };
-        let effects = refresh_mounts_locked(&self.inner, &mounts, &volumes_dir, true, Instant::now());
-        self.execute_effects(effects);
+        self.handle_event(SlotEvent::Mounted { mount_path });
     }
 
     pub fn notify_volume_will_unmount(&self, mount_path: &Path) {
-        let volumes_dir = self.volumes_dir();
-        let unmount_deadline = Instant::now() + UNMOUNT_GRACE_PERIOD;
-        let effects = {
-            let mut inner = self.inner.write();
-            let cfg_snap = inner.config.clone();
-            let mut effects = TransitionEffects::default();
-            let mut changed_records = Vec::new();
-            let mut any_matched = false;
-            for slot in &mut inner.slots {
-                if slot.matches_mount_path(mount_path) {
-                    cancel_slot_work(slot, &mut effects);
-                    slot.state = VolumeState::Offline;
-                    slot.active_mount_root = None;
-                    slot.is_remounted = false;
-                    slot.unmounting_until = Some(unmount_deadline);
-                    slot.skip_missing_rescan = false;
-                    reconcile_offline_slot_scope(slot, &cfg_snap, &mut effects);
-                    slot.entry_count = slot.store.len() as u64;
-                    if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                        if slot.dirty_cache {
-                            effects.cache_saves.push(slot.cache_save(&volumes_dir));
-                        }
-                        changed_records.push(slot.to_record());
-                    }
-                    any_matched = true;
-                }
-            }
-            if any_matched {
-                effects.notify = inner.on_status_change.clone();
-            }
-            if !changed_records.is_empty() {
-                for rec in changed_records {
-                    inner.manifest.upsert(rec);
-                }
-                effects.save_manifest = true;
-            }
-            effects
-        };
-        self.execute_effects(effects);
+        self.handle_event(SlotEvent::WillUnmount { mount_path });
     }
 
     pub fn notify_volume_did_unmount(&self, mount_path: &Path) {
-        let volumes_dir = self.volumes_dir();
-        let mounts = (self.mount_lister)();
-        {
-            let mut inner = self.inner.write();
-            for slot in &mut inner.slots {
-                if slot.matches_mount_path(mount_path) {
-                    slot.unmounting_until = None;
-                }
-            }
-        }
-        let effects = refresh_mounts_locked(&self.inner, &mounts, &volumes_dir, false, Instant::now());
-        self.execute_effects(effects);
+        self.handle_event(SlotEvent::DidUnmount { mount_path });
     }
 
     pub fn on_config_updated(&self, new_config: &AppConfig) {
         // 外置卷完全不受本地 FDA 权限影响，仅按 IndexConfig 变更对账；
-        // 若卷协调器内部已与目标索引配置一致，跳过重复挂载表探测与对账。
-        {
-            let inner = self.inner.read();
-            if inner.config.index == new_config.index {
-                return;
-            }
+        // 内部已与目标索引配置一致时连挂载表也不探测，转移内部还会在锁内再次复核
+        if self.inner.read().config.index == new_config.index {
+            return;
         }
-        let volumes_dir = self.volumes_dir();
-        let mounts = (self.mount_lister)();
-        let effects = apply_config_update(&self.inner, &mounts, &volumes_dir, new_config, Instant::now());
-        self.execute_effects(effects);
+        self.handle_event(SlotEvent::ConfigUpdated { config: new_config });
     }
 
     pub fn clear_volume_cache(&self, path_or_id: &str) -> Result<bool, String> {
-        let volumes_dir = self.volumes_dir();
-        let (removed, effects) = {
-            let mut inner = self.inner.write();
-            let mut effects = TransitionEffects::default();
-            let mut matched_ids = Vec::new();
-            let mut kept = Vec::with_capacity(inner.slots.len());
-            for mut slot in inner.slots.drain(..) {
-                if slot.matches_path_or_id(path_or_id) {
-                    cancel_slot_work(&mut slot, &mut effects);
-                    matched_ids.push(slot.volume_id);
-                } else {
-                    kept.push(slot);
-                }
-            }
-            inner.slots = kept;
-
-            let mut removed_from_manifest = false;
-            while let Some(removed_rec) = inner.manifest.remove_by_path_or_id(path_or_id) {
-                removed_from_manifest = true;
-                let cache_path = volumes_dir.join(format!("{}.cache", removed_rec.volume_id));
-                effects.push_cache_delete(removed_rec.volume_id, cache_path);
-            }
-            for vid in &matched_ids {
-                effects.push_cache_delete(vid.clone(), volumes_dir.join(format!("{vid}.cache")));
-                if inner.manifest.remove_by_path_or_id(vid).is_some() {
-                    removed_from_manifest = true;
-                }
-            }
-
-            let any_removed = !matched_ids.is_empty() || removed_from_manifest;
-            if any_removed {
-                effects.save_manifest = true;
-                effects.notify = inner.on_status_change.clone();
-            }
-            (any_removed, effects)
-        };
-
-        self.execute_effects(effects);
-        Ok(removed)
+        Ok(self.handle_event(SlotEvent::ClearCache { path_or_id }).accepted > 0)
     }
 
     pub fn rescan_volume(&self, path_or_id: &str) -> Result<bool, String> {
-        self.start_scan_for_slot(path_or_id, false)
+        Ok(self.handle_event(SlotEvent::Rescan { path_or_id }).accepted > 0)
     }
 
     /// 确认并启动单个处于 `NeedsConfirmation` 状态的卷扫描。
     pub fn confirm_volume_scan(&self, path_or_id: &str) -> Result<bool, String> {
-        self.start_scan_for_slot(path_or_id, true)
+        Ok(self.handle_event(SlotEvent::Confirm { path_or_id }).accepted > 0)
     }
 
     /// 一键确认所有当前在线且处于 `NeedsConfirmation` 状态的卷，返回实际启动的卷数量。
     pub fn confirm_all_pending_volume_scans(&self) -> u32 {
-        let mounts = (self.mount_lister)();
-        let (started, effects) = {
-            let mut inner = self.inner.write();
-            let cfg_snap = inner.config.clone();
-            let manifest_snap = inner.manifest.clone();
-            let mut effects = TransitionEffects::default();
-            let mut started = 0u32;
-
-            for slot in &mut inner.slots {
-                if slot.state != VolumeState::NeedsConfirmation {
-                    continue;
-                }
-                let Some(resolved) = resolve_slot_mount(slot, &mounts) else {
-                    continue;
-                };
-                bind_resolved_mount_for_scan(slot, &resolved, &manifest_snap, &cfg_snap, &mut effects);
-                let target_snapshot = VolumeScopeSnapshot::from_config(
-                    &cfg_snap,
-                    Path::new(&slot.configured_path),
-                    Path::new(&slot.active_configured_path),
-                );
-                prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, Instant::now(), &mut effects);
-                started += 1;
-            }
-            #[cfg(test)]
-            {
-                inner.scan_runs += started as usize;
-            }
-            if started > 0 {
-                effects.notify = inner.on_status_change.clone();
-            }
-            (started, effects)
-        };
-
-        self.execute_effects(effects);
-        started
+        self.handle_event(SlotEvent::ConfirmAll).accepted
     }
 
     /// 取消指定正在扫描的外置卷/网络卷，无损保留原有缓存与待确认原因。
     pub fn cancel_volume_scan(&self, path_or_id: &str) -> Result<bool, String> {
-        let (cancelled, effects) = {
-            let mut inner = self.inner.write();
-            let cfg_snap = inner.config.clone();
-            let mut effects = TransitionEffects::default();
-            let Some(slot) = inner
-                .slots
-                .iter_mut()
-                .find(|s| s.matches_path_or_id(path_or_id) && s.state == VolumeState::Syncing)
-            else {
-                return Ok(false);
-            };
-
-            cancel_slot_work(slot, &mut effects);
-            let target_snapshot = VolumeScopeSnapshot::from_config(
-                &cfg_snap,
-                Path::new(&slot.configured_path),
-                Path::new(&slot.active_configured_path),
-            );
-
-            if !slot.has_cache {
-                slot.pending_confirm_reason = Some(
-                    slot.pending_confirm_reason
-                        .unwrap_or(VolumeConfirmReason::InitialScan),
-                );
-                slot.state = VolumeState::NeedsConfirmation;
-            } else if let Some(reason) = slot.pending_confirm_reason {
-                slot.state = VolumeState::NeedsConfirmation;
-                if reason.allows_live_stream() && slot.kind == VolumeKind::LocalExternal {
-                    enqueue_attach_stream_for_slot(slot, target_snapshot, true, &mut effects);
-                }
-            } else {
-                slot.state = VolumeState::Online;
-                if slot.kind == VolumeKind::LocalExternal {
-                    enqueue_attach_stream_for_slot(slot, target_snapshot, true, &mut effects);
-                }
-            }
-
-            let record = (!matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
-                .then(|| slot.to_record());
-            if let Some(rec) = record {
-                inner.manifest.upsert(rec);
-                effects.save_manifest = true;
-            }
-            effects.notify = inner.on_status_change.clone();
-            (true, effects)
-        };
-
-        self.execute_effects(effects);
-        Ok(cancelled)
-    }
-
-    fn start_scan_for_slot(
-        &self,
-        path_or_id: &str,
-        require_needs_confirmation: bool,
-    ) -> Result<bool, String> {
-        let mounts = (self.mount_lister)();
-        let (started, effects) = {
-            let mut inner = self.inner.write();
-            let cfg_snap = inner.config.clone();
-            let manifest_snap = inner.manifest.clone();
-            let mut effects = TransitionEffects::default();
-            let Some(slot) = inner
-                .slots
-                .iter_mut()
-                .find(|s| s.matches_path_or_id(path_or_id))
-            else {
-                return Ok(false);
-            };
-            if require_needs_confirmation && slot.state != VolumeState::NeedsConfirmation {
-                return Ok(false);
-            }
-
-            let Some(resolved) = resolve_slot_mount(slot, &mounts) else {
-                return Ok(false);
-            };
-
-            bind_resolved_mount_for_scan(slot, &resolved, &manifest_snap, &cfg_snap, &mut effects);
-            let target_snapshot = VolumeScopeSnapshot::from_config(
-                &cfg_snap,
-                Path::new(&slot.configured_path),
-                Path::new(&slot.active_configured_path),
-            );
-            prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, Instant::now(), &mut effects);
-            #[cfg(test)]
-            {
-                inner.scan_runs += 1;
-            }
-            effects.notify = inner.on_status_change.clone();
-            (true, effects)
-        };
-
-        self.execute_effects(effects);
-        Ok(started)
+        Ok(self.handle_event(SlotEvent::Cancel { path_or_id }).accepted > 0)
     }
 
     /// 卷的展示信息（如更新方式）随配置变化而变化时，通知界面刷新卷状态
@@ -1790,52 +1529,112 @@ struct PreloadedCache {
     checkpoint: Option<cache::Checkpoint>,
 }
 
-fn preload_missing_target_caches(
-    inner: &Arc<RwLock<CoordinatorInner>>,
+/// 对账所需、必须在锁外备好的输入：挂载路径划分（读取 /Volumes 入口符号链接，挂起的网络卷上可能阻塞）
+/// 与按需预读的分片缓存（磁盘读取与解码）。记录备料时依据的配置与 manifest 路径集合，
+/// 转移在写锁内据此复核输入是否仍然对应当前状态，过期则由调用方重新备料，决策本身不做任何 I/O。
+#[derive(Default)]
+struct ReconcileInputs {
+    partition: Option<crate::volumes::PathPartition>,
+    basis_index: Option<IndexConfig>,
+    basis_manifest_paths: Vec<String>,
+    preloaded: HashMap<String, PreloadedCache>,
+    /// 已检查过磁盘缓存文件的卷 ID（无论文件是否存在），用于区分「没有缓存」与「没来得及预读」
+    probed: HashSet<String>,
+}
+
+fn manifest_path_keys(manifest: &VolumeManifest) -> Vec<String> {
+    let mut keys: Vec<String> = manifest
+        .records
+        .iter()
+        .map(|r| r.configured_path.to_ascii_lowercase())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// 对账可能需要从磁盘载入缓存的卷 ID：目标当前挂载身份，以及 manifest 记录的旧身份与其重挂后的身份
+fn reconcile_cache_candidates(
     manifest: &VolumeManifest,
     targets: &[MountedPathTarget],
     mounts: &[MountedFsInfo],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for target in targets {
+        if let Some(ref resolved) = target.mounted {
+            ids.push(resolved.identity.volume_id());
+        }
+        if let Some(rec) = manifest.find_by_path(&target.configured_path.to_string_lossy()) {
+            ids.push(rec.volume_id.clone());
+            if let Some(m) = match_mount_for_identity(&rec.identity, mounts) {
+                let (_, id) = build_identity_for_mount(m, &rec.subpath);
+                ids.push(id.volume_id());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// 锁外备料：只取读锁快照，划分路径与读取缓存文件都在锁外完成
+fn gather_reconcile_inputs(
+    inner: &Arc<RwLock<CoordinatorInner>>,
+    config: Option<&AppConfig>,
+    mounts: &[MountedFsInfo],
     volumes_dir: &Path,
-) -> HashMap<String, PreloadedCache> {
-    let loaded_ids: Vec<String> = {
+) -> ReconcileInputs {
+    let (config, manifest, loaded_ids) = {
         let guard = inner.read();
-        guard
+        let loaded: HashSet<String> = guard
             .slots
             .iter()
             .filter(|s| s.has_cache)
             .map(|s| s.volume_id.clone())
-            .collect()
+            .collect();
+        (config.cloned().unwrap_or_else(|| guard.config.clone()), guard.manifest.clone(), loaded)
     };
-
-    let mut out = HashMap::new();
-    let mut candidate_ids = Vec::new();
-    for target in targets {
-        let configured_str = target.configured_path.to_string_lossy();
-        if let Some(ref resolved) = target.mounted {
-            candidate_ids.push(resolved.identity.volume_id());
-        }
-        if let Some(rec) = manifest.find_by_path(&configured_str) {
-            candidate_ids.push(rec.volume_id.clone());
-            if let Some(m) = match_mount_for_identity(&rec.identity, mounts) {
-                let (_, id) = build_identity_for_mount(m, &rec.subpath);
-                candidate_ids.push(id.volume_id());
-            }
-        }
-    }
-    candidate_ids.sort();
-    candidate_ids.dedup();
-    for vid in candidate_ids {
+    let partition = partition_index_paths(&config, &manifest, mounts);
+    let mut preloaded = HashMap::new();
+    let mut probed = HashSet::new();
+    for vid in reconcile_cache_candidates(&manifest, &partition.mounted_targets, mounts) {
         if loaded_ids.contains(&vid) {
             continue;
         }
         let path = volumes_dir.join(format!("{vid}.cache"));
         if path.exists() {
             if let Ok((compact, checkpoint)) = cache::load_compact(&path) {
-                out.insert(vid, PreloadedCache { compact, checkpoint });
+                preloaded.insert(vid.clone(), PreloadedCache { compact, checkpoint });
             }
         }
+        probed.insert(vid);
     }
-    out
+    ReconcileInputs {
+        partition: Some(partition),
+        basis_index: Some(config.index),
+        basis_manifest_paths: manifest_path_keys(&manifest),
+        preloaded,
+        probed,
+    }
+}
+
+impl ReconcileInputs {
+    /// 备料之后若配置、manifest 记录集合变化，或有需要的缓存既未载入也未检查过，则输入已过期
+    fn is_current_for(&self, inner: &CoordinatorInner, config: &AppConfig, mounts: &[MountedFsInfo]) -> bool {
+        let Some(partition) = &self.partition else {
+            return false;
+        };
+        if self.basis_index.as_ref() != Some(&config.index)
+            || self.basis_manifest_paths != manifest_path_keys(&inner.manifest)
+        {
+            return false;
+        }
+        reconcile_cache_candidates(&inner.manifest, &partition.mounted_targets, mounts)
+            .iter()
+            .all(|vid| {
+                self.probed.contains(vid)
+                    || inner.slots.iter().any(|s| &s.volume_id == vid && s.has_cache)
+            })
+    }
 }
 
 fn join_mount_subpath(mount_root: &Path, subpath: &str) -> String {
@@ -3154,6 +2953,501 @@ fn reconcile_partition_locked(
     loaded_total
 }
 
+/// 卷槽位的同步外部事件。调用方在锁外备好挂载表与对账输入，`transition` 在单次写锁内完成全部决策：
+/// 挂载/卸载通知不再「先改标志、放锁、再对账」，两段之间的空窗里不会插入别的对账。
+#[derive(Clone, Copy)]
+enum SlotEvent<'a> {
+    /// 系统报告卷已挂载：清除该卷的卸载宽限与重连退避，并强制重试缺失子路径
+    Mounted { mount_path: &'a Path },
+    /// 系统报告卷即将卸载：立即离线并进入卸载宽限，宽限期内的挂载表残影不会被当成重新上线
+    WillUnmount { mount_path: &'a Path },
+    /// 系统报告卷已卸载：结束卸载宽限并按最新挂载表对账
+    DidUnmount { mount_path: &'a Path },
+    /// 挂载表或宽限、重连到期需要重新对账（启动、监控线程兜底）
+    MountsRefreshed,
+    ConfigUpdated { config: &'a AppConfig },
+    Rescan { path_or_id: &'a str },
+    Confirm { path_or_id: &'a str },
+    ConfirmAll,
+    Cancel { path_or_id: &'a str },
+    ClearCache { path_or_id: &'a str },
+    RescanTick { now_unix: u64 },
+}
+
+impl SlotEvent<'_> {
+    /// 需要先在锁外备好对账输入的事件
+    fn reconciles(&self) -> bool {
+        matches!(
+            self,
+            SlotEvent::Mounted { .. }
+                | SlotEvent::DidUnmount { .. }
+                | SlotEvent::MountsRefreshed
+                | SlotEvent::ConfigUpdated { .. }
+        )
+    }
+
+    /// 需要当前挂载表的事件；其余事件只依据槽位已有信息决策，不必探测挂载表
+    fn needs_mounts(&self) -> bool {
+        self.reconciles()
+            || matches!(
+                self,
+                SlotEvent::Rescan { .. } | SlotEvent::Confirm { .. } | SlotEvent::ConfirmAll
+            )
+    }
+}
+
+struct TransitionCtx<'a> {
+    mounts: &'a [MountedFsInfo],
+    volumes_dir: &'a Path,
+    now: Instant,
+    inputs: ReconcileInputs,
+    /// 为 false 时即使输入过期也照常决策：重试用尽后退回到与备料时刻一致的结果，保证事件不被丢弃
+    require_current_inputs: bool,
+}
+
+/// 对账输入在备料到上锁之间已过期，调用方应重新备料后再试
+#[derive(Debug)]
+struct StaleInputs;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct EventOutcome {
+    /// 事件实际作用到的卷数（启动扫描、取消、清除缓存等），供公开接口返回
+    accepted: u32,
+    /// 本次对账从磁盘缓存载入的条目数
+    loaded_entries: u64,
+}
+
+struct Transition {
+    effects: TransitionEffects,
+    outcome: EventOutcome,
+}
+
+impl Transition {
+    fn new(effects: TransitionEffects) -> Self {
+        Self { effects, outcome: EventOutcome::default() }
+    }
+
+    fn accepted(effects: TransitionEffects, accepted: u32) -> Self {
+        Self { effects, outcome: EventOutcome { accepted, loaded_entries: 0 } }
+    }
+
+    fn loaded(effects: TransitionEffects, loaded_entries: u64) -> Self {
+        Self { effects, outcome: EventOutcome { accepted: 0, loaded_entries } }
+    }
+}
+
+/// 纯同步状态转移：只读写协调器内存状态并产出副作用，不做文件、挂载表或 IOKit 访问，也不释放锁
+fn transition(
+    inner: &mut CoordinatorInner,
+    event: SlotEvent<'_>,
+    mut ctx: TransitionCtx<'_>,
+) -> Result<Transition, StaleInputs> {
+    if event.reconciles() {
+        let config = match event {
+            SlotEvent::ConfigUpdated { config } => {
+                if inner.config.index == config.index {
+                    return Ok(Transition::new(TransitionEffects::default()));
+                }
+                config.clone()
+            }
+            _ => inner.config.clone(),
+        };
+        if ctx.require_current_inputs && !ctx.inputs.is_current_for(inner, &config, ctx.mounts) {
+            return Err(StaleInputs);
+        }
+        return Ok(match event {
+            SlotEvent::Mounted { mount_path } => on_mounted(inner, mount_path, &mut ctx),
+            SlotEvent::DidUnmount { mount_path } => on_did_unmount(inner, mount_path, &mut ctx),
+            SlotEvent::ConfigUpdated { .. } => on_config_updated(inner, config, &mut ctx),
+            _ => reconcile_current_targets(inner, &mut ctx, false, &HashSet::new()),
+        });
+    }
+    Ok(match event {
+        SlotEvent::WillUnmount { mount_path } => on_will_unmount(inner, mount_path, &ctx),
+        SlotEvent::Rescan { path_or_id } => on_start_scan(inner, path_or_id, false, &ctx),
+        SlotEvent::Confirm { path_or_id } => on_start_scan(inner, path_or_id, true, &ctx),
+        SlotEvent::ConfirmAll => on_confirm_all(inner, &ctx),
+        SlotEvent::Cancel { path_or_id } => on_cancel_scan(inner, path_or_id),
+        SlotEvent::ClearCache { path_or_id } => on_clear_cache(inner, path_or_id, &ctx),
+        SlotEvent::RescanTick { now_unix } => Transition::new(network_rescan_tick(inner, ctx.now, now_unix)),
+        SlotEvent::Mounted { .. }
+        | SlotEvent::DidUnmount { .. }
+        | SlotEvent::MountsRefreshed
+        | SlotEvent::ConfigUpdated { .. } => unreachable!("reconciling events are handled above"),
+    })
+}
+
+/// 备料、上锁、转移。输入过期时重新备料，最多重试 `MAX_STALE_RETRIES` 次；最后一次不再复核，按备料时的结果决策。
+fn apply_event(
+    inner: &Arc<RwLock<CoordinatorInner>>,
+    mounts: &[MountedFsInfo],
+    volumes_dir: &Path,
+    event: SlotEvent<'_>,
+    now: Instant,
+) -> Transition {
+    const MAX_STALE_RETRIES: usize = 3;
+    let config = match event {
+        SlotEvent::ConfigUpdated { config } => Some(config),
+        _ => None,
+    };
+    for attempt in 0..=MAX_STALE_RETRIES {
+        let inputs = if event.reconciles() {
+            gather_reconcile_inputs(inner, config, mounts, volumes_dir)
+        } else {
+            ReconcileInputs::default()
+        };
+        let ctx = TransitionCtx {
+            mounts,
+            volumes_dir,
+            now,
+            inputs,
+            require_current_inputs: attempt < MAX_STALE_RETRIES,
+        };
+        if let Ok(applied) = transition(&mut inner.write(), event, ctx) {
+            return applied;
+        }
+    }
+    unreachable!("the final attempt never requires current inputs")
+}
+
+/// 按协调器当前配置与 manifest 对账；路径划分在备料时已于锁外完成并经复核，这里直接取用
+fn reconcile_current_targets(
+    inner: &mut CoordinatorInner,
+    ctx: &mut TransitionCtx<'_>,
+    force_retry_missing: bool,
+    newly_added_paths: &HashSet<String>,
+) -> Transition {
+    let mut effects = TransitionEffects::default();
+    let loaded_entries = reconcile_into(inner, ctx, force_retry_missing, newly_added_paths, &mut effects);
+    Transition::loaded(effects, loaded_entries)
+}
+
+fn reconcile_into(
+    inner: &mut CoordinatorInner,
+    ctx: &mut TransitionCtx<'_>,
+    force_retry_missing: bool,
+    newly_added_paths: &HashSet<String>,
+    effects: &mut TransitionEffects,
+) -> u64 {
+    let targets = ctx
+        .inputs
+        .partition
+        .take()
+        .map(|p| p.mounted_targets)
+        .unwrap_or_default();
+    reconcile_partition_locked(
+        inner,
+        &targets,
+        ctx.mounts,
+        ctx.volumes_dir,
+        &mut ctx.inputs.preloaded,
+        force_retry_missing,
+        newly_added_paths,
+        ctx.now,
+        effects,
+    )
+}
+
+fn on_mounted(inner: &mut CoordinatorInner, mount_path: &Path, ctx: &mut TransitionCtx<'_>) -> Transition {
+    let mounted_fs = ctx
+        .mounts
+        .iter()
+        .find(|m| paths_equal_ci(Path::new(&m.mount_point), mount_path));
+    for slot in &mut inner.slots {
+        let mount_matches_identity = mounted_fs.is_some_and(|m| {
+            match_mount_for_identity(&slot.identity, std::slice::from_ref(m)).is_some()
+        });
+        if slot.matches_mount_path(mount_path)
+            || path_starts_with_ci(Path::new(&slot.configured_path), mount_path)
+            || mount_matches_identity
+        {
+            slot.unmounting_until = None;
+            slot.next_reconnect_retry = None;
+            slot.skip_missing_rescan = false;
+        }
+    }
+    reconcile_current_targets(inner, ctx, true, &HashSet::new())
+}
+
+fn on_did_unmount(inner: &mut CoordinatorInner, mount_path: &Path, ctx: &mut TransitionCtx<'_>) -> Transition {
+    for slot in &mut inner.slots {
+        if slot.matches_mount_path(mount_path) {
+            slot.unmounting_until = None;
+        }
+    }
+    reconcile_current_targets(inner, ctx, false, &HashSet::new())
+}
+
+fn on_will_unmount(inner: &mut CoordinatorInner, mount_path: &Path, ctx: &TransitionCtx<'_>) -> Transition {
+    let unmount_deadline = ctx.now + UNMOUNT_GRACE_PERIOD;
+    let cfg_snap = inner.config.clone();
+    let mut effects = TransitionEffects::default();
+    let mut changed_records = Vec::new();
+    let mut matched = 0u32;
+    for slot in &mut inner.slots {
+        if slot.matches_mount_path(mount_path) {
+            cancel_slot_work(slot, &mut effects);
+            slot.state = VolumeState::Offline;
+            slot.active_mount_root = None;
+            slot.is_remounted = false;
+            slot.unmounting_until = Some(unmount_deadline);
+            slot.skip_missing_rescan = false;
+            reconcile_offline_slot_scope(slot, &cfg_snap, &mut effects);
+            slot.entry_count = slot.store.len() as u64;
+            if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
+                if slot.dirty_cache {
+                    effects.cache_saves.push(slot.cache_save(ctx.volumes_dir));
+                }
+                changed_records.push(slot.to_record());
+            }
+            matched += 1;
+        }
+    }
+    if matched > 0 {
+        effects.notify = inner.on_status_change.clone();
+    }
+    if !changed_records.is_empty() {
+        for rec in changed_records {
+            inner.manifest.upsert(rec);
+        }
+        effects.save_manifest = true;
+    }
+    Transition::accepted(effects, matched)
+}
+
+/// 配置变化：移除不再配置的卷（取消在途工作、删除分片缓存与 manifest 记录），再按新配置对账；
+/// 本次新加且当前已挂载、无缓存的路径直接开始扫描，其余路径走常规对账决策
+fn on_config_updated(
+    inner: &mut CoordinatorInner,
+    new_config: AppConfig,
+    ctx: &mut TransitionCtx<'_>,
+) -> Transition {
+    let partition = ctx.inputs.partition.take();
+    let primary_paths = partition.as_ref().map(|p| p.primary_paths.clone()).unwrap_or_default();
+    let targets = partition.map(|p| p.mounted_targets).unwrap_or_default();
+    let mut effects = TransitionEffects::default();
+    let mut manifest_dirty = false;
+
+    let prev_configured_paths: Vec<PathBuf> = inner
+        .config
+        .index
+        .index_paths
+        .iter()
+        .map(|raw| crate::config::expand_tilde(raw))
+        .collect();
+    let mut newly_added_paths: HashSet<String> = HashSet::new();
+    for target in &targets {
+        let already_in_cfg = prev_configured_paths
+            .iter()
+            .any(|p| paths_equal_ci(p, &target.configured_path));
+        let already_in_slots = inner.slots.iter().any(|s| {
+            paths_equal_ci(Path::new(&s.configured_path), &target.configured_path)
+                || target
+                    .mounted
+                    .as_ref()
+                    .is_some_and(|m| m.identity.volume_id() == s.volume_id)
+        });
+        if !already_in_cfg && !already_in_slots {
+            newly_added_paths.insert(target.configured_path.to_string_lossy().to_ascii_lowercase());
+        }
+    }
+
+    // Identify slots removed from index_paths.
+    let mut kept_slots = Vec::with_capacity(inner.slots.len());
+    let mut removed_ids = Vec::new();
+    let mut removed_paths = Vec::new();
+    for mut slot in inner.slots.drain(..) {
+        let still_configured = targets.iter().any(|target| {
+            paths_equal_ci(Path::new(&slot.configured_path), &target.configured_path)
+                || target
+                    .mounted
+                    .as_ref()
+                    .is_some_and(|m| m.identity.volume_id() == slot.volume_id)
+        });
+        if still_configured {
+            kept_slots.push(slot);
+        } else {
+            cancel_slot_work(&mut slot, &mut effects);
+            removed_ids.push(slot.volume_id);
+            removed_paths.push(slot.configured_path);
+        }
+    }
+    inner.slots = kept_slots;
+
+    for vid in &removed_ids {
+        effects.push_cache_delete(vid.clone(), ctx.volumes_dir.join(format!("{vid}.cache")));
+        if inner.manifest.remove_by_path_or_id(vid).is_some() {
+            manifest_dirty = true;
+        }
+    }
+    for p in &removed_paths {
+        if let Some(removed_rec) = inner.manifest.remove_by_path_or_id(p) {
+            let cache_path = ctx.volumes_dir.join(format!("{}.cache", removed_rec.volume_id));
+            effects.push_cache_delete(removed_rec.volume_id, cache_path);
+            manifest_dirty = true;
+        }
+    }
+
+    inner.config = new_config;
+    ctx.inputs.partition = Some(crate::volumes::PathPartition { primary_paths, mounted_targets: targets });
+    let loaded_entries = reconcile_into(inner, ctx, false, &newly_added_paths, &mut effects);
+
+    if manifest_dirty {
+        effects.save_manifest = true;
+    }
+    if !removed_ids.is_empty() {
+        effects.notify = inner.on_status_change.clone();
+    }
+    Transition::loaded(effects, loaded_entries)
+}
+
+
+fn on_start_scan(
+    inner: &mut CoordinatorInner,
+    path_or_id: &str,
+    require_needs_confirmation: bool,
+    ctx: &TransitionCtx<'_>,
+) -> Transition {
+    let cfg_snap = inner.config.clone();
+    let manifest_snap = inner.manifest.clone();
+    let mut effects = TransitionEffects::default();
+    let Some(slot) = inner.slots.iter_mut().find(|s| s.matches_path_or_id(path_or_id)) else {
+        return Transition::new(effects);
+    };
+    if require_needs_confirmation && slot.state != VolumeState::NeedsConfirmation {
+        return Transition::new(effects);
+    }
+    let Some(resolved) = resolve_slot_mount(slot, ctx.mounts) else {
+        return Transition::new(effects);
+    };
+    bind_resolved_mount_for_scan(slot, &resolved, &manifest_snap, &cfg_snap, &mut effects);
+    let target_snapshot = VolumeScopeSnapshot::from_config(
+        &cfg_snap,
+        Path::new(&slot.configured_path),
+        Path::new(&slot.active_configured_path),
+    );
+    prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, ctx.now, &mut effects);
+    #[cfg(test)]
+    {
+        inner.scan_runs += 1;
+    }
+    effects.notify = inner.on_status_change.clone();
+    Transition::accepted(effects, 1)
+}
+
+fn on_confirm_all(inner: &mut CoordinatorInner, ctx: &TransitionCtx<'_>) -> Transition {
+    let cfg_snap = inner.config.clone();
+    let manifest_snap = inner.manifest.clone();
+    let mut effects = TransitionEffects::default();
+    let mut started = 0u32;
+    for slot in &mut inner.slots {
+        if slot.state != VolumeState::NeedsConfirmation {
+            continue;
+        }
+        let Some(resolved) = resolve_slot_mount(slot, ctx.mounts) else {
+            continue;
+        };
+        bind_resolved_mount_for_scan(slot, &resolved, &manifest_snap, &cfg_snap, &mut effects);
+        let target_snapshot = VolumeScopeSnapshot::from_config(
+            &cfg_snap,
+            Path::new(&slot.configured_path),
+            Path::new(&slot.active_configured_path),
+        );
+        prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, ctx.now, &mut effects);
+        started += 1;
+    }
+    #[cfg(test)]
+    {
+        inner.scan_runs += started as usize;
+    }
+    if started > 0 {
+        effects.notify = inner.on_status_change.clone();
+    }
+    Transition::accepted(effects, started)
+}
+
+/// 取消扫描并无损回退：没有缓存回到待确认（首次扫描），有缓存则回到扫描前的待确认或在线，并重新挂接事件流
+fn on_cancel_scan(inner: &mut CoordinatorInner, path_or_id: &str) -> Transition {
+    let cfg_snap = inner.config.clone();
+    let mut effects = TransitionEffects::default();
+    let Some(slot) = inner
+        .slots
+        .iter_mut()
+        .find(|s| s.matches_path_or_id(path_or_id) && s.state == VolumeState::Syncing)
+    else {
+        return Transition::new(effects);
+    };
+
+    cancel_slot_work(slot, &mut effects);
+    let target_snapshot = VolumeScopeSnapshot::from_config(
+        &cfg_snap,
+        Path::new(&slot.configured_path),
+        Path::new(&slot.active_configured_path),
+    );
+
+    if !slot.has_cache {
+        slot.pending_confirm_reason = Some(
+            slot.pending_confirm_reason
+                .unwrap_or(VolumeConfirmReason::InitialScan),
+        );
+        slot.state = VolumeState::NeedsConfirmation;
+    } else if let Some(reason) = slot.pending_confirm_reason {
+        slot.state = VolumeState::NeedsConfirmation;
+        if reason.allows_live_stream() && slot.kind == VolumeKind::LocalExternal {
+            enqueue_attach_stream_for_slot(slot, target_snapshot, true, &mut effects);
+        }
+    } else {
+        slot.state = VolumeState::Online;
+        if slot.kind == VolumeKind::LocalExternal {
+            enqueue_attach_stream_for_slot(slot, target_snapshot, true, &mut effects);
+        }
+    }
+
+    let record = (!matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
+        .then(|| slot.to_record());
+    if let Some(rec) = record {
+        inner.manifest.upsert(rec);
+        effects.save_manifest = true;
+    }
+    effects.notify = inner.on_status_change.clone();
+    Transition::accepted(effects, 1)
+}
+
+fn on_clear_cache(inner: &mut CoordinatorInner, path_or_id: &str, ctx: &TransitionCtx<'_>) -> Transition {
+    let mut effects = TransitionEffects::default();
+    let mut matched_ids = Vec::new();
+    let mut kept = Vec::with_capacity(inner.slots.len());
+    for mut slot in inner.slots.drain(..) {
+        if slot.matches_path_or_id(path_or_id) {
+            cancel_slot_work(&mut slot, &mut effects);
+            matched_ids.push(slot.volume_id);
+        } else {
+            kept.push(slot);
+        }
+    }
+    inner.slots = kept;
+
+    let mut removed_from_manifest = false;
+    while let Some(removed_rec) = inner.manifest.remove_by_path_or_id(path_or_id) {
+        removed_from_manifest = true;
+        let cache_path = ctx.volumes_dir.join(format!("{}.cache", removed_rec.volume_id));
+        effects.push_cache_delete(removed_rec.volume_id, cache_path);
+    }
+    for vid in &matched_ids {
+        effects.push_cache_delete(vid.clone(), ctx.volumes_dir.join(format!("{vid}.cache")));
+        if inner.manifest.remove_by_path_or_id(vid).is_some() {
+            removed_from_manifest = true;
+        }
+    }
+
+    let removed = !matched_ids.is_empty() || removed_from_manifest;
+    if removed {
+        effects.save_manifest = true;
+        effects.notify = inner.on_status_change.clone();
+    }
+    Transition::accepted(effects, u32::from(removed))
+}
+
 /// 在后台 `worker_queue` 执行已缓存卷分片的内存裁剪与落盘（允许作用于 Online / NeedsConfirmation / Offline / Missing，
 /// 仅跳过 Syncing），并在 `.cache` 安全刷盘后再原子推进 `scope_snapshot` 与持久化 `manifest.json`。
 #[allow(clippy::too_many_arguments)]
@@ -3516,145 +3810,6 @@ fn execute_prune_job(
 
 /// 统一处理索引配置变更对卷协调器的影响：按卷独立计算 `VolumeScopeSnapshot` 三分法 Diff、
 /// 识别主动新加卷、回收已移除卷槽位与缓存文件，更新 `inner.config` 并对账分片。
-fn apply_config_update(
-    inner: &Arc<RwLock<CoordinatorInner>>,
-    mounts: &[MountedFsInfo],
-    volumes_dir: &Path,
-    new_config: &AppConfig,
-    now: Instant,
-) -> TransitionEffects {
-    let manifest_snapshot = inner.read().manifest.clone();
-    let partition = partition_index_paths(new_config, &manifest_snapshot, mounts);
-    let mut preloaded = preload_missing_target_caches(
-        inner,
-        &manifest_snapshot,
-        &partition.mounted_targets,
-        mounts,
-        volumes_dir,
-    );
-
-    let mut guard = inner.write();
-    let mut effects = TransitionEffects::default();
-    let mut manifest_dirty = false;
-
-    let prev_configured_paths: Vec<PathBuf> = guard
-        .config
-        .index
-        .index_paths
-        .iter()
-        .map(|raw| crate::config::expand_tilde(raw))
-        .collect();
-    let mut newly_added_paths: HashSet<String> = HashSet::new();
-    for target in &partition.mounted_targets {
-        let already_in_cfg = prev_configured_paths
-            .iter()
-            .any(|p| paths_equal_ci(p, &target.configured_path));
-        let already_in_slots = guard.slots.iter().any(|s| {
-            paths_equal_ci(Path::new(&s.configured_path), &target.configured_path)
-                || target
-                    .mounted
-                    .as_ref()
-                    .is_some_and(|m| m.identity.volume_id() == s.volume_id)
-        });
-        if !already_in_cfg && !already_in_slots {
-            newly_added_paths.insert(target.configured_path.to_string_lossy().to_ascii_lowercase());
-        }
-    }
-
-    // Identify slots removed from index_paths.
-    let mut kept_slots = Vec::with_capacity(guard.slots.len());
-    let mut removed_ids = Vec::new();
-    let mut removed_paths = Vec::new();
-    for mut slot in guard.slots.drain(..) {
-        let still_configured = partition.mounted_targets.iter().any(|target| {
-            paths_equal_ci(Path::new(&slot.configured_path), &target.configured_path)
-                || target
-                    .mounted
-                    .as_ref()
-                    .is_some_and(|m| m.identity.volume_id() == slot.volume_id)
-        });
-        if still_configured {
-            kept_slots.push(slot);
-        } else {
-            cancel_slot_work(&mut slot, &mut effects);
-            removed_ids.push(slot.volume_id);
-            removed_paths.push(slot.configured_path);
-        }
-    }
-    guard.slots = kept_slots;
-
-    for vid in &removed_ids {
-        effects.push_cache_delete(vid.clone(), volumes_dir.join(format!("{vid}.cache")));
-        if guard.manifest.remove_by_path_or_id(vid).is_some() {
-            manifest_dirty = true;
-        }
-    }
-    for p in &removed_paths {
-        if let Some(removed_rec) = guard.manifest.remove_by_path_or_id(p) {
-            let cache_path = volumes_dir.join(format!("{}.cache", removed_rec.volume_id));
-            effects.push_cache_delete(removed_rec.volume_id, cache_path);
-            manifest_dirty = true;
-        }
-    }
-
-    guard.config = new_config.clone();
-    reconcile_partition_locked(
-        &mut guard,
-        &partition.mounted_targets,
-        mounts,
-        volumes_dir,
-        &mut preloaded,
-        false,
-        &newly_added_paths,
-        now,
-        &mut effects,
-    );
-
-    if manifest_dirty {
-        effects.save_manifest = true;
-    }
-    if !removed_ids.is_empty() {
-        effects.notify = guard.on_status_change.clone();
-    }
-    effects
-}
-
-fn refresh_mounts_locked(
-    inner: &Arc<RwLock<CoordinatorInner>>,
-    mounts: &[MountedFsInfo],
-    volumes_dir: &Path,
-    force_retry_missing: bool,
-    now: Instant,
-) -> TransitionEffects {
-    let (config_snapshot, manifest_snapshot) = {
-        let guard = inner.read();
-        (guard.config.clone(), guard.manifest.clone())
-    };
-    let partition = partition_index_paths(&config_snapshot, &manifest_snapshot, mounts);
-    let mut preloaded = preload_missing_target_caches(
-        inner,
-        &manifest_snapshot,
-        &partition.mounted_targets,
-        mounts,
-        volumes_dir,
-    );
-    let mut guard = inner.write();
-    let mut effects = TransitionEffects::default();
-    let empty_added = HashSet::new();
-    reconcile_partition_locked(
-        &mut guard,
-        &partition.mounted_targets,
-        mounts,
-        volumes_dir,
-        &mut preloaded,
-        force_retry_missing,
-        &empty_added,
-        now,
-        &mut effects,
-    );
-    effects
-}
-
 fn run_worker_loop(
     inner: Arc<RwLock<CoordinatorInner>>,
     manifest_save_lock: Arc<Mutex<()>>,
@@ -3904,6 +4059,15 @@ fn execute_scan_job(
             &is_mounted,
             &mut progress,
         )
+    };
+
+    // 强制卸载时，内核把已打开目录的读取截断成「正常读完」，扫描器拿到的是残缺结果却报告成功。
+    // 结束时卷已不在挂载表中就按断连处理，绝不能用残缺结果覆盖已有缓存
+    let scan_result = match scan_result {
+        Ok(_) if !is_mounted() => Err(VolumeScanError::Disconnected(
+            "volume left the mount table before the scan finished".to_string(),
+        )),
+        other => other,
     };
 
     match scan_result {
@@ -4838,6 +5002,19 @@ fn is_under_hidden_dir(root: &Path, path: &Path) -> bool {
 }
 
 /// 将用户配置的开关与分钟数换算为周期重扫基础间隔；关闭或非正值返回 `None`，并使用饱和乘法防止极端手工配置溢出。
+/// 协调器认为已挂载（在线、扫描中、待确认、子路径缺失）的卷，其挂载点已不在挂载表中。
+/// 对账后这类卷都会转为离线且清空挂载点，因此不会在每次轮询中反复触发
+fn slots_believe_vanished_mounts(slots: &[VolumeSlot], mounts: &[MountedFsInfo]) -> bool {
+    slots.iter().any(|slot| {
+        slot.state != VolumeState::Offline
+            && slot.active_mount_root.as_deref().is_some_and(|root| {
+                !mounts
+                    .iter()
+                    .any(|m| paths_equal_ci(Path::new(&m.mount_point), Path::new(root)))
+            })
+    })
+}
+
 fn effective_network_rescan_interval(enabled: bool, minutes: u64) -> Option<Duration> {
     if !enabled || minutes == 0 {
         return None;
@@ -6354,6 +6531,60 @@ mod tests {
     }
 
     #[test]
+    fn monitor_notices_unannounced_unmount_even_if_its_last_observation_already_lacked_the_mount() {
+        // 监控线程上次轮询时盘不在；随后经系统通知插回、又在下一次轮询前被直接拔掉（无通知）。
+        // 挂载表与监控线程上次看到的一样，但协调器仍认为盘在线，必须据此对账
+        let cache_dir = TempDir::new().unwrap();
+        let disk_dir = TempDir::new().unwrap();
+        let disk_root = disk_dir.path().canonicalize().unwrap();
+        let disk_str = disk_root.to_string_lossy().to_string();
+        std::fs::write(disk_root.join("bounce.txt"), "ok").unwrap();
+
+        let mut config = AppConfig::default();
+        config.index.index_paths = vec![disk_str.clone()];
+        let config_store = ConfigStore::new(config.clone());
+        let disk_mount = MountedFsInfo {
+            mount_point: disk_str.clone(),
+            fstype: "apfs".to_string(),
+            from_name: "/dev/disk25s1".to_string(),
+            is_local: true,
+            uuid: Some("EXT-BOUNCE-UUID".to_string()),
+            total_bytes: 500_000,
+            volume_name: "ExtBounce".to_string(),
+        };
+        let mounts_state = Arc::new(Mutex::new([base_mounts(), vec![disk_mount.clone()]].concat()));
+        let mounts_read = Arc::clone(&mounts_state);
+        let coord = VolumeCoordinator::with_mount_lister(
+            cache_dir.path().to_path_buf(),
+            Arc::new(move || mounts_read.lock().clone()),
+        );
+        coord.initialize(&config, Arc::new(|| {}));
+        assert_eq!(coord.confirm_all_pending_volume_scans(), 1);
+        assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
+        assert_eq!(coord.statuses()[0].state, VolumeState::Online);
+        coord.start_monitor(config_store, Arc::new(|| {}));
+
+        // 正常推出，并让监控线程至少轮询一次、记住「盘不在」
+        coord.notify_volume_will_unmount(&disk_root);
+        *mounts_state.lock() = base_mounts();
+        coord.notify_volume_did_unmount(&disk_root);
+        std::thread::sleep(MONITOR_POLL_INTERVAL + Duration::from_millis(500));
+        assert_eq!(coord.statuses()[0].state, VolumeState::Offline);
+
+        // 插回（有通知）后立刻无通知拔掉，两次动作落在同一轮询间隔内
+        *mounts_state.lock() = [base_mounts(), vec![disk_mount]].concat();
+        coord.notify_volume_mounted(&disk_root);
+        assert_eq!(coord.statuses()[0].state, VolumeState::Online);
+        *mounts_state.lock() = base_mounts();
+
+        let deadline = Instant::now() + MONITOR_POLL_INTERVAL * 3;
+        while Instant::now() < deadline && coord.statuses()[0].state != VolumeState::Offline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(coord.statuses()[0].state, VolumeState::Offline, "协调器认为在线的盘已不在挂载表中");
+    }
+
+    #[test]
     fn will_unmount_grace_prevents_monitor_bounce_until_did_unmount_or_mount() {
         let cache_dir = TempDir::new().unwrap();
         let disk_dir = TempDir::new().unwrap();
@@ -6968,13 +7199,7 @@ mod tests {
             });
         }
 
-        let effects = refresh_mounts_locked(
-            &coord.inner,
-            std::slice::from_ref(&mount),
-            &volumes_dir,
-            false,
-            Instant::now(),
-        );
+        let effects = apply_event(&coord.inner, std::slice::from_ref(&mount), &volumes_dir, SlotEvent::MountsRefreshed, Instant::now()).effects;
         assert!(effects.tasks.is_empty(), "in-flight rescan must not be duplicated");
         assert!(effects.notify.is_none(), "unchanged Syncing state should not emit spurious status notifications");
         assert_eq!(coord.statuses()[0].state, VolumeState::Syncing);
@@ -7937,20 +8162,8 @@ mod tests {
 
             // Repeated mount-table reconciles while still offline must NOT re-prune.
             let dummy_mounts = base_mounts();
-            coord.execute_effects(refresh_mounts_locked(
-                &coord.inner,
-                &dummy_mounts,
-                &volumes_dir,
-                false,
-                Instant::now(),
-            ));
-            coord.execute_effects(refresh_mounts_locked(
-                &coord.inner,
-                &dummy_mounts,
-                &volumes_dir,
-                false,
-                Instant::now(),
-            ));
+            coord.execute_effects(apply_event(&coord.inner, &dummy_mounts, &volumes_dir, SlotEvent::MountsRefreshed, Instant::now()).effects);
+            coord.execute_effects(apply_event(&coord.inner, &dummy_mounts, &volumes_dir, SlotEvent::MountsRefreshed, Instant::now()).effects);
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
             assert_eq!(coord.prune_run_count(), 1);
         }
@@ -8403,13 +8616,7 @@ mod tests {
         std::fs::remove_dir_all(&cache_a).unwrap();
         coord.persist_all();
         let dummy_mounts = base_mounts();
-        coord.execute_effects(refresh_mounts_locked(
-            &coord.inner,
-            &dummy_mounts,
-            &volumes_dir,
-            false,
-            Instant::now(),
-        ));
+        coord.execute_effects(apply_event(&coord.inner, &dummy_mounts, &volumes_dir, SlotEvent::MountsRefreshed, Instant::now()).effects);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         let flushed_manifest = VolumeManifest::load_from_dir(&volumes_dir);
         let flushed_a = flushed_manifest
@@ -8689,6 +8896,82 @@ mod tests {
                 .0
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn scan_whose_volume_left_the_mount_table_keeps_the_previous_cache() {
+        // 强制卸载会让内核把目录读取截断成「正常读完」：扫描报告成功但结果残缺。
+        // 模拟方式：扫描开始前卷都在挂载表中，扫描结束时的复核看到它已经消失
+        let cache_dir = TempDir::new().unwrap();
+        let volumes_dir = cache_dir.path().join("volumes");
+        let disk_dir = TempDir::new().unwrap();
+        let disk_root = disk_dir.path().canonicalize().unwrap();
+        std::fs::write(disk_root.join("survivor.txt"), "ok").unwrap();
+        let disk_str = disk_root.to_string_lossy().to_string();
+
+        let mut cfg = AppConfig::default();
+        cfg.index.index_paths = vec![disk_str.clone()];
+        let mut rec = make_network_record(
+            &disk_str,
+            &disk_str,
+            Some(&disk_str),
+            "",
+            "Truncated",
+            "//nas.local/Truncated",
+            2,
+            false,
+        );
+        rec.scope_snapshot = Some(VolumeScopeSnapshot::from_config(&cfg, &disk_root, &disk_root));
+        seed_volume_cache(
+            &volumes_dir,
+            &rec,
+            vec![
+                make_entry("survivor.txt", &format!("{disk_str}/survivor.txt"), false),
+                make_entry("only_in_cache.txt", &format!("{disk_str}/only_in_cache.txt"), false),
+            ],
+        );
+        let mut manifest = VolumeManifest::default();
+        manifest.upsert(rec);
+        manifest.save_atomic(&volumes_dir).unwrap();
+
+        // 初始化、重新扫描与扫描器开头的挂载检查共三次看到卷在线，之后卷已脱落
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let mount_point = disk_str.clone();
+        let coord = VolumeCoordinator::with_mount_and_fda_lister(
+            cache_dir.path().to_path_buf(),
+            Arc::new(move || {
+                let mut mounts = base_mounts();
+                if calls_ref.fetch_add(1, Ordering::SeqCst) < 3 {
+                    mounts.push(MountedFsInfo {
+                        mount_point: mount_point.clone(),
+                        fstype: "smbfs".to_string(),
+                        from_name: "//nas.local/Truncated".to_string(),
+                        is_local: false,
+                        uuid: None,
+                        total_bytes: 500_000,
+                        volume_name: "Truncated".to_string(),
+                    });
+                }
+                mounts
+            }),
+            Arc::new(|| true),
+        );
+        coord.initialize(&cfg, Arc::new(|| {}));
+        assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
+        assert_eq!(coord.rescan_volume(&disk_str), Ok(true));
+        assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
+
+        assert_eq!(coord.statuses()[0].state, VolumeState::Offline, "按断连处理");
+        let primary = IndexStore::new();
+        assert_eq!(
+            coord
+                .search(&primary, "only_in_cache.txt", SearchMode::Auto, CaseSensitivity::Auto, 10, true)
+                .0
+                .len(),
+            1,
+            "残缺的扫描结果不得覆盖已有缓存"
         );
     }
 
@@ -10303,5 +10586,287 @@ mod tests {
             "reverting config back to wider O mid-prune must raise FilterWidened instead of silently losing entries"
         );
         assert!(guard.slots[0].in_flight_prune_snapshot.is_none());
+    }
+
+    // ---- 纯状态转移：只构造内存状态与事件，断言转移后的槽位与副作用，不启动 worker、不碰磁盘 ----
+
+    const PURE_VOLUMES_DIR: &str = "/nonexistent/lokii-pure-transition";
+
+    fn pure_disk_mount() -> MountedFsInfo {
+        MountedFsInfo {
+            mount_point: "/Volumes/Disk".to_string(),
+            fstype: "apfs".to_string(),
+            from_name: "/dev/disk9s1".to_string(),
+            is_local: true,
+            uuid: Some("DISK-UUID".to_string()),
+            total_bytes: 1_000_000,
+            volume_name: "Disk".to_string(),
+        }
+    }
+
+    fn pure_disk_identity() -> VolumeIdentity {
+        VolumeIdentity::LocalUuid {
+            uuid: "DISK-UUID".to_string(),
+            subpath: String::new(),
+        }
+    }
+
+    /// 已建立缓存、范围快照与当前配置一致的外置盘槽位
+    fn pure_cached_disk_slot(config: &AppConfig) -> VolumeSlot {
+        let identity = pure_disk_identity();
+        let store = IndexStore::new();
+        store.replace_compact(CompactIndex::from_entries(vec![make_entry(
+            "cached.txt",
+            "/Volumes/Disk/cached.txt",
+            false,
+        )]).unwrap());
+        VolumeSlot {
+            has_cache: true,
+            fstype: "apfs".to_string(),
+            from_name: "/dev/disk9s1".to_string(),
+            scope_snapshot: Some(VolumeScopeSnapshot::from_config(
+                config,
+                Path::new("/Volumes/Disk"),
+                Path::new("/Volumes/Disk"),
+            )),
+            ..VolumeSlot::for_test(identity.volume_id(), "/Volumes/Disk", VolumeKind::LocalExternal, identity, store)
+        }
+    }
+
+    fn pure_inner(config: AppConfig, slots: Vec<VolumeSlot>) -> CoordinatorInner {
+        CoordinatorInner {
+            config,
+            manifest: VolumeManifest::default(),
+            slots,
+            streams: HashMap::new(),
+            on_status_change: Some(Arc::new(|| {})),
+            prune_runs: 0,
+            scan_runs: 0,
+        }
+    }
+
+    fn pure_disk_config() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.index.index_paths = vec!["/Volumes/Disk".to_string()];
+        config
+    }
+
+    /// 不读磁盘的对账输入：划分路径，并把所有候选卷标记为「已检查、没有缓存文件」
+    fn pure_inputs(inner: &CoordinatorInner, config: &AppConfig, mounts: &[MountedFsInfo]) -> ReconcileInputs {
+        let partition = partition_index_paths(config, &inner.manifest, mounts);
+        let probed = reconcile_cache_candidates(&inner.manifest, &partition.mounted_targets, mounts)
+            .into_iter()
+            .collect();
+        ReconcileInputs {
+            partition: Some(partition),
+            basis_index: Some(config.index.clone()),
+            basis_manifest_paths: manifest_path_keys(&inner.manifest),
+            preloaded: HashMap::new(),
+            probed,
+        }
+    }
+
+    fn pure_transition(
+        inner: &mut CoordinatorInner,
+        event: SlotEvent<'_>,
+        mounts: &[MountedFsInfo],
+        now: Instant,
+    ) -> Transition {
+        let config = match event {
+            SlotEvent::ConfigUpdated { config } => config.clone(),
+            _ => inner.config.clone(),
+        };
+        let inputs = if event.reconciles() {
+            pure_inputs(inner, &config, mounts)
+        } else {
+            ReconcileInputs::default()
+        };
+        let ctx = TransitionCtx {
+            mounts,
+            volumes_dir: Path::new(PURE_VOLUMES_DIR),
+            now,
+            inputs,
+            require_current_inputs: true,
+        };
+        transition(inner, event, ctx).expect("pure inputs are always current")
+    }
+
+    fn task_kinds(effects: &TransitionEffects) -> Vec<&'static str> {
+        effects
+            .tasks
+            .iter()
+            .map(|task| match task {
+                WorkerTask::Scan(_) => "scan",
+                WorkerTask::AttachStream(_) => "attach",
+                WorkerTask::Prune(_) => "prune",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn transition_mounted_clears_unmount_grace_and_reconciles_atomically() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let mounts = [base_mounts(), vec![pure_disk_mount()]].concat();
+
+        // 卸载宽限期内的挂载表残影不得让卷重新上线
+        let mut grace_slot = pure_cached_disk_slot(&config);
+        grace_slot.state = VolumeState::Offline;
+        grace_slot.active_mount_root = None;
+        grace_slot.unmounting_until = Some(now + Duration::from_secs(10));
+        let mut inner = pure_inner(config.clone(), vec![grace_slot.clone()]);
+        pure_transition(&mut inner, SlotEvent::MountsRefreshed, &mounts, now);
+        assert_eq!(inner.slots[0].state, VolumeState::Offline, "宽限期内的普通对账保持离线");
+
+        // 真正的挂载通知在同一次转移里清掉宽限并对账：卷直接在线并重新挂接事件流
+        let mut inner = pure_inner(config, vec![grace_slot]);
+        let applied = pure_transition(
+            &mut inner,
+            SlotEvent::Mounted { mount_path: Path::new("/Volumes/Disk") },
+            &mounts,
+            now,
+        );
+        let slot = &inner.slots[0];
+        assert_eq!(slot.state, VolumeState::Online);
+        assert!(slot.unmounting_until.is_none() && slot.next_reconnect_retry.is_none());
+        assert_eq!(task_kinds(&applied.effects), ["attach"]);
+        assert!(applied.effects.notify.is_some());
+    }
+
+    #[test]
+    fn transition_table_covers_user_actions_and_unmount_notifications() {
+        struct Case {
+            name: &'static str,
+            start: fn(&AppConfig) -> VolumeSlot,
+            event: SlotEvent<'static>,
+            mounted: bool,
+            accepted: u32,
+            state: Option<VolumeState>,
+            reason: Option<VolumeConfirmReason>,
+            tasks: &'static [&'static str],
+        }
+        fn online(config: &AppConfig) -> VolumeSlot {
+            pure_cached_disk_slot(config)
+        }
+        fn syncing_uncached(config: &AppConfig) -> VolumeSlot {
+            VolumeSlot {
+                state: VolumeState::Syncing,
+                has_cache: false,
+                scope_snapshot: None,
+                ..pure_cached_disk_slot(config)
+            }
+        }
+        fn syncing_cached(config: &AppConfig) -> VolumeSlot {
+            VolumeSlot { state: VolumeState::Syncing, ..pure_cached_disk_slot(config) }
+        }
+        fn pending(config: &AppConfig) -> VolumeSlot {
+            VolumeSlot {
+                state: VolumeState::NeedsConfirmation,
+                pending_confirm_reason: Some(VolumeConfirmReason::FilterWidened),
+                ..pure_cached_disk_slot(config)
+            }
+        }
+        const DISK: &str = "/Volumes/Disk";
+        let cases = [
+            Case { name: "即将卸载：在线卷立即离线", start: online, event: SlotEvent::WillUnmount { mount_path: Path::new(DISK) }, mounted: true, accepted: 1, state: Some(VolumeState::Offline), reason: None, tasks: &[] },
+            Case { name: "即将卸载：其他挂载点不受影响", start: online, event: SlotEvent::WillUnmount { mount_path: Path::new("/Volumes/Other") }, mounted: true, accepted: 0, state: Some(VolumeState::Online), reason: None, tasks: &[] },
+            Case { name: "重新扫描：在线卷开始扫描", start: online, event: SlotEvent::Rescan { path_or_id: DISK }, mounted: true, accepted: 1, state: Some(VolumeState::Syncing), reason: None, tasks: &["scan"] },
+            Case { name: "重新扫描：卷未挂载时拒绝", start: online, event: SlotEvent::Rescan { path_or_id: DISK }, mounted: false, accepted: 0, state: Some(VolumeState::Online), reason: None, tasks: &[] },
+            Case { name: "确认：非待确认卷拒绝", start: online, event: SlotEvent::Confirm { path_or_id: DISK }, mounted: true, accepted: 0, state: Some(VolumeState::Online), reason: None, tasks: &[] },
+            Case { name: "确认：待确认卷开始扫描", start: pending, event: SlotEvent::Confirm { path_or_id: DISK }, mounted: true, accepted: 1, state: Some(VolumeState::Syncing), reason: Some(VolumeConfirmReason::FilterWidened), tasks: &["scan"] },
+            Case { name: "全部确认：只启动在线的待确认卷", start: pending, event: SlotEvent::ConfirmAll, mounted: false, accepted: 0, state: Some(VolumeState::NeedsConfirmation), reason: Some(VolumeConfirmReason::FilterWidened), tasks: &[] },
+            Case { name: "取消：首次扫描回到待确认", start: syncing_uncached, event: SlotEvent::Cancel { path_or_id: DISK }, mounted: true, accepted: 1, state: Some(VolumeState::NeedsConfirmation), reason: Some(VolumeConfirmReason::InitialScan), tasks: &[] },
+            Case { name: "取消：有缓存回到在线并重新挂流", start: syncing_cached, event: SlotEvent::Cancel { path_or_id: DISK }, mounted: true, accepted: 1, state: Some(VolumeState::Online), reason: None, tasks: &["attach"] },
+            Case { name: "取消：未在扫描的卷拒绝", start: online, event: SlotEvent::Cancel { path_or_id: DISK }, mounted: true, accepted: 0, state: Some(VolumeState::Online), reason: None, tasks: &[] },
+            Case { name: "清除缓存：槽位移除", start: online, event: SlotEvent::ClearCache { path_or_id: DISK }, mounted: true, accepted: 1, state: None, reason: None, tasks: &[] },
+        ];
+
+        let now = Instant::now();
+        for case in cases {
+            let config = pure_disk_config();
+            let mut inner = pure_inner(config.clone(), vec![(case.start)(&config)]);
+            let mounts = if case.mounted {
+                [base_mounts(), vec![pure_disk_mount()]].concat()
+            } else {
+                base_mounts()
+            };
+            let applied = pure_transition(&mut inner, case.event, &mounts, now);
+            assert_eq!(applied.outcome.accepted, case.accepted, "{}", case.name);
+            assert_eq!(inner.slots.first().map(|s| s.state), case.state, "{}", case.name);
+            if let Some(slot) = inner.slots.first() {
+                assert_eq!(slot.pending_confirm_reason, case.reason, "{}", case.name);
+            }
+            assert_eq!(task_kinds(&applied.effects), case.tasks, "{}", case.name);
+            assert_eq!(applied.effects.notify.is_some(), case.accepted > 0, "{}：作用到卷才通知界面", case.name);
+        }
+    }
+
+    #[test]
+    fn transition_will_then_did_unmount_ends_grace_and_keeps_offline_cache() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let mut inner = pure_inner(config.clone(), vec![pure_cached_disk_slot(&config)]);
+        let disk = Path::new("/Volumes/Disk");
+
+        pure_transition(&mut inner, SlotEvent::WillUnmount { mount_path: disk }, &[], now);
+        assert_eq!(inner.slots[0].unmounting_until, Some(now + UNMOUNT_GRACE_PERIOD));
+        assert_eq!(inner.slots[0].state, VolumeState::Offline);
+
+        pure_transition(&mut inner, SlotEvent::DidUnmount { mount_path: disk }, &base_mounts(), now);
+        let slot = &inner.slots[0];
+        assert!(slot.unmounting_until.is_none(), "卸载完成即结束宽限");
+        assert_eq!(slot.state, VolumeState::Offline);
+        assert_eq!(slot.store.len(), 1, "离线保留缓存可搜");
+    }
+
+    #[test]
+    fn transition_config_update_is_noop_for_unchanged_index_and_removes_dropped_paths() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let mounts = [base_mounts(), vec![pure_disk_mount()]].concat();
+        let mut inner = pure_inner(config.clone(), vec![pure_cached_disk_slot(&config)]);
+
+        let unchanged = pure_transition(&mut inner, SlotEvent::ConfigUpdated { config: &config }, &mounts, now);
+        assert!(unchanged.effects.tasks.is_empty() && unchanged.effects.notify.is_none());
+        assert_eq!(inner.slots.len(), 1);
+
+        let mut dropped = config.clone();
+        dropped.index.index_paths.clear();
+        let applied = pure_transition(&mut inner, SlotEvent::ConfigUpdated { config: &dropped }, &mounts, now);
+        assert!(inner.slots.is_empty(), "移出配置的卷槽位被移除");
+        assert_eq!(applied.effects.files_to_delete.len(), 1, "同时删除其分片缓存");
+        assert!(applied.effects.notify.is_some());
+        assert_eq!(inner.config.index, dropped.index);
+    }
+
+    #[test]
+    fn transition_rejects_stale_reconcile_inputs_until_retries_are_exhausted() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let mounts = [base_mounts(), vec![pure_disk_mount()]].concat();
+        let mut inner = pure_inner(config.clone(), vec![pure_cached_disk_slot(&config)]);
+        let inputs_for_old_config = || pure_inputs(&inner, &config, &mounts);
+        let stale = inputs_for_old_config();
+
+        // 备料之后配置被另一路事件改掉：输入不再对应当前状态
+        inner.config.index.index_paths.push("/Volumes/Other".to_string());
+        let ctx = |inputs, require| TransitionCtx {
+            mounts: &mounts,
+            volumes_dir: Path::new(PURE_VOLUMES_DIR),
+            now,
+            inputs,
+            require_current_inputs: require,
+        };
+        assert!(transition(&mut inner, SlotEvent::MountsRefreshed, ctx(stale, true)).is_err());
+
+        // 需要的缓存既未载入也未检查过：同样视为过期，避免把有缓存的卷误判为首次扫描
+        let mut uncovered = pure_inputs(&inner, &inner.config.clone(), &mounts);
+        uncovered.probed.clear();
+        inner.slots[0].has_cache = false;
+        assert!(transition(&mut inner, SlotEvent::MountsRefreshed, ctx(uncovered, true)).is_err());
+
+        // 重试用尽后不再复核，事件照常生效
+        let last = pure_inputs(&inner, &config, &mounts);
+        assert!(transition(&mut inner, SlotEvent::MountsRefreshed, ctx(last, false)).is_ok());
     }
 }

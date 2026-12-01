@@ -190,9 +190,16 @@ fn volume_status(core: &LokiiCore, mount: &Path) -> Option<FfiVolumeStatus> {
 }
 
 fn wait_state(core: &LokiiCore, mount: &Path, state: FfiVolumeState, timeout: Duration) {
-    wait_until(&format!("{} -> {state:?}", mount.display()), timeout, || {
-        volume_status(core, mount).is_some_and(|s| s.state == state)
-    });
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    while Instant::now() < deadline {
+        last = volume_status(core, mount).map(|s| s.state);
+        if last == Some(state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("timed out after {timeout:?} waiting for {} -> {state:?}, last seen {last:?}", mount.display());
 }
 
 fn set_index(core: &LokiiCore, paths: &[&Path], exclude: &[&str]) {
@@ -408,7 +415,8 @@ fn volume_e2e_disk_image_lifecycle_through_core_and_cli() {
     assert!(core.set_volume_rescan(quiet.to_string_lossy().into_owned(), FfiVolumeRescanSetting::Every { minutes: 1 }));
     assert_eq!(update_mode(&core, &quiet), FfiVolumeUpdateMode::Periodic { minutes: 1, explicit: true });
     wait_until("按卷定时重扫补入改动", Duration::from_secs(100), || core_finds(&core, "e2e_quiet_new", &quiet_new));
-    assert_eq!(volume_status(&core, &quiet).unwrap().state, FfiVolumeState::Online, "配置变更不应把无日志卷打回待确认");
+    // 扫描结果先换入内存分片（此时已可检索），分片缓存落盘后才标记在线；机器繁忙时两者之间仍是扫描中，只要求不被打回待确认
+    assert_ne!(volume_status(&core, &quiet).unwrap().state, FfiVolumeState::NeedsConfirmation, "配置变更不应把无日志卷打回待确认");
     step("无事件日志的本地卷判定为不自动更新，按卷开启定时重扫后改动随重扫进入索引");
 
     // 无事件日志的卷重新挂载：没有日志可言，不能误报「日志已重置」进入待确认，否则定时重扫会被挡住
@@ -419,9 +427,11 @@ fn volume_e2e_disk_image_lifecycle_through_core_and_cli() {
     quiet_disk.attach();
     core.notify_volume_mounted(quiet.to_string_lossy().into_owned());
     wait_state(&core, &quiet, FfiVolumeState::Online, Duration::from_secs(60));
-    std::thread::sleep(Duration::from_secs(3));
+    // 挂载后要在后台等待事件日志就绪（最长数秒）才能断定卷没有日志，期间按实时更新展示
+    wait_until("重新挂载后判定为定时重扫", Duration::from_secs(30), || {
+        update_mode(&core, &quiet) == FfiVolumeUpdateMode::Periodic { minutes: 1, explicit: true }
+    });
     assert_eq!(volume_status(&core, &quiet).unwrap().state, FfiVolumeState::Online, "重新挂载后保持在线而非待确认");
-    assert_eq!(update_mode(&core, &quiet), FfiVolumeUpdateMode::Periodic { minutes: 1, explicit: true });
     step("无事件日志的卷重新挂载后保持在线，按卷定时重扫继续生效");
     drop(quiet_disk);
 
