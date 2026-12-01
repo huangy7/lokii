@@ -553,11 +553,13 @@ final class FloatingSearchBarTests: XCTestCase {
 
         // 自动扫描悬浮条全部源码中使用的多语言 Key，防止再次漏配或拼写错误
         let auditedFiles = [
-            "Lokii/Lokii/FloatingSearchWindowController.swift",
-            "Lokii/Lokii/FloatingBarInlineViews.swift",
-            "Lokii/Lokii/FloatingSearchResultCellView.swift",
-            "Lokii/Lokii/FloatingSearchPanel.swift",
-            "Lokii/Lokii/WindowPresentationMode.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Delegates.swift",
+            "Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift",
+            "Lokii/Lokii/FloatingBar/FloatingBarInlineViews.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchResultCellView.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchPanel.swift",
+            "Lokii/Lokii/App/WindowPresentationMode.swift",
         ]
         let keyRegex = try NSRegularExpression(pattern: #"(?:L\(|localizedKey:\s*|titleKey:\s*)"([^"]+)""#)
         for file in auditedFiles {
@@ -576,7 +578,11 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertTrue(zhContent.contains("当前搜索条件没有匹配的文件，试试调整关键词或筛选条件。"))
         XCTAssertTrue(zhContent.contains("清除筛选条件"))
 
-        let controllerSource = try TestFixture.readRepoFile("Lokii/Lokii/FloatingSearchWindowController.swift")
+        let controllerSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Delegates.swift",
+            "Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift",
+        ])
         XCTAssertFalse(controllerSource.contains("\"search.ctx.reveal\""))
         XCTAssertFalse(controllerSource.contains("\"search.empty.excludedTitle\""))
         XCTAssertFalse(controllerSource.contains("FilterPopoverController"))

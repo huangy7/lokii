@@ -221,8 +221,15 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(actionDispatched)
         XCTAssertTrue(target.sidebarToggled)
 
-        let swSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow.swift")
-        let rvSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchResultsViewController.swift")
+        let swSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/SearchWindow/SearchWindow.swift",
+            "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
+        ])
+        let rvSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/Results/SearchResultsViewController.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Actions.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Delegates.swift",
+        ])
 
         XCTAssertFalse(swSource.contains("toggleInspector"))
         XCTAssertFalse(swSource.contains("toggleInfoPanel"))

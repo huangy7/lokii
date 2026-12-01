@@ -969,7 +969,11 @@ final class SearchResultsViewControllerTests: XCTestCase {
         waitMainUntil { controller.statusLabel.stringValue == L("search.getInfo.failed") }
         XCTAssertEqual(controller.statusLabel.stringValue, L("search.getInfo.failed"))
 
-        let searchResultsSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchResultsViewController.swift")
+        let searchResultsSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/Results/SearchResultsViewController.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Actions.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Delegates.swift",
+        ])
         XCTAssertTrue(
             searchResultsSource.contains("NSApp.activate(ignoringOtherApps: true)")
                 && !searchResultsSource.contains("NSApp.activate()")

@@ -1,0 +1,351 @@
+import Cocoa
+import Quartz
+
+// MARK: - SearchTableView
+
+/// 原生 AppKit 高信息密度虚拟列表，封装右键智能选区联动与前台即时响应机制。
+final class SearchTableView: NSTableView {
+    // 仅在真实数据行有效区域内绘制交替斑马纹，末尾空白区域填充统一纯色背景
+    override func drawBackground(inClipRect clipRect: NSRect) {
+        guard usesAlternatingRowBackgroundColors else {
+            super.drawBackground(inClipRect: clipRect)
+            return
+        }
+
+        let totalRows = numberOfRows
+        guard totalRows > 0 else {
+            backgroundColor.setFill()
+            clipRect.fill()
+            return
+        }
+
+        let lastRowRect = rect(ofRow: totalRows - 1)
+        let contentBottom = lastRowRect.maxY
+
+        let contentRect = clipRect.intersection(NSRect(
+            x: bounds.minX,
+            y: bounds.minY,
+            width: bounds.width,
+            height: contentBottom
+        ))
+        if !contentRect.isEmpty {
+            super.drawBackground(inClipRect: contentRect)
+        }
+
+        if clipRect.minY < bounds.minY {
+            let topOverhang = NSRect(
+                x: clipRect.minX,
+                y: clipRect.minY,
+                width: clipRect.width,
+                height: bounds.minY - clipRect.minY
+            )
+            backgroundColor.setFill()
+            topOverhang.fill()
+        }
+
+        if clipRect.maxY > contentBottom {
+            let bottomOverhang = NSRect(
+                x: clipRect.minX,
+                y: max(clipRect.minY, contentBottom),
+                width: clipRect.width,
+                height: clipRect.maxY - max(clipRect.minY, contentBottom)
+            )
+            backgroundColor.setFill()
+            bottomOverhang.fill()
+        }
+    }
+
+    /// 列表焦点位于首行（或无选区）时继续向上移动的接力回调
+    var onMoveUpAtTop: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        // Escape (keyCode 53)：当焦点处于结果列表时，触发统一 Escape 分层响应
+        if event.keyCode == 53 {
+            window?.cancelOperation(nil)
+            return
+        }
+
+        if event.keyCode == 49 { // Space key
+            if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
+                QLPreviewPanel.shared().orderOut(nil)
+            } else if selectedRow >= 0 {
+                (delegate as? SearchResultsViewController)?.quickLookSelected()
+            }
+            return
+        }
+
+        // 方向上键（keyCode 126）：当选区停在首行或无选区时，将焦点与光标接力回搜索输入框末尾。
+        // 规避 ⇧/⌘ 组合键，确保多选与滚动至顶部行为不受影响。
+        let navigationModifiers: NSEvent.ModifierFlags = [.command, .shift, .control]
+        if event.keyCode == 126,
+           event.modifierFlags.intersection(navigationModifiers).isEmpty,
+           selectedRow <= 0 {
+            onMoveUpAtTop?()
+            return
+        }
+
+        // ⌘⌫ (Command + Delete，keyCode 51)：当焦点处于列表且存在选区时，触发移到废纸篓动作
+        if event.keyCode == 51 && event.modifierFlags.contains(.command) {
+            if let targetController = delegate as? SearchResultsViewController,
+               !targetController.selectedResults.isEmpty {
+                targetController.moveToTrashSelected()
+                return
+            }
+        }
+
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // 焦点位于文本编辑器（如搜索输入框）时，将 ⌘⌫ 交还给文本编辑器的整行删除语义，防止误将预选首行移入废纸篓
+        if event.keyCode == 51 && event.modifierFlags.contains(.command),
+           window?.firstResponder is NSTextView {
+            return false
+        }
+        if let menu = self.menu, menu.performKeyEquivalent(with: event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+
+        // 边界守卫：点击虚拟列表末尾空白区域时阻断上下文菜单，规避悬空操作
+        guard row >= 0 && row < numberOfRows else {
+            return nil
+        }
+
+        // 选区智能维护：
+        // 若右键命中的行未被包含在当前选区，则将选区收拢重置为该单行；
+        // 若命中的行已在选中集合内（例如用户已多选多项），则完整保持多选集合不被破坏。
+        if !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+
+        return super.menu(for: event)
+    }
+
+    // 视窗在非激活状态下接收初次点按，保证点击即选中，消除二次点击开销
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+}
+
+// MARK: - Highlighted Table Cell Views
+
+/// 用户家目录，进程生命周期内恒定。
+private let homeDirectory = NSHomeDirectory()
+
+/// 家目录缩写结果：展示串与被替换前缀的 UTF-8 字节数。
+struct AbbreviatedHomePath {
+    let display: String
+    /// 被替换的家目录前缀字节数；命中区间起点落在此范围内即属于被缩写部分。
+    let prefixBytes: Int
+
+    /// 将原绝对路径上的 UTF-8 字节区间重映射到展示串上；若区间起点落在被缩写的前缀内则返回 nil。
+    func displayRange(for range: FfiMatchRange) -> (start: Int, end: Int)? {
+        let start = Int(range.start)
+        guard start >= prefixBytes else { return nil }
+        // '~' 占 1 字节，故整体前移 (prefixBytes - 1)；prefixBytes 为 0 时位移取 0
+        let shift = max(prefixBytes - 1, 0)
+        return (start - shift, Int(range.end) - shift)
+    }
+}
+
+/// 把路径开头的家目录前缀缩写为 '~'；无需缩写时原样返回。
+func abbreviateHomePrefix(_ path: String) -> AbbreviatedHomePath {
+    // 必须精确匹配家目录或其子路径，避免误伤同名前缀的其他目录
+    guard path == homeDirectory || path.hasPrefix(homeDirectory + "/") else {
+        return AbbreviatedHomePath(display: path, prefixBytes: 0)
+    }
+
+    let prefixIndex = path.index(path.startIndex, offsetBy: homeDirectory.count)
+    // 直接量 path 切片内的实际字节数，规避 NFC/NFD 规范化差异带来的偏移
+    let prefixBytes = path[..<prefixIndex].utf8.count
+    return AbbreviatedHomePath(display: "~" + path[prefixIndex...], prefixBytes: prefixBytes)
+}
+
+/// 高亮单元格基类：统一字体、选中态配色与高亮渲染。
+///
+/// 展示串与 NSRange 在 `setDisplay` 阶段算好缓存，选中态变化只重新着色。
+class SearchHighlightCellView: NSTableCellView {
+    /// 未选中时的基准字色。
+    var baseColor: NSColor { .labelColor }
+    /// 选中态下基准字色的不透明度，突出命中字符。
+    var selectedAlpha: CGFloat { 1 }
+    /// 自定段落排版样式（如截断规则），默认为空由系统按文本框设定推导
+    var paragraphStyle: NSParagraphStyle? { nil }
+
+    /// 字体对象随全局排版密度动态绑定，并复用外部缓存池
+    private(set) var regularFont: NSFont = NSFont.systemFont(ofSize: 13)
+    private(set) var boldFont: NSFont = NSFont.systemFont(ofSize: 13, weight: .bold)
+
+    func applyFonts(regular: NSFont, bold: NSFont) {
+        if self.regularFont != regular || self.boldFont != bold {
+            self.regularFont = regular
+            self.boldFont = bold
+            renderText()
+        }
+    }
+
+    private var displayString = ""
+    private var displayRanges: [NSRange] = []
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet {
+            guard oldValue != backgroundStyle else { return }
+            renderText()
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        renderText()
+    }
+
+    /// 更新展示串与 UTF-8 字节高亮区间；区间在此一次性换算为 NSRange 并缓存。
+    func setDisplay(_ string: String, ranges: [(start: Int, end: Int)]) {
+        displayString = string
+        displayRanges = Self.nsRanges(in: string, byteRanges: ranges)
+        renderText()
+    }
+
+    /// 后端下发的是 UTF-8 字节偏移，需夹取后映射为 NSRange。
+    static func nsRanges(in string: String,
+                         byteRanges: [(start: Int, end: Int)]) -> [NSRange] {
+        guard !byteRanges.isEmpty else { return [] }
+        let utf8 = string.utf8
+        return byteRanges.compactMap { range in
+            guard range.start < range.end,
+                  let start = utf8.index(utf8.startIndex, offsetBy: range.start, limitedBy: utf8.endIndex),
+                  let end = utf8.index(utf8.startIndex, offsetBy: range.end, limitedBy: utf8.endIndex),
+                  start < end else {
+                return nil
+            }
+            return NSRange(start..<end, in: string)
+        }
+    }
+
+    private func renderText() {
+        guard !displayString.isEmpty else {
+            textField?.stringValue = ""
+            return
+        }
+
+        let isSelected = backgroundStyle == .emphasized
+        let defaultColor: NSColor = isSelected ? NSColor.white.withAlphaComponent(selectedAlpha) : baseColor
+
+        // 无高亮区间时走纯文本快路径：NSTextField 原生保留自身的 lineBreakMode，无需逐行分配 NSMutableAttributedString
+        if displayRanges.isEmpty {
+            textField?.font = regularFont
+            textField?.textColor = defaultColor
+            textField?.stringValue = displayString
+            return
+        }
+
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let highlightColor: NSColor = isSelected ? .white : (isDark ? .controlAccentColor : .labelColor)
+
+        var baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: regularFont,
+            .foregroundColor: defaultColor,
+        ]
+        if let style = paragraphStyle {
+            baseAttributes[.paragraphStyle] = style
+        }
+
+        let attributed = NSMutableAttributedString(string: displayString, attributes: baseAttributes)
+
+        for range in displayRanges {
+            attributed.addAttributes([
+                .font: boldFont,
+                .foregroundColor: highlightColor,
+            ], range: range)
+        }
+        textField?.attributedStringValue = attributed
+    }
+}
+
+// MARK: - Search Name Table Cell View
+
+final class SearchNameTableCellView: SearchHighlightCellView {
+    /// 选中态下普通字符用微透明白保持层级，命中字符用纯白加粗突出。
+    override var selectedAlpha: CGFloat { 0.82 }
+
+    /// 当前单元格绑定的文件路径，供异步应用包图标加载完成后校验是否已被复用
+    var representedPath: String?
+
+    private(set) var iconWidthConstraint: NSLayoutConstraint?
+    private(set) var iconHeightConstraint: NSLayoutConstraint?
+
+    func setIconConstraints(width: NSLayoutConstraint, height: NSLayoutConstraint) {
+        self.iconWidthConstraint = width
+        self.iconHeightConstraint = height
+    }
+
+    func updateIconSize(_ size: CGFloat) {
+        iconWidthConstraint?.constant = size
+        iconHeightConstraint?.constant = size
+    }
+
+    func configure(name: String, matchPositions: [FfiMatchRange], isOffline: Bool = false) {
+        setDisplay(name, ranges: matchPositions.map { (Int($0.start), Int($0.end)) })
+        let alpha: CGFloat = isOffline ? 0.55 : 1.0
+        imageView?.alphaValue = alpha
+        textField?.alphaValue = alpha
+        toolTip = name
+        textField?.toolTip = name
+    }
+}
+
+// MARK: - Search Path Table Cell View
+
+/// 路径列单元格：父目录高亮 + 家目录缩写重映射。
+final class SearchPathTableCellView: SearchHighlightCellView {
+    override var baseColor: NSColor { .secondaryLabelColor }
+    override var selectedAlpha: CGFloat { 0.75 }
+
+    private static let middleTruncateStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingMiddle
+        return style
+    }()
+
+    override var paragraphStyle: NSParagraphStyle? {
+        Self.middleTruncateStyle
+    }
+
+    func configure(fullPath: String, parentMatchPositions: [FfiMatchRange], isOffline: Bool = false) {
+        let parent = (fullPath as NSString).deletingLastPathComponent
+        guard !parent.isEmpty else {
+            let fallback = isOffline ? L("search.result.offline") : ""
+            setDisplay(fallback, ranges: [])
+            textField?.alphaValue = isOffline ? 0.55 : 1.0
+            toolTip = fallback.isEmpty ? nil : fullPath
+            textField?.toolTip = fallback.isEmpty ? nil : fullPath
+            return
+        }
+
+        let abbreviated = abbreviateHomePrefix(parent)
+        let display = isOffline
+            ? "\(abbreviated.display) · \(L("search.result.offline"))"
+            : abbreviated.display
+        setDisplay(display,
+                   ranges: parentMatchPositions.compactMap { abbreviated.displayRange(for: $0) })
+        textField?.alphaValue = isOffline ? 0.55 : 1.0
+        toolTip = fullPath
+        textField?.toolTip = fullPath
+    }
+}
+
+// MARK: - Column Identifiers
+
+extension NSUserInterfaceItemIdentifier {
+    static let columnName = NSUserInterfaceItemIdentifier("Name")
+    static let columnPath = NSUserInterfaceItemIdentifier("Path")
+    static let columnSize = NSUserInterfaceItemIdentifier("Size")
+    static let columnModified = NSUserInterfaceItemIdentifier("DateModified")
+    static let columnCreated = NSUserInterfaceItemIdentifier("DateCreated")
+    static let columnExtension = NSUserInterfaceItemIdentifier("Extension")
+}

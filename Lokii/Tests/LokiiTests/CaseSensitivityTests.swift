@@ -62,8 +62,11 @@ final class CaseSensitivityTests: XCTestCase {
         let regexButton: InlinePillButton = RegexModeButton()
         XCTAssertFalse(regexButton.acceptsFirstResponder)
 
-        let swSrc = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow.swift")
-        let btnSrc = try TestFixture.readRepoFile("Lokii/Lokii/InlinePillButton.swift")
+        let swSrc = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/SearchWindow/SearchWindow.swift",
+            "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
+        ])
+        let btnSrc = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
         let zhSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
         let enSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
 

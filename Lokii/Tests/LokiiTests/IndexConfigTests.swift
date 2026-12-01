@@ -347,7 +347,7 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertFalse(saveBody.contains("engine.rebuildIndex("), "saveIndexChanges 不得额外调用 rebuildIndex 造成双扫")
         XCTAssertFalse(saveBody.contains("engine.rebuildPrimaryIndex("), "saveIndexChanges 不得额外调用 rebuildPrimaryIndex 造成双扫")
 
-        let engineSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchEngine.swift")
+        let engineSource = try TestFixture.readRepoFile("Lokii/Lokii/Core/SearchEngine.swift")
         XCTAssertTrue(engineSource.contains("core.startWatcher(eventHandler: watcherHandler)"))
         XCTAssertTrue(engineSource.contains("core.startConfigWatcher(eventHandler: initHandler)"))
     }
@@ -870,24 +870,31 @@ final class IndexConfigTests: XCTestCase {
         let entryMainSource = try TestFixture.readRepoFile("Lokii/LokiiEntry/main.swift")
         XCTAssertTrue(entryMainSource.contains("LokiiApplication.main()"))
 
-        let appDelegateSource = try TestFixture.readRepoFile("Lokii/Lokii/AppDelegate.swift")
+        let appDelegateSource = try TestFixture.readRepoFile("Lokii/Lokii/App/AppDelegate.swift")
         XCTAssertTrue(appDelegateSource.contains("private lazy var engine = SearchEngine()"))
         let lockRange = try XCTUnwrap(appDelegateSource.range(of: "SingleInstanceGuard.acquireOrActivateExistingAndExit()"))
         let delegateInitRange = try XCTUnwrap(appDelegateSource.range(of: "let delegate = AppDelegate()"))
         XCTAssertTrue(lockRange.lowerBound < delegateInitRange.lowerBound, "单实例锁必须在创建 AppDelegate 前执行")
 
-        let indexPaneSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/PreferencesIndexPane.swift")
-        let rowStart = try XCTUnwrap(indexPaneSource.range(of: "private struct SettingsPathRow: View {"))
-        let viewStart = try XCTUnwrap(indexPaneSource.range(of: "// MARK: - Native SwiftUI Input Sheet"))
-        let rowBody = String(indexPaneSource[rowStart.lowerBound..<viewStart.lowerBound])
+        let settingsPathRowSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/SettingsPathRow.swift")
+        let rowStart = try XCTUnwrap(settingsPathRowSource.range(of: "struct SettingsPathRow: View {"))
+        let rowBody = String(settingsPathRowSource[rowStart.lowerBound...])
         XCTAssertFalse(rowBody.contains("FileManager.default.fileExists"))
 
-        let managedRowStart = try XCTUnwrap(indexPaneSource.range(of: "private struct ManagedVolumeRow: View {"))
-        let paneStart = try XCTUnwrap(indexPaneSource.range(of: "// MARK: - Index Preferences Pane"))
-        let managedRowBody = String(indexPaneSource[managedRowStart.lowerBound..<paneStart.lowerBound])
+        let managedVolumeRowsSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/ManagedVolumeRows.swift")
+        let managedRowStart = try XCTUnwrap(managedVolumeRowsSource.range(of: "struct ManagedVolumeRow: View {"))
+        let cloudSectionStart = try XCTUnwrap(managedVolumeRowsSource.range(of: "// MARK: - Managed Cloud Drive Row"))
+        let managedRowBody = String(managedVolumeRowsSource[managedRowStart.lowerBound..<cloudSectionStart.lowerBound])
         XCTAssertFalse(managedRowBody.contains("prefs.volume.status.offlineNoCount"))
 
-        let searchEngineSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchEngine.swift")
+        let indexPaneSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/Preferences/PreferencesIndexPane.swift",
+            "Lokii/Lokii/Preferences/ManagedVolumeRows.swift",
+            "Lokii/Lokii/Preferences/SettingsPathRow.swift",
+            "Lokii/Lokii/Preferences/IndexInputSheets.swift",
+        ])
+
+        let searchEngineSource = try TestFixture.readRepoFile("Lokii/Lokii/Core/SearchEngine.swift")
         for requiredSymbol in [
             "peekStartupIsColdStart",
             "didMountNotification",
@@ -910,20 +917,26 @@ final class IndexConfigTests: XCTestCase {
             "prefs.index.group.volumes",
             "prefs.volume.includeOffline",
         ] {
-            XCTAssertTrue(indexPaneSource.contains(requiredPrefsSymbol), "PreferencesIndexPane.swift 缺少 \(requiredPrefsSymbol)")
+            XCTAssertTrue(indexPaneSource.contains(requiredPrefsSymbol), "PreferencesIndexPane 缺少 \(requiredPrefsSymbol)")
         }
 
-        let preferencesSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/PreferencesViewModel.swift")
+        let preferencesSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/Preferences/PreferencesViewModel.swift",
+            "Lokii/Lokii/Preferences/PreferencesIndexModels.swift",
+        ])
         for requiredViewModelSymbol in [
             "import DiskArbitration",
             "import IOKit",
             "probeIsDiskImage",
             "where !mounted.isDiskImage",
         ] {
-            XCTAssertTrue(preferencesSource.contains(requiredViewModelSymbol), "PreferencesViewModel.swift 缺少 \(requiredViewModelSymbol)")
+            XCTAssertTrue(preferencesSource.contains(requiredViewModelSymbol), "PreferencesViewModel 缺少 \(requiredViewModelSymbol)")
         }
 
-        let searchWindowSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow.swift")
+        let searchWindowSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/SearchWindow/SearchWindow.swift",
+            "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
+        ])
         for requiredWindowSymbol in [
             "isPathOfflineHandler",
             "volumeStatusesChangedNotification",
@@ -938,17 +951,22 @@ final class IndexConfigTests: XCTestCase {
             "resetScreenOverflowDebounce",
             "!window.isOnActiveSpace",
         ] {
-            XCTAssertTrue(searchWindowSource.contains(requiredWindowSymbol), "SearchWindow.swift 缺少 \(requiredWindowSymbol)")
+            XCTAssertTrue(searchWindowSource.contains(requiredWindowSymbol), "SearchWindow 缺少 \(requiredWindowSymbol)")
         }
         for forbiddenWindowSymbol in [
             "NSEvent.pressedMouseButtons",
             "titlebarAppearsTransparent = true",
             "collectionBehavior = [.moveToActiveSpace]",
         ] {
-            XCTAssertFalse(searchWindowSource.contains(forbiddenWindowSymbol), "SearchWindow.swift 不得包含 \(forbiddenWindowSymbol)")
+            XCTAssertFalse(searchWindowSource.contains(forbiddenWindowSymbol), "SearchWindow 不得包含 \(forbiddenWindowSymbol)")
         }
 
-        let resultsVCSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchResultsViewController.swift")
+        let resultsVCSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/Results/SearchResultsViewController.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Actions.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Delegates.swift",
+            "Lokii/Lokii/Results/BreadcrumbPathControl.swift",
+        ])
         for requiredVCSymbol in [
             "func setOfflineItems(",
             "requireAllOnline",
@@ -1235,10 +1253,9 @@ final class IndexConfigTests: XCTestCase {
         }
 
         // 4. 诊断输入框必须显式隐藏标签并使用 prompt，避免 macOS 分组表单左侧渲染占位标签
-        let indexPaneSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/PreferencesIndexPane.swift")
-        let diagStart = try XCTUnwrap(indexPaneSource.range(of: "private struct IndexPathDiagnosticSection: View {"))
-        let diagEnd = try XCTUnwrap(indexPaneSource.range(of: "// MARK: - Index Preferences Pane"))
-        let diagBody = String(indexPaneSource[diagStart.lowerBound..<diagEnd.lowerBound])
+        let diagSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/IndexPathDiagnosticSection.swift")
+        let diagStart = try XCTUnwrap(diagSource.range(of: "struct IndexPathDiagnosticSection: View {"))
+        let diagBody = String(diagSource[diagStart.lowerBound...])
         XCTAssertTrue(diagBody.contains(".labelsHidden()"), "分组表单中的诊断 TextField 必须调用 .labelsHidden()")
         XCTAssertTrue(diagBody.contains("prompt: Text(L(\"prefs.diagnostic.placeholder\"))"))
     }

@@ -157,8 +157,11 @@ final class FilterPopoverControllerTests: XCTestCase {
     }
 
     func testSearchWindowIntegrationAndLocalizationInvariants() throws {
-        let searchWindowSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow.swift")
-        let controllerSource = try TestFixture.readRepoFile("Lokii/Lokii/FilterPopoverController.swift")
+        let searchWindowSource = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/SearchWindow/SearchWindow.swift",
+            "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
+        ])
+        let controllerSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/FilterPopoverController.swift")
         let zhContent = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
         let enContent = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
 
