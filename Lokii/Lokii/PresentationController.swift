@@ -16,49 +16,22 @@ protocol PresentationSurface: AnyObject {
     func apply(_ state: SearchHandoffState)
 }
 
-/// 状态栏图标点击与失焦自动收起的竞态抑制守卫：
-/// 点击状态栏图标时，系统会先激活菜单栏宿主窗口导致 `applicationDidResignActive` 隐藏当前浮窗；
-/// 若随后的托盘点击见窗口已不可见而再次执行显示分支，就会表现为“点不闭反而重开”。
-/// 记录最近一次因失焦触发的自动收起时间戳，并在极短窗口内消费一次以完成原本的“点击关闭”意图。
-struct StatusItemResignToggleGuard {
-    static let defaultSuppressionWindow: TimeInterval = 0.25
-
-    private let suppressionWindow: TimeInterval
-    private var lastResignAutoHideUptime: TimeInterval?
-
-    init(suppressionWindow: TimeInterval = StatusItemResignToggleGuard.defaultSuppressionWindow) {
-        self.suppressionWindow = suppressionWindow
-    }
-
-    mutating func recordResignAutoHide(at uptime: TimeInterval) {
-        lastResignAutoHideUptime = uptime
-    }
-
-    mutating func clear() {
-        lastResignAutoHideUptime = nil
-    }
-
-    mutating func consumeRecentResignHide(at uptime: TimeInterval) -> Bool {
-        guard let recorded = lastResignAutoHideUptime else { return false }
-        lastResignAutoHideUptime = nil
-        let delta = uptime - recorded
-        return delta >= 0 && delta <= suppressionWindow
-    }
-}
-
 /// 检索视窗呈现控制器：把托盘点击、全局快捷键、失焦、Dock 重新打开与模式切换
 /// 统一转化为对两个检索视窗的显式调度。
 ///
 /// 所有入口都在这里按同一套规则决策，避免竞态补丁散落在应用委托与各视窗中；
 /// 视窗与应用激活通过注入点接入，因此可以在测试里用假视窗脚本化重放快速点击等事件序列。
+///
+/// 托盘点击与失焦的竞态：按下托盘图标时系统先让应用失焦，随后才派发托盘点击。若失焦时就收起视窗，
+/// 紧接着的托盘点击会看到「未显示」而重新打开，表现为点不关。因此失焦时若左键正按在托盘图标上，
+/// 失焦路径不做任何事，交由这次点击触发的开关按视窗真实可见性决策；判定只看当下的输入状态，不依赖时间窗。
 final class PresentationController {
     private let standard: PresentationSurface
     private let floating: PresentationSurface
     private let modeStore: WindowPresentationModeStore
     private let isResignHideSuppressed: () -> Bool
+    private let isStatusItemPressed: () -> Bool
     private let activateApp: () -> Void
-    private let uptime: () -> TimeInterval
-    private var toggleGuard: StatusItemResignToggleGuard
     /// 本控制器主动写入模式存储期间屏蔽自身发出的变更广播，避免重复移交
     private var isSwitchingMode = false
 
@@ -67,17 +40,15 @@ final class PresentationController {
         floating: PresentationSurface,
         modeStore: WindowPresentationModeStore = .shared,
         isResignHideSuppressed: @escaping () -> Bool = { false },
-        activateApp: @escaping () -> Void = { NSApp.activate(ignoringOtherApps: true) },
-        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        toggleGuard: StatusItemResignToggleGuard = StatusItemResignToggleGuard()
+        isStatusItemPressed: @escaping () -> Bool = { false },
+        activateApp: @escaping () -> Void = { NSApp.activate(ignoringOtherApps: true) }
     ) {
         self.standard = standard
         self.floating = floating
         self.modeStore = modeStore
         self.isResignHideSuppressed = isResignHideSuppressed
+        self.isStatusItemPressed = isStatusItemPressed
         self.activateApp = activateApp
-        self.uptime = uptime
-        self.toggleGuard = toggleGuard
     }
 
     var currentMode: WindowPresentationMode { modeStore.currentMode }
@@ -94,20 +65,13 @@ final class PresentationController {
         activateApp()
     }
 
-    /// 托盘左键或全局快捷键：任一视窗正在显示则收起，否则按当前模式显示。
-    /// 托盘点击若紧随一次失焦自动收起，则视为本次点击的关闭意图已完成，不再重开。
-    func toggle(anchorRect: NSRect? = nil, fromStatusItem: Bool = false) {
+    /// 托盘左键或全局快捷键：任一视窗正在显示则收起，否则按当前模式显示（托盘点击以图标位置为锚点）。
+    func toggle(anchorRect: NSRect? = nil) {
         if standard.isPresented {
-            toggleGuard.clear()
             standard.dismiss()
         } else if floating.isPresented {
-            toggleGuard.clear()
             floating.dismiss()
         } else {
-            if fromStatusItem && toggleGuard.consumeRecentResignHide(at: uptime()) {
-                return
-            }
-            toggleGuard.clear()
             surface(for: currentMode).present(anchorRect: anchorRect)
             activateApp()
         }
@@ -118,16 +82,11 @@ final class PresentationController {
         surface(for: currentMode).present(anchorRect: nil)
     }
 
-    /// 应用失焦：按各视窗策略自动收起，并为紧随其后的托盘点击记录抑制时间点
+    /// 应用失焦：按各视窗策略自动收起；由托盘点击引起的失焦留给该次点击的开关处理
     func resignActive() {
-        guard !isResignHideSuppressed() else { return }
-        var hiddenByResign = false
+        guard !isResignHideSuppressed(), !isStatusItemPressed() else { return }
         for surface in [floating, standard] where surface.isOnScreen && surface.hidesOnResign {
             surface.dismiss()
-            hiddenByResign = true
-        }
-        if hiddenByResign {
-            toggleGuard.recordResignAutoHide(at: uptime())
         }
     }
 

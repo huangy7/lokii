@@ -37,9 +37,9 @@ final class PresentationControllerTests: XCTestCase {
     private var store: WindowPresentationModeStore!
     private var center: NotificationCenter!
     private var suiteName: String!
-    private var now: TimeInterval = 100
     private var activations = 0
     private var suppressed = false
+    private var statusItemPressed = false
 
     override func setUp() {
         super.setUp()
@@ -48,9 +48,9 @@ final class PresentationControllerTests: XCTestCase {
         suiteName = "PresentationControllerTests.\(UUID().uuidString)"
         center = NotificationCenter()
         store = WindowPresentationModeStore(defaults: UserDefaults(suiteName: suiteName)!, notificationCenter: center)
-        now = 100
         activations = 0
         suppressed = false
+        statusItemPressed = false
     }
 
     override func tearDown() {
@@ -64,8 +64,8 @@ final class PresentationControllerTests: XCTestCase {
             floating: floating,
             modeStore: store,
             isResignHideSuppressed: { [unowned self] in self.suppressed },
-            activateApp: { [unowned self] in self.activations += 1 },
-            uptime: { [unowned self] in self.now }
+            isStatusItemPressed: { [unowned self] in self.statusItemPressed },
+            activateApp: { [unowned self] in self.activations += 1 }
         )
     }
 
@@ -80,44 +80,36 @@ final class PresentationControllerTests: XCTestCase {
 
         store.currentMode = .floatingBar
         let anchor = NSRect(x: 10, y: 10, width: 20, height: 20)
-        controller.toggle(anchorRect: anchor, fromStatusItem: true)
+        controller.toggle(anchorRect: anchor)
         XCTAssertEqual(floating.log, ["present@anchor"])
     }
 
-    func testTrayClickRightAfterResignHideDoesNotReopen() {
+    func testTrayPressThatCausesResignLeavesDecisionToTheClick() {
         let controller = makeController()
         controller.toggle()
         XCTAssertTrue(standard.isPresented)
 
-        // 点击托盘先触发失焦收起，10ms 后托盘点击到达：视为关闭意图已完成
+        // 按下托盘图标：系统先派发失焦，此时左键正按在图标上，失焦路径不收起
+        statusItemPressed = true
         controller.resignActive()
+        XCTAssertTrue(standard.isPresented)
+        // 随后到达的托盘点击按真实可见性收起，完成「点击关闭」
+        controller.toggle()
         XCTAssertFalse(standard.isPresented)
-        now += 0.01
-        controller.toggle(fromStatusItem: true)
-        XCTAssertFalse(standard.isPresented, "失焦收起后紧随的托盘点击不得重开")
+        statusItemPressed = false
 
-        // 下一次托盘点击正常打开
-        now += 0.01
-        controller.toggle(fromStatusItem: true)
+        // 下一次托盘点击正常打开，不存在被吞掉的点击
+        controller.toggle()
         XCTAssertTrue(standard.isPresented)
     }
 
-    func testShortcutRightAfterResignHideStillReopens() {
+    func testOrdinaryResignStillHidesAndNextToggleReopens() {
         let controller = makeController()
         controller.toggle()
         controller.resignActive()
-        now += 0.01
-        controller.toggle(fromStatusItem: false)
-        XCTAssertTrue(standard.isPresented, "抑制只针对托盘点击，全局快捷键不受影响")
-    }
-
-    func testResignHideSuppressionExpires() {
-        let controller = makeController()
+        XCTAssertFalse(standard.isPresented, "切到其他应用时照常失焦收起")
         controller.toggle()
-        controller.resignActive()
-        now += 0.3
-        controller.toggle(fromStatusItem: true)
-        XCTAssertTrue(standard.isPresented)
+        XCTAssertTrue(standard.isPresented, "收起后立即点击托盘或快捷键都能重新打开")
     }
 
     func testResignRespectsPinnedDraggingAndSuppression() {
@@ -136,10 +128,7 @@ final class PresentationControllerTests: XCTestCase {
         controller.resignActive()
         XCTAssertFalse(standard.isOnScreen)
 
-        // 未因失焦收起任何视窗时不刷新抑制点：越过上一次抑制窗口后的托盘点击正常打开
-        now += 1
-        controller.resignActive()
-        controller.toggle(fromStatusItem: true)
+        controller.toggle()
         XCTAssertTrue(standard.isPresented)
     }
 

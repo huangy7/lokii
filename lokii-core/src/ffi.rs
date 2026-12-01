@@ -1029,29 +1029,24 @@ impl LokiiCore {
         sort: FfiSearchSort,
     ) -> FfiSearchResponse {
         let max_results = self.config_store.read().index.max_results;
-        let search_mode = SearchMode::from(&mode);
-        let (results, is_case_sensitive, error, effective_mode) = self.volumes.search_with_filter_and_sort(
-            &self.store,
+        let request = search::SearchRequest {
+            mode: SearchMode::from(&mode),
+            case_sensitivity: case_sensitivity.into(),
+            sort: sort.into(),
+            ..search::SearchRequest::new(&query, max_results)
+        };
+        let outcome = self.volumes.search_all(&self.store, &request, include_offline);
+        let hint = crate::filter::empty_results_hint(
+            outcome.results.len(),
             &query,
-            search_mode,
-            search::QueryFilter::default(),
-            case_sensitivity.into(),
-            max_results,
-            include_offline,
-            sort.into(),
+            &self.config_store.read(),
         );
 
-        let hint = if results.is_empty() {
-            crate::filter::exclusion_hint(&query, &self.config_store.read())
-        } else {
-            None
-        };
-
         FfiSearchResponse {
-            results: convert_multi_results(results),
-            error,
-            is_case_sensitive,
-            effective_mode: effective_mode.into(),
+            results: convert_multi_results(outcome.results),
+            error: outcome.error,
+            is_case_sensitive: outcome.is_case_sensitive,
+            effective_mode: outcome.effective_mode.into(),
             hint,
         }
     }
@@ -1092,46 +1087,6 @@ impl LokiiCore {
         self.rebuild_index_impl(event_handler, false)
     }
 
-    /// Preview what action saving `draft_config_json` would trigger for the local primary index.
-    pub fn preview_primary_scope_action(
-        &self,
-        draft_config_json: String,
-    ) -> Result<FfiPrimaryScopeAction, FfiError> {
-        let current = self.config_store.read().clone();
-        let draft = merge_config_patch(&current, &draft_config_json).ok_or_else(|| {
-            FfiError::IoError {
-                message: "Invalid draft config JSON".to_string(),
-            }
-        })?;
-        let has_fda = permissions::has_full_disk_access();
-        let old_snapshot = self
-            .watcher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|handle| handle.current_applied_snapshot())
-            .unwrap_or_else(|| self.build_primary_snapshot_fast(&current, has_fda));
-        let new_snapshot = self.build_primary_snapshot_fast(&draft, has_fda);
-        Ok(diff_primary_scope_lexical(&old_snapshot, &new_snapshot).into())
-    }
-
-    /// Diagnose why `path` is or is not indexed under `draft_config_json` without touching offline volumes.
-    pub fn diagnose_path(
-        &self,
-        path: String,
-        draft_config_json: String,
-    ) -> Result<FfiPathDiagnosis, FfiError> {
-        let current = self.config_store.read().clone();
-        let draft = merge_config_patch(&current, &draft_config_json).ok_or_else(|| {
-            FfiError::IoError {
-                message: "Invalid draft config JSON".to_string(),
-            }
-        })?;
-        let has_fda = permissions::has_full_disk_access();
-        let is_offline_volume = self.volumes.offline_volume_probe();
-        Ok(crate::filter::diagnose_path_runtime(&path, &draft, has_fda, is_offline_volume).into())
-    }
-
     /// Save the primary index checkpoint and all dirty volume shard caches/manifest.
     pub fn persist_index(&self) {
         let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1165,33 +1120,65 @@ impl LokiiCore {
         self.run_open_command(&["-R", &path], &path)
     }
 
-    /// Get the current configuration as a JSON string.
-    pub fn get_config_json(&self) -> String {
-        let config = self.config_store.read();
-        serde_json::to_string_pretty(&*config)
-            .unwrap_or_else(|_| serde_json::to_string_pretty(&AppConfig::default()).unwrap())
-    }
-
     /// Get watcher diagnostic metrics as a JSON string.
     pub fn get_metrics(&self) -> String {
         self.metrics.snapshot_json()
     }
 
-    /// Update configuration from a JSON patch string. Returns true on success.
-    /// Atomically writes `config.toml` and publishes to ConfigStore only after rename succeeds,
-    /// then syncs primary store exclusions and VolumeCoordinator.
-    pub fn update_config_from_json(&self, json: String) -> bool {
+    /// 读取当前生效配置（强类型，字段与默认值由核心唯一定义）。
+    pub fn get_config(&self) -> FfiAppConfig {
+        FfiAppConfig::from(self.config_store.read().clone())
+    }
+
+    /// 以强类型配置更新并原子落盘；前端未建模的字段沿用当前值。
+    pub fn update_config(&self, config: FfiAppConfig) -> bool {
+        self.commit_config_update(|current| Some(config.applied_to(current)))
+    }
+
+    /// 预览草稿配置保存后主索引将执行的范围动作。
+    pub fn preview_scope_action(&self, draft: FfiAppConfig) -> FfiPrimaryScopeAction {
+        let draft = draft.applied_to(&self.config_store.read());
+        self.preview_scope_action_for(&draft)
+    }
+
+    /// 诊断路径在草稿配置下是否会被索引及其原因。
+    pub fn diagnose_path_with(&self, path: String, draft: FfiAppConfig) -> FfiPathDiagnosis {
+        let draft = draft.applied_to(&self.config_store.read());
+        self.diagnose_path_for(&path, &draft)
+    }
+}
+
+impl LokiiCore {
+    fn preview_scope_action_for(&self, draft: &AppConfig) -> FfiPrimaryScopeAction {
+        let has_fda = permissions::has_full_disk_access();
+        let current = self.config_store.read().clone();
+        let old_snapshot = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|handle| handle.current_applied_snapshot())
+            .unwrap_or_else(|| self.build_primary_snapshot_fast(&current, has_fda));
+        let new_snapshot = self.build_primary_snapshot_fast(draft, has_fda);
+        diff_primary_scope_lexical(&old_snapshot, &new_snapshot).into()
+    }
+
+    fn diagnose_path_for(&self, path: &str, draft: &AppConfig) -> FfiPathDiagnosis {
+        let has_fda = permissions::has_full_disk_access();
+        let is_offline_volume = self.volumes.offline_volume_probe();
+        crate::filter::diagnose_path_runtime(path, draft, has_fda, is_offline_volume).into()
+    }
+
+    /// 配置更新的唯一提交路径：在更新锁内基于当前配置计算新配置，原子写盘后发布，
+    /// 索引范围变化时标脏并唤醒 watcher。
+    fn commit_config_update(&self, build: impl FnOnce(&AppConfig) -> Option<AppConfig>) -> bool {
         let _config_guard = self
             .config_update_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let current = self.config_store.read().clone();
-        let new_config = match merge_config_patch(&current, &json) {
-            Some(config) => config,
-            None => {
-                eprintln!("[Lokii] Failed to parse config JSON patch: {json}");
-                return false;
-            }
+        let Some(new_config) = build(&current) else {
+            return false;
         };
 
         let config_path = self.cache_dir.join("config.toml");
@@ -1225,7 +1212,10 @@ impl LokiiCore {
         }
         true
     }
+}
 
+#[uniffi::export]
+impl LokiiCore {
     /// Snapshot current statuses of all configured mounted volume slots.
     pub fn get_volume_statuses(&self) -> Vec<FfiVolumeStatus> {
         self.volumes
@@ -1342,8 +1332,52 @@ pub fn is_valid_modified_filter(payload: String) -> bool {
 /// shares Rust's single source of truth with compile-time schema verification.
 #[uniffi::export]
 pub fn default_app_config() -> FfiAppConfig {
-    let cfg = AppConfig::default();
-    FfiAppConfig {
+    FfiAppConfig::from(AppConfig::default())
+}
+
+impl From<FfiDockIconMode> for config::DockIconMode {
+    fn from(mode: FfiDockIconMode) -> Self {
+        match mode {
+            FfiDockIconMode::Always => Self::Always,
+            FfiDockIconMode::WhenOpen => Self::WhenOpen,
+            FfiDockIconMode::Never => Self::Never,
+        }
+    }
+}
+
+impl FfiAppConfig {
+    /// 把前端可编辑的配置叠加到当前生效配置上：前端未建模的字段（如全局快捷键）原样保留，
+    /// 网络卷重扫间隔按与读取配置文件相同的规则规约。
+    fn applied_to(self, base: &AppConfig) -> AppConfig {
+        let (network_rescan_enabled, network_rescan_minutes) = config::normalize_network_rescan(
+            self.index.network_rescan_enabled,
+            self.index.network_rescan_minutes,
+        );
+        let mut config = base.clone();
+        config.general.language = self.general.language;
+        config.general.dock_icon_mode = self.general.dock_icon_mode.into();
+        config.general.terminal_bundle_id = self.general.terminal_bundle_id;
+        config.general.hide_results_when_empty = self.general.hide_results_when_empty;
+        config.index.index_paths = self.index.index_paths;
+        config.index.index_apps = self.index.index_apps;
+        config.index.exclude = self.index.exclude;
+        config.index.exclude_paths = self.index.exclude_paths;
+        config.index.include_hidden = self.index.include_hidden;
+        config.index.exclude_sensitive = self.index.exclude_sensitive;
+        config.index.sensitive_names = self.index.sensitive_names;
+        config.index.max_results = usize::try_from(self.index.max_results).unwrap_or(usize::MAX);
+        config.index.network_rescan_enabled = network_rescan_enabled;
+        config.index.network_rescan_minutes = network_rescan_minutes;
+        config.index.serial_scan_paths = self.index.serial_scan_paths;
+        config.window.hide_on_blur = self.window.hide_on_blur;
+        config.window.remember_position = self.window.remember_position;
+        config
+    }
+}
+
+impl From<AppConfig> for FfiAppConfig {
+    fn from(cfg: AppConfig) -> Self {
+        FfiAppConfig {
         general: FfiGeneralConfig {
             language: cfg.general.language,
             dock_icon_mode: cfg.general.dock_icon_mode.into(),
@@ -1367,16 +1401,13 @@ pub fn default_app_config() -> FfiAppConfig {
             hide_on_blur: cfg.window.hide_on_blur,
             remember_position: cfg.window.remember_position,
         },
+        }
     }
 }
 
-/// Overlay a frontend-supplied config patch onto the currently effective config.
-///
-/// The frontend mirrors only part of the schema (it has no notion of
-/// `index.exclude_paths`, for instance). Treating its payload as a complete
-/// config and rewriting the file from it resets every unmodelled key to its
-/// default, so user-edited values vanish on the next preference toggle.
-/// Layering the patch over the current config keeps absent keys intact.
+/// 把局部 JSON 配置补丁叠加到当前生效配置上：补丁未出现的键保持原值，
+/// 使测试只需写出关心的字段。生产路径由 `FfiAppConfig::applied_to` 以强类型方式完成同样的叠加。
+#[cfg(test)]
 fn merge_config_patch(base: &AppConfig, patch: &str) -> Option<AppConfig> {
     let mut patch: serde_json::Value = serde_json::from_str(patch).ok()?;
     normalize_legacy_general_patch(&mut patch);
@@ -1386,6 +1417,7 @@ fn merge_config_patch(base: &AppConfig, patch: &str) -> Option<AppConfig> {
 
 /// 将局部 JSON 补丁中仅携带遗留 `general.show_in_dock` 的场景转换为 `dock_icon_mode`，
 /// 避免 `deep_merge` 叠加基底的 `dock_icon_mode` 后使遗留补丁被静默覆盖。
+#[cfg(test)]
 fn normalize_legacy_general_patch(patch: &mut serde_json::Value) {
     let Some(general) = patch.get_mut("general").and_then(|v| v.as_object_mut()) else {
         return;
@@ -1410,6 +1442,7 @@ fn normalize_legacy_general_patch(patch: &mut serde_json::Value) {
 
 /// Recursively overlay `patch` onto `base`: objects merge key by key, while
 /// arrays and scalars are replaced outright so a list can still be cleared.
+#[cfg(test)]
 fn deep_merge(base: serde_json::Value, patch: serde_json::Value) -> serde_json::Value {
     match (base, patch) {
         (serde_json::Value::Object(mut base_map), serde_json::Value::Object(patch_map)) => {
@@ -1426,12 +1459,82 @@ fn deep_merge(base: serde_json::Value, patch: serde_json::Value) -> serde_json::
     }
 }
 
+/// 测试便捷入口：以局部 JSON 补丁表达配置改动，便于测试只写出关心的字段。
+/// 前端已改用强类型 `FfiAppConfig`，这些入口不再导出。
+#[cfg(test)]
+impl LokiiCore {
+    /// Preview what action saving `draft_config_json` would trigger for the local primary index.
+    pub fn preview_primary_scope_action(
+        &self,
+        draft_config_json: String,
+    ) -> Result<FfiPrimaryScopeAction, FfiError> {
+        let current = self.config_store.read().clone();
+        let draft = merge_config_patch(&current, &draft_config_json).ok_or_else(|| {
+            FfiError::IoError {
+                message: "Invalid draft config JSON".to_string(),
+            }
+        })?;
+        Ok(self.preview_scope_action_for(&draft))
+    }
+
+    /// Diagnose why `path` is or is not indexed under `draft_config_json` without touching offline volumes.
+    pub fn diagnose_path(
+        &self,
+        path: String,
+        draft_config_json: String,
+    ) -> Result<FfiPathDiagnosis, FfiError> {
+        let current = self.config_store.read().clone();
+        let draft = merge_config_patch(&current, &draft_config_json).ok_or_else(|| {
+            FfiError::IoError {
+                message: "Invalid draft config JSON".to_string(),
+            }
+        })?;
+        Ok(self.diagnose_path_for(&path, &draft))
+    }
+
+    /// Update configuration from a JSON patch string. Returns true on success.
+    /// Atomically writes `config.toml` and publishes to ConfigStore only after rename succeeds,
+    /// then syncs primary store exclusions and VolumeCoordinator.
+    pub fn update_config_from_json(&self, json: String) -> bool {
+        self.commit_config_update(|current| {
+            let merged = merge_config_patch(current, &json);
+            if merged.is_none() {
+                eprintln!("[Lokii] Failed to parse config JSON patch: {json}");
+            }
+            merged
+        })
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::compact_index::IndexError;
     use crate::path_access::{check_volume_guard_with, ensure_path_accessible_with, VolumeGuard};
     use crate::volumes::VolumeManifest;
+
+    #[test]
+    fn typed_config_update_keeps_unmodelled_fields_and_normalizes_rescan() {
+        let mut base = AppConfig::default();
+        base.shortcut.toggle_window = "cmd+shift+k".to_string();
+        let mut edit = FfiAppConfig::from(base.clone());
+        edit.general.dock_icon_mode = FfiDockIconMode::Never;
+        edit.index.index_paths = vec!["/tmp/a".into()];
+        edit.index.network_rescan_enabled = true;
+        edit.index.network_rescan_minutes = 0;
+
+        let applied = edit.applied_to(&base);
+        assert_eq!(applied.shortcut.toggle_window, "cmd+shift+k", "前端未建模字段沿用当前值");
+        assert_eq!(applied.general.dock_icon_mode, config::DockIconMode::Never);
+        assert_eq!(applied.index.index_paths, vec!["/tmp/a".to_string()]);
+        assert!(!applied.index.network_rescan_enabled, "0 分钟间隔规约为关闭");
+        assert_eq!(
+            applied.index.network_rescan_minutes,
+            AppConfig::default().index.network_rescan_minutes
+        );
+        assert_eq!(FfiAppConfig::from(applied.clone()).applied_to(&applied), applied);
+    }
 
     #[test]
     fn filter_value_grammar_is_exported_from_the_core_parser() {

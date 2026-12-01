@@ -2,10 +2,12 @@ import AppKit
 import Combine
 import Foundation
 
-// MARK: - Config Model (mirrors Rust AppConfig JSON)
+// MARK: - Config Model
 
-struct LokiiConfig: Codable {
-    enum DockIconMode: String, Codable, CaseIterable, Hashable {
+/// 前端可编辑的配置视图。字段、默认值、遗留键迁移与取值规约都由核心定义，
+/// 与核心之间以强类型 UniFFI Record 传递，字段增删在编译期即可发现，不再维护 JSON 键名与默认值回退。
+struct LokiiConfig: Equatable {
+    enum DockIconMode: String, CaseIterable, Hashable {
         case always
         case whenOpen = "when_open"
         case never
@@ -17,97 +19,105 @@ struct LokiiConfig: Codable {
             case .never: self = .never
             }
         }
+
+        var ffi: FfiDockIconMode {
+            switch self {
+            case .always: return .always
+            case .whenOpen: return .whenOpen
+            case .never: return .never
+            }
+        }
     }
 
     var general: GeneralConfig
     var index: IndexConfig
     var window: WindowConfig
 
-    /// 出厂默认配置，通过强类型 UniFFI Record 从 Rust `AppConfig::default()` 获取，确保编译期字段校验与单一来源。
-    static let defaultConfig: LokiiConfig = {
-        let raw = defaultAppConfig()
-        return LokiiConfig(
-            general: GeneralConfig(
-                language: raw.general.language,
-                dockIconMode: DockIconMode(ffi: raw.general.dockIconMode),
-                terminalBundleId: raw.general.terminalBundleId,
-                hideResultsWhenEmpty: raw.general.hideResultsWhenEmpty
+    /// 出厂默认配置，来自核心 `AppConfig::default()`
+    static let defaultConfig = LokiiConfig(defaultAppConfig())
+
+    init(general: GeneralConfig, index: IndexConfig, window: WindowConfig) {
+        self.general = general
+        self.index = index
+        self.window = window
+    }
+
+    init(_ raw: FfiAppConfig) {
+        general = GeneralConfig(
+            language: raw.general.language,
+            dockIconMode: DockIconMode(ffi: raw.general.dockIconMode),
+            terminalBundleId: raw.general.terminalBundleId,
+            hideResultsWhenEmpty: raw.general.hideResultsWhenEmpty
+        )
+        index = IndexConfig(
+            indexPaths: raw.index.indexPaths,
+            indexApps: raw.index.indexApps,
+            exclude: raw.index.exclude,
+            excludePaths: raw.index.excludePaths,
+            includeHidden: raw.index.includeHidden,
+            excludeSensitive: raw.index.excludeSensitive,
+            sensitiveNames: raw.index.sensitiveNames,
+            maxResults: Int(clamping: raw.index.maxResults),
+            networkRescanEnabled: raw.index.networkRescanEnabled,
+            networkRescanMinutes: Int(clamping: raw.index.networkRescanMinutes),
+            serialScanPaths: raw.index.serialScanPaths
+        )
+        window = WindowConfig(
+            hideOnBlur: raw.window.hideOnBlur,
+            rememberPosition: raw.window.rememberPosition
+        )
+    }
+
+    var ffi: FfiAppConfig {
+        FfiAppConfig(
+            general: FfiGeneralConfig(
+                language: general.language,
+                dockIconMode: general.dockIconMode.ffi,
+                terminalBundleId: general.terminalBundleId,
+                hideResultsWhenEmpty: general.hideResultsWhenEmpty
             ),
-            index: IndexConfig(
-                indexPaths: raw.index.indexPaths,
-                indexApps: raw.index.indexApps,
-                exclude: raw.index.exclude,
-                excludePaths: raw.index.excludePaths,
-                includeHidden: raw.index.includeHidden,
-                excludeSensitive: raw.index.excludeSensitive,
-                sensitiveNames: raw.index.sensitiveNames,
-                maxResults: Int(raw.index.maxResults),
-                networkRescanEnabled: raw.index.networkRescanEnabled,
-                networkRescanMinutes: Int(raw.index.networkRescanMinutes),
-                serialScanPaths: raw.index.serialScanPaths
+            index: FfiIndexConfig(
+                indexPaths: index.indexPaths,
+                indexApps: index.indexApps,
+                exclude: index.exclude,
+                excludePaths: index.excludePaths,
+                includeHidden: index.includeHidden,
+                excludeSensitive: index.excludeSensitive,
+                sensitiveNames: index.sensitiveNames,
+                maxResults: UInt64(max(0, index.maxResults)),
+                networkRescanEnabled: index.networkRescanEnabled,
+                networkRescanMinutes: UInt64(max(0, index.networkRescanMinutes)),
+                serialScanPaths: index.serialScanPaths
             ),
-            window: WindowConfig(
-                hideOnBlur: raw.window.hideOnBlur,
-                rememberPosition: raw.window.rememberPosition
+            window: FfiWindowConfig(
+                hideOnBlur: window.hideOnBlur,
+                rememberPosition: window.rememberPosition
             )
         )
-    }()
+    }
 
-    struct GeneralConfig: Codable {
+    struct GeneralConfig: Equatable {
         var language: String
         var dockIconMode: DockIconMode
         var terminalBundleId: String
         var hideResultsWhenEmpty: Bool
 
-        enum CodingKeys: String, CodingKey {
-            case language
-            case dockIconMode = "dock_icon_mode"
-            case terminalBundleId = "terminal_bundle_id"
-            case hideResultsWhenEmpty = "hide_results_when_empty"
-        }
-
-        private enum LegacyCodingKeys: String, CodingKey {
-            case showInDock = "show_in_dock"
-        }
-
+        /// 未指定的字段取出厂默认值
         init(
             language: String? = nil,
             dockIconMode: DockIconMode? = nil,
             terminalBundleId: String? = nil,
             hideResultsWhenEmpty: Bool? = nil
         ) {
-            if let language, let dockIconMode, let terminalBundleId, let hideResultsWhenEmpty {
-                self.language = language
-                self.dockIconMode = dockIconMode
-                self.terminalBundleId = terminalBundleId
-                self.hideResultsWhenEmpty = hideResultsWhenEmpty
-            } else {
-                let defaults = LokiiConfig.defaultConfig.general
-                self.language = language ?? defaults.language
-                self.dockIconMode = dockIconMode ?? defaults.dockIconMode
-                self.terminalBundleId = terminalBundleId ?? defaults.terminalBundleId
-                self.hideResultsWhenEmpty = hideResultsWhenEmpty ?? defaults.hideResultsWhenEmpty
-            }
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
-            let defaults = LokiiConfig.defaultConfig.general
-            self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
-            if let explicitMode = try container.decodeIfPresent(DockIconMode.self, forKey: .dockIconMode) {
-                self.dockIconMode = explicitMode
-            } else if let legacyShowInDock = try legacyContainer.decodeIfPresent(Bool.self, forKey: .showInDock) {
-                self.dockIconMode = legacyShowInDock ? .always : .never
-            } else {
-                self.dockIconMode = defaults.dockIconMode
-            }
-            self.terminalBundleId = try container.decodeIfPresent(String.self, forKey: .terminalBundleId) ?? defaults.terminalBundleId
-            self.hideResultsWhenEmpty = try container.decodeIfPresent(Bool.self, forKey: .hideResultsWhenEmpty) ?? defaults.hideResultsWhenEmpty
+            let defaults = LokiiConfig.defaultGeneral
+            self.language = language ?? defaults.language
+            self.dockIconMode = dockIconMode ?? DockIconMode(ffi: defaults.dockIconMode)
+            self.terminalBundleId = terminalBundleId ?? defaults.terminalBundleId
+            self.hideResultsWhenEmpty = hideResultsWhenEmpty ?? defaults.hideResultsWhenEmpty
         }
     }
 
-    struct IndexConfig: Codable {
+    struct IndexConfig: Equatable {
         var indexPaths: [String]
         var indexApps: Bool
         var exclude: [String]
@@ -120,20 +130,6 @@ struct LokiiConfig: Codable {
         var networkRescanMinutes: Int
         var serialScanPaths: [String]
 
-        enum CodingKeys: String, CodingKey {
-            case indexPaths = "index_paths"
-            case indexApps = "index_apps"
-            case exclude
-            case excludePaths = "exclude_paths"
-            case includeHidden = "include_hidden"
-            case excludeSensitive = "exclude_sensitive"
-            case sensitiveNames = "sensitive_names"
-            case maxResults = "max_results"
-            case networkRescanEnabled = "network_rescan_enabled"
-            case networkRescanMinutes = "network_rescan_minutes"
-            case serialScanPaths = "serial_scan_paths"
-        }
-
         static var defaultIndexPaths: [String] { LokiiConfig.defaultConfig.index.indexPaths }
         static var defaultExclude: [String] { LokiiConfig.defaultConfig.index.exclude }
         static var defaultExcludePaths: [String] { LokiiConfig.defaultConfig.index.excludePaths }
@@ -143,6 +139,7 @@ struct LokiiConfig: Codable {
         static var defaultNetworkRescanMinutes: Int { LokiiConfig.defaultConfig.index.networkRescanMinutes }
         static var defaultSerialScanPaths: [String] { LokiiConfig.defaultConfig.index.serialScanPaths }
 
+        /// 未指定的字段取出厂默认值
         init(
             indexPaths: [String]? = nil,
             indexApps: Bool? = nil,
@@ -156,90 +153,38 @@ struct LokiiConfig: Codable {
             networkRescanMinutes: Int? = nil,
             serialScanPaths: [String]? = nil
         ) {
-            if let indexPaths, let indexApps, let exclude, let excludePaths,
-               let includeHidden, let excludeSensitive, let sensitiveNames,
-               let maxResults, let networkRescanEnabled, let networkRescanMinutes, let serialScanPaths {
-                self.indexPaths = indexPaths
-                self.indexApps = indexApps
-                self.exclude = exclude
-                self.excludePaths = excludePaths
-                self.includeHidden = includeHidden
-                self.excludeSensitive = excludeSensitive
-                self.sensitiveNames = sensitiveNames
-                self.maxResults = maxResults
-                self.networkRescanEnabled = networkRescanEnabled
-                self.networkRescanMinutes = networkRescanMinutes
-                self.serialScanPaths = serialScanPaths
-            } else {
-                let defaults = LokiiConfig.defaultConfig.index
-                self.indexPaths = indexPaths ?? defaults.indexPaths
-                self.indexApps = indexApps ?? defaults.indexApps
-                self.exclude = exclude ?? defaults.exclude
-                self.excludePaths = excludePaths ?? defaults.excludePaths
-                self.includeHidden = includeHidden ?? defaults.includeHidden
-                self.excludeSensitive = excludeSensitive ?? defaults.excludeSensitive
-                self.sensitiveNames = sensitiveNames ?? defaults.sensitiveNames
-                self.maxResults = maxResults ?? defaults.maxResults
-                self.networkRescanEnabled = networkRescanEnabled ?? defaults.networkRescanEnabled
-                self.networkRescanMinutes = networkRescanMinutes ?? defaults.networkRescanMinutes
-                self.serialScanPaths = serialScanPaths ?? defaults.serialScanPaths
-            }
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            let defaults = LokiiConfig.defaultConfig.index
-            self.indexPaths = try container.decodeIfPresent([String].self, forKey: .indexPaths) ?? defaults.indexPaths
-            self.indexApps = try container.decodeIfPresent(Bool.self, forKey: .indexApps) ?? defaults.indexApps
-            self.exclude = try container.decodeIfPresent([String].self, forKey: .exclude) ?? defaults.exclude
-            self.excludePaths = try container.decodeIfPresent([String].self, forKey: .excludePaths) ?? defaults.excludePaths
-            self.includeHidden = try container.decodeIfPresent(Bool.self, forKey: .includeHidden) ?? defaults.includeHidden
-            self.excludeSensitive = try container.decodeIfPresent(Bool.self, forKey: .excludeSensitive) ?? defaults.excludeSensitive
-            self.sensitiveNames = try container.decodeIfPresent([String].self, forKey: .sensitiveNames) ?? defaults.sensitiveNames
-            self.maxResults = try container.decodeIfPresent(Int.self, forKey: .maxResults) ?? defaults.maxResults
-            let rawNetworkRescanEnabled = try container.decodeIfPresent(Bool.self, forKey: .networkRescanEnabled)
-            let rawNetworkRescanMinutes = try container.decodeIfPresent(Int.self, forKey: .networkRescanMinutes)
-            if let rawNetworkRescanMinutes, rawNetworkRescanMinutes <= 0 {
-                self.networkRescanEnabled = false
-                self.networkRescanMinutes = defaults.networkRescanMinutes
-            } else {
-                self.networkRescanEnabled = rawNetworkRescanEnabled ?? defaults.networkRescanEnabled
-                self.networkRescanMinutes = rawNetworkRescanMinutes ?? defaults.networkRescanMinutes
-            }
-            self.serialScanPaths = try container.decodeIfPresent([String].self, forKey: .serialScanPaths) ?? defaults.serialScanPaths
+            let defaults = LokiiConfig.defaultIndex
+            self.indexPaths = indexPaths ?? defaults.indexPaths
+            self.indexApps = indexApps ?? defaults.indexApps
+            self.exclude = exclude ?? defaults.exclude
+            self.excludePaths = excludePaths ?? defaults.excludePaths
+            self.includeHidden = includeHidden ?? defaults.includeHidden
+            self.excludeSensitive = excludeSensitive ?? defaults.excludeSensitive
+            self.sensitiveNames = sensitiveNames ?? defaults.sensitiveNames
+            self.maxResults = maxResults ?? Int(clamping: defaults.maxResults)
+            self.networkRescanEnabled = networkRescanEnabled ?? defaults.networkRescanEnabled
+            self.networkRescanMinutes = networkRescanMinutes ?? Int(clamping: defaults.networkRescanMinutes)
+            self.serialScanPaths = serialScanPaths ?? defaults.serialScanPaths
         }
     }
 
-    struct WindowConfig: Codable {
+    struct WindowConfig: Equatable {
         var hideOnBlur: Bool
         var rememberPosition: Bool
 
-        enum CodingKeys: String, CodingKey {
-            case hideOnBlur = "hide_on_blur"
-            case rememberPosition = "remember_position"
-        }
-
-        init(
-            hideOnBlur: Bool? = nil,
-            rememberPosition: Bool? = nil
-        ) {
-            if let hideOnBlur, let rememberPosition {
-                self.hideOnBlur = hideOnBlur
-                self.rememberPosition = rememberPosition
-            } else {
-                let defaults = LokiiConfig.defaultConfig.window
-                self.hideOnBlur = hideOnBlur ?? defaults.hideOnBlur
-                self.rememberPosition = rememberPosition ?? defaults.rememberPosition
-            }
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            let defaults = LokiiConfig.defaultConfig.window
-            self.hideOnBlur = try container.decodeIfPresent(Bool.self, forKey: .hideOnBlur) ?? defaults.hideOnBlur
-            self.rememberPosition = try container.decodeIfPresent(Bool.self, forKey: .rememberPosition) ?? defaults.rememberPosition
+        /// 未指定的字段取出厂默认值
+        init(hideOnBlur: Bool? = nil, rememberPosition: Bool? = nil) {
+            let defaults = LokiiConfig.defaultWindow
+            self.hideOnBlur = hideOnBlur ?? defaults.hideOnBlur
+            self.rememberPosition = rememberPosition ?? defaults.rememberPosition
         }
     }
+
+    // 默认值直接取自核心 Record，避免各段默认构造器与 `defaultConfig` 互相递归初始化
+    private static let rawDefaults = defaultAppConfig()
+    fileprivate static var defaultGeneral: FfiGeneralConfig { rawDefaults.general }
+    fileprivate static var defaultIndex: FfiIndexConfig { rawDefaults.index }
+    fileprivate static var defaultWindow: FfiWindowConfig { rawDefaults.window }
 }
 
 /// Result of attempting a filesystem action (open / reveal) through the core engine.
@@ -676,16 +621,12 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
 
     /// Preview what primary index scope action a draft configuration would trigger via Rust scope_diff.
     func previewPrimaryScopeAction(_ draftConfig: LokiiConfig) -> FfiPrimaryScopeAction? {
-        guard let data = try? JSONEncoder().encode(draftConfig),
-              let json = String(data: data, encoding: .utf8) else { return nil }
-        return try? core.previewPrimaryScopeAction(draftConfigJson: json)
+        core.previewScopeAction(draft: draftConfig.ffi)
     }
 
     /// Diagnose why a path is or is not indexed under the provided draft configuration.
     func diagnosePath(_ path: String, draftConfig: LokiiConfig) -> FfiPathDiagnosis? {
-        guard let data = try? JSONEncoder().encode(draftConfig),
-              let json = String(data: data, encoding: .utf8) else { return nil }
-        return try? core.diagnosePath(path: path, draftConfigJson: json)
+        core.diagnosePathWith(path: path, draft: draftConfig.ffi)
     }
 
     /// Save the index with its replay checkpoint (blocking; call on quit).
@@ -741,18 +682,14 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Read current config as a decoded Swift struct.
+    /// 读取当前生效配置
     func getConfig() -> LokiiConfig? {
-        let json = core.getConfigJson()
-        guard let data = json.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(LokiiConfig.self, from: data)
+        LokiiConfig(core.getConfig())
     }
 
-    /// Encode and write config back to disk via FFI.
+    /// 写回配置并原子落盘；前端未建模的字段由核心沿用当前值
     func updateConfig(_ config: LokiiConfig) -> Bool {
-        guard let data = try? JSONEncoder().encode(config),
-              let json = String(data: data, encoding: .utf8) else { return false }
-        let success = core.updateConfigFromJson(json: json)
+        let success = core.updateConfig(config: config.ffi)
         if success {
             scheduleVolumeStatusesRefresh()
             DispatchQueue.main.async {

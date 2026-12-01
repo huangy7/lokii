@@ -587,6 +587,15 @@ impl IndexScopePolicy {
 
 /// 结果为空时解释路径为何搜不到：查询词里的路径命中排除规则时，返回该命中片段。
 /// 与扫描期 `is_excluded` 共用 `exclusion_reason`，提示文案不会与实际索引范围各说各话。
+/// 检索零命中时解释「为什么搜不到」：界面空态与命令行共用同一判定。
+pub fn empty_results_hint(result_count: usize, query: &str, config: &AppConfig) -> Option<String> {
+    if result_count == 0 {
+        exclusion_hint(query, config)
+    } else {
+        None
+    }
+}
+
 pub fn exclusion_hint(query: &str, config: &AppConfig) -> Option<String> {
     let mut path_words = query
         .split_whitespace()

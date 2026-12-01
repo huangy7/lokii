@@ -5,27 +5,16 @@ import XCTest
 
 final class TerminalLauncherTests: XCTestCase {
     func testGeneralConfigFallbackAndRoundtrip() throws {
-        let legacyGeneralJSON = """
-        {
-            "language": "en",
-            "show_in_dock": false
-        }
-        """.data(using: .utf8)!
-
-        let decodedLegacy = try JSONDecoder().decode(LokiiConfig.GeneralConfig.self, from: legacyGeneralJSON)
-        XCTAssertEqual(decodedLegacy.language, "en")
-        XCTAssertEqual(decodedLegacy.dockIconMode, .never)
-        XCTAssertEqual(decodedLegacy.terminalBundleId, "com.apple.Terminal")
-
-        let modernGeneral = LokiiConfig.GeneralConfig(
+        XCTAssertEqual(LokiiConfig.GeneralConfig().terminalBundleId, "com.apple.Terminal")
+        var config = LokiiConfig.defaultConfig
+        config.general = LokiiConfig.GeneralConfig(
             language: "zh-Hans",
             dockIconMode: .always,
             terminalBundleId: "com.googlecode.iterm2"
         )
-        let encodedData = try JSONEncoder().encode(modernGeneral)
-        let decodedModern = try JSONDecoder().decode(LokiiConfig.GeneralConfig.self, from: encodedData)
-        XCTAssertEqual(decodedModern.dockIconMode, .always)
-        XCTAssertEqual(decodedModern.terminalBundleId, "com.googlecode.iterm2")
+        let roundTripped = LokiiConfig(config.ffi)
+        XCTAssertEqual(roundTripped.general.dockIconMode, .always)
+        XCTAssertEqual(roundTripped.general.terminalBundleId, "com.googlecode.iterm2")
     }
 
     func testInstalledTerminalsAndFallbackResolution() {

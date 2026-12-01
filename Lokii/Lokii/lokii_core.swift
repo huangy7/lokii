@@ -891,14 +891,14 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func confirmVolumeScan(pathOrId: String) throws  -> Bool
     
     /**
-     * Diagnose why `path` is or is not indexed under `draft_config_json` without touching offline volumes.
+     * 诊断路径在草稿配置下是否会被索引及其原因。
      */
-    func diagnosePath(path: String, draftConfigJson: String) throws  -> FfiPathDiagnosis
+    func diagnosePathWith(path: String, draft: FfiAppConfig)  -> FfiPathDiagnosis
     
     /**
-     * Get the current configuration as a JSON string.
+     * 读取当前生效配置（强类型，字段与默认值由核心唯一定义）。
      */
-    func getConfigJson()  -> String
+    func getConfig()  -> FfiAppConfig
     
     /**
      * Get watcher diagnostic metrics as a JSON string.
@@ -961,9 +961,9 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func persistIndex() 
     
     /**
-     * Preview what action saving `draft_config_json` would trigger for the local primary index.
+     * 预览草稿配置保存后主索引将执行的范围动作。
      */
-    func previewPrimaryScopeAction(draftConfigJson: String) throws  -> FfiPrimaryScopeAction
+    func previewScopeAction(draft: FfiAppConfig)  -> FfiPrimaryScopeAction
     
     /**
      * Rebuild the primary index from scratch and schedule rescans for online mounted volumes.
@@ -1020,11 +1020,9 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func startWatcher(eventHandler: EventHandler) 
     
     /**
-     * Update configuration from a JSON patch string. Returns true on success.
-     * Atomically writes `config.toml` and publishes to ConfigStore only after rename succeeds,
-     * then syncs primary store exclusions and VolumeCoordinator.
+     * 以强类型配置更新并原子落盘；前端未建模的字段沿用当前值。
      */
-    func updateConfigFromJson(json: String)  -> Bool
+    func updateConfig(config: FfiAppConfig)  -> Bool
     
 }
 /**
@@ -1146,23 +1144,23 @@ open func confirmVolumeScan(pathOrId: String)throws  -> Bool  {
 }
     
     /**
-     * Diagnose why `path` is or is not indexed under `draft_config_json` without touching offline volumes.
+     * 诊断路径在草稿配置下是否会被索引及其原因。
      */
-open func diagnosePath(path: String, draftConfigJson: String)throws  -> FfiPathDiagnosis  {
-    return try  FfiConverterTypeFfiPathDiagnosis_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
-    uniffi_lokii_core_fn_method_lokiicore_diagnose_path(self.uniffiClonePointer(),
+open func diagnosePathWith(path: String, draft: FfiAppConfig) -> FfiPathDiagnosis  {
+    return try!  FfiConverterTypeFfiPathDiagnosis_lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_diagnose_path_with(self.uniffiClonePointer(),
         FfiConverterString.lower(path),
-        FfiConverterString.lower(draftConfigJson),$0
+        FfiConverterTypeFfiAppConfig_lower(draft),$0
     )
 })
 }
     
     /**
-     * Get the current configuration as a JSON string.
+     * 读取当前生效配置（强类型，字段与默认值由核心唯一定义）。
      */
-open func getConfigJson() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-    uniffi_lokii_core_fn_method_lokiicore_get_config_json(self.uniffiClonePointer(),$0
+open func getConfig() -> FfiAppConfig  {
+    return try!  FfiConverterTypeFfiAppConfig_lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_get_config(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1284,12 +1282,12 @@ open func persistIndex()  {try! rustCall() {
 }
     
     /**
-     * Preview what action saving `draft_config_json` would trigger for the local primary index.
+     * 预览草稿配置保存后主索引将执行的范围动作。
      */
-open func previewPrimaryScopeAction(draftConfigJson: String)throws  -> FfiPrimaryScopeAction  {
-    return try  FfiConverterTypeFfiPrimaryScopeAction_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
-    uniffi_lokii_core_fn_method_lokiicore_preview_primary_scope_action(self.uniffiClonePointer(),
-        FfiConverterString.lower(draftConfigJson),$0
+open func previewScopeAction(draft: FfiAppConfig) -> FfiPrimaryScopeAction  {
+    return try!  FfiConverterTypeFfiPrimaryScopeAction_lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_preview_scope_action(self.uniffiClonePointer(),
+        FfiConverterTypeFfiAppConfig_lower(draft),$0
     )
 })
 }
@@ -1414,14 +1412,12 @@ open func startWatcher(eventHandler: EventHandler)  {try! rustCall() {
 }
     
     /**
-     * Update configuration from a JSON patch string. Returns true on success.
-     * Atomically writes `config.toml` and publishes to ConfigStore only after rename succeeds,
-     * then syncs primary store exclusions and VolumeCoordinator.
+     * 以强类型配置更新并原子落盘；前端未建模的字段沿用当前值。
      */
-open func updateConfigFromJson(json: String) -> Bool  {
+open func updateConfig(config: FfiAppConfig) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_lokii_core_fn_method_lokiicore_update_config_from_json(self.uniffiClonePointer(),
-        FfiConverterString.lower(json),$0
+    uniffi_lokii_core_fn_method_lokiicore_update_config(self.uniffiClonePointer(),
+        FfiConverterTypeFfiAppConfig_lower(config),$0
     )
 })
 }
@@ -3990,10 +3986,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_method_lokiicore_confirm_volume_scan() != 32680) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_lokii_core_checksum_method_lokiicore_diagnose_path() != 39463) {
+    if (uniffi_lokii_core_checksum_method_lokiicore_diagnose_path_with() != 55618) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_lokii_core_checksum_method_lokiicore_get_config_json() != 54941) {
+    if (uniffi_lokii_core_checksum_method_lokiicore_get_config() != 40059) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_get_metrics() != 746) {
@@ -4029,7 +4025,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_method_lokiicore_persist_index() != 18870) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_lokii_core_checksum_method_lokiicore_preview_primary_scope_action() != 15733) {
+    if (uniffi_lokii_core_checksum_method_lokiicore_preview_scope_action() != 48579) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_rebuild_index() != 7923) {
@@ -4062,7 +4058,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_method_lokiicore_start_watcher() != 39967) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_lokii_core_checksum_method_lokiicore_update_config_from_json() != 41564) {
+    if (uniffi_lokii_core_checksum_method_lokiicore_update_config() != 9086) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_constructor_lokiicore_new() != 44128) {
