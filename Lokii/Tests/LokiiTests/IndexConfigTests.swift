@@ -361,19 +361,18 @@ final class IndexConfigTests: XCTestCase {
         let localizeEn: (String) -> String = { key in enDict[key] ?? key }
 
         let requiredKeys = [
-            "volume.banner.syncing.single",
-            "volume.banner.syncing.singleNoCount",
-            "volume.banner.syncing.multi",
-            "volume.banner.syncing.multiNoCount",
+            "volume.scanProgress.single",
+            "volume.scanProgress.singleNoCount",
+            "volume.scanProgress.multi",
+            "volume.scanProgress.multiNoCount",
+            "volume.scanProgress.popoverTitle",
+            "volume.scanProgress.tooltip",
             "volume.banner.confirm.initialScan",
             "volume.banner.confirm.filterWidened",
             "volume.banner.confirm.journalInvalidated",
             "volume.banner.confirm.schemaUpgrade",
             "volume.banner.confirm.multi",
             "volume.banner.action.updateNow",
-            "volume.banner.action.cancel",
-            "volume.banner.action.manage",
-            "volume.banner.action.later",
             "prefs.volume.status.scanning",
             "prefs.volume.status.syncingWithCount",
             "prefs.volume.status.needsConfirmation",
@@ -446,37 +445,36 @@ final class IndexConfigTests: XCTestCase {
         )
 
         // 无待确认且无扫描中 -> 隐藏
-        XCTAssertEqual(VolumeBannerResolver.resolve(statuses: [onlineVol], dismissedVolumeIds: []), .hidden)
+        XCTAssertEqual(VolumeBannerResolver.resolve(statuses: [onlineVol], dismissals: VolumeBannerDismissals()), .hidden)
 
-        // 优先级 1：syncing 优先于 needsConfirmation，且正确汇总扫描数与待确认标记
-        let syncingWithPending = VolumeBannerResolver.resolve(
-            statuses: [onlineVol, pendingB, syncingA],
-            dismissedVolumeIds: []
+        // 扫描进度不进横幅：只有扫描中的卷时横幅隐藏，同时有待确认的卷则提示待确认
+        XCTAssertEqual(
+            VolumeBannerResolver.resolve(statuses: [syncingA, syncingB], dismissals: VolumeBannerDismissals()),
+            .hidden
         )
         XCTAssertEqual(
-            syncingWithPending,
-            .syncing(volumes: [syncingA], totalScanned: 12_345, hasPendingConfirmations: true)
+            VolumeBannerResolver.resolve(statuses: [onlineVol, pendingB, syncingA], dismissals: VolumeBannerDismissals()),
+            .needsConfirmation(volumes: [pendingB])
         )
-        let singleSyncMsg = VolumeBannerResolver.message(for: syncingWithPending, localize: localizeZh)
+
+        // 扫描进度汇总到底栏：单卷显示卷名，多卷显示卷数，计数累加
+        XCTAssertNil(VolumeScanProgress.summary(for: VolumeScanProgress.syncingVolumes(in: [onlineVol, pendingB])))
+        let singleSyncMsg = try XCTUnwrap(VolumeScanProgress.summary(for: [syncingA], localize: localizeZh))
         XCTAssertTrue(singleSyncMsg.contains("Archive22TB"))
         XCTAssertTrue(singleSyncMsg.contains(formatFileCount(12_345)))
-        XCTAssertTrue(VolumeBannerResolver.message(for: syncingWithPending, localize: localizeEn).contains("Archive22TB"))
-
-        let multiSync = VolumeBannerResolver.resolve(statuses: [syncingA, syncingB], dismissedVolumeIds: [])
-        XCTAssertEqual(
-            multiSync,
-            .syncing(volumes: [syncingA, syncingB], totalScanned: 12_900, hasPendingConfirmations: false)
-        )
-        let multiSyncMsg = VolumeBannerResolver.message(for: multiSync, localize: localizeZh)
-        XCTAssertTrue(multiSyncMsg.contains("Archive22TB"))
+        XCTAssertTrue(try XCTUnwrap(VolumeScanProgress.summary(for: [syncingA], localize: localizeEn)).contains("Archive22TB"))
+        let multiSyncMsg = try XCTUnwrap(VolumeScanProgress.summary(for: [syncingA, syncingB], localize: localizeZh))
         XCTAssertTrue(multiSyncMsg.contains("2"))
         XCTAssertTrue(multiSyncMsg.contains(formatFileCount(12_900)))
+        var quietSync = syncingA
+        quietSync.scannedCount = 0
+        XCTAssertEqual(VolumeScanProgress.summary(for: [quietSync], localize: localizeZh), "正在扫描「Archive22TB」…")
 
         // 优先级 2：needsConfirmation 单卷覆盖全部四种原因
         for reason: FfiVolumeConfirmReason in [.initialScan, .filterWidened, .journalInvalidated, .schemaUpgrade] {
             var v = pendingA
             v.confirmReason = reason
-            let state = VolumeBannerResolver.resolve(statuses: [v], dismissedVolumeIds: [])
+            let state = VolumeBannerResolver.resolve(statuses: [v], dismissals: VolumeBannerDismissals())
             XCTAssertEqual(state, .needsConfirmation(volumes: [v]))
             let msgZh = VolumeBannerResolver.message(for: state, localize: localizeZh)
             let msgEn = VolumeBannerResolver.message(for: state, localize: localizeEn)
@@ -486,14 +484,14 @@ final class IndexConfigTests: XCTestCase {
 
         // 点「稍后再说」按 volumeId 集合静默收起
         XCTAssertEqual(
-            VolumeBannerResolver.resolve(statuses: [pendingA], dismissedVolumeIds: ["vol-a"]),
+            VolumeBannerResolver.resolve(statuses: [pendingA], dismissals: VolumeBannerDismissals(confirmation: ["vol-a"])),
             .hidden
         )
 
         // 新增另一块待确认卷时横幅重新弹出，并展示多卷合并文案
         let reShown = VolumeBannerResolver.resolve(
             statuses: [pendingA, pendingB],
-            dismissedVolumeIds: ["vol-a"]
+            dismissals: VolumeBannerDismissals(confirmation: ["vol-a"])
         )
         XCTAssertEqual(reShown, .needsConfirmation(volumes: [pendingA, pendingB]))
         let multiConfirmMsg = VolumeBannerResolver.message(for: reShown, localize: localizeZh)
@@ -501,9 +499,135 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertTrue(multiConfirmMsg.contains("2"))
 
         // 取消扫描后状态从 syncing 回退到 needsConfirmation(initialScan)
-        let postCancel = VolumeBannerResolver.resolve(statuses: [pendingB], dismissedVolumeIds: [])
+        let postCancel = VolumeBannerResolver.resolve(statuses: [pendingB], dismissals: VolumeBannerDismissals())
         XCTAssertEqual(postCancel, .needsConfirmation(volumes: [pendingB]))
         XCTAssertTrue(VolumeBannerResolver.message(for: postCancel, localize: localizeZh).contains("BackupDrive"))
+    }
+
+    func testManualUpdateBannerAndVolumeRescanChoice() throws {
+        let zhURL = TestFixture.repoFileURL("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
+        let enURL = TestFixture.repoFileURL("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
+        let zhDict = try XCTUnwrap(NSDictionary(contentsOf: zhURL) as? [String: String])
+        let enDict = try XCTUnwrap(NSDictionary(contentsOf: enURL) as? [String: String])
+        let localizeZh: (String) -> String = { key in zhDict[key] ?? key }
+        let localizeEn: (String) -> String = { key in enDict[key] ?? key }
+        for key in [
+            "volume.banner.manual.networkShare",
+            "volume.banner.manual.noEventJournal",
+            "volume.banner.manual.multi",
+            "volume.banner.action.configure",
+            "prefs.networkRescan.off",
+            "prefs.networkRescan.tip",
+            "volume.banner.action.keepManual",
+            "volume.banner.action.close",
+            "prefs.volume.updateMode.live",
+            "prefs.volume.updateMode.live.help",
+            "prefs.volume.updateMode.inherit",
+            "prefs.volume.updateMode.inherit.help",
+            "prefs.volume.updateMode.periodic.help",
+            "prefs.volume.updateMode.networkShare.help",
+            "prefs.volume.updateMode.noEventJournal.help",
+        ] {
+            XCTAssertNotNil(zhDict[key], "zh-Hans 缺少本地化 key: \(key)")
+            XCTAssertNotNil(enDict[key], "en 缺少本地化 key: \(key)")
+        }
+
+        let nas = TestFixture.volumeStatus(
+            volumeId: "nas",
+            configuredPath: "/Volumes/NAS",
+            displayName: "NAS",
+            kind: "network",
+            state: .online,
+            updateMode: .manual(reason: .networkShare, explicit: false)
+        )
+        let image = TestFixture.volumeStatus(
+            volumeId: "img",
+            configuredPath: "/Volumes/Image",
+            displayName: "Image",
+            kind: "local_external",
+            state: .online,
+            updateMode: .manual(reason: .noEventJournal, explicit: false)
+        )
+        var chosenOff = nas
+        chosenOff.updateMode = .manual(reason: .networkShare, explicit: true)
+        var periodic = nas
+        periodic.updateMode = .periodic(minutes: 720, explicit: false)
+        var nasSyncing = nas
+        nasSyncing.state = .syncing
+        var nasOffline = nas
+        nasOffline.state = .offline
+
+        // 只有在线、无法实时更新且仍跟随默认（默认未开启）的卷才提示
+        XCTAssertTrue(nas.awaitsUpdateModeChoice)
+        XCTAssertFalse(chosenOff.awaitsUpdateModeChoice, "用户已选择保持不自动更新")
+        XCTAssertFalse(periodic.awaitsUpdateModeChoice, "已定时重扫")
+        XCTAssertFalse(nasOffline.awaitsUpdateModeChoice)
+        XCTAssertFalse(TestFixture.volumeStatus(configuredPath: "/Volumes/Live", state: .online).awaitsUpdateModeChoice)
+
+        let none = VolumeBannerDismissals()
+        XCTAssertEqual(VolumeBannerResolver.resolve(statuses: [chosenOff, periodic], dismissals: none), .hidden)
+        let single = VolumeBannerResolver.resolve(statuses: [nas], dismissals: none)
+        XCTAssertEqual(single, .manualUpdate(volumes: [nas]))
+        XCTAssertTrue(VolumeBannerResolver.message(for: single, localize: localizeZh).contains("网络共享"))
+        XCTAssertTrue(VolumeBannerResolver.message(for: single, localize: localizeEn).contains("\"NAS\""))
+        let imageMsg = VolumeBannerResolver.message(for: .manualUpdate(volumes: [image]), localize: localizeZh)
+        XCTAssertTrue(imageMsg.contains("Image") && imageMsg.contains("事件日志"), imageMsg)
+        let multi = VolumeBannerResolver.resolve(statuses: [nas, image], dismissals: none)
+        XCTAssertEqual(multi, .manualUpdate(volumes: [nas, image]))
+        let multiMsg = VolumeBannerResolver.message(for: multi, localize: localizeZh)
+        XCTAssertTrue(multiMsg.contains("NAS") && multiMsg.contains("2"), multiMsg)
+
+        // 优先级最低：待确认优先
+        let pending = TestFixture.volumeStatus(volumeId: "p", configuredPath: "/Volumes/P", state: .needsConfirmation)
+        XCTAssertEqual(
+            VolumeBannerResolver.resolve(statuses: [nas, pending], dismissals: none),
+            .needsConfirmation(volumes: [pending])
+        )
+
+        // 收起只隐藏当时列出的卷；手动重扫期间仍记得收起，离线或做出选择后遗忘
+        var dismissals = VolumeBannerDismissals()
+        dismissals.dismiss(single)
+        XCTAssertEqual(VolumeBannerResolver.resolve(statuses: [nas], dismissals: dismissals), .hidden)
+        XCTAssertEqual(
+            VolumeBannerResolver.resolve(statuses: [nas, image], dismissals: dismissals),
+            .manualUpdate(volumes: [image]),
+            "横幅按钮作用于列出的卷，已收起的卷不能被连带设置"
+        )
+        dismissals.prune(against: [nasSyncing])
+        XCTAssertEqual(dismissals.manualUpdate, ["nas"])
+        dismissals.prune(against: [nasOffline])
+        XCTAssertTrue(dismissals.manualUpdate.isEmpty)
+        dismissals.dismiss(single)
+        dismissals.prune(against: [chosenOff])
+        XCTAssertTrue(dismissals.manualUpdate.isEmpty)
+
+        // 待确认与不会自动更新分开记，收起一类不影响另一类
+        var both = VolumeBannerDismissals()
+        both.dismiss(.needsConfirmation(volumes: [nas]))
+        XCTAssertEqual(VolumeBannerResolver.resolve(statuses: [nas], dismissals: both), .manualUpdate(volumes: [nas]))
+
+        // 设置页更新方式选择：由核心推导的更新方式反推当前选项，并回写为对应设置
+        XCTAssertNil(VolumeRescanChoice(updateMode: .live))
+        XCTAssertEqual(VolumeRescanChoice(updateMode: .manual(reason: .networkShare, explicit: false)), .inherit)
+        XCTAssertEqual(VolumeRescanChoice(updateMode: .manual(reason: .noEventJournal, explicit: true)), .off)
+        XCTAssertEqual(VolumeRescanChoice(updateMode: .periodic(minutes: 720, explicit: false)), .inherit)
+        XCTAssertEqual(VolumeRescanChoice(updateMode: .periodic(minutes: 2880, explicit: true)), .every(minutes: 2880))
+        XCTAssertEqual(VolumeRescanChoice.inherit.setting, .inherit)
+        XCTAssertEqual(VolumeRescanChoice.off.setting, .off)
+        XCTAssertEqual(VolumeRescanChoice.every(minutes: 1440).setting, .every(minutes: 1440))
+        XCTAssertNil(VolumeRescanChoice.custom.setting, "自定义只打开面板")
+        // 卷行下拉与全局下拉共用间隔文案，只多出「默认」与「关闭」
+        XCTAssertEqual(VolumeRescanChoice.inherit.label(localize: localizeZh), "默认")
+        XCTAssertEqual(VolumeRescanChoice.off.label(localize: localizeZh), "关闭")
+        XCTAssertEqual(
+            VolumeRescanChoice.every(minutes: 1440).label(localize: localizeZh),
+            PreferencesIndexPane.networkRescanIntervalLabel(minutes: 1440)
+        )
+        XCTAssertEqual(
+            VolumeRescanChoice.every(minutes: 2 * 1440 + 60).label(localize: localizeZh),
+            PreferencesIndexPane.networkRescanCustomIntervalLabel(minutes: 2 * 1440 + 60),
+            "非预设间隔与全局下拉一样显示为自定义"
+        )
     }
 
     func testManualRebuildScopeDecision() {
@@ -895,26 +1019,15 @@ final class IndexConfigTests: XCTestCase {
             state: .syncing,
             scannedCount: 700
         )
-        let syncingMsg = VolumeBannerResolver.message(
-            for: .syncing(volumes: [d1, d2], totalScanned: 1200, hasPendingConfirmations: false),
-            localize: localize
-        )
-        XCTAssertTrue(syncingMsg.contains("2 external volumes including \"Disk1\""), "unexpected: \(syncingMsg)")
-        XCTAssertFalse(syncingMsg.contains("and 2 external volumes"))
-
-        let syncingNoCountMsg = VolumeBannerResolver.message(
-            for: .syncing(volumes: [d1, d2], totalScanned: 0, hasPendingConfirmations: false),
-            localize: localize
-        )
-        XCTAssertTrue(syncingNoCountMsg.contains("2 external volumes including \"Disk1\""), "unexpected: \(syncingNoCountMsg)")
-        XCTAssertFalse(syncingNoCountMsg.contains("and 2 external volumes"))
+        let syncingMsg = try XCTUnwrap(VolumeScanProgress.summary(for: [d1, d2], localize: localize))
+        XCTAssertEqual(syncingMsg, "Scanning 2 volumes · \(formatFileCount(1200)) items")
 
         let confirmMsg = VolumeBannerResolver.message(
             for: .needsConfirmation(volumes: [d1, d2]),
             localize: localize
         )
-        XCTAssertTrue(confirmMsg.contains("2 external volumes including \"Disk1\""), "unexpected: \(confirmMsg)")
-        XCTAssertFalse(confirmMsg.contains("and 2 external volumes"))
+        XCTAssertTrue(confirmMsg.contains("2 volumes including \"Disk1\""), "unexpected: \(confirmMsg)")
+        XCTAssertFalse(confirmMsg.contains("and 2 volumes"))
     }
 
     func testCloudDriveDiscoveryAndPiercedExcludeResolution() throws {

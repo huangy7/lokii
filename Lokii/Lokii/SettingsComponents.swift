@@ -101,25 +101,58 @@ extension SettingsSectionHeader where Trailing == EmptyView {
     }
 }
 
-/// 原生分组表单行标签，承载主标题与可选多行说明文案
+/// 原生分组表单行标签，承载主标题、可选一行说明与可选的详细说明气泡。
+/// 详细机制说明放进气泡，避免长段文字撑高表单行、挤压同组其他设置。
 struct SettingsRowLabel: View {
     let title: String
     let description: String?
+    let tip: String?
 
-    init(_ title: String, description: String? = nil) {
+    init(_ title: String, description: String? = nil, tip: String? = nil) {
         self.title = title
         self.description = description
+        self.tip = tip
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title)
+            HStack(spacing: 4) {
+                Text(title)
+                if let tip, !tip.isEmpty {
+                    SettingsInfoTip(text: tip)
+                }
+            }
             if let description, !description.isEmpty {
                 Text(description)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+}
+
+/// 点击展开的说明气泡：悬停提示（help）需要停留且无法选中复制，详细说明用点击弹出的气泡更可靠。
+struct SettingsInfoTip: View {
+    let text: String
+    @State private var isPresented = false
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            Image(systemName: "info.circle")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(text)
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            Text(text)
+                .font(.system(size: 12))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 280, alignment: .leading)
+                .padding(12)
         }
     }
 }

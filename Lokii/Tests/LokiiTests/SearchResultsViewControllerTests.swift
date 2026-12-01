@@ -107,15 +107,16 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertFalse(controller.tableScrollView.automaticallyAdjustsContentInsets)
         XCTAssertEqual(controller.tableScrollView.contentInsets.top, 0)
         XCTAssertEqual(controller.tableScrollView.contentInsets.bottom, 0)
+        // 提示条嵌在安全区顶缘与结果列表之间：展开时下推列表，不遮挡结果
         let bannerTopConstraint = controller.view.constraints.first {
             $0.firstItem as? NSView === controller.volumeBannerContainer && $0.firstAttribute == .top
         }
         XCTAssertTrue(bannerTopConstraint?.secondItem is NSLayoutGuide)
-        let topConstraint = controller.view.constraints.first {
-            $0.firstItem as? NSScrollView == controller.tableScrollView && $0.firstAttribute == .top
+        let tableTop = controller.view.constraints.first {
+            $0.firstItem as? NSScrollView === controller.tableScrollView && $0.firstAttribute == .top
         }
-        XCTAssertTrue(topConstraint?.secondItem as? NSView === controller.volumeBannerContainer)
-        XCTAssertEqual(topConstraint?.secondAttribute, .bottom)
+        XCTAssertTrue(tableTop?.secondItem as? NSView === controller.volumeBannerContainer)
+        XCTAssertEqual(tableTop?.secondAttribute, .bottom)
         XCTAssertEqual(controller.volumeBannerHeightConstraint?.constant, 0)
         XCTAssertTrue(controller.volumeBannerContainer.isHidden)
 
@@ -129,11 +130,34 @@ final class SearchResultsViewControllerTests: XCTestCase {
             confirmReason: .filterWidened
         )
         controller.updateVolumeBanner(state: .needsConfirmation(volumes: [pendingVol]))
-        XCTAssertEqual(controller.volumeBannerHeightConstraint?.constant, 34)
+        XCTAssertEqual(controller.volumeBannerHeightConstraint?.constant, VolumeBannerView.barHeight)
         XCTAssertFalse(controller.volumeBannerContainer.isHidden)
+        XCTAssertFalse(controller.volumeBannerContainer.messageLabel.stringValue.isEmpty)
+        XCTAssertTrue(controller.volumeBannerContainer.secondaryButton.isHidden, "待确认只有一个主按钮")
+        let manualVol = TestFixture.volumeStatus(
+            volumeId: "vol-manual",
+            configuredPath: "/Volumes/NAS",
+            displayName: "NAS",
+            kind: "network",
+            state: .online,
+            updateMode: .manual(reason: .networkShare, explicit: false)
+        )
+        controller.updateVolumeBanner(state: .manualUpdate(volumes: [manualVol]))
+        XCTAssertFalse(controller.volumeBannerContainer.secondaryButton.isHidden)
+        XCTAssertFalse(controller.volumeBannerContainer.messageLabel.stringValue.isEmpty)
         controller.updateVolumeBanner(state: .hidden)
         XCTAssertEqual(controller.volumeBannerHeightConstraint?.constant, 0)
         XCTAssertTrue(controller.volumeBannerContainer.isHidden)
+
+        // 卷扫描进度进入底栏：有扫描时提示可点按，结束后清空
+        var syncingVol = pendingVol
+        syncingVol.state = .syncing
+        controller.updateVolumeScanProgress([syncingVol])
+        XCTAssertEqual(controller.volumeScanPopoverModel.volumes, [syncingVol])
+        XCTAssertNotNil(controller.statusLabel.toolTip)
+        controller.updateVolumeScanProgress([])
+        XCTAssertTrue(controller.volumeScanPopoverModel.volumes.isEmpty)
+        XCTAssertNil(controller.statusLabel.toolTip)
         XCTAssertEqual(controller.tableView.numberOfColumns, 6)
         XCTAssertEqual(
             controller.tableView.tableColumns.filter { !$0.isHidden }.map(\.identifier),

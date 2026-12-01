@@ -78,6 +78,61 @@ pub struct FfiVolumeStatus {
     pub confirm_reason: Option<FfiVolumeConfirmReason>,
     pub scanned_count: u64,
     pub supports_persistent_journal: bool,
+    pub update_mode: FfiVolumeUpdateMode,
+}
+
+/// 卷内容如何保持最新；`explicit` 表示用户已为该卷单独设置过重扫方式
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiVolumeUpdateMode {
+    Live,
+    Periodic { minutes: u64, explicit: bool },
+    Manual {
+        reason: FfiManualUpdateReason,
+        explicit: bool,
+    },
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiManualUpdateReason {
+    NetworkShare,
+    NoEventJournal,
+}
+
+/// 用户为单个卷选择的定时重扫方式
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiVolumeRescanSetting {
+    /// 跟随全局默认
+    Inherit,
+    /// 不自动更新
+    Off,
+    Every { minutes: u64 },
+}
+
+impl From<crate::volume_manager::VolumeUpdateMode> for FfiVolumeUpdateMode {
+    fn from(mode: crate::volume_manager::VolumeUpdateMode) -> Self {
+        use crate::volume_manager::{ManualUpdateReason, VolumeUpdateMode};
+        match mode {
+            VolumeUpdateMode::Live => Self::Live,
+            VolumeUpdateMode::Periodic { minutes, explicit } => Self::Periodic { minutes, explicit },
+            VolumeUpdateMode::Manual { reason, explicit } => Self::Manual {
+                reason: match reason {
+                    ManualUpdateReason::NetworkShare => FfiManualUpdateReason::NetworkShare,
+                    ManualUpdateReason::NoEventJournal => FfiManualUpdateReason::NoEventJournal,
+                },
+                explicit,
+            },
+        }
+    }
+}
+
+impl From<FfiVolumeRescanSetting> for config::VolumeRescanSetting {
+    fn from(setting: FfiVolumeRescanSetting) -> Self {
+        match setting {
+            FfiVolumeRescanSetting::Inherit => Self::Inherit,
+            FfiVolumeRescanSetting::Off => Self::Off,
+            FfiVolumeRescanSetting::Every { minutes } => Self::EveryMinutes(minutes),
+        }
+    }
 }
 
 /// Real-time query semantic preview flags for frontend toolbar badges.
@@ -419,6 +474,7 @@ impl From<VolumeStatusInfo> for FfiVolumeStatus {
             confirm_reason: info.confirm_reason.map(Into::into),
             scanned_count: info.scanned_count,
             supports_persistent_journal: info.supports_persistent_journal,
+            update_mode: info.update_mode.into(),
         }
     }
 }
@@ -1128,6 +1184,19 @@ impl LokiiCore {
     /// 读取当前生效配置（强类型，字段与默认值由核心唯一定义）。
     pub fn get_config(&self) -> FfiAppConfig {
         FfiAppConfig::from(self.config_store.read().clone())
+    }
+
+    /// 为单个卷设置定时重扫方式（按卷路径）；立即生效，无需重建索引。
+    pub fn set_volume_rescan(&self, configured_path: String, setting: FfiVolumeRescanSetting) -> bool {
+        let updated = self.commit_config_update(|current| {
+            let mut config = current.clone();
+            config.index.set_volume_rescan(&configured_path, setting.into());
+            Some(config)
+        });
+        if updated {
+            self.volumes.notify_status_listeners();
+        }
+        updated
     }
 
     /// 以强类型配置更新并原子落盘；前端未建模的字段沿用当前值。
@@ -3194,6 +3263,7 @@ mod tests {
             confirm_reason: Some(VolumeConfirmReason::FilterWidened),
             scanned_count: 0,
             supports_persistent_journal: true,
+            update_mode: crate::volume_manager::VolumeUpdateMode::Live,
         };
         assert!(matches!(
             check_volume_guard_with(

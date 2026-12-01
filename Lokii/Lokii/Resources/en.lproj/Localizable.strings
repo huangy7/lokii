@@ -81,10 +81,10 @@
 "prefs.includeHidden.description" = "Include dotfiles and hidden folders such as .config and .zshrc.";
 "prefs.excludeSensitive" = "Protect credentials";
 "prefs.excludeSensitive.description" = "Keep .ssh, .gnupg, .aws, .kube and other credential folders out of the index.";
-"prefs.networkRescan" = "Auto-rescan network volumes";
-"prefs.networkRescan.description" = "Remote changes on network shares cannot be detected live. When enabled, online shares are rescanned in the background at this interval (may wake sleeping NAS drives); you can always rescan manually when off.";
-"prefs.networkRescan.interval" = "Rescan interval";
-"prefs.networkRescan.interval.description" = "Automatic rescan frequency for online network volumes; slow scans automatically extend cooldown.";
+"prefs.networkRescan" = "Auto-rescan volumes without live updates";
+"prefs.networkRescan.description" = "Each volume can override this";
+"prefs.networkRescan.tip" = "Changes on network shares and on volumes without a file system event log cannot be detected live. These volumes are rescanned in the background at this interval while online, which may wake sleeping NAS drives. Pick a different interval or turn rescans off for a single volume in the list above; you can always rescan manually.";
+"prefs.networkRescan.off" = "Off";
 "prefs.networkRescan.minutes" = "%d min";
 "prefs.networkRescan.hours" = "%d hours";
 "prefs.networkRescan.hourSingular" = "1 hour";
@@ -95,7 +95,7 @@
 "prefs.networkRescan.customDays" = "Custom (%d days)";
 "prefs.networkRescan.customAction" = "Custom...";
 "prefs.networkRescan.customSheet.title" = "Custom Rescan Interval";
-"prefs.networkRescan.customSheet.message" = "Enter an automatic rescan interval for online network volumes (1 minute to 365 days).";
+"prefs.networkRescan.customSheet.message" = "Enter an automatic rescan interval (1 minute to 365 days).";
 "prefs.networkRescan.customSheet.unit.minutes" = "Minutes";
 "prefs.networkRescan.customSheet.unit.hours" = "Hours";
 "prefs.networkRescan.customSheet.unit.days" = "Days";
@@ -439,19 +439,31 @@
 "prefs.volume.nonPersistentJournalHint" = "Live tracking works while mounted; manually rescan after offline or cross-device edits";
 
 /* Top Volume Confirmation & Syncing Banner */
-"volume.banner.syncing.single" = "Scanning \"%1$@\" · %2$@ items scanned";
-"volume.banner.syncing.singleNoCount" = "Scanning \"%@\"...";
-"volume.banner.syncing.multi" = "Scanning %2$d external volumes including \"%1$@\" · %3$@ items scanned";
-"volume.banner.syncing.multiNoCount" = "Scanning %2$d external volumes including \"%1$@\"...";
-"volume.banner.confirm.initialScan" = "External volume \"%@\" has no cached index yet. Scan now?";
-"volume.banner.confirm.filterWidened" = "External volume \"%@\" needs rescanning after filter changes; cached index remains searchable";
-"volume.banner.confirm.journalInvalidated" = "File change journal for \"%@\" was reset; rescan to catch up (cached index remains searchable)";
-"volume.banner.confirm.schemaUpgrade" = "External volume \"%@\" needs rescanning after index format upgrade; cached index remains searchable";
-"volume.banner.confirm.multi" = "%2$d external volumes including \"%1$@\" need index updates; cached indexes remain searchable";
-"volume.banner.action.updateNow" = "Update Now";
-"volume.banner.action.cancel" = "Cancel";
-"volume.banner.action.manage" = "Manage...";
-"volume.banner.action.later" = "Later";
+"volume.banner.confirm.initialScan" = "\"%@\" hasn't been indexed yet; scan it to search its files";
+"volume.banner.confirm.filterWidened" = "\"%@\" needs rescanning after index rules were widened; older results stay searchable";
+"volume.banner.confirm.journalInvalidated" = "The change history for \"%@\" is no longer valid; rescan it to catch up. Older results stay searchable";
+"volume.banner.confirm.schemaUpgrade" = "\"%@\" needs rescanning after an index format upgrade; older results stay searchable";
+"volume.banner.confirm.multi" = "%2$d volumes including \"%1$@\" need rescanning; older results stay searchable";
+"volume.banner.action.updateNow" = "Scan Now";
+"volume.banner.manual.networkShare" = "\"%@\" is a network share; changes made on other devices won't appear in search automatically";
+"volume.banner.manual.noEventJournal" = "\"%@\" has no file system event log; changes won't appear in search automatically";
+"volume.banner.manual.multi" = "Changes on %2$d volumes including \"%1$@\" won't appear in search automatically";
+"volume.banner.action.keepManual" = "Keep Manual";
+"volume.banner.action.configure" = "Configure…";
+"volume.banner.action.close" = "Close";
+"volume.scanProgress.single" = "Scanning \"%1$@\" · %2$@ items";
+"volume.scanProgress.singleNoCount" = "Scanning \"%@\"…";
+"volume.scanProgress.multi" = "Scanning %1$d volumes · %2$@ items";
+"volume.scanProgress.multiNoCount" = "Scanning %d volumes…";
+"volume.scanProgress.popoverTitle" = "Scanning";
+"volume.scanProgress.tooltip" = "Click to see scan details or cancel";
+"prefs.volume.updateMode.live" = "Live";
+"prefs.volume.updateMode.live.help" = "This volume has a live file system event stream; changes reach the index within seconds";
+"prefs.volume.updateMode.inherit" = "Default";
+"prefs.volume.updateMode.inherit.help" = "Follows the \"Auto-rescan volumes without live updates\" setting below (currently: %@)";
+"prefs.volume.updateMode.periodic.help" = "This volume can't update live and is rescanned in the background at the selected interval";
+"prefs.volume.updateMode.networkShare.help" = "Changes made on other devices can't be detected live on a network share; set a rescan interval or rescan manually";
+"prefs.volume.updateMode.noEventJournal.help" = "This volume has no file system event log and can't update live; set a rescan interval or rescan manually";
 
 /* Manual Rebuild Scope Confirmation */
 "rebuild.scopeConfirm.title" = "Choose Index Rebuild Scope";

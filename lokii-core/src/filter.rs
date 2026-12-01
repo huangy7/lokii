@@ -1158,6 +1158,7 @@ mod tests {
             network_rescan_enabled: false,
             network_rescan_minutes: 1440,
             serial_scan_paths: vec![],
+            volume_rescan: Vec::new(),
         };
         CompiledFilter::from_config(&config)
     }
@@ -1559,6 +1560,7 @@ mod tests {
                 network_rescan_enabled: false,
                 network_rescan_minutes: 1440,
                 serial_scan_paths: vec![],
+                volume_rescan: Vec::new(),
             };
             CompiledFilter::from_config(&config)
         };

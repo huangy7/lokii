@@ -119,6 +119,97 @@ pub struct IndexConfig {
     pub network_rescan_minutes: u64,
     /// 强制使用单线程顺序友好批量扫描的卷路径列表（当外置机械盘桥接芯片不上报 IOKit 旋转介质属性时手动覆盖）。
     pub serial_scan_paths: Vec<String>,
+    /// 按卷覆盖定时重扫：未列出的卷跟随 `network_rescan_enabled` / `network_rescan_minutes` 全局默认。
+    pub volume_rescan: Vec<VolumeRescanRule>,
+}
+
+/// 单个卷的定时重扫设置，按索引配置中的卷路径匹配（大小写无关），同一路径换盘后沿用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeRescanRule {
+    pub path: String,
+    #[serde(default)]
+    pub mode: VolumeRescanMode,
+    /// `mode = "interval"` 时的重扫间隔（分钟）；为 0 等同不自动更新
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub minutes: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeRescanMode {
+    #[default]
+    Interval,
+    /// 用户明确选择该卷不自动更新，只能手动重扫
+    Off,
+}
+
+/// 卷的定时重扫设置（已规约）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeRescanSetting {
+    /// 跟随全局默认
+    Inherit,
+    Off,
+    EveryMinutes(u64),
+}
+
+impl IndexConfig {
+    /// 卷的定时重扫设置：无覆盖规则时跟随全局默认；间隔为 0 的覆盖规约为不自动更新
+    pub fn volume_rescan_setting(&self, configured_path: &str) -> VolumeRescanSetting {
+        let rule = self.volume_rescan.iter().find(|rule| {
+            crate::path_utils::paths_equal_ci(
+                std::path::Path::new(rule.path.trim_end_matches('/')),
+                std::path::Path::new(configured_path.trim_end_matches('/')),
+            )
+        });
+        match rule {
+            None => VolumeRescanSetting::Inherit,
+            Some(rule) if rule.mode == VolumeRescanMode::Off || rule.minutes == 0 => VolumeRescanSetting::Off,
+            Some(rule) => VolumeRescanSetting::EveryMinutes(rule.minutes),
+        }
+    }
+
+    /// 卷实际生效的重扫间隔（分钟），`None` 表示不自动更新
+    pub fn effective_volume_rescan_minutes(&self, configured_path: &str) -> Option<u64> {
+        match self.volume_rescan_setting(configured_path) {
+            VolumeRescanSetting::Inherit => (self.network_rescan_enabled && self.network_rescan_minutes > 0)
+                .then_some(self.network_rescan_minutes),
+            VolumeRescanSetting::Off => None,
+            VolumeRescanSetting::EveryMinutes(minutes) => Some(minutes),
+        }
+    }
+
+    /// 写入（或清除）卷的定时重扫覆盖；`Inherit` 删除覆盖规则
+    pub fn set_volume_rescan(&mut self, configured_path: &str, setting: VolumeRescanSetting) {
+        self.volume_rescan.retain(|rule| {
+            !crate::path_utils::paths_equal_ci(
+                std::path::Path::new(rule.path.trim_end_matches('/')),
+                std::path::Path::new(configured_path.trim_end_matches('/')),
+            )
+        });
+        let rule = match setting {
+            VolumeRescanSetting::Inherit => return,
+            VolumeRescanSetting::Off => VolumeRescanRule {
+                path: configured_path.to_string(),
+                mode: VolumeRescanMode::Off,
+                minutes: 0,
+            },
+            VolumeRescanSetting::EveryMinutes(0) => VolumeRescanRule {
+                path: configured_path.to_string(),
+                mode: VolumeRescanMode::Off,
+                minutes: 0,
+            },
+            VolumeRescanSetting::EveryMinutes(minutes) => VolumeRescanRule {
+                path: configured_path.to_string(),
+                mode: VolumeRescanMode::Interval,
+                minutes,
+            },
+        };
+        self.volume_rescan.push(rule);
+    }
 }
 
 /// 兼容历史配置中仅以 `network_rescan_minutes = 0` 表示关闭的过渡反序列化视图：
@@ -138,6 +229,7 @@ struct IndexConfigWire {
     network_rescan_enabled: Option<bool>,
     network_rescan_minutes: Option<u64>,
     serial_scan_paths: Vec<String>,
+    volume_rescan: Vec<VolumeRescanRule>,
 }
 
 impl Default for IndexConfigWire {
@@ -155,6 +247,7 @@ impl Default for IndexConfigWire {
             network_rescan_enabled: None,
             network_rescan_minutes: None,
             serial_scan_paths: defaults.serial_scan_paths,
+            volume_rescan: Vec::new(),
         }
     }
 }
@@ -190,6 +283,7 @@ impl From<IndexConfigWire> for IndexConfig {
             network_rescan_enabled,
             network_rescan_minutes,
             serial_scan_paths: wire.serial_scan_paths,
+            volume_rescan: wire.volume_rescan,
         }
     }
 }
@@ -283,6 +377,7 @@ impl Default for IndexConfig {
             network_rescan_enabled: false,
             network_rescan_minutes: 1440,
             serial_scan_paths: Vec::new(),
+            volume_rescan: Vec::new(),
         }
     }
 }
@@ -1032,6 +1127,53 @@ toggle_window = "Cmd+Alt+F"
         assert!(!parsed_default.index.exclude.contains(&".nox".to_string()));
         assert!(!parsed_default.index.network_rescan_enabled);
         assert_eq!(parsed_default.index.network_rescan_minutes, 1440);
+    }
+
+    #[test]
+    fn volume_rescan_rules_override_global_default_per_volume() {
+        let mut index = IndexConfig::default();
+        index.network_rescan_enabled = true;
+        index.network_rescan_minutes = 720;
+        assert_eq!(index.volume_rescan_setting("/Volumes/NAS"), VolumeRescanSetting::Inherit);
+        assert_eq!(index.effective_volume_rescan_minutes("/Volumes/NAS"), Some(720));
+
+        index.set_volume_rescan("/Volumes/NAS", VolumeRescanSetting::EveryMinutes(1440));
+        index.set_volume_rescan("/Volumes/Archive", VolumeRescanSetting::EveryMinutes(2880));
+        index.set_volume_rescan("/Volumes/Media", VolumeRescanSetting::Off);
+        assert_eq!(index.effective_volume_rescan_minutes("/volumes/nas/"), Some(1440), "路径匹配忽略大小写与末尾斜杠");
+        assert_eq!(index.effective_volume_rescan_minutes("/Volumes/Archive"), Some(2880));
+        assert_eq!(index.effective_volume_rescan_minutes("/Volumes/Media"), None);
+        assert_eq!(index.volume_rescan_setting("/Volumes/Media"), VolumeRescanSetting::Off);
+
+        index.set_volume_rescan("/Volumes/NAS", VolumeRescanSetting::EveryMinutes(60));
+        assert_eq!(index.volume_rescan.len(), 3, "同一卷覆盖而非追加");
+        index.set_volume_rescan("/Volumes/Archive", VolumeRescanSetting::EveryMinutes(0));
+        assert_eq!(index.volume_rescan_setting("/Volumes/Archive"), VolumeRescanSetting::Off, "0 分钟规约为不自动更新");
+        index.set_volume_rescan("/Volumes/NAS", VolumeRescanSetting::Inherit);
+        assert_eq!(index.volume_rescan_setting("/Volumes/NAS"), VolumeRescanSetting::Inherit);
+
+        index.network_rescan_enabled = false;
+        assert_eq!(index.effective_volume_rescan_minutes("/Volumes/NAS"), None, "跟随默认且默认关闭");
+    }
+
+    #[test]
+    fn volume_rescan_rules_round_trip_through_toml() {
+        let toml_src = r#"
+volume_rescan = [
+    { path = "/Volumes/NAS", minutes = 1440 },
+    { path = "/Volumes/Media", mode = "off" },
+]
+"#;
+        let index: IndexConfig = toml::from_str(toml_src).expect("parse rules");
+        assert_eq!(index.effective_volume_rescan_minutes("/Volumes/NAS"), Some(1440));
+        assert_eq!(index.volume_rescan_setting("/Volumes/Media"), VolumeRescanSetting::Off);
+        let empty: IndexConfig = toml::from_str("").unwrap();
+        assert!(empty.volume_rescan.is_empty(), "旧配置没有覆盖规则");
+
+        let rendered = toml::to_string(&index).unwrap();
+        let reparsed: IndexConfig = toml::from_str(&rendered).unwrap();
+        assert_eq!(reparsed, index);
+        assert!(!rendered.contains("minutes = 0"), "不自动更新的规则不写出多余的分钟数");
     }
 
     #[test]
