@@ -3,128 +3,18 @@ import Combine
 import Quartz
 import UniformTypeIdentifiers
 
-/// 降低透明度无障碍模式下的不透明底衬视图，确保禁用半透明效果时文字对比度稳定可读
-private final class FloatingBarReduceTransparencyBackingView: NSView {
-    var cornerRadius: CGFloat = FloatingSearchBarLayout.collapsedCornerRadius {
-        didSet {
-            if oldValue != cornerRadius {
-                needsDisplay = true
-            }
-        }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        guard let layer else { return }
-        layer.cornerCurve = .continuous
-        layer.cornerRadius = cornerRadius
-        layer.masksToBounds = true
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-            layer.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        } else {
-            layer.backgroundColor = NSColor.clear.cgColor
-        }
-    }
-}
-
-/// 兼容旧版系统的半透明镜面高光与细线玻璃描边覆盖层，完全透传鼠标命中事件
-private final class FloatingBarSpecularRimView: NSView {
-    var cornerRadius: CGFloat = FloatingSearchBarLayout.collapsedCornerRadius {
-        didSet {
-            if oldValue != cornerRadius {
-                needsDisplay = true
-            }
-        }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerCurve = .continuous
-        layer.cornerRadius = cornerRadius
-        layer.borderWidth = 1.0
-        layer.backgroundColor = NSColor.clear.cgColor
-        layer.borderColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.20)
-            : NSColor.white.withAlphaComponent(0.55)).cgColor
-    }
-}
-
-/// 悬浮搜索条专属列表视图：支持无遮挡空格快速查看、首次点击即选中与无直角框右键菜单弹出
-private final class FloatingResultsTableView: NSTableView {
-    var onQuickLookSpace: (() -> Void)?
-    var rowContextMenu: NSMenu?
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Escape
-            window?.cancelOperation(nil)
-            return
-        }
-        if event.keyCode == 49 { // Space
-            onQuickLookSpace?()
-            return
-        }
-        super.keyDown(with: event)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) {
-            rightMouseDown(with: event)
-            return
-        }
-        super.mouseDown(with: event)
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let row = self.row(at: point)
-        guard row >= 0, row < numberOfRows, let menu = rowContextMenu else { return }
-        if !selectedRowIndexes.contains(row) {
-            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        }
-        // 直接调用 NSMenu.popUpContextMenu，避免 NSTableView 原生右键流程在胶囊选区外叠加直角蓝色高亮框
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
-    }
-}
 
 /// 无标题栏、空输入自动收折、液态玻璃质感、用完即走的悬浮快速搜索条控制器
 final class FloatingSearchWindowController: NSWindowController {
     private let engine: SearchEngine
-    private let positionStore = FloatingBarPositionStore.shared
+    let positionStore = FloatingBarPositionStore.shared
 
     var onRequestSwitchToStandardWindow: ((SearchHandoffState) -> Void)?
     var onOpenIndexPreferences: ((String?) -> Void)?
-    private(set) var isDraggingOut: Bool = false
+    var isDraggingOut: Bool = false
 
     // MARK: - Search, Position & Mode State
-    private var results: [FfiSearchResult] = []
+    var results: [FfiSearchResult] = []
     /// 检索意图、防抖与代际淘汰统一由检索会话持有，本悬浮条只负责渲染
     let session: SearchSession
     private var hasAppliedFilterSyntaxHighlighting = false
@@ -132,8 +22,8 @@ final class FloatingSearchWindowController: NSWindowController {
     private var indexStatusCancellable: AnyCancellable?
     private var expansionState: FloatingSearchBarLayout.ExpansionState = .collapsed
 
-    private var shouldRememberWindowPosition = false
-    private var isApplyingProgrammaticFrame = false
+    var shouldRememberWindowPosition = false
+    var isApplyingProgrammaticFrame = false
 
     private var hideAnimationToken: UInt64 = 0
     private var temporaryStatusWorkItem: DispatchWorkItem?
@@ -152,10 +42,10 @@ final class FloatingSearchWindowController: NSWindowController {
     private let inputBarContainer = NSView()
     private let searchIconButton = NSButton()
     private let indexingSpinner = NSProgressIndicator()
-    private var searchField: NSSearchField!
+    var searchField: NSSearchField!
     private let selectedPreviewIconButton = NSButton()
     private var selectedPreviewPath: String?
-    private let clearButton = NSButton()
+    let clearButton = NSButton()
     private let caseSensitivityButton = CaseSensitivityButton()
     private let fuzzyModeButton = FuzzyModeButton()
     private let regexModeButton = RegexModeButton()
@@ -169,7 +59,7 @@ final class FloatingSearchWindowController: NSWindowController {
     private let inlineFilterBar = FloatingInlineFilterBarView()
     private let bodyContainer = NSView()
     private let tableScrollView = NSScrollView()
-    private let tableView = FloatingResultsTableView()
+    let tableView = FloatingResultsTableView()
     private let emptyStateView = FloatingGlassEmptyStateView()
 
     private var topDividerHeightConstraint: NSLayoutConstraint!
@@ -430,7 +320,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    @objc private func switchToStandardWindow() {
+    @objc func switchToStandardWindow() {
         let state = currentHandoffState()
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
@@ -941,7 +831,7 @@ final class FloatingSearchWindowController: NSWindowController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
     }
 
-    private func snapScrollToRowBoundary(animated: Bool) {
+    func snapScrollToRowBoundary(animated: Bool) {
         scrollSnapWorkItem?.cancel()
         scrollSnapWorkItem = nil
         guard !results.isEmpty, !isSnappingScroll else { return }
@@ -1073,7 +963,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Search Execution
 
-    @objc private func searchChanged() {
+    @objc func searchChanged() {
         let fieldEditor = searchField.currentEditor() as? NSTextView
         if fieldEditor?.hasMarkedText() != true,
            filterCoordinator.flushPendingStateIfNeeded(searchField: searchField, performSearch: { [weak self] newQuery in
@@ -1100,7 +990,7 @@ final class FloatingSearchWindowController: NSWindowController {
         evaluateQueryAndSearch(query: query)
     }
 
-    private func evaluateQueryAndSearch(query: String) {
+    func evaluateQueryAndSearch(query: String) {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             session.invalidate()
             results = []
@@ -1137,7 +1027,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    private func updateSelectedPreviewBadge(for result: FfiSearchResult?) {
+    func updateSelectedPreviewBadge(for result: FfiSearchResult?) {
         guard let result else {
             selectedPreviewPath = nil
             selectedPreviewIconButton.image = nil
@@ -1293,17 +1183,17 @@ final class FloatingSearchWindowController: NSWindowController {
         openSelectedAndDismiss()
     }
 
-    private var currentSelectedResult: FfiSearchResult? {
+    var currentSelectedResult: FfiSearchResult? {
         let row = tableView.selectedRow
         guard row >= 0, row < results.count else { return nil }
         return results[row]
     }
 
-    private func isResultOffline(_ result: FfiSearchResult) -> Bool {
+    func isResultOffline(_ result: FfiSearchResult) -> Bool {
         result.isOffline || engine.isPathOffline(result.path)
     }
 
-    private func openSelectedAndDismiss() {
+    func openSelectedAndDismiss() {
         guard let item = currentSelectedResult else { return }
         if isResultOffline(item) {
             showTransientNotice(L("search.offline.actionBlocked"))
@@ -1317,7 +1207,7 @@ final class FloatingSearchWindowController: NSWindowController {
         dismissAfterAction()
     }
 
-    private func revealSelectedAndDismiss() {
+    func revealSelectedAndDismiss() {
         guard let item = currentSelectedResult else { return }
         if isResultOffline(item) {
             showTransientNotice(L("search.offline.actionBlocked"))
@@ -1364,13 +1254,13 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Context Menu Actions
 
-    @objc private func contextOpenItem() { openSelectedAndDismiss() }
-    @objc private func contextRevealItem() { revealSelectedAndDismiss() }
-    @objc private func contextOpenInTerminal() { openSelectedInTerminalAndDismiss() }
-    @objc private func contextQuickLook() { toggleQuickLook() }
-    @objc private func contextCopyPath() { copySelectedPathAndDismiss() }
+    @objc func contextOpenItem() { openSelectedAndDismiss() }
+    @objc func contextRevealItem() { revealSelectedAndDismiss() }
+    @objc func contextOpenInTerminal() { openSelectedInTerminalAndDismiss() }
+    @objc func contextQuickLook() { toggleQuickLook() }
+    @objc func contextCopyPath() { copySelectedPathAndDismiss() }
 
-    @objc private func contextCopyName() {
+    @objc func contextCopyName() {
         guard let item = currentSelectedResult else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(item.name, forType: .string)
@@ -1388,7 +1278,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    private func updateCaseSensitivityButtonState(responseCaseSensitive: Bool? = nil) {
+    func updateCaseSensitivityButtonState(responseCaseSensitive: Bool? = nil) {
         caseSensitivityButton.visualState = session.caseIndicator(
             query: searchField?.stringValue ?? "",
             responseCaseSensitive: responseCaseSensitive
@@ -1414,7 +1304,7 @@ final class FloatingSearchWindowController: NSWindowController {
         updateControlVisualOpacity()
     }
 
-    private func updateRegexModeButtonState(effectiveMode: FfiSearchMode? = nil) {
+    func updateRegexModeButtonState(effectiveMode: FfiSearchMode? = nil) {
         regexModeButton.visualState = session.regexIndicator(
             query: searchField?.stringValue ?? "",
             effectiveMode: effectiveMode
@@ -1523,13 +1413,13 @@ final class FloatingSearchWindowController: NSWindowController {
         session.history.clear()
     }
 
-    private func recordCurrentSearchQueryIfNeeded() {
+    func recordCurrentSearchQueryIfNeeded() {
         session.history.record(searchField.stringValue, hasResults: !results.isEmpty)
     }
 
     // MARK: - Syntax Highlighting & Escape / Focus
 
-    private func applyQuerySyntaxHighlighting() {
+    func applyQuerySyntaxHighlighting() {
         guard let fieldEditor = searchField.currentEditor() as? NSTextView,
               !fieldEditor.hasMarkedText(),
               let storage = fieldEditor.textStorage else {
@@ -1559,7 +1449,7 @@ final class FloatingSearchWindowController: NSWindowController {
         ]
     }
 
-    private func handleEscape() {
+    func handleEscape() {
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
             return
@@ -1593,7 +1483,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Safe Icon Loading
 
-    private func iconForFile(at path: String, isDir: Bool, isOffline: Bool, fileExtension: String?) -> NSImage {
+    func iconForFile(at path: String, isDir: Bool, isOffline: Bool, fileExtension: String?) -> NSImage {
         if !isOffline && !engine.isPathOffline(path),
            !SettingsPathStatusResolver.isUnderVolumesNamespace(path),
            SearchResultsViewController.needsCustomBundleIcon(path: path),
@@ -1621,7 +1511,7 @@ final class FloatingSearchWindowController: NSWindowController {
         return icon
     }
 
-    private func loadCustomBundleIconIfNeeded(for result: FfiSearchResult, isOffline: Bool, into cell: FloatingSearchResultCellView) {
+    func loadCustomBundleIconIfNeeded(for result: FfiSearchResult, isOffline: Bool, into cell: FloatingSearchResultCellView) {
         let path = result.path
         cell.representedPath = path
         guard !isOffline,
@@ -1644,194 +1534,3 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 }
 
-// MARK: - NSWindowDelegate
-
-extension FloatingSearchWindowController: NSWindowDelegate {
-    func windowDidMove(_ notification: Notification) {
-        guard !isApplyingProgrammaticFrame,
-              shouldRememberWindowPosition,
-              let panel = window,
-              panel.isVisible else {
-            return
-        }
-        positionStore.saveTopLeft(NSPoint(x: panel.frame.minX, y: panel.frame.maxY))
-    }
-}
-
-// MARK: - NSSearchFieldDelegate
-
-extension FloatingSearchWindowController: NSSearchFieldDelegate {
-    func controlTextDidChange(_ obj: Notification) {
-        applyQuerySyntaxHighlighting()
-        updateCaseSensitivityButtonState()
-        updateRegexModeButtonState()
-        searchChanged()
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            if textView.hasMarkedText() {
-                return false
-            }
-            if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
-                revealSelectedAndDismiss()
-            } else {
-                openSelectedAndDismiss()
-            }
-            return true
-        }
-
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            if textView.hasMarkedText() {
-                return false
-            }
-            handleEscape()
-            return true
-        }
-
-        if commandSelector == #selector(NSResponder.moveDown(_:)) {
-            guard !results.isEmpty else { return false }
-            let currentRow = tableView.selectedRow
-            let nextRow = currentRow < 0 ? 0 : min(currentRow + 1, results.count - 1)
-            tableView.selectRowIndexes(IndexSet(integer: nextRow), byExtendingSelection: false)
-            tableView.scrollRowToVisible(nextRow)
-            snapScrollToRowBoundary(animated: false)
-            return true
-        }
-
-        if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            if (textView.string as NSString).length == 0, let last = session.history.entries.first {
-                searchField.stringValue = last
-                session.adoptQuery(last)
-                clearButton.isHidden = false
-                focusSearchField()
-                evaluateQueryAndSearch(query: last)
-                return true
-            }
-            guard !results.isEmpty else { return false }
-            let currentRow = tableView.selectedRow
-            let prevRow = max(currentRow - 1, 0)
-            tableView.selectRowIndexes(IndexSet(integer: prevRow), byExtendingSelection: false)
-            tableView.scrollRowToVisible(prevRow)
-            snapScrollToRowBoundary(animated: false)
-            return true
-        }
-
-        return false
-    }
-}
-
-// MARK: - NSTableViewDataSource & NSTableViewDelegate
-
-extension FloatingSearchWindowController: NSTableViewDataSource, NSTableViewDelegate {
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        results.count
-    }
-
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        FloatingGlassRowView()
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row >= 0, row < results.count else { return nil }
-        let result = results[row]
-        let offline = isResultOffline(result)
-        let icon = iconForFile(at: result.path, isDir: result.isDir, isOffline: offline, fileExtension: result.extension)
-
-        let cell = (tableView.makeView(withIdentifier: FloatingSearchResultCellView.reuseIdentifier, owner: nil) as? FloatingSearchResultCellView)
-            ?? {
-                let created = FloatingSearchResultCellView()
-                created.identifier = FloatingSearchResultCellView.reuseIdentifier
-                return created
-            }()
-
-        cell.configure(result: result, icon: icon, isOffline: offline)
-        cell.setRowSelected(tableView.selectedRow == row)
-        loadCustomBundleIconIfNeeded(for: result, isOffline: offline, into: cell)
-        return cell
-    }
-
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        updateSelectedPreviewBadge(for: currentSelectedResult)
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().reloadData()
-        }
-    }
-
-    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        guard row >= 0, row < results.count else { return nil }
-        let result = results[row]
-        if isResultOffline(result) {
-            return nil
-        }
-        return NSURL(fileURLWithPath: result.path)
-    }
-
-    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
-        isDraggingOut = true
-        recordCurrentSearchQueryIfNeeded()
-    }
-
-    func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        isDraggingOut = false
-    }
-}
-
-// MARK: - NSMenuItemValidation
-
-extension FloatingSearchWindowController: NSMenuItemValidation {
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(switchToStandardWindow) {
-            return true
-        }
-        guard let item = currentSelectedResult else { return false }
-        switch menuItem.action {
-        case #selector(contextOpenItem),
-             #selector(contextRevealItem),
-             #selector(contextOpenInTerminal),
-             #selector(contextQuickLook):
-            return !isResultOffline(item)
-        case #selector(contextCopyPath),
-             #selector(contextCopyName):
-            return true
-        default:
-            return true
-        }
-    }
-}
-
-// MARK: - Quick Look Integration
-
-extension FloatingSearchWindowController: FloatingSearchPreviewPanelHandling, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
-    func floatingPanel(_ panel: NSPanel, acceptsPreviewPanelControl previewPanel: QLPreviewPanel!) -> Bool {
-        true
-    }
-
-    func floatingPanel(_ panel: NSPanel, beginPreviewPanelControl previewPanel: QLPreviewPanel!) {
-        previewPanel.dataSource = self
-        previewPanel.delegate = self
-    }
-
-    func floatingPanel(_ panel: NSPanel, endPreviewPanelControl previewPanel: QLPreviewPanel!) {
-        previewPanel.dataSource = nil
-        previewPanel.delegate = nil
-    }
-
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        guard let item = currentSelectedResult, !isResultOffline(item) else { return 0 }
-        return 1
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        guard let item = currentSelectedResult, !isResultOffline(item) else { return nil }
-        return NSURL(fileURLWithPath: item.path)
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
-        let row = tableView.selectedRow
-        guard row >= 0, row < results.count else { return .zero }
-        let rowRect = tableView.rect(ofRow: row)
-        let windowRect = tableView.convert(rowRect, to: nil)
-        return window?.convertToScreen(windowRect) ?? .zero
-    }
-}

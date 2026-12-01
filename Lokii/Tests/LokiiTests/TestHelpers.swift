@@ -29,6 +29,16 @@ enum TestFixture {
         return try String(contentsOf: url, encoding: .utf8)
     }
 
+    static func readRepoFiles(
+        _ relativePaths: [String],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> String {
+        try relativePaths
+            .map { try readRepoFile($0, file: file, line: line) }
+            .joined(separator: "\n")
+    }
+
     static func searchResult(
         name: String,
         path: String,
