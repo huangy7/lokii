@@ -81,10 +81,10 @@
 "prefs.includeHidden.description" = "包含以点开头的文件和目录，例如 .config、.zshrc。";
 "prefs.excludeSensitive" = "保护凭据目录";
 "prefs.excludeSensitive.description" = "开启隐藏文件索引时，仍排除 .ssh、.gnupg、.aws、.kube 等凭据目录。";
-"prefs.networkRescan" = "定时重扫网络卷";
-"prefs.networkRescan.description" = "网络共享上的远端改动无法实时感知。开启后将在卷在线时按间隔后台重扫（可能唤醒休眠中的 NAS 硬盘）；关闭时仍可随时手动重新扫描。";
-"prefs.networkRescan.interval" = "重扫间隔";
-"prefs.networkRescan.interval.description" = "在线网络卷的自动重扫周期；扫描耗时长时会自动拉长冷却时间。";
+"prefs.networkRescan" = "定时重扫无法实时更新的卷";
+"prefs.networkRescan.description" = "可为单个卷单独设置";
+"prefs.networkRescan.tip" = "网络共享与没有文件系统事件日志的卷无法实时感知改动，卷在线时按此间隔在后台重扫，可能会唤醒休眠中的 NAS 硬盘。在上方卷列表里可以为单个卷选择其他间隔或关闭重扫；任何时候都可以手动重新扫描。";
+"prefs.networkRescan.off" = "关闭";
 "prefs.networkRescan.minutes" = "%d 分钟";
 "prefs.networkRescan.hours" = "%d 小时";
 "prefs.networkRescan.hourSingular" = "1 小时";
@@ -95,7 +95,7 @@
 "prefs.networkRescan.customDays" = "自定义（%d 天）";
 "prefs.networkRescan.customAction" = "自定义…";
 "prefs.networkRescan.customSheet.title" = "自定义重扫间隔";
-"prefs.networkRescan.customSheet.message" = "输入在线网络卷的自动重扫周期（最短 1 分钟，最长 365 天）。";
+"prefs.networkRescan.customSheet.message" = "输入自动重扫周期（最短 1 分钟，最长 365 天）。";
 "prefs.networkRescan.customSheet.unit.minutes" = "分钟";
 "prefs.networkRescan.customSheet.unit.hours" = "小时";
 "prefs.networkRescan.customSheet.unit.days" = "天";
@@ -439,19 +439,31 @@
 "prefs.volume.nonPersistentJournalHint" = "仅支持挂载期间实时追踪，离线或跨设备修改后可手动重新扫描";
 
 /* Top Volume Confirmation & Syncing Banner */
-"volume.banner.syncing.single" = "正在扫描「%1$@」· 已扫描 %2$@ 项";
-"volume.banner.syncing.singleNoCount" = "正在扫描「%@」...";
-"volume.banner.syncing.multi" = "正在扫描「%1$@」等 %2$d 个外置卷 · 已扫描 %3$@ 项";
-"volume.banner.syncing.multiNoCount" = "正在扫描「%1$@」等 %2$d 个外置卷...";
-"volume.banner.confirm.initialScan" = "外置卷「%@」尚未建立索引缓存，是否立即扫描？";
-"volume.banner.confirm.filterWidened" = "外置卷「%@」因筛选规则放宽需要重新扫描，当前仍可搜索旧索引";
-"volume.banner.confirm.journalInvalidated" = "外置卷「%@」的文件变更日志已重置，建议重新扫描以补齐差异，当前仍可搜索旧索引";
-"volume.banner.confirm.schemaUpgrade" = "外置卷「%@」因版本索引结构升级需要重新扫描，当前仍可搜索旧索引";
-"volume.banner.confirm.multi" = "「%1$@」等 %2$d 个外置卷需要更新索引，当前仍可搜索旧索引";
-"volume.banner.action.updateNow" = "立即更新";
-"volume.banner.action.cancel" = "取消";
-"volume.banner.action.manage" = "管理...";
-"volume.banner.action.later" = "稍后再说";
+"volume.banner.confirm.initialScan" = "「%@」还没有建立索引，扫描后即可搜索其中的文件";
+"volume.banner.confirm.filterWidened" = "「%@」的索引规则已放宽，需要重新扫描，当前仍可搜索旧结果";
+"volume.banner.confirm.journalInvalidated" = "「%@」的文件变更记录已失效，需要重新扫描，当前仍可搜索旧结果";
+"volume.banner.confirm.schemaUpgrade" = "「%@」的索引格式已升级，需要重新扫描，当前仍可搜索旧结果";
+"volume.banner.confirm.multi" = "「%1$@」等 %2$d 个卷需要重新扫描，当前仍可搜索旧结果";
+"volume.banner.action.updateNow" = "立即扫描";
+"volume.banner.manual.networkShare" = "「%@」是网络共享，其他设备上的改动不会自动出现在搜索结果中";
+"volume.banner.manual.noEventJournal" = "「%@」没有文件系统事件日志，改动不会自动出现在搜索结果中";
+"volume.banner.manual.multi" = "「%1$@」等 %2$d 个卷的改动不会自动出现在搜索结果中";
+"volume.banner.action.keepManual" = "保持不自动更新";
+"volume.banner.action.configure" = "前往配置";
+"volume.banner.action.close" = "关闭";
+"volume.scanProgress.single" = "正在扫描「%1$@」· %2$@ 项";
+"volume.scanProgress.singleNoCount" = "正在扫描「%@」…";
+"volume.scanProgress.multi" = "正在扫描 %1$d 个卷 · %2$@ 项";
+"volume.scanProgress.multiNoCount" = "正在扫描 %d 个卷…";
+"volume.scanProgress.popoverTitle" = "正在扫描";
+"volume.scanProgress.tooltip" = "点按查看扫描详情或取消扫描";
+"prefs.volume.updateMode.live" = "实时更新";
+"prefs.volume.updateMode.live.help" = "该卷有实时文件系统事件流，改动会在几秒内进入索引";
+"prefs.volume.updateMode.inherit" = "默认";
+"prefs.volume.updateMode.inherit.help" = "跟随下方「定时重扫无法实时更新的卷」的设置（当前：%@）";
+"prefs.volume.updateMode.periodic.help" = "该卷无法实时更新，按所选间隔在后台重扫";
+"prefs.volume.updateMode.networkShare.help" = "网络共享上其他设备的改动无法实时感知，可设置定时重扫或随时手动重新扫描";
+"prefs.volume.updateMode.noEventJournal.help" = "该卷没有文件系统事件日志，无法实时更新，可设置定时重扫或随时手动重新扫描";
 
 /* Manual Rebuild Scope Confirmation */
 "rebuild.scopeConfirm.title" = "选择重建索引范围";

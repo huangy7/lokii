@@ -70,6 +70,30 @@ pub struct VolumeStatusInfo {
     pub confirm_reason: Option<VolumeConfirmReason>,
     pub scanned_count: u64,
     pub supports_persistent_journal: bool,
+    pub update_mode: VolumeUpdateMode,
+}
+
+/// 卷内容如何保持最新。`explicit` 表示用户已为该卷单独设置过重扫方式（而非跟随全局默认）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeUpdateMode {
+    /// 实时事件流：改动在几秒内进入索引
+    Live,
+    /// 无实时事件流，按间隔定时重扫
+    Periodic { minutes: u64, explicit: bool },
+    /// 无实时事件流也不定时重扫：改动只有手动重扫后才能搜到
+    Manual {
+        reason: ManualUpdateReason,
+        explicit: bool,
+    },
+}
+
+/// 卷无法实时更新的原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualUpdateReason {
+    /// 网络共享：其他机器在服务器上的改动不会产生本机文件系统事件
+    NetworkShare,
+    /// 本地卷没有文件系统事件日志（如以不浏览方式挂载的磁盘映像），无法挂接实时事件流
+    NoEventJournal,
 }
 
 struct VolumeStreamHandle {
@@ -158,6 +182,8 @@ struct VolumeSlot {
     store: IndexStore,
     /// 实时事件流挂接时所在的代际；句柄本身存放在协调器的事件流表中，槽位因此可以克隆与比较
     attached_stream: Option<u64>,
+    /// 本地卷最近一次挂接事件流因缺少事件日志而失败：只能靠定时或手动重扫更新
+    stream_unavailable: bool,
     last_rescan_triggered: Option<Instant>,
     /// 最近一次扫描耗时，用于对慢速网络卷做周期重扫自适应冷却，防止扫完立刻再扫
     last_scan_duration: Option<Duration>,
@@ -212,6 +238,7 @@ impl VolumeSlot {
             cancel_token: Arc::new(AtomicBool::new(false)),
             store,
             attached_stream: None,
+            stream_unavailable: false,
             last_rescan_triggered: None,
             last_scan_duration: None,
             next_reconnect_retry: None,
@@ -279,7 +306,31 @@ impl VolumeSlot {
         }
     }
 
-    fn status_info(&self) -> VolumeStatusInfo {
+    /// 卷是否只能靠重扫保持最新（网络共享，或挂不上事件流的本地卷）
+    fn needs_rescan_for_updates(&self) -> bool {
+        self.kind == VolumeKind::Network || self.stream_unavailable
+    }
+
+    fn update_mode(&self, index: &crate::config::IndexConfig) -> VolumeUpdateMode {
+        if !self.needs_rescan_for_updates() {
+            return VolumeUpdateMode::Live;
+        }
+        let explicit = index.volume_rescan_setting(&self.configured_path)
+            != crate::config::VolumeRescanSetting::Inherit;
+        match index.effective_volume_rescan_minutes(&self.configured_path) {
+            Some(minutes) => VolumeUpdateMode::Periodic { minutes, explicit },
+            None => VolumeUpdateMode::Manual {
+                reason: if self.kind == VolumeKind::Network {
+                    ManualUpdateReason::NetworkShare
+                } else {
+                    ManualUpdateReason::NoEventJournal
+                },
+                explicit,
+            },
+        }
+    }
+
+    fn status_info(&self, index: &crate::config::IndexConfig) -> VolumeStatusInfo {
         let active_path = match self.state {
             VolumeState::Online
             | VolumeState::Syncing
@@ -308,6 +359,7 @@ impl VolumeSlot {
             },
             supports_persistent_journal: self.kind == VolumeKind::LocalExternal
                 && fstype_supports_persistent_fsevents_journal(&self.fstype),
+            update_mode: self.update_mode(index),
         }
     }
 
@@ -1097,20 +1149,18 @@ impl VolumeCoordinator {
                         }
                     }
 
-                    let (cfg_changed, rescan_enabled, rescan_minutes, cfg_opt) = {
+                    let (cfg_changed, cfg_opt) = {
                         let guard = config_store.read();
-                        let rescan_enabled = guard.index.network_rescan_enabled;
-                        let rescan_mins = guard.index.network_rescan_minutes;
                         if last_index_cfg.as_ref() == Some(&guard.index) {
-                            (false, rescan_enabled, rescan_mins, None)
+                            (false, None)
                         } else {
                             let inner_guard = inner.read();
                             if inner_guard.config.index == guard.index {
                                 // 已由前序 on_config_updated 完成对账，仅同步本地游标避免重复全量对账
                                 last_index_cfg = Some(guard.index.clone());
-                                (false, rescan_enabled, rescan_mins, None)
+                                (false, None)
                             } else {
-                                (true, rescan_enabled, rescan_mins, Some(guard.clone()))
+                                (true, Some(guard.clone()))
                             }
                         }
                     };
@@ -1176,24 +1226,17 @@ impl VolumeCoordinator {
                         }
                     }
 
-                    // Periodic rescan for online network volumes when explicitly enabled.
-                    if let Some(base_interval) =
-                        effective_network_rescan_interval(rescan_enabled, rescan_minutes)
+                    // 无实时事件流的卷（网络共享、缺少事件日志的本地卷）按各自的重扫设置定时重扫
                     {
                         let now_unix = current_unix_secs();
                         let any_due = {
                             let guard = inner.read();
                             guard.slots.iter().any(|slot| {
-                                network_slot_rescan_due(slot, base_interval, now, now_unix)
+                                slot_rescan_due(slot, &guard.config.index, now, now_unix)
                             })
                         };
                         if any_due {
-                            let rescan_effects = network_rescan_tick(
-                                &mut inner.write(),
-                                base_interval,
-                                now,
-                                now_unix,
-                            );
+                            let rescan_effects = network_rescan_tick(&mut inner.write(), now, now_unix);
                             rescan_effects.execute(
                                 &inner,
                                 &manifest_save_lock,
@@ -1566,12 +1609,20 @@ impl VolumeCoordinator {
         Ok(started)
     }
 
+    /// 卷的展示信息（如更新方式）随配置变化而变化时，通知界面刷新卷状态
+    pub fn notify_status_listeners(&self) {
+        let notify = self.inner.read().on_status_change.clone();
+        if let Some(cb) = notify {
+            cb();
+        }
+    }
+
     pub fn statuses(&self) -> Vec<VolumeStatusInfo> {
-        self.inner
-            .read()
+        let inner = self.inner.read();
+        inner
             .slots
             .iter()
-            .map(VolumeSlot::status_info)
+            .map(|slot| slot.status_info(&inner.config.index))
             .collect()
     }
 
@@ -2037,6 +2088,11 @@ fn enqueue_attach_stream_for_slot(
     require_journal_verify: bool,
     effects: &mut TransitionEffects,
 ) {
+    // 本次挂载会话已确认该卷没有事件日志：重复挂接只会按跨会话规则误判日志失效并打断定时重扫，
+    // 卷离线后标记清除，重新挂载时照常校验
+    if slot.stream_unavailable {
+        return;
+    }
     if slot.kind != VolumeKind::LocalExternal {
         return;
     }
@@ -2965,6 +3021,7 @@ fn decide_unmounted(
     slot.active_mount_root = None;
     slot.is_remounted = false;
     slot.skip_missing_rescan = false;
+    slot.stream_unavailable = false;
     if reconcile_offline_slot_scope(slot, ctx.config, effects) {
         slot_manifest_dirty = true;
     }
@@ -4106,6 +4163,15 @@ fn plan_stream_start(
         };
     }
 
+    // 上次与本次都读不到日志 UUID：卷从未有过事件日志（如以不浏览方式挂载的磁盘映像），
+    // 不存在「日志被重置」，提示重扫只会每次挂载都误报。保持在线、不挂流，改由按卷定时重扫保持最新。
+    if stored_journal_uuid.is_none() && live_uuid.is_none() {
+        return StreamStartPlan::KeepWithoutStream {
+            new_journal_uuid: None,
+            persist_manifest: false,
+        };
+    }
+
     // 跨重启/拔插导致 UUID 轮换或缺失：
     // APFS/HFS+ 持久日志卷明确失效 -> NeedsConfirmation(JournalInvalidated)；
     // ExFAT/FAT32/NTFS 等非持久日志卷静默更新 UUID、复用旧缓存并从 SINCE_NOW 接实时流。
@@ -4338,6 +4404,7 @@ fn attach_stream_for_job(
                 persist_manifest = true;
             }
             slot.attached_stream = Some(job.generation);
+            slot.stream_unavailable = false;
             let save = if persist_manifest
                 && !matches!(slot.identity, VolumeIdentity::PendingPath { .. })
             {
@@ -4388,6 +4455,7 @@ fn update_slot_journal_metadata_only(
             let changed = guard.slots[idx].journal_uuid != new_journal_uuid;
             guard.slots[idx].journal_uuid = new_journal_uuid;
             guard.slots[idx].stream_snapshot = None;
+            guard.slots[idx].stream_unavailable = true;
             if (persist_manifest || changed)
                 && !matches!(guard.slots[idx].identity, VolumeIdentity::PendingPath { .. })
             {
@@ -4781,17 +4849,12 @@ fn effective_network_rescan_interval(enabled: bool, minutes: u64) -> Option<Dura
 /// 在用户配置间隔基础上引入上次扫描耗时 5 倍的自适应冷却（上限 6 小时）。
 /// 网络卷定时重扫：对到期的在线网络卷槽位发起扫描。网络卷没有可回放的持久事件日志，
 /// 只能靠定期全量扫描发现远端改动；到期判定含按上次扫描耗时自适应的冷却期。
-fn network_rescan_tick(
-    inner: &mut CoordinatorInner,
-    base_interval: Duration,
-    now: Instant,
-    now_unix: u64,
-) -> TransitionEffects {
+fn network_rescan_tick(inner: &mut CoordinatorInner, now: Instant, now_unix: u64) -> TransitionEffects {
     let cfg_snap = inner.config.clone();
     let mut effects = TransitionEffects::default();
     let mut started = 0usize;
     for slot in &mut inner.slots {
-        if network_slot_rescan_due(slot, base_interval, now, now_unix) {
+        if slot_rescan_due(slot, &cfg_snap.index, now, now_unix) {
             let target_snapshot = VolumeScopeSnapshot::from_config(
                 &cfg_snap,
                 Path::new(&slot.configured_path),
@@ -4811,13 +4874,26 @@ fn network_rescan_tick(
     effects
 }
 
+/// 卷是否到了按自身重扫设置应当重扫的时机
+fn slot_rescan_due(
+    slot: &VolumeSlot,
+    index: &crate::config::IndexConfig,
+    now: Instant,
+    now_unix: u64,
+) -> bool {
+    index
+        .effective_volume_rescan_minutes(&slot.configured_path)
+        .and_then(|minutes| effective_network_rescan_interval(true, minutes))
+        .is_some_and(|interval| network_slot_rescan_due(slot, interval, now, now_unix))
+}
+
 fn network_slot_rescan_due(
     slot: &VolumeSlot,
     base_interval: Duration,
     now: Instant,
     now_unix: u64,
 ) -> bool {
-    if slot.kind != VolumeKind::Network
+    if !slot.needs_rescan_for_updates()
         || slot.state != VolumeState::Online
         || slot.pending_confirm_reason.is_some()
     {
@@ -5034,6 +5110,89 @@ mod tests {
             IndexStore::new(),
         );
         assert!(!upsert_slot_record(&mut manifest, &pending), "待定路径没有稳定身份，不进入 manifest");
+    }
+
+    #[test]
+    fn update_mode_reflects_stream_availability_and_rescan_setting() {
+        let network = VolumeSlot::for_test(
+            "nas",
+            "/Volumes/NAS",
+            VolumeKind::Network,
+            VolumeIdentity::Network {
+                fstype: "smbfs".to_string(),
+                normalized_source: "nas/share".to_string(),
+                subpath: String::new(),
+            },
+            IndexStore::new(),
+        );
+        let local = VolumeSlot::for_test(
+            "disk",
+            "/Volumes/Disk",
+            VolumeKind::LocalExternal,
+            VolumeIdentity::LocalUuid {
+                uuid: "u".to_string(),
+                subpath: String::new(),
+            },
+            IndexStore::new(),
+        );
+        let no_journal = VolumeSlot {
+            stream_unavailable: true,
+            ..local.clone()
+        };
+        let mut index = crate::config::IndexConfig::default();
+
+        assert_eq!(local.update_mode(&index), VolumeUpdateMode::Live);
+        assert_eq!(
+            network.update_mode(&index),
+            VolumeUpdateMode::Manual { reason: ManualUpdateReason::NetworkShare, explicit: false }
+        );
+        assert_eq!(
+            no_journal.update_mode(&index),
+            VolumeUpdateMode::Manual { reason: ManualUpdateReason::NoEventJournal, explicit: false }
+        );
+
+        index.network_rescan_enabled = true;
+        index.network_rescan_minutes = 1440;
+        assert_eq!(network.update_mode(&index), VolumeUpdateMode::Periodic { minutes: 1440, explicit: false });
+        assert_eq!(no_journal.update_mode(&index), VolumeUpdateMode::Periodic { minutes: 1440, explicit: false });
+
+        index.set_volume_rescan("/Volumes/NAS", crate::config::VolumeRescanSetting::EveryMinutes(2880));
+        index.set_volume_rescan("/Volumes/Disk", crate::config::VolumeRescanSetting::Off);
+        assert_eq!(network.update_mode(&index), VolumeUpdateMode::Periodic { minutes: 2880, explicit: true });
+        assert_eq!(
+            no_journal.update_mode(&index),
+            VolumeUpdateMode::Manual { reason: ManualUpdateReason::NoEventJournal, explicit: true }
+        );
+        assert_eq!(local.update_mode(&index), VolumeUpdateMode::Live, "挂着实时事件流的卷不受重扫设置影响");
+    }
+
+    #[test]
+    fn volume_without_event_journal_is_not_reattached_within_the_same_mount_session() {
+        let snap = VolumeScopeSnapshot::from_config(
+            &AppConfig::default(),
+            Path::new("/Volumes/Quiet"),
+            Path::new("/Volumes/Quiet"),
+        );
+        let mut slot = VolumeSlot {
+            stream_unavailable: true,
+            ..VolumeSlot::for_test(
+                "quiet",
+                "/Volumes/Quiet",
+                VolumeKind::LocalExternal,
+                VolumeIdentity::LocalUuid {
+                    uuid: "q".to_string(),
+                    subpath: String::new(),
+                },
+                IndexStore::new(),
+            )
+        };
+        let mut effects = TransitionEffects::default();
+        enqueue_attach_stream_for_slot(&mut slot, snap.clone(), true, &mut effects);
+        assert!(effects.tasks.is_empty(), "同一挂载会话内不重复挂接，避免误判日志失效");
+
+        slot.stream_unavailable = false;
+        enqueue_attach_stream_for_slot(&mut slot, snap, true, &mut effects);
+        assert!(matches!(effects.tasks.as_slice(), [WorkerTask::AttachStream(_)]), "重新挂载后照常校验挂接");
     }
 
     #[test]
@@ -6913,8 +7072,10 @@ mod tests {
             scan_runs: 0,
         };
         inner.slots[2].last_sync_at = Some(now_unix);
+        inner.config.index.network_rescan_enabled = true;
+        inner.config.index.network_rescan_minutes = 1;
 
-        let effects = network_rescan_tick(&mut inner, Duration::from_secs(60), now, now_unix);
+        let effects = network_rescan_tick(&mut inner, now, now_unix);
         let scanned: Vec<_> = effects
             .tasks
             .iter()
@@ -6929,7 +7090,7 @@ mod tests {
         assert!(effects.tasks.iter().all(|task| matches!(task, WorkerTask::Scan(job) if job.serial_scan_required)));
 
         inner.slots[0].state = VolumeState::Online;
-        let again = network_rescan_tick(&mut inner, Duration::from_secs(60), now + Duration::from_secs(1), now_unix);
+        let again = network_rescan_tick(&mut inner, now + Duration::from_secs(1), now_unix);
         assert!(again.tasks.is_empty(), "刚触发过的槽位在冷却期内不重复发起");
     }
 
@@ -9237,6 +9398,10 @@ mod tests {
             ("ntfs", None, None, VolumeState::Online, None, false),
             // APFS UUID 不匹配 -> NeedsConfirmation(JournalInvalidated) 且保留旧缓存
             ("apfs", Some("APFS-UUID-OLD"), Some("APFS-UUID-NEW"), VolumeState::NeedsConfirmation, Some(VolumeConfirmReason::JournalInvalidated), true),
+            // APFS 之前有日志、本次读不到 -> 仍视为日志失效
+            ("apfs", Some("APFS-UUID-OLD"), None, VolumeState::NeedsConfirmation, Some(VolumeConfirmReason::JournalInvalidated), true),
+            // APFS 从未有过事件日志（上次与本次均无 UUID）-> 不误报日志重置，保持 Online 复用旧缓存
+            ("apfs", None, None, VolumeState::Online, None, true),
         ];
 
         for (idx, (fstype, saved_uuid, live_uuid, expected_state, expected_reason, expected_persistent)) in
@@ -9311,6 +9476,10 @@ mod tests {
             assert_eq!(st.supports_persistent_journal, *expected_persistent);
             assert_eq!(coord.scan_run_count(), 0);
             assert_eq!(st.entry_count, 1, "old cache must remain intact");
+            if *fstype == "apfs" && saved_uuid.is_none() && live_uuid.is_none() {
+                let slot_state = coord.inner.read();
+                assert!(slot_state.slots[0].stream_unavailable, "从未有日志的卷标记为无实时事件流，交由定时重扫");
+            }
 
             if *fstype == "exfat" && saved_uuid != live_uuid {
                 let updated_manifest = VolumeManifest::load_from_dir(&volumes_dir);

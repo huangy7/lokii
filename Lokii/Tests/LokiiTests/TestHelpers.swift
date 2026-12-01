@@ -74,7 +74,8 @@ enum TestFixture {
         hasCache: Bool = false,
         confirmReason: FfiVolumeConfirmReason? = nil,
         scannedCount: UInt64 = 0,
-        supportsPersistentJournal: Bool = true
+        supportsPersistentJournal: Bool = true,
+        updateMode: FfiVolumeUpdateMode = .live
     ) -> FfiVolumeStatus {
         FfiVolumeStatus(
             volumeId: volumeId,
@@ -89,7 +90,8 @@ enum TestFixture {
             hasCache: hasCache,
             confirmReason: confirmReason,
             scannedCount: scannedCount,
-            supportsPersistentJournal: supportsPersistentJournal
+            supportsPersistentJournal: supportsPersistentJournal,
+            updateMode: updateMode
         )
     }
 }

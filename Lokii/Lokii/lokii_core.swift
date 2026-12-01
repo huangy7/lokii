@@ -1004,6 +1004,11 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func searchWithSort(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool, sort: FfiSearchSort)  -> FfiSearchResponse
     
     /**
+     * 为单个卷设置定时重扫方式（按卷路径）；立即生效，无需重建索引。
+     */
+    func setVolumeRescan(configuredPath: String, setting: FfiVolumeRescanSetting)  -> Bool
+    
+    /**
      * Start the config file watcher for hot-reload.
      */
     func startConfigWatcher(eventHandler: EventHandler) 
@@ -1377,6 +1382,18 @@ open func searchWithSort(query: String, mode: FfiSearchMode, caseSensitivity: Ff
         FfiConverterTypeFfiCaseSensitivity_lower(caseSensitivity),
         FfiConverterBool.lower(includeOffline),
         FfiConverterTypeFfiSearchSort_lower(sort),$0
+    )
+})
+}
+    
+    /**
+     * 为单个卷设置定时重扫方式（按卷路径）；立即生效，无需重建索引。
+     */
+open func setVolumeRescan(configuredPath: String, setting: FfiVolumeRescanSetting) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_set_volume_rescan(self.uniffiClonePointer(),
+        FfiConverterString.lower(configuredPath),
+        FfiConverterTypeFfiVolumeRescanSetting_lower(setting),$0
     )
 })
 }
@@ -2427,10 +2444,11 @@ public struct FfiVolumeStatus {
     public var confirmReason: FfiVolumeConfirmReason?
     public var scannedCount: UInt64
     public var supportsPersistentJournal: Bool
+    public var updateMode: FfiVolumeUpdateMode
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(volumeId: String, configuredPath: String, activePath: String?, displayName: String, kind: String, state: FfiVolumeState, entryCount: UInt64, lastSyncAt: UInt64?, isRemounted: Bool, hasCache: Bool, confirmReason: FfiVolumeConfirmReason?, scannedCount: UInt64, supportsPersistentJournal: Bool) {
+    public init(volumeId: String, configuredPath: String, activePath: String?, displayName: String, kind: String, state: FfiVolumeState, entryCount: UInt64, lastSyncAt: UInt64?, isRemounted: Bool, hasCache: Bool, confirmReason: FfiVolumeConfirmReason?, scannedCount: UInt64, supportsPersistentJournal: Bool, updateMode: FfiVolumeUpdateMode) {
         self.volumeId = volumeId
         self.configuredPath = configuredPath
         self.activePath = activePath
@@ -2444,6 +2462,7 @@ public struct FfiVolumeStatus {
         self.confirmReason = confirmReason
         self.scannedCount = scannedCount
         self.supportsPersistentJournal = supportsPersistentJournal
+        self.updateMode = updateMode
     }
 }
 
@@ -2493,6 +2512,9 @@ extension FfiVolumeStatus: Equatable, Hashable {
         if lhs.supportsPersistentJournal != rhs.supportsPersistentJournal {
             return false
         }
+        if lhs.updateMode != rhs.updateMode {
+            return false
+        }
         return true
     }
 
@@ -2510,6 +2532,7 @@ extension FfiVolumeStatus: Equatable, Hashable {
         hasher.combine(confirmReason)
         hasher.combine(scannedCount)
         hasher.combine(supportsPersistentJournal)
+        hasher.combine(updateMode)
     }
 }
 
@@ -2534,7 +2557,8 @@ public struct FfiConverterTypeFfiVolumeStatus: FfiConverterRustBuffer {
                 hasCache: FfiConverterBool.read(from: &buf), 
                 confirmReason: FfiConverterOptionTypeFfiVolumeConfirmReason.read(from: &buf), 
                 scannedCount: FfiConverterUInt64.read(from: &buf), 
-                supportsPersistentJournal: FfiConverterBool.read(from: &buf)
+                supportsPersistentJournal: FfiConverterBool.read(from: &buf), 
+                updateMode: FfiConverterTypeFfiVolumeUpdateMode.read(from: &buf)
         )
     }
 
@@ -2552,6 +2576,7 @@ public struct FfiConverterTypeFfiVolumeStatus: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiVolumeConfirmReason.write(value.confirmReason, into: &buf)
         FfiConverterUInt64.write(value.scannedCount, into: &buf)
         FfiConverterBool.write(value.supportsPersistentJournal, into: &buf)
+        FfiConverterTypeFfiVolumeUpdateMode.write(value.updateMode, into: &buf)
     }
 }
 
@@ -2978,6 +3003,76 @@ public func FfiConverterTypeFfiFileType_lower(_ value: FfiFileType) -> RustBuffe
 
 
 extension FfiFileType: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum FfiManualUpdateReason {
+    
+    case networkShare
+    case noEventJournal
+}
+
+
+#if compiler(>=6)
+extension FfiManualUpdateReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiManualUpdateReason: FfiConverterRustBuffer {
+    typealias SwiftType = FfiManualUpdateReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiManualUpdateReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .networkShare
+        
+        case 2: return .noEventJournal
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiManualUpdateReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .networkShare:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .noEventJournal:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiManualUpdateReason_lift(_ buf: RustBuffer) throws -> FfiManualUpdateReason {
+    return try FfiConverterTypeFfiManualUpdateReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiManualUpdateReason_lower(_ value: FfiManualUpdateReason) -> RustBuffer {
+    return FfiConverterTypeFfiManualUpdateReason.lower(value)
+}
+
+
+extension FfiManualUpdateReason: Equatable, Hashable {}
 
 
 
@@ -3562,6 +3657,95 @@ extension FfiVolumeConfirmReason: Equatable, Hashable {}
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * 用户为单个卷选择的定时重扫方式
+ */
+
+public enum FfiVolumeRescanSetting {
+    
+    /**
+     * 跟随全局默认
+     */
+    case inherit
+    /**
+     * 不自动更新
+     */
+    case off
+    case every(minutes: UInt64
+    )
+}
+
+
+#if compiler(>=6)
+extension FfiVolumeRescanSetting: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVolumeRescanSetting: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVolumeRescanSetting
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVolumeRescanSetting {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .inherit
+        
+        case 2: return .off
+        
+        case 3: return .every(minutes: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVolumeRescanSetting, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .inherit:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .off:
+            writeInt(&buf, Int32(2))
+        
+        
+        case let .every(minutes):
+            writeInt(&buf, Int32(3))
+            FfiConverterUInt64.write(minutes, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVolumeRescanSetting_lift(_ buf: RustBuffer) throws -> FfiVolumeRescanSetting {
+    return try FfiConverterTypeFfiVolumeRescanSetting.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVolumeRescanSetting_lower(_ value: FfiVolumeRescanSetting) -> RustBuffer {
+    return FfiConverterTypeFfiVolumeRescanSetting.lower(value)
+}
+
+
+extension FfiVolumeRescanSetting: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiVolumeState {
     
@@ -3645,6 +3829,94 @@ public func FfiConverterTypeFfiVolumeState_lower(_ value: FfiVolumeState) -> Rus
 
 
 extension FfiVolumeState: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * 卷内容如何保持最新；`explicit` 表示用户已为该卷单独设置过重扫方式
+ */
+
+public enum FfiVolumeUpdateMode {
+    
+    case live
+    case periodic(minutes: UInt64, explicit: Bool
+    )
+    case manual(reason: FfiManualUpdateReason, explicit: Bool
+    )
+}
+
+
+#if compiler(>=6)
+extension FfiVolumeUpdateMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiVolumeUpdateMode: FfiConverterRustBuffer {
+    typealias SwiftType = FfiVolumeUpdateMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiVolumeUpdateMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .live
+        
+        case 2: return .periodic(minutes: try FfiConverterUInt64.read(from: &buf), explicit: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 3: return .manual(reason: try FfiConverterTypeFfiManualUpdateReason.read(from: &buf), explicit: try FfiConverterBool.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiVolumeUpdateMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .live:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .periodic(minutes,explicit):
+            writeInt(&buf, Int32(2))
+            FfiConverterUInt64.write(minutes, into: &buf)
+            FfiConverterBool.write(explicit, into: &buf)
+            
+        
+        case let .manual(reason,explicit):
+            writeInt(&buf, Int32(3))
+            FfiConverterTypeFfiManualUpdateReason.write(reason, into: &buf)
+            FfiConverterBool.write(explicit, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVolumeUpdateMode_lift(_ buf: RustBuffer) throws -> FfiVolumeUpdateMode {
+    return try FfiConverterTypeFfiVolumeUpdateMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiVolumeUpdateMode_lower(_ value: FfiVolumeUpdateMode) -> RustBuffer {
+    return FfiConverterTypeFfiVolumeUpdateMode.lower(value)
+}
+
+
+extension FfiVolumeUpdateMode: Equatable, Hashable {}
 
 
 
@@ -4047,6 +4319,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_search_with_sort() != 49413) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_lokiicore_set_volume_rescan() != 61481) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_start_config_watcher() != 32031) {

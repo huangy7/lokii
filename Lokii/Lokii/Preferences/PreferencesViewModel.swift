@@ -1165,6 +1165,15 @@ class PreferencesViewModel: ObservableObject {
         }
     }
 
+    /// 卷级更新方式与其他卷动作一样即时生效，不进入「保存」草稿：它只影响后台重扫节奏，不改变索引范围。
+    func setVolumeRescan(path: String, setting: FfiVolumeRescanSetting) {
+        volumeActionErrorMessage = nil
+        engine.setVolumeRescan(configuredPath: path, setting: setting) { [weak self] outcome in
+            guard let self, !outcome.succeeded else { return }
+            self.volumeActionErrorMessage = outcome.errorMessage ?? L("prefs.volume.actionFailed")
+        }
+    }
+
     func clearVolumeCache(path: String) {
         volumeActionErrorMessage = nil
         engine.clearVolumeCache(pathOrId: path) { [weak self] outcome in

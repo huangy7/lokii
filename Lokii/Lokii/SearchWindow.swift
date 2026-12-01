@@ -103,6 +103,14 @@ final class SearchWindow: NSWindowController {
     private var statusText: LocalizedText = .key("search.indexing") {
         didSet { updateStatusLabel() }
     }
+    /// 外置卷/网络卷后台扫描摘要；本地索引重建期间让位给重建进度
+    private var volumeScanText: String? {
+        didSet {
+            guard volumeScanText != oldValue else { return }
+            updateStatusLabel()
+            syncInlineProgress()
+        }
+    }
     private var searchMatchText: LocalizedText? = nil {
         didSet { updateStatusLabel() }
     }
@@ -122,8 +130,8 @@ final class SearchWindow: NSWindowController {
     private var indexingState: IndexPhase { engine.indexStatus.phase }
     private var indexStatusCancellables: Set<AnyCancellable> = []
     private var volumeStatusCancellable: AnyCancellable?
-    /// 本次会话中用户点「稍后再说」收起的待确认卷 ID 集合；有新卷进入待确认或重启后自动重新展示。
-    private var dismissedConfirmVolumeIds: Set<String> = []
+    /// 本次运行中用户收起的横幅记录；有新卷进入对应状态或重启后自动重新展示。
+    private var bannerDismissals = VolumeBannerDismissals()
 
     init(engine: SearchEngine) {
         self.engine = engine
@@ -190,23 +198,22 @@ final class SearchWindow: NSWindowController {
         searchResultsViewController.onVolumeBannerConfirmAll = { [weak engine] in
             engine?.confirmAllPendingVolumeScans()
         }
-        searchResultsViewController.onVolumeBannerCancelSyncing = { [weak engine] in
+        searchResultsViewController.onCancelVolumeScan = { [weak engine] status in
+            engine?.cancelVolumeScan(pathOrId: status.volumeId)
+        }
+        searchResultsViewController.onVolumeBannerChooseRescan = { [weak engine] volumes, setting in
             guard let engine else { return }
-            let syncingVolumes = engine.getVolumeStatuses().filter { $0.state == .syncing }
-            for status in syncingVolumes {
-                engine.cancelVolumeScan(pathOrId: status.volumeId)
+            for status in volumes {
+                engine.setVolumeRescan(configuredPath: status.configuredPath, setting: setting)
             }
         }
-        searchResultsViewController.onVolumeBannerManage = {
-            (NSApp.delegate as? AppDelegate)?.openIndexPreferences()
-        }
-        searchResultsViewController.onVolumeBannerDismiss = { [weak self, weak engine] in
+        searchResultsViewController.onVolumeBannerDismiss = { [weak self, weak engine] state in
             guard let self, let engine else { return }
-            let pendingIds = engine.getVolumeStatuses()
-                .filter { $0.state == .needsConfirmation }
-                .map(\.volumeId)
-            self.dismissedConfirmVolumeIds.formUnion(pendingIds)
+            self.bannerDismissals.dismiss(state)
             self.refreshVolumeBanner(with: engine.getVolumeStatuses())
+        }
+        searchResultsViewController.onVolumeBannerConfigure = {
+            (NSApp.delegate as? AppDelegate)?.openIndexPreferences()
         }
         volumeStatusCancellable = engine.$volumeStatuses
             .receive(on: DispatchQueue.main)
@@ -314,14 +321,18 @@ final class SearchWindow: NSWindowController {
     }
 
     private func refreshVolumeBanner(with statuses: [FfiVolumeStatus]) {
-        // 离开待确认态（例如确认扫描完成后或取消回退前）自动从收起集合清理，确保后续再次需要确认时正常弹出。
-        let currentPendingIds = Set(statuses.filter { $0.state == .needsConfirmation }.map(\.volumeId))
-        dismissedConfirmVolumeIds.formIntersection(currentPendingIds)
+        // 卷离开对应状态（如确认扫描完成、拔出后重新插入）即从收起记录清理，确保后续再次进入时正常弹出。
+        bannerDismissals.prune(against: statuses)
         let bannerState = VolumeBannerResolver.resolve(
             statuses: statuses,
-            dismissedVolumeIds: dismissedConfirmVolumeIds
+            dismissals: bannerDismissals
         )
         searchResultsViewController.updateVolumeBanner(state: bannerState)
+
+        // 卷扫描进度与本地重建同在底栏右侧呈现，顶部提示条只留给需要用户决定的事
+        let syncing = VolumeScanProgress.syncingVolumes(in: statuses)
+        searchResultsViewController.updateVolumeScanProgress(syncing)
+        volumeScanText = VolumeScanProgress.summary(for: syncing)
     }
 
     override func showWindow(_ sender: Any?) {
@@ -755,14 +766,15 @@ final class SearchWindow: NSWindowController {
     }
 
     private func updateStatusLabel() {
+        let base = (isInlineProgressActive ? nil : volumeScanText) ?? statusText.string
         let formatted: String
         if let match = searchMatchText, !match.string.isEmpty {
             let template = L("search.statusWithMatches")
             formatted = template == "search.statusWithMatches"
-                ? "\(match.string) | \(statusText.string)"
-                : String(format: template, match.string, statusText.string)
+                ? "\(match.string) | \(base)"
+                : String(format: template, match.string, base)
         } else {
-            formatted = statusText.string
+            formatted = base
         }
         searchResultsViewController.updateStatusText(formatted)
     }
@@ -1100,14 +1112,21 @@ final class SearchWindow: NSWindowController {
 
     private func showInlineProgress() {
         isInlineProgressActive = true
-        searchResultsViewController.setInlineProgressVisible(true)
+        syncInlineProgress()
+        updateStatusLabel()
         searchField.placeholderString = L("search.indexingIncomplete")
     }
 
     private func hideInlineProgress() {
         isInlineProgressActive = false
-        searchResultsViewController.setInlineProgressVisible(false)
+        syncInlineProgress()
+        updateStatusLabel()
         searchField.placeholderString = originalSearchPlaceholder
+    }
+
+    /// 本地重建与卷扫描共用底栏转圈：任一进行中即显示
+    private func syncInlineProgress() {
+        searchResultsViewController.setInlineProgressVisible(isInlineProgressActive || volumeScanText != nil)
     }
 
     // MARK: - Rebuild Action

@@ -535,6 +535,26 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// 为单个卷设置定时重扫方式；核心立即落盘并推送卷状态，无需重建索引。
+    func setVolumeRescan(
+        configuredPath: String,
+        setting: FfiVolumeRescanSetting,
+        completion: ((FileActionOutcome) -> Void)? = nil
+    ) {
+        volumeEventQueue.async { [weak self] in
+            guard let self else { return }
+            let saved = self.core.setVolumeRescan(configuredPath: configuredPath, setting: setting)
+            self.refreshVolumeStatusesSync()
+            if let completion {
+                let outcome = FileActionOutcome(
+                    succeeded: saved,
+                    errorMessage: saved ? nil : L("prefs.volume.actionFailed")
+                )
+                DispatchQueue.main.async { completion(outcome) }
+            }
+        }
+    }
+
     /// Clear cached index entries for an offline or unmounted volume slot.
     func clearVolumeCache(pathOrId: String, completion: ((FileActionOutcome) -> Void)? = nil) {
         volumeEventQueue.async { [weak self] in
@@ -708,6 +728,13 @@ extension FfiVolumeStatus {
         status.scannedCount = other.scannedCount
         return status == other
     }
+
+    /// 在线、无法实时更新、且仍跟随全局默认（默认未开启定时重扫）的卷：用户可能并不知道改动不会自动进入索引，
+    /// 需要提示一次让其做出选择。任一选择都会写入该卷的独立设置（explicit），提示随之永久消失。
+    var awaitsUpdateModeChoice: Bool {
+        guard state == .online, case let .manual(_, explicit) = updateMode else { return false }
+        return !explicit
+    }
 }
 
 /// 协调主窗口底栏、全局菜单/快捷键与设置页三处手动「重建索引」入口的作用域决策与确认弹窗。
@@ -767,36 +794,57 @@ enum ManualRebuildCoordinator {
     }
 }
 
-/// 主窗口顶部非阻塞外置卷状态横幅的展示状态模型。
+/// 主窗口顶部内嵌提示条的展示状态。只承载需要用户做决定的事；扫描进度属于后台状态，显示在底栏。
 enum VolumeBannerState: Equatable {
     case hidden
-    case syncing(volumes: [FfiVolumeStatus], totalScanned: UInt64, hasPendingConfirmations: Bool)
     case needsConfirmation(volumes: [FfiVolumeStatus])
+    /// 在线卷不会自动更新且用户尚未为其选择更新方式
+    case manualUpdate(volumes: [FfiVolumeStatus])
 }
 
-/// 纯函数状态解析器：按「扫描中 > 待确认 > 隐藏」优先级与会话级收起集合推导横幅状态与展示文案。
+/// 会话级横幅收起记录，按横幅类别分开记：卷离开对应状态即遗忘，下次再进入该状态时重新提示。
+/// 两类分开是因为同一块卷可能先被收起「待确认」，扫描完成后又需要「不会自动更新」的提示。
+struct VolumeBannerDismissals: Equatable {
+    var confirmation: Set<String> = []
+    var manualUpdate: Set<String> = []
+
+    mutating func dismiss(_ state: VolumeBannerState) {
+        switch state {
+        case let .needsConfirmation(volumes):
+            confirmation.formUnion(volumes.map(\.volumeId))
+        case let .manualUpdate(volumes):
+            manualUpdate.formUnion(volumes.map(\.volumeId))
+        case .hidden:
+            break
+        }
+    }
+
+    mutating func prune(against statuses: [FfiVolumeStatus]) {
+        confirmation.formIntersection(statuses.filter { $0.state == .needsConfirmation }.map(\.volumeId))
+        // 手动重扫会让卷短暂进入扫描中；只在卷离线或用户已做出选择时才遗忘，避免重扫完成后提示又冒出来。
+        manualUpdate.formIntersection(statuses.filter { status in
+            guard status.state != .offline, status.state != .missing,
+                  case let .manual(_, explicit) = status.updateMode else { return false }
+            return !explicit
+        }.map(\.volumeId))
+    }
+}
+
+/// 纯函数状态解析器：按「待确认 > 不会自动更新 > 隐藏」优先级与会话级收起记录推导横幅状态与展示文案。
 enum VolumeBannerResolver {
     static func resolve(
         statuses: [FfiVolumeStatus],
-        dismissedVolumeIds: Set<String>
+        dismissals: VolumeBannerDismissals
     ) -> VolumeBannerState {
-        let syncing = statuses.filter { $0.state == .syncing }
         let pending = statuses.filter { $0.state == .needsConfirmation }
-
-        if !syncing.isEmpty {
-            let totalScanned = syncing.reduce(UInt64(0)) { $0 &+ $1.scannedCount }
-            return .syncing(
-                volumes: syncing,
-                totalScanned: totalScanned,
-                hasPendingConfirmations: !pending.isEmpty
-            )
+        if pending.contains(where: { !dismissals.confirmation.contains($0.volumeId) }) {
+            return .needsConfirmation(volumes: pending)
         }
 
-        if !pending.isEmpty {
-            let hasUndismissed = pending.contains { !dismissedVolumeIds.contains($0.volumeId) }
-            if hasUndismissed {
-                return .needsConfirmation(volumes: pending)
-            }
+        // 只列出未收起的卷：横幅按钮会作用于列出的全部卷，不能替用户已收起的卷做决定。
+        let manual = statuses.filter { $0.awaitsUpdateModeChoice && !dismissals.manualUpdate.contains($0.volumeId) }
+        if !manual.isEmpty {
+            return .manualUpdate(volumes: manual)
         }
 
         return .hidden
@@ -816,38 +864,61 @@ enum VolumeBannerResolver {
         switch state {
         case .hidden:
             return ""
-        case let .syncing(volumes, totalScanned, _):
-            guard let first = volumes.first else { return "" }
-            let name = displayName(for: first)
-            if volumes.count == 1 {
-                if totalScanned > 0 {
-                    return String(format: localize("volume.banner.syncing.single"), name, formatFileCount(totalScanned))
-                }
-                return String(format: localize("volume.banner.syncing.singleNoCount"), name)
-            } else {
-                if totalScanned > 0 {
-                    return String(format: localize("volume.banner.syncing.multi"), name, volumes.count, formatFileCount(totalScanned))
-                }
-                return String(format: localize("volume.banner.syncing.multiNoCount"), name, volumes.count)
-            }
         case let .needsConfirmation(volumes):
             guard let first = volumes.first else { return "" }
             let name = displayName(for: first)
-            if volumes.count == 1 {
-                switch first.confirmReason ?? .initialScan {
-                case .initialScan:
-                    return String(format: localize("volume.banner.confirm.initialScan"), name)
-                case .filterWidened:
-                    return String(format: localize("volume.banner.confirm.filterWidened"), name)
-                case .journalInvalidated:
-                    return String(format: localize("volume.banner.confirm.journalInvalidated"), name)
-                case .schemaUpgrade:
-                    return String(format: localize("volume.banner.confirm.schemaUpgrade"), name)
-                }
-            } else {
+            guard volumes.count == 1 else {
                 return String(format: localize("volume.banner.confirm.multi"), name, volumes.count)
             }
+            switch first.confirmReason ?? .initialScan {
+            case .initialScan:
+                return String(format: localize("volume.banner.confirm.initialScan"), name)
+            case .filterWidened:
+                return String(format: localize("volume.banner.confirm.filterWidened"), name)
+            case .journalInvalidated:
+                return String(format: localize("volume.banner.confirm.journalInvalidated"), name)
+            case .schemaUpgrade:
+                return String(format: localize("volume.banner.confirm.schemaUpgrade"), name)
+            }
+        case let .manualUpdate(volumes):
+            guard let first = volumes.first else { return "" }
+            let name = displayName(for: first)
+            if volumes.count > 1 {
+                return String(format: localize("volume.banner.manual.multi"), name, volumes.count)
+            }
+            guard case let .manual(reason, _) = first.updateMode else { return "" }
+            switch reason {
+            case .networkShare:
+                return String(format: localize("volume.banner.manual.networkShare"), name)
+            case .noEventJournal:
+                return String(format: localize("volume.banner.manual.noEventJournal"), name)
+            }
         }
+    }
+}
+
+/// 外置卷/网络卷后台扫描在底栏的进度摘要，与本地索引重建共用底栏位置。
+enum VolumeScanProgress {
+    static func syncingVolumes(in statuses: [FfiVolumeStatus]) -> [FfiVolumeStatus] {
+        statuses.filter { $0.state == .syncing }
+    }
+
+    /// 没有卷在扫描时返回 nil，底栏回到常规索引计数
+    static func summary(
+        for syncing: [FfiVolumeStatus],
+        localize: (String) -> String = { L($0) }
+    ) -> String? {
+        guard let first = syncing.first else { return nil }
+        let name = VolumeBannerResolver.displayName(for: first)
+        let total = syncing.reduce(UInt64(0)) { $0 &+ $1.scannedCount }
+        if syncing.count == 1 {
+            return total > 0
+                ? String(format: localize("volume.scanProgress.single"), name, formatFileCount(total))
+                : String(format: localize("volume.scanProgress.singleNoCount"), name)
+        }
+        return total > 0
+            ? String(format: localize("volume.scanProgress.multi"), syncing.count, formatFileCount(total))
+            : String(format: localize("volume.scanProgress.multiNoCount"), syncing.count)
     }
 }
 

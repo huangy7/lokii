@@ -40,10 +40,16 @@ struct DiskImage {
     image: PathBuf,
     volume_name: String,
     mount_point: Option<PathBuf>,
+    /// 以不浏览方式挂载：fseventsd 不为该卷记录事件日志，用来模拟挂不上实时事件流的本地卷
+    nobrowse: bool,
 }
 
 impl DiskImage {
     fn create(dir: &Path, volume_name: &str) -> Self {
+        Self::create_with(dir, volume_name, false)
+    }
+
+    fn create_with(dir: &Path, volume_name: &str, nobrowse: bool) -> Self {
         let image = dir.join(format!("{volume_name}.dmg"));
         run(
             "hdiutil",
@@ -54,15 +60,20 @@ impl DiskImage {
             image,
             volume_name: volume_name.to_string(),
             mount_point: None,
+            nobrowse,
         };
         disk.attach();
         disk
     }
 
     fn attach(&mut self) -> PathBuf {
-        // 不能用 -nobrowse：该挂载方式下 fseventsd 不为卷记录事件日志，与真实外置盘行为不符
-        let out = Command::new("hdiutil")
-            .args(["attach"])
+        // 常规用例不能用 -nobrowse：该挂载方式下 fseventsd 不为卷记录事件日志，与真实外置盘行为不符
+        let mut cmd = Command::new("hdiutil");
+        cmd.arg("attach");
+        if self.nobrowse {
+            cmd.arg("-nobrowse");
+        }
+        let out = cmd
             .arg(&self.image)
             .output()
             .expect("hdiutil attach");
@@ -77,15 +88,25 @@ impl DiskImage {
         mount
     }
 
+    /// 普通推出可能因 Spotlight 等系统进程正在读取新卷而暂时被占用，按真实用户行为短暂重试；
+    /// 失败时保留挂载点记录，确保析构时仍能强制卸载，不在系统中残留测试卷
     fn detach(&mut self, force: bool) {
-        if let Some(mount) = self.mount_point.take() {
-            let mut args = vec!["detach", "-quiet"];
-            if force {
-                args.push("-force");
-            }
-            let status = Command::new("hdiutil").args(&args).arg(&mount).status().expect("hdiutil detach");
-            assert!(status.success(), "hdiutil detach failed for {mount:?}");
+        let Some(mount) = self.mount_point.clone() else {
+            return;
+        };
+        let mut args = vec!["detach", "-quiet"];
+        if force {
+            args.push("-force");
         }
+        for attempt in 0..10 {
+            let status = Command::new("hdiutil").args(&args).arg(&mount).status().expect("hdiutil detach");
+            if status.success() {
+                self.mount_point = None;
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500 * (attempt + 1)));
+        }
+        panic!("hdiutil detach failed for {mount:?}");
     }
 
     fn mount(&self) -> &Path {
@@ -368,6 +389,42 @@ fn volume_e2e_disk_image_lifecycle_through_core_and_cli() {
     wait_state(&core, &mount, FfiVolumeState::Online, Duration::from_secs(60));
     step("B9 离线重启后启动即离线且缓存可检索，插盘后恢复在线");
 
+    // 无事件日志的本地卷：判定为「不自动更新」；按卷开启定时重扫后改动随重扫进入索引
+    let quiet_name = format!("LokiiE2EQuiet{}", std::process::id());
+    let mut quiet_disk = DiskImage::create_with(tmp.path(), &quiet_name, true);
+    let quiet = quiet_disk.mount().to_path_buf();
+    write(&quiet.join("e2e_quiet_alpha.txt"), "x");
+    set_index(&core, &[&local_root, &mount, &quiet], &["node_modules", "skipme"]);
+    wait_state(&core, &quiet, FfiVolumeState::Online, Duration::from_secs(60));
+    wait_until("无事件日志卷判定为不自动更新", Duration::from_secs(20), || {
+        update_mode(&core, &quiet)
+            == FfiVolumeUpdateMode::Manual { reason: FfiManualUpdateReason::NoEventJournal, explicit: false }
+    });
+    assert_eq!(update_mode(&core, &mount), FfiVolumeUpdateMode::Live, "有事件日志的卷仍为实时");
+    let quiet_new = quiet.join("e2e_quiet_new.txt");
+    write(&quiet_new, "x");
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(!core_finds(&core, "e2e_quiet_new", &quiet_new), "无事件日志卷的改动不会实时进入索引");
+    assert!(core.set_volume_rescan(quiet.to_string_lossy().into_owned(), FfiVolumeRescanSetting::Every { minutes: 1 }));
+    assert_eq!(update_mode(&core, &quiet), FfiVolumeUpdateMode::Periodic { minutes: 1, explicit: true });
+    wait_until("按卷定时重扫补入改动", Duration::from_secs(100), || core_finds(&core, "e2e_quiet_new", &quiet_new));
+    assert_eq!(volume_status(&core, &quiet).unwrap().state, FfiVolumeState::Online, "配置变更不应把无日志卷打回待确认");
+    step("无事件日志的本地卷判定为不自动更新，按卷开启定时重扫后改动随重扫进入索引");
+
+    // 无事件日志的卷重新挂载：没有日志可言，不能误报「日志已重置」进入待确认，否则定时重扫会被挡住
+    core.notify_volume_will_unmount(quiet.to_string_lossy().into_owned());
+    quiet_disk.detach(false);
+    core.notify_volume_did_unmount(quiet.to_string_lossy().into_owned());
+    wait_state(&core, &quiet, FfiVolumeState::Offline, Duration::from_secs(20));
+    quiet_disk.attach();
+    core.notify_volume_mounted(quiet.to_string_lossy().into_owned());
+    wait_state(&core, &quiet, FfiVolumeState::Online, Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(volume_status(&core, &quiet).unwrap().state, FfiVolumeState::Online, "重新挂载后保持在线而非待确认");
+    assert_eq!(update_mode(&core, &quiet), FfiVolumeUpdateMode::Periodic { minutes: 1, explicit: true });
+    step("无事件日志的卷重新挂载后保持在线，按卷定时重扫继续生效");
+    drop(quiet_disk);
+
     // D4：移除外置盘路径 -> 槽位消失，检索不到该盘文件
     set_index(&core, &[&local_root], &["node_modules", "skipme"]);
     wait_until("移除外置盘路径", Duration::from_secs(20), || {
@@ -438,6 +495,10 @@ impl Drop for WebDavVolume {
     }
 }
 
+fn update_mode(core: &LokiiCore, mount: &Path) -> FfiVolumeUpdateMode {
+    volume_status(core, mount).expect("volume status").update_mode
+}
+
 fn set_network_rescan(core: &LokiiCore, enabled: bool, minutes: u64) {
     let mut cfg = core.get_config();
     cfg.index.network_rescan_enabled = enabled;
@@ -483,23 +544,48 @@ fn volume_e2e_network_share_lifecycle_through_core_and_cli() {
     wait_until("命令行检索到网络卷文件", Duration::from_secs(10), || cli_finds(&home, "e2e_net_alpha", &alpha));
     step("C1 新增网络卷路径后扫描并在线，命令行可检索");
 
-    // 现状记录：服务器端改动在未开启定时重扫时不会进入索引
+    // 默认（全局定时重扫关闭）：判定为不自动更新，服务器端改动不会进入索引
+    assert_eq!(
+        update_mode(&core, &mount),
+        FfiVolumeUpdateMode::Manual { reason: FfiManualUpdateReason::NetworkShare, explicit: false }
+    );
     write(&share.join("e2e_net_remote.txt"), "remote");
     let remote = mount.join("e2e_net_remote.txt");
     std::thread::sleep(Duration::from_secs(8));
     assert!(!cli_finds(&home, "e2e_net_remote", &remote), "未开启定时重扫时不应自动出现");
-    step("现状 未开启定时重扫时，服务器端新增文件不会自动进入索引");
+    step("默认不自动更新：状态如实标注，服务器端新增文件不会进入索引");
 
-    // C4：开启定时重扫（最短 1 分钟）-> 到期后自动重扫补入；刚扫完的冷却期内不重复扫
-    set_network_rescan(&core, true, 1);
-    wait_until("定时重扫补入服务器端新增文件", Duration::from_secs(100), || {
+    // 全局默认开启：未单独设置的卷跟随默认
+    set_network_rescan(&core, true, 720);
+    assert_eq!(update_mode(&core, &mount), FfiVolumeUpdateMode::Periodic { minutes: 720, explicit: false });
+    set_network_rescan(&core, false, 1440);
+    step("未单独设置的卷跟随全局默认的重扫间隔");
+
+    // C4：按卷设置 1 分钟间隔 -> 到期自动重扫补入；冷却期内不重复扫描
+    let mount_str = mount.to_string_lossy().into_owned();
+    assert!(core.set_volume_rescan(mount_str.clone(), FfiVolumeRescanSetting::Every { minutes: 1 }));
+    assert_eq!(update_mode(&core, &mount), FfiVolumeUpdateMode::Periodic { minutes: 1, explicit: true });
+    wait_until("按卷定时重扫补入服务器端新增文件", Duration::from_secs(100), || {
         cli_finds(&home, "e2e_net_remote", &remote)
     });
     let synced_at = volume_status(&core, &mount).unwrap().last_sync_at;
     std::thread::sleep(Duration::from_secs(20));
     assert_eq!(volume_status(&core, &mount).unwrap().last_sync_at, synced_at, "冷却期内不应再次重扫");
+    step("C4 按卷设置间隔后到期自动补入，冷却期内不重复扫描");
+
+    // 按卷关闭：即使全局默认开启，该卷也不再定时重扫
+    set_network_rescan(&core, true, 1);
+    assert!(core.set_volume_rescan(mount_str.clone(), FfiVolumeRescanSetting::Off));
+    assert_eq!(
+        update_mode(&core, &mount),
+        FfiVolumeUpdateMode::Manual { reason: FfiManualUpdateReason::NetworkShare, explicit: true }
+    );
+    let silenced_at = volume_status(&core, &mount).unwrap().last_sync_at;
+    std::thread::sleep(Duration::from_secs(75));
+    assert_eq!(volume_status(&core, &mount).unwrap().last_sync_at, silenced_at, "按卷关闭后不应重扫");
+    assert!(core.set_volume_rescan(mount_str.clone(), FfiVolumeRescanSetting::Inherit));
     set_network_rescan(&core, false, 1440);
-    step("C4 开启定时重扫后到期自动补入，冷却期内不重复扫描");
+    step("按卷关闭后即使全局开启也不重扫；恢复跟随默认后移除覆盖");
 
     // C2：断开（卸载）-> 卷监控判定离线，离线缓存可检索并带离线标记
     net.unmount();

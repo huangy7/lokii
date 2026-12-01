@@ -682,14 +682,66 @@ private struct CustomNetworkRescanSheet: View {
     }
 }
 
+// MARK: - Volume Update Mode Choice
+/// 卷行「更新方式」选择器的取值。`custom` 只是打开自定义间隔面板的菜单入口，不对应任何设置。
+enum VolumeRescanChoice: Hashable {
+    case inherit
+    case off
+    case every(minutes: Int)
+    case custom
+
+    /// 由核心推导的更新方式反推当前选择；实时更新的卷不需要重扫，没有可选项。
+    init?(updateMode: FfiVolumeUpdateMode) {
+        switch updateMode {
+        case .live:
+            return nil
+        case let .periodic(minutes, explicit):
+            self = explicit ? .every(minutes: Int(minutes)) : .inherit
+        case let .manual(_, explicit):
+            self = explicit ? .off : .inherit
+        }
+    }
+
+    var setting: FfiVolumeRescanSetting? {
+        switch self {
+        case .inherit: return .inherit
+        case .off: return .off
+        case let .every(minutes): return .every(minutes: UInt64(minutes))
+        case .custom: return nil
+        }
+    }
+
+    /// 与全局「定时重扫」下拉使用同一套间隔文案，只多出「默认」与「关闭」两项，行内占位也短。
+    func label(localize: (String) -> String = { L($0) }) -> String {
+        switch self {
+        case .inherit:
+            return localize("prefs.volume.updateMode.inherit")
+        case .off:
+            return localize("prefs.networkRescan.off")
+        case let .every(minutes):
+            if PreferencesIndexPane.networkRescanPresetMinutes.contains(minutes) {
+                return PreferencesIndexPane.networkRescanIntervalLabel(minutes: minutes)
+            }
+            return PreferencesIndexPane.networkRescanCustomIntervalLabel(minutes: minutes)
+        case .custom:
+            return localize("prefs.networkRescan.customAction")
+        }
+    }
+}
+
 // MARK: - Managed Volume Row
 private struct ManagedVolumeRow: View {
     let item: ManagedVolumeItem
+    /// 已保存的全局默认重扫间隔；nil 表示默认不定时重扫
+    let inheritedRescanMinutes: Int?
     let onToggle: (Bool) -> Void
     let onRescan: () -> Void
     let onConfirmScan: () -> Void
     let onCancelScan: () -> Void
     let onClearCache: () -> Void
+    let onSetRescan: (FfiVolumeRescanSetting) -> Void
+
+    @State private var isCustomRescanSheetPresented = false
 
     private var iconName: String {
         item.kind == "network" ? "externaldrive.connected.to.line.below" : "externaldrive"
@@ -722,6 +774,7 @@ private struct ManagedVolumeRow: View {
                     Text(item.displayName)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .layoutPriority(1)
 
                     statusBadge
                 }
@@ -742,6 +795,8 @@ private struct ManagedVolumeRow: View {
             }
 
             Spacer(minLength: 8)
+
+            updateModeControl
 
             actionControl
 
@@ -854,6 +909,91 @@ private struct ManagedVolumeRow: View {
                     .fixedSize()
             }
         }
+    }
+
+    /// 卷离线时核心不再持有实时事件流信息（离线会重置「无事件日志」判定），此时不展示更新方式以免误报。
+    private var mountedUpdateMode: FfiVolumeUpdateMode? {
+        guard item.isIndexed && item.isSavedIndexed, let status = item.status,
+              status.state != .offline, status.state != .missing else { return nil }
+        return status.updateMode
+    }
+
+    @ViewBuilder
+    private var updateModeControl: some View {
+        if let mode = mountedUpdateMode {
+            if let current = VolumeRescanChoice(updateMode: mode) {
+                Picker("", selection: rescanChoiceBinding(current: current)) {
+                    rescanChoiceOptions(current: current)
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+                .help(updateModeHelp(mode, current: current))
+                .sheet(isPresented: $isCustomRescanSheetPresented) {
+                    CustomNetworkRescanSheet(initialMinutes: customSheetInitialMinutes(current)) { totalMinutes in
+                        onSetRescan(.every(minutes: UInt64(totalMinutes)))
+                    }
+                }
+            } else {
+                Text(L("prefs.volume.updateMode.live"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize()
+                    .help(L("prefs.volume.updateMode.live.help"))
+            }
+        }
+    }
+
+    private func rescanChoiceBinding(current: VolumeRescanChoice) -> Binding<VolumeRescanChoice> {
+        Binding(
+            get: { current },
+            set: { choice in
+                if let setting = choice.setting {
+                    onSetRescan(setting)
+                } else {
+                    isCustomRescanSheetPresented = true
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func rescanChoiceOptions(current: VolumeRescanChoice) -> some View {
+        Text(VolumeRescanChoice.inherit.label()).tag(VolumeRescanChoice.inherit)
+        Text(VolumeRescanChoice.off.label()).tag(VolumeRescanChoice.off)
+        Divider()
+        ForEach(PreferencesIndexPane.networkRescanPresetMinutes, id: \.self) { minutes in
+            Text(VolumeRescanChoice.every(minutes: minutes).label())
+                .tag(VolumeRescanChoice.every(minutes: minutes))
+        }
+        if case let .every(minutes) = current, !PreferencesIndexPane.networkRescanPresetMinutes.contains(minutes) {
+            Text(current.label()).tag(current)
+        }
+        Divider()
+        Text(VolumeRescanChoice.custom.label()).tag(VolumeRescanChoice.custom)
+    }
+
+    /// 「默认」在行内不写明间隔，悬停提示补上它当前实际对应的全局设置。
+    private func updateModeHelp(_ mode: FfiVolumeUpdateMode, current: VolumeRescanChoice) -> String {
+        let reasonHelp: String
+        if case let .manual(reason, _) = mode {
+            switch reason {
+            case .networkShare: reasonHelp = L("prefs.volume.updateMode.networkShare.help")
+            case .noEventJournal: reasonHelp = L("prefs.volume.updateMode.noEventJournal.help")
+            }
+        } else {
+            reasonHelp = L("prefs.volume.updateMode.periodic.help")
+        }
+        guard current == .inherit else { return reasonHelp }
+        let inherited = inheritedRescanMinutes.map { PreferencesIndexPane.networkRescanIntervalLabel(minutes: $0) }
+            ?? L("prefs.networkRescan.off")
+        return String(format: L("prefs.volume.updateMode.inherit.help"), inherited) + "\n" + reasonHelp
+    }
+
+    private func customSheetInitialMinutes(_ current: VolumeRescanChoice) -> Int {
+        if case let .every(minutes) = current { return minutes }
+        return inheritedRescanMinutes ?? 1440
     }
 
     @ViewBuilder
@@ -1515,6 +1655,8 @@ private struct IndexPathDiagnosticSection: View {
 // MARK: - Index Preferences Pane
 struct PreferencesIndexPane: View {
     private static let customNetworkRescanTag = -1
+    /// 重扫间隔最短 1 分钟，0 不会与任何真实间隔冲突，用作下拉中的「关闭」
+    private static let networkRescanOffTag = 0
     static let networkRescanPresetMinutes: [Int] = [30, 60, 180, 360, 720, 1440, 4320, 10080, 43200]
 
     static func networkRescanIntervalLabel(minutes: Int) -> String {
@@ -1700,6 +1842,8 @@ struct PreferencesIndexPane: View {
                             ForEach(viewModel.managedVolumes) { volume in
                                 ManagedVolumeRow(
                                     item: volume,
+                                    inheritedRescanMinutes: viewModel.savedIndex.networkRescanEnabled
+                                        ? viewModel.savedIndex.networkRescanMinutes : nil,
                                     onToggle: { enabled in
                                         viewModel.setVolumeIndexed(volume, enabled: enabled)
                                     },
@@ -1714,6 +1858,13 @@ struct PreferencesIndexPane: View {
                                     },
                                     onClearCache: {
                                         pendingClearCachePath = volume.configuredPath
+                                    },
+                                    onSetRescan: { setting in
+                                        // 规则按核心槽位的配置路径匹配，优先使用槽位回传的路径
+                                        viewModel.setVolumeRescan(
+                                            path: volume.status?.configuredPath ?? volume.configuredPath,
+                                            setting: setting
+                                        )
                                     }
                                 )
                             }
@@ -1725,48 +1876,52 @@ struct PreferencesIndexPane: View {
                             isOn: $viewModel.includeOfflineResults
                         )
 
-                        SettingsToggleRow(
-                            L("prefs.networkRescan"),
-                            description: L("prefs.networkRescan.description"),
-                            isOn: $viewModel.networkRescanEnabled.animation(.easeInOut(duration: 0.15))
-                        )
-
-                        if viewModel.networkRescanEnabled {
-                            HStack(alignment: .center, spacing: 14) {
-                                SettingsRowLabel(
-                                    L("prefs.networkRescan.interval"),
-                                    description: L("prefs.networkRescan.interval.description")
-                                )
-                                Spacer(minLength: 12)
-                                Picker("", selection: Binding(
-                                    get: { viewModel.networkRescanMinutes },
-                                    set: { newValue in
-                                        if newValue == Self.customNetworkRescanTag {
-                                            isCustomRescanSheetPresented = true
-                                        } else {
-                                            viewModel.networkRescanMinutes = newValue
-                                        }
+                        HStack(alignment: .center, spacing: 14) {
+                            SettingsRowLabel(
+                                L("prefs.networkRescan"),
+                                description: L("prefs.networkRescan.description"),
+                                tip: L("prefs.networkRescan.tip")
+                            )
+                            Spacer(minLength: 12)
+                            Picker("", selection: Binding(
+                                get: {
+                                    viewModel.networkRescanEnabled
+                                        ? viewModel.networkRescanMinutes : Self.networkRescanOffTag
+                                },
+                                set: { newValue in
+                                    switch newValue {
+                                    case Self.customNetworkRescanTag:
+                                        isCustomRescanSheetPresented = true
+                                    case Self.networkRescanOffTag:
+                                        // 只关闭不清空间隔：重新开启或横幅「开启定时重扫」时沿用上次选择
+                                        viewModel.networkRescanEnabled = false
+                                    default:
+                                        viewModel.networkRescanMinutes = newValue
+                                        viewModel.networkRescanEnabled = true
                                     }
-                                )) {
-                                    ForEach(Self.networkRescanPresetMinutes, id: \.self) { minutes in
-                                        Text(Self.networkRescanIntervalLabel(minutes: minutes))
-                                            .tag(minutes)
-                                    }
-                                    Divider()
-                                    if !Self.networkRescanPresetMinutes.contains(viewModel.networkRescanMinutes) {
-                                        Text(Self.networkRescanCustomIntervalLabel(minutes: viewModel.networkRescanMinutes))
-                                            .tag(viewModel.networkRescanMinutes)
-                                    }
-                                    Text(L("prefs.networkRescan.customAction"))
-                                        .tag(Self.customNetworkRescanTag)
                                 }
-                                .pickerStyle(.menu)
-                                .labelsHidden()
-                                .fixedSize()
+                            )) {
+                                Text(L("prefs.networkRescan.off"))
+                                    .tag(Self.networkRescanOffTag)
+                                Divider()
+                                ForEach(Self.networkRescanPresetMinutes, id: \.self) { minutes in
+                                    Text(Self.networkRescanIntervalLabel(minutes: minutes))
+                                        .tag(minutes)
+                                }
+                                if viewModel.networkRescanEnabled,
+                                   !Self.networkRescanPresetMinutes.contains(viewModel.networkRescanMinutes) {
+                                    Text(Self.networkRescanCustomIntervalLabel(minutes: viewModel.networkRescanMinutes))
+                                        .tag(viewModel.networkRescanMinutes)
+                                }
+                                Divider()
+                                Text(L("prefs.networkRescan.customAction"))
+                                    .tag(Self.customNetworkRescanTag)
                             }
-                            .padding(.leading, 16)
-                            .padding(.vertical, 2)
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .fixedSize()
                         }
+                        .padding(.vertical, 2)
                     } header: {
                         SettingsSectionHeader(
                             L("prefs.index.group.volumes"),
@@ -1961,6 +2116,7 @@ struct PreferencesIndexPane: View {
             .sheet(isPresented: $isCustomRescanSheetPresented) {
                 CustomNetworkRescanSheet(initialMinutes: viewModel.networkRescanMinutes) { totalMinutes in
                     viewModel.networkRescanMinutes = totalMinutes
+                    viewModel.networkRescanEnabled = true
                 }
             }
 
