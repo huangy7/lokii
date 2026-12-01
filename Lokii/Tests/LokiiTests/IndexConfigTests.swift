@@ -4,112 +4,30 @@ import XCTest
 @testable import LokiiAppLib
 
 final class IndexConfigTests: XCTestCase {
-    func testIndexConfigSerializationAndDefaults() throws {
-        let decoder = JSONDecoder()
-
-        let jsonWithExcludePaths = """
-        {
-            "index_paths": ["~", "/Volumes/Data"],
-            "index_apps": true,
-            "exclude": ["node_modules", ".git"],
-            "exclude_paths": ["~/Library", "/System"],
-            "include_hidden": false,
-            "sensitive_names": [".ssh", ".vault"],
-            "max_results": 200,
-            "network_rescan_enabled": true,
-            "network_rescan_minutes": 15,
-            "serial_scan_paths": ["/Volumes/ArchiveHDD"]
-        }
-        """.data(using: .utf8)!
-
-        let config1 = try decoder.decode(LokiiConfig.IndexConfig.self, from: jsonWithExcludePaths)
-        XCTAssertEqual(config1.indexPaths, ["~", "/Volumes/Data"])
-        XCTAssertTrue(config1.indexApps)
-        XCTAssertEqual(config1.exclude, ["node_modules", ".git"])
-        XCTAssertEqual(config1.excludePaths, ["~/Library", "/System"])
-        XCTAssertEqual(config1.sensitiveNames, [".ssh", ".vault"])
-        XCTAssertEqual(config1.maxResults, 200)
-        XCTAssertTrue(config1.networkRescanEnabled)
-        XCTAssertEqual(config1.networkRescanMinutes, 15)
-        XCTAssertEqual(config1.serialScanPaths, ["/Volumes/ArchiveHDD"])
-
-        let jsonWithoutExcludePaths = """
-        {
-            "index_paths": ["~"],
-            "exclude": ["target"],
-            "include_hidden": true,
-            "max_results": 500
-        }
-        """.data(using: .utf8)!
-
-        let config2 = try decoder.decode(LokiiConfig.IndexConfig.self, from: jsonWithoutExcludePaths)
-        XCTAssertEqual(config2.indexPaths, ["~"])
-        XCTAssertFalse(config2.indexApps)
-        XCTAssertEqual(config2.exclude, ["target"])
-        XCTAssertEqual(config2.excludePaths, LokiiConfig.IndexConfig.defaultExcludePaths)
-        XCTAssertTrue(config2.includeHidden)
-        XCTAssertTrue(config2.excludeSensitive)
-        XCTAssertEqual(config2.sensitiveNames, LokiiConfig.IndexConfig.defaultSensitiveNames)
-        XCTAssertFalse(config2.networkRescanEnabled)
-        XCTAssertEqual(config2.networkRescanMinutes, 1440)
-
-        let encodedData = try JSONEncoder().encode(config1)
-        let encodedJSON = String(data: encodedData, encoding: .utf8)!
-        XCTAssertTrue(encodedJSON.contains("\"exclude_paths\":"))
-        XCTAssertTrue(encodedJSON.contains("\"network_rescan_enabled\":true"))
-        XCTAssertTrue(encodedJSON.contains("\"network_rescan_minutes\":15"))
-        XCTAssertTrue(encodedJSON.contains("\"serial_scan_paths\":"))
-        XCTAssertEqual(config2.serialScanPaths, [])
-
-        // 遗留与边界兼容：0 分钟视为关闭并回填默认 24 小时；旧配置缺省开关时保持默认关闭并保留历史间隔
-        let legacyZero = try decoder.decode(
-            LokiiConfig.IndexConfig.self,
-            from: "{\"network_rescan_minutes\": 0}".data(using: .utf8)!
-        )
-        XCTAssertFalse(legacyZero.networkRescanEnabled)
-        XCTAssertEqual(legacyZero.networkRescanMinutes, 1440)
-
-        let legacyIntervalOnly = try decoder.decode(
-            LokiiConfig.IndexConfig.self,
-            from: "{\"network_rescan_minutes\": 30}".data(using: .utf8)!
-        )
-        XCTAssertFalse(legacyIntervalOnly.networkRescanEnabled)
-        XCTAssertEqual(legacyIntervalOnly.networkRescanMinutes, 30)
-
-        let enabledWithZero = try decoder.decode(
-            LokiiConfig.IndexConfig.self,
-            from: "{\"network_rescan_enabled\": true, \"network_rescan_minutes\": 0}".data(using: .utf8)!
-        )
-        XCTAssertFalse(enabledWithZero.networkRescanEnabled)
-        XCTAssertEqual(enabledWithZero.networkRescanMinutes, 1440)
-
-        let disabledCustom = try decoder.decode(
-            LokiiConfig.IndexConfig.self,
-            from: "{\"network_rescan_enabled\": false, \"network_rescan_minutes\": 360}".data(using: .utf8)!
-        )
-        XCTAssertFalse(disabledCustom.networkRescanEnabled)
-        XCTAssertEqual(disabledCustom.networkRescanMinutes, 360)
-
-        let emptyData = "{}".data(using: .utf8)!
-        let decodedIndex = try decoder.decode(LokiiConfig.IndexConfig.self, from: emptyData)
+    func testConfigDefaultsComeFromCoreAndRoundTripThroughTypedRecord() throws {
+        // 遗留键迁移（show_in_dock、0 分钟重扫）与缺省回填由核心配置解析负责，并在核心测试中覆盖
         let defaultIndex = LokiiConfig.IndexConfig()
-        XCTAssertEqual(decodedIndex.indexPaths, ["~"])
         XCTAssertEqual(defaultIndex.indexPaths, ["~"])
-        XCTAssertEqual(decodedIndex.exclude, LokiiConfig.IndexConfig.defaultExclude)
-        XCTAssertEqual(decodedIndex.exclude.count, 35)
-        XCTAssertEqual(decodedIndex.excludePaths, LokiiConfig.IndexConfig.defaultExcludePaths)
-        XCTAssertEqual(decodedIndex.excludePaths.count, 25)
-        XCTAssertEqual(decodedIndex.sensitiveNames, LokiiConfig.IndexConfig.defaultSensitiveNames)
-        XCTAssertEqual(decodedIndex.sensitiveNames.count, 12)
-        XCTAssertFalse(decodedIndex.includeHidden)
+        XCTAssertEqual(defaultIndex.exclude, LokiiConfig.IndexConfig.defaultExclude)
+        XCTAssertEqual(defaultIndex.exclude.count, 35)
+        XCTAssertEqual(defaultIndex.excludePaths.count, 25)
+        XCTAssertEqual(defaultIndex.sensitiveNames.count, 12)
         XCTAssertFalse(defaultIndex.includeHidden)
-        XCTAssertEqual(decodedIndex.maxResults, 500)
+        XCTAssertTrue(defaultIndex.excludeSensitive)
         XCTAssertEqual(defaultIndex.maxResults, 500)
-        XCTAssertTrue(decodedIndex.excludeSensitive)
-        XCTAssertFalse(decodedIndex.networkRescanEnabled)
         XCTAssertFalse(defaultIndex.networkRescanEnabled)
-        XCTAssertEqual(decodedIndex.networkRescanMinutes, 1440)
         XCTAssertEqual(defaultIndex.networkRescanMinutes, 1440)
+        XCTAssertEqual(defaultIndex.serialScanPaths, [])
+
+        var custom = LokiiConfig.defaultConfig
+        custom.general = LokiiConfig.GeneralConfig(language: "en", dockIconMode: .never, hideResultsWhenEmpty: false)
+        custom.index.indexPaths = ["~", "/Volumes/Data"]
+        custom.index.networkRescanEnabled = true
+        custom.index.networkRescanMinutes = 15
+        custom.index.serialScanPaths = ["/Volumes/ArchiveHDD"]
+        custom.window.rememberPosition = true
+        XCTAssertEqual(LokiiConfig(custom.ffi), custom, "强类型 Record 往返不丢字段")
+
         XCTAssertEqual(PreferencesViewModel.defaultIndexPaths, LokiiConfig.IndexConfig.defaultIndexPaths)
         XCTAssertEqual(PreferencesViewModel.defaultExcludePatterns, LokiiConfig.IndexConfig.defaultExclude)
         XCTAssertEqual(PreferencesViewModel.defaultExcludePaths, LokiiConfig.IndexConfig.defaultExcludePaths)
@@ -147,32 +65,15 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertNil(NetworkRescanIntervalUnit.parseTotalMinutes(text: "366", unit: .days))
         XCTAssertNil(NetworkRescanIntervalUnit.parseTotalMinutes(text: "abc", unit: .days))
 
-        let decodedWindow = try decoder.decode(LokiiConfig.WindowConfig.self, from: emptyData)
         let defaultWindow = LokiiConfig.WindowConfig()
-        XCTAssertTrue(decodedWindow.hideOnBlur)
         XCTAssertTrue(defaultWindow.hideOnBlur)
-        XCTAssertFalse(decodedWindow.rememberPosition)
         XCTAssertFalse(defaultWindow.rememberPosition)
 
         XCTAssertTrue(LokiiConfig.GeneralConfig().hideResultsWhenEmpty)
         XCTAssertEqual(LokiiConfig.GeneralConfig().dockIconMode, .whenOpen)
-        let legacyGeneralData = """
-        {"language": "zh-Hans", "show_in_dock": true}
-        """.data(using: .utf8)!
-        let decodedLegacyGeneral = try decoder.decode(LokiiConfig.GeneralConfig.self, from: legacyGeneralData)
-        XCTAssertTrue(decodedLegacyGeneral.hideResultsWhenEmpty)
-        XCTAssertEqual(decodedLegacyGeneral.dockIconMode, .always)
-
-        let disabledGeneralData = """
-        {"language": "en", "dock_icon_mode": "when_open", "hide_results_when_empty": false}
-        """.data(using: .utf8)!
-        let decodedDisabledGeneral = try decoder.decode(LokiiConfig.GeneralConfig.self, from: disabledGeneralData)
-        XCTAssertFalse(decodedDisabledGeneral.hideResultsWhenEmpty)
-        XCTAssertEqual(decodedDisabledGeneral.dockIconMode, .whenOpen)
-        let encodedGeneral = String(data: try JSONEncoder().encode(decodedDisabledGeneral), encoding: .utf8) ?? ""
-        XCTAssertTrue(encodedGeneral.contains("\"hide_results_when_empty\":false"))
-        XCTAssertTrue(encodedGeneral.contains("\"dock_icon_mode\":\"when_open\""))
-        XCTAssertFalse(encodedGeneral.contains("show_in_dock"))
+        for mode in LokiiConfig.DockIconMode.allCases {
+            XCTAssertEqual(LokiiConfig.DockIconMode(ffi: mode.ffi), mode)
+        }
     }
 
     func testSettingsPathStatusResolverAndVolumeLifecycle() {

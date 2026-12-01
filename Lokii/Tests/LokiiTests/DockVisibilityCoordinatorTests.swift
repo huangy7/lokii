@@ -277,34 +277,10 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         XCTAssertTrue(appliedPolicies.isEmpty)
     }
 
-    func testGeneralConfigDockIconModeMigrationAndDefaults() throws {
-        let decoder = JSONDecoder()
-
+    func testGeneralConfigDockIconModeDefaults() {
+        // show_in_dock 遗留键迁移由核心配置解析负责并在核心测试中覆盖
         XCTAssertEqual(LokiiConfig.GeneralConfig().dockIconMode, .whenOpen)
-        let emptyDecoded = try decoder.decode(LokiiConfig.GeneralConfig.self, from: Data("{}".utf8))
-        XCTAssertEqual(emptyDecoded.dockIconMode, .whenOpen)
-
-        let legacyTrue = try decoder.decode(
-            LokiiConfig.GeneralConfig.self,
-            from: Data(#"{"language":"zh-Hans","show_in_dock":true}"#.utf8)
-        )
-        XCTAssertEqual(legacyTrue.dockIconMode, .always)
-
-        let legacyFalse = try decoder.decode(
-            LokiiConfig.GeneralConfig.self,
-            from: Data(#"{"language":"en","show_in_dock":false}"#.utf8)
-        )
-        XCTAssertEqual(legacyFalse.dockIconMode, .never)
-
-        let dualKeys = try decoder.decode(
-            LokiiConfig.GeneralConfig.self,
-            from: Data(#"{"dock_icon_mode":"when_open","show_in_dock":false}"#.utf8)
-        )
-        XCTAssertEqual(dualKeys.dockIconMode, .whenOpen)
-
-        let encoded = String(data: try JSONEncoder().encode(dualKeys), encoding: .utf8) ?? ""
-        XCTAssertTrue(encoded.contains("\"dock_icon_mode\":\"when_open\""))
-        XCTAssertFalse(encoded.contains("show_in_dock"))
+        XCTAssertEqual(LokiiConfig.defaultConfig.general.dockIconMode, .whenOpen)
     }
 
     func testUpdateModeNeverSuppressesBlurHideDuringPolicyTransition() {
@@ -446,27 +422,5 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         }
         XCTAssertFalse(started)
         XCTAssertFalse(beforePresentingCalled)
-    }
-
-    func testStatusItemResignToggleGuardSuppressesImmediateReopenAndAllowsNextClick() {
-        var guardState = StatusItemResignToggleGuard(suppressionWindow: 0.25)
-
-        // 无前置失焦隐藏记录时不拦截
-        XCTAssertFalse(guardState.consumeRecentResignHide(at: 100.0))
-
-        // 同一点击先触发失焦隐藏，随后 10ms 内触发托盘点击 -> 抑制误重开并自动消费记录
-        guardState.recordResignAutoHide(at: 100.0)
-        XCTAssertTrue(guardState.consumeRecentResignHide(at: 100.01))
-        // 已消费后，紧接着的下一击允许正常打开
-        XCTAssertFalse(guardState.consumeRecentResignHide(at: 100.02))
-
-        // 超过抑制时间窗后过期失效
-        guardState.recordResignAutoHide(at: 200.0)
-        XCTAssertFalse(guardState.consumeRecentResignHide(at: 200.30))
-
-        // clear 后立即失效
-        guardState.recordResignAutoHide(at: 300.0)
-        guardState.clear()
-        XCTAssertFalse(guardState.consumeRecentResignHide(at: 300.01))
     }
 }

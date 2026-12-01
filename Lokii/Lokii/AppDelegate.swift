@@ -228,6 +228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             modeStore: presentationModeStore,
             isResignHideSuppressed: { [weak self] in
                 self?.dockCoordinator?.isPreservingActiveWindow == true || FDAGuideWindowController.isPresenting
+            },
+            isStatusItemPressed: { [weak self] in
+                self?.isStatusItemUnderLeftPress() ?? false
             }
         )
         self.presentation = presentation
@@ -296,12 +299,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem?.menu = menu
             statusItem?.button?.performClick(nil)
         } else {
-            let trayAnchorRect: NSRect? = statusItem?.button.flatMap { button in
-                guard let buttonWindow = button.window else { return nil }
-                return buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-            }
-            toggleWindow(anchorRect: trayAnchorRect, fromStatusItem: true)
+            presentation?.toggle(anchorRect: statusItemScreenFrame())
         }
+    }
+
+    /// 托盘图标在屏幕坐标系中的区域，用作悬浮条弹出锚点与按压判定范围
+    private func statusItemScreenFrame() -> NSRect? {
+        guard let button = statusItem?.button, let buttonWindow = button.window else { return nil }
+        return buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
+    /// 左键此刻是否正按在托盘图标上。读取会话级硬件按键状态，失焦通知期间也能拿到按下这一瞬的真实输入
+    private func isStatusItemUnderLeftPress() -> Bool {
+        guard CGEventSource.buttonState(.combinedSessionState, button: .left),
+              let frame = statusItemScreenFrame() else { return false }
+        return frame.contains(NSEvent.mouseLocation)
     }
 
     private func buildTrayMenu() -> NSMenu {
@@ -454,10 +466,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleWindow() {
         presentation?.toggle()
-    }
-
-    private func toggleWindow(anchorRect: NSRect?, fromStatusItem: Bool = false) {
-        presentation?.toggle(anchorRect: anchorRect, fromStatusItem: fromStatusItem)
     }
 
     @objc private func togglePresentationMode() {

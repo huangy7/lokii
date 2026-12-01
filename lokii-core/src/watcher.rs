@@ -759,6 +759,71 @@ impl Drop for ReconcileProgressPoller {
     }
 }
 
+/// 主索引事件流对单个事件的处置。
+///
+/// 与外置卷不同：主索引随时可以全量对账，因此事件日志层面的异常（ID 回绕、内核丢事件）
+/// 都可以通过对账或子树回扫自行恢复，而不必请用户确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryEventAction {
+    /// 事件 ID 回绕：此前的检查点全部失效，全量对账
+    ReconcileAll,
+    /// 仅用户态丢事件：fseventsd 仍记着未送达的事件，冻结后从已应用位置重放即可补齐
+    UserDropped,
+    /// 子树需整体回扫（覆盖监听根时升级为全量对账）
+    RescanSubtree,
+    /// 监听根已被删除或移走：仅清掉该根的子树
+    RootRemoved,
+    /// 监听根被原位替换：仅回扫该根并重开流绑定新目录
+    RootReplaced,
+    Enqueue,
+    /// 监听根自身的普通事件：绝不送入批次触发同步全扫
+    Ignore,
+    Excluded,
+}
+
+/// `root_present` 仅在监听根收到删移类事件时才会被调用。
+fn classify_primary_event(
+    event: &crate::fsevents::Event,
+    scope: &Scope,
+    root_present: impl FnOnce(&Path) -> bool,
+) -> PrimaryEventAction {
+    use crate::fsevents::{
+        IDS_WRAPPED, ITEM_REMOVED, ITEM_RENAMED, KERNEL_DROPPED, MUST_SCAN_SUBDIRS, ROOT_CHANGED,
+        USER_DROPPED,
+    };
+    if event.flags & IDS_WRAPPED != 0 {
+        return PrimaryEventAction::ReconcileAll;
+    }
+    if event.flags & MUST_SCAN_SUBDIRS != 0 {
+        return if event.flags & (USER_DROPPED | KERNEL_DROPPED) == USER_DROPPED {
+            PrimaryEventAction::UserDropped
+        } else {
+            PrimaryEventAction::RescanSubtree
+        };
+    }
+    if scope.scan_paths.iter().any(|root| paths_equal_ci(&event.path, root)) {
+        // 非系统根 `/` 的删除、移走或原位目录替换必须精准收敛：
+        // 路径已消失时仅投递删除批次清掉该子树，原位替换时仅回扫该根，绝不连坐其它根。
+        if event.path == Path::new("/")
+            || event.flags & (ITEM_REMOVED | ITEM_RENAMED | ROOT_CHANGED) == 0
+        {
+            return PrimaryEventAction::Ignore;
+        }
+        return if !root_present(&event.path) {
+            PrimaryEventAction::RootRemoved
+        } else if event.flags & ROOT_CHANGED != 0 {
+            PrimaryEventAction::RootReplaced
+        } else {
+            PrimaryEventAction::Ignore
+        };
+    }
+    if scope.admits(&event.path) {
+        PrimaryEventAction::Enqueue
+    } else {
+        PrimaryEventAction::Excluded
+    }
+}
+
 struct Service<F, P> {
     store: IndexStore,
     config_store: ConfigStore,
@@ -1022,12 +1087,9 @@ where
     }
 
     fn intake(&mut self, batch: Vec<crate::fsevents::Event>) {
-        use crate::fsevents::{
-            HISTORY_DONE, IDS_WRAPPED, KERNEL_DROPPED, MUST_SCAN_SUBDIRS, USER_DROPPED,
-        };
         for event in batch {
             self.metrics.events_received.fetch_add(1, Ordering::Relaxed);
-            if event.flags & HISTORY_DONE != 0 {
+            if event.flags & crate::fsevents::HISTORY_DONE != 0 {
                 self.history_done = true;
                 continue;
             }
@@ -1035,52 +1097,36 @@ where
             if self.reconcile_pending() {
                 continue;
             }
-            if event.flags & IDS_WRAPPED != 0 {
-                self.demand_reconcile(event.id);
-            } else if event.flags & MUST_SCAN_SUBDIRS != 0
-                && event.flags & (USER_DROPPED | KERNEL_DROPPED) == USER_DROPPED
-            {
-                // fseventsd 仍记着它没送达的事件：静默后从已应用位置重放即可补齐。
-                self.gap.freeze();
-            } else if event.flags & MUST_SCAN_SUBDIRS != 0 {
-                self.request_rescan(event.path, event.id);
-            } else if self
-                .scope
-                .scan_paths
-                .iter()
-                .any(|root| paths_equal_ci(&event.path, root))
-            {
-                // 监听根自身的普通/创建事件绝不送入 pending 触发 dir_creates 同步全扫；
-                // 但非系统根 `/` 的删除、移走或原位目录替换（RootChanged）必须精准收敛：
-                // 路径已消失时仅投递删除批次清掉该子树，原位替换时仅回扫该根，绝不连坐其它根。
-                if event.path != Path::new("/")
-                    && event.flags
-                        & (crate::fsevents::ITEM_REMOVED
-                            | crate::fsevents::ITEM_RENAMED
-                            | crate::fsevents::ROOT_CHANGED)
-                        != 0
-                {
-                    if std::fs::symlink_metadata(&event.path).is_err() {
-                        self.metrics.events_enqueued.fetch_add(1, Ordering::Relaxed);
-                        self.unpersisted_events += 1;
-                        self.batch.enqueue(event.path, crate::fsevents::ITEM_REMOVED, None);
-                        self.history_paths += usize::from(self.catching_up);
-                    } else if event.flags & crate::fsevents::ROOT_CHANGED != 0 {
-                        self.rescans.push(event.path);
-                        self.root_changed_restart = true;
-                        self.batch.touch();
-                    }
+            let action = classify_primary_event(&event, &self.scope, |path| {
+                std::fs::symlink_metadata(path).is_ok()
+            });
+            match action {
+                PrimaryEventAction::ReconcileAll => self.demand_reconcile(event.id),
+                PrimaryEventAction::UserDropped => self.gap.freeze(),
+                PrimaryEventAction::RescanSubtree => self.request_rescan(event.path, event.id),
+                PrimaryEventAction::RootRemoved => {
+                    self.metrics.events_enqueued.fetch_add(1, Ordering::Relaxed);
+                    self.unpersisted_events += 1;
+                    self.batch.enqueue(event.path, crate::fsevents::ITEM_REMOVED, None);
+                    self.history_paths += usize::from(self.catching_up);
                 }
-                continue;
-            } else if self.scope.admits(&event.path) {
-                self.metrics.events_enqueued.fetch_add(1, Ordering::Relaxed);
-                self.unpersisted_events += 1;
-                self.batch.enqueue(event.path, event.flags, event.inode);
-                self.history_paths += usize::from(self.catching_up);
-            } else {
-                self.metrics
-                    .events_dropped_excluded
-                    .fetch_add(1, Ordering::Relaxed);
+                PrimaryEventAction::RootReplaced => {
+                    self.rescans.push(event.path);
+                    self.root_changed_restart = true;
+                    self.batch.touch();
+                }
+                PrimaryEventAction::Enqueue => {
+                    self.metrics.events_enqueued.fetch_add(1, Ordering::Relaxed);
+                    self.unpersisted_events += 1;
+                    self.batch.enqueue(event.path, event.flags, event.inode);
+                    self.history_paths += usize::from(self.catching_up);
+                }
+                PrimaryEventAction::Ignore => {}
+                PrimaryEventAction::Excluded => {
+                    self.metrics
+                        .events_dropped_excluded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -2145,6 +2191,37 @@ mod tests {
         assert!(indexed(&store, &root.join("new.txt")));
         assert!(!indexed(&store, &root.join("old.txt")));
         assert_eq!(handle.applied.load(Ordering::Relaxed), from);
+    }
+
+    #[test]
+    fn primary_event_policy_table() {
+        use crate::fsevents::{
+            IDS_WRAPPED, ITEM_CREATED, ITEM_REMOVED, KERNEL_DROPPED, MUST_SCAN_SUBDIRS, ROOT_CHANGED,
+            USER_DROPPED,
+        };
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let scope = Scope::new(&scoped_config(&root));
+        let inside = root.join("a.txt");
+        let outside = PathBuf::from("/definitely/not/indexed/x");
+        let classify = |path: &PathBuf, flags: u32, present: bool| {
+            classify_primary_event(&event(path.clone(), flags, 1), &scope, |_| present)
+        };
+        let cases = [
+            (inside.clone(), IDS_WRAPPED, true, PrimaryEventAction::ReconcileAll),
+            (inside.clone(), MUST_SCAN_SUBDIRS | USER_DROPPED, true, PrimaryEventAction::UserDropped),
+            (inside.clone(), MUST_SCAN_SUBDIRS | KERNEL_DROPPED, true, PrimaryEventAction::RescanSubtree),
+            (inside.clone(), MUST_SCAN_SUBDIRS | USER_DROPPED | KERNEL_DROPPED, true, PrimaryEventAction::RescanSubtree),
+            (root.clone(), ITEM_CREATED, true, PrimaryEventAction::Ignore),
+            (root.clone(), ITEM_REMOVED, false, PrimaryEventAction::RootRemoved),
+            (root.clone(), ROOT_CHANGED, true, PrimaryEventAction::RootReplaced),
+            (root.clone(), ITEM_REMOVED, true, PrimaryEventAction::Ignore),
+            (inside.clone(), ITEM_CREATED, true, PrimaryEventAction::Enqueue),
+            (outside, ITEM_CREATED, true, PrimaryEventAction::Excluded),
+        ];
+        for (path, flags, present, expected) in cases {
+            assert_eq!(classify(&path, flags, present), expected, "path={path:?} flags={flags:#x}");
+        }
     }
 
     fn event(path: PathBuf, flags: u32, id: u64) -> crate::fsevents::Event {

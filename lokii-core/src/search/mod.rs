@@ -1115,22 +1115,97 @@ pub fn dispatch_with_filter_and_sort(
     max_results: usize,
     sort: SearchSort,
 ) -> (Vec<AdvancedSearchResult>, bool, Option<String>, SearchMode) {
+    search_store(
+        store,
+        &SearchRequest {
+            query,
+            mode,
+            filter,
+            case_sensitivity,
+            max_results,
+            sort,
+        },
+    )
+    .into_parts()
+}
+
+/// 一次检索请求的全部意图。界面、命令行与卷协调器都以同一个请求类型进入检索，
+/// 新增检索维度时只需在此登记，不必再为每种组合新增一个分发入口。
+#[derive(Debug, Clone)]
+pub struct SearchRequest<'a> {
+    pub query: &'a str,
+    pub mode: SearchMode,
+    pub filter: QueryFilter,
+    pub case_sensitivity: CaseSensitivity,
+    pub max_results: usize,
+    pub sort: SearchSort,
+}
+
+impl<'a> SearchRequest<'a> {
+    /// 自动模式、智能大小写、无附加过滤、按相关度排序
+    pub fn new(query: &'a str, max_results: usize) -> Self {
+        Self {
+            query,
+            mode: SearchMode::Auto,
+            filter: QueryFilter::default(),
+            case_sensitivity: CaseSensitivity::Auto,
+            max_results,
+            sort: SearchSort::Relevance,
+        }
+    }
+}
+
+/// 检索结果与核心对本次查询的权威裁决（实际生效的大小写策略与检索模式）。
+#[derive(Debug, Clone)]
+pub struct SearchOutcome<R> {
+    pub results: Vec<R>,
+    pub is_case_sensitive: bool,
+    pub error: Option<String>,
+    pub effective_mode: SearchMode,
+}
+
+impl<R> SearchOutcome<R> {
+    fn from_parts(parts: (Vec<R>, bool, Option<String>, SearchMode)) -> Self {
+        let (results, is_case_sensitive, error, effective_mode) = parts;
+        Self {
+            results,
+            is_case_sensitive,
+            error,
+            effective_mode,
+        }
+    }
+
+    pub fn into_parts(self) -> (Vec<R>, bool, Option<String>, SearchMode) {
+        (self.results, self.is_case_sensitive, self.error, self.effective_mode)
+    }
+}
+
+/// 检索单个索引。
+pub fn search_store(store: &IndexStore, request: &SearchRequest<'_>) -> SearchOutcome<AdvancedSearchResult> {
+    let SearchRequest {
+        query,
+        mode,
+        ref filter,
+        case_sensitivity,
+        max_results,
+        sort,
+    } = *request;
     let read = store.read();
     let prepared = prepare_search(query, mode, case_sensitivity, false, |ext| {
         read.extension_id(ext).is_some()
     });
-    let effective_sort = resolve_prepared_sort(&prepared, mode, &filter, sort);
-    dispatch_with_filter_inner(
+    let effective_sort = resolve_prepared_sort(&prepared, mode, filter, sort);
+    SearchOutcome::from_parts(dispatch_with_filter_inner(
         &read,
         &prepared,
         mode,
-        &filter,
+        filter,
         case_sensitivity,
         max_results,
         None,
         FuzzyPass::Both,
         effective_sort,
-    )
+    ))
 }
 
 fn has_content_terms_for_sort(parsed: &ParsedQuery, mode: SearchMode) -> bool {
@@ -1791,6 +1866,44 @@ pub fn dispatch_multi_with_sort(
     include_offline: bool,
     sort: SearchSort,
 ) -> (Vec<MultiSearchResult>, bool, Option<String>, SearchMode) {
+    search_shards(
+        shards,
+        &SearchRequest {
+            query,
+            mode,
+            filter,
+            case_sensitivity,
+            max_results,
+            sort,
+        },
+        include_offline,
+    )
+    .into_parts()
+}
+
+/// 检索主索引与全部卷分片：卷间共享查询解析与隐式扩展名裁决，卷内独立编译记录过滤器。
+/// `include_offline` 为 false 时跳过已断开卷的离线缓存分片。
+pub fn search_shards(
+    shards: &[SearchShard<'_>],
+    request: &SearchRequest<'_>,
+    include_offline: bool,
+) -> SearchOutcome<MultiSearchResult> {
+    SearchOutcome::from_parts(search_shards_parts(shards, request.clone(), include_offline))
+}
+
+fn search_shards_parts(
+    shards: &[SearchShard<'_>],
+    request: SearchRequest<'_>,
+    include_offline: bool,
+) -> (Vec<MultiSearchResult>, bool, Option<String>, SearchMode) {
+    let SearchRequest {
+        query,
+        mode,
+        filter,
+        case_sensitivity,
+        max_results,
+        sort,
+    } = request;
     let active_shards: Vec<_> = shards
         .iter()
         .filter(|s| include_offline || !s.is_offline)

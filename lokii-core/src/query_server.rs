@@ -36,6 +36,9 @@ pub struct Response {
     pub is_case_sensitive: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline_indices: Vec<usize>,
+    /// 零命中且查询路径命中排除规则时的规则片段，与界面空态提示同源
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 pub fn socket_path() -> PathBuf {
@@ -206,22 +209,18 @@ fn handle_connection(
             let mode = request.mode.unwrap_or(SearchMode::Auto);
             let case_sensitivity = request.case_sensitivity.unwrap_or_default();
             let include_offline = request.include_offline.unwrap_or(true);
-            let sort = request.sort.unwrap_or_default();
-            match coordinator {
+            let search_request = search::SearchRequest {
+                mode,
+                case_sensitivity,
+                sort: request.sort.unwrap_or_default(),
+                ..search::SearchRequest::new(&request.q, limit)
+            };
+            let mut response = match coordinator {
                 Some(coord) => {
-                    let (multi, is_case_sensitive, error, _) = coord.search_with_filter_and_sort(
-                        store,
-                        &request.q,
-                        mode,
-                        search::QueryFilter::default(),
-                        case_sensitivity,
-                        limit,
-                        include_offline,
-                        sort,
-                    );
-                    let mut results = Vec::with_capacity(multi.len());
+                    let outcome = coord.search_all(store, &search_request, include_offline);
+                    let mut results = Vec::with_capacity(outcome.results.len());
                     let mut offline_indices = Vec::new();
-                    for (idx, item) in multi.into_iter().enumerate() {
+                    for (idx, item) in outcome.results.into_iter().enumerate() {
                         if item.is_offline {
                             offline_indices.push(idx);
                         }
@@ -229,35 +228,33 @@ fn handle_connection(
                     }
                     Response {
                         results,
-                        error,
-                        is_case_sensitive: Some(is_case_sensitive),
+                        error: outcome.error,
+                        is_case_sensitive: Some(outcome.is_case_sensitive),
                         offline_indices,
+                        hint: None,
                     }
                 }
                 None => {
-                    let (results, is_case_sensitive, error, _) = search::dispatch_with_filter_and_sort(
-                        store,
-                        &request.q,
-                        mode,
-                        search::QueryFilter::default(),
-                        case_sensitivity,
-                        limit,
-                        sort,
-                    );
+                    let outcome = search::search_store(store, &search_request);
                     Response {
-                        results: results.into_iter().map(|r| r.entry).collect(),
-                        error,
-                        is_case_sensitive: Some(is_case_sensitive),
+                        results: outcome.results.into_iter().map(|r| r.entry).collect(),
+                        error: outcome.error,
+                        is_case_sensitive: Some(outcome.is_case_sensitive),
                         offline_indices: Vec::new(),
+                        hint: None,
                     }
                 }
-            }
+            };
+            response.hint =
+                crate::filter::empty_results_hint(response.results.len(), &request.q, &config_store.read());
+            response
         }
         Err(e) => Response {
             results: Vec::new(),
             error: Some(format!("invalid request: {e}")),
             is_case_sensitive: None,
             offline_indices: Vec::new(),
+            hint: None,
         },
     };
     let mut out = serde_json::to_vec(&response)?;

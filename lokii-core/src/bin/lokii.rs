@@ -80,6 +80,10 @@ fn main() {
     if let Some(error) = response.error {
         fail(&format!("lokii: {error}"), 1);
     }
+    // 零命中时说明命中的排除规则；写到标准错误，不污染管道与 JSON 输出
+    if let Some(hint) = response.hint.as_deref().filter(|_| response.results.is_empty()) {
+        eprintln!("lokii: no results; the path is excluded by index rule '{hint}'");
+    }
 
     let mut out = BufWriter::new(std::io::stdout().lock());
     let written = match format {

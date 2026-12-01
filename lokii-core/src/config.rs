@@ -159,22 +159,25 @@ impl Default for IndexConfigWire {
     }
 }
 
+/// 网络卷定时重扫间隔为 0 等同关闭：统一规约为关闭并回填默认间隔，避免 0 分钟间隔导致重扫空转。
+/// 配置文件读取与前端写入共用此规则。
+pub(crate) fn normalize_network_rescan(enabled: bool, minutes: u64) -> (bool, u64) {
+    if minutes == 0 {
+        (false, IndexConfig::default().network_rescan_minutes)
+    } else {
+        (enabled, minutes)
+    }
+}
+
 impl From<IndexConfigWire> for IndexConfig {
     fn from(wire: IndexConfigWire) -> Self {
         let defaults = IndexConfig::default();
-        let (network_rescan_enabled, network_rescan_minutes) = match wire.network_rescan_minutes {
-            Some(0) => (false, defaults.network_rescan_minutes),
-            Some(minutes) => (
-                wire.network_rescan_enabled
-                    .unwrap_or(defaults.network_rescan_enabled),
-                minutes,
-            ),
-            None => (
-                wire.network_rescan_enabled
-                    .unwrap_or(defaults.network_rescan_enabled),
-                defaults.network_rescan_minutes,
-            ),
-        };
+        let (network_rescan_enabled, network_rescan_minutes) = normalize_network_rescan(
+            wire.network_rescan_enabled
+                .unwrap_or(defaults.network_rescan_enabled),
+            wire.network_rescan_minutes
+                .unwrap_or(defaults.network_rescan_minutes),
+        );
         Self {
             index_paths: wire.index_paths,
             index_apps: wire.index_apps,

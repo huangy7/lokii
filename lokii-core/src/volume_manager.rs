@@ -9,7 +9,7 @@ use crate::scanner::{self, VolumeScanError};
 use crate::scope_diff::{diff_volume_scope, VolumeScopeAction, VolumeScopeSnapshot};
 pub use crate::scope_diff::VolumeConfirmReason;
 use crate::search::{
-    self, CaseSensitivity, MultiSearchResult, QueryFilter, SearchMode, SearchShard,
+    self, MultiSearchResult, SearchShard,
 };
 use crate::volumes::{
     fstype_supports_persistent_fsevents_journal, is_rotational_device,
@@ -1066,60 +1066,32 @@ impl VolumeCoordinator {
         *guard = Some(handle);
     }
 
+    /// 测试便捷入口：默认过滤与相关度排序，返回结果元组
+    #[cfg(test)]
     pub fn search(
         &self,
         primary: &IndexStore,
         query: &str,
-        mode: SearchMode,
-        case_sensitivity: CaseSensitivity,
+        mode: search::SearchMode,
+        case_sensitivity: search::CaseSensitivity,
         max_results: usize,
         include_offline: bool,
-    ) -> (Vec<MultiSearchResult>, bool, Option<String>, SearchMode) {
-        self.search_with_filter(
-            primary,
-            query,
+    ) -> (Vec<MultiSearchResult>, bool, Option<String>, search::SearchMode) {
+        let request = search::SearchRequest {
             mode,
-            QueryFilter::default(),
             case_sensitivity,
-            max_results,
-            include_offline,
-        )
+            ..search::SearchRequest::new(query, max_results)
+        };
+        self.search_all(primary, &request, include_offline).into_parts()
     }
 
-    pub fn search_with_filter(
+    /// 检索主索引与全部已配置卷分片（`include_offline` 控制是否包含已断开卷的离线缓存）
+    pub fn search_all(
         &self,
         primary: &IndexStore,
-        query: &str,
-        mode: SearchMode,
-        filter: QueryFilter,
-        case_sensitivity: CaseSensitivity,
-        max_results: usize,
+        request: &search::SearchRequest<'_>,
         include_offline: bool,
-    ) -> (Vec<MultiSearchResult>, bool, Option<String>, SearchMode) {
-        self.search_with_filter_and_sort(
-            primary,
-            query,
-            mode,
-            filter,
-            case_sensitivity,
-            max_results,
-            include_offline,
-            search::SearchSort::Relevance,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn search_with_filter_and_sort(
-        &self,
-        primary: &IndexStore,
-        query: &str,
-        mode: SearchMode,
-        filter: QueryFilter,
-        case_sensitivity: CaseSensitivity,
-        max_results: usize,
-        include_offline: bool,
-        sort: search::SearchSort,
-    ) -> (Vec<MultiSearchResult>, bool, Option<String>, SearchMode) {
+    ) -> search::SearchOutcome<MultiSearchResult> {
         // Snapshot slot stores under a short read lock, then release coordinator lock before reading
         // indexes or invoking search::dispatch_multi_with_sort.
         let snapshots: Vec<ShardSnapshot> = {
@@ -1160,16 +1132,7 @@ impl VolumeCoordinator {
             });
         }
 
-        search::dispatch_multi_with_sort(
-            &shards,
-            query,
-            mode,
-            filter,
-            case_sensitivity,
-            max_results,
-            include_offline,
-            sort,
-        )
+        search::search_shards(&shards, request, include_offline)
     }
 
     pub fn notify_volume_mounted(&self, mount_path: &Path) {
@@ -4096,19 +4059,25 @@ fn attach_stream_for_job(
                 rx,
                 stream_slot_loop,
                 stop_flag,
-                weak_inner,
-                manifest_lock_loop,
-                volumes_dir_loop,
-                volume_id,
-                generation,
-                loop_mount_root,
-                active_root,
-                store,
-                filter,
-                include_hidden,
-                initial_seen,
-                VOLUME_GAP_QUIET,
-                notify,
+                VolumeStreamTask {
+                    target: VolumeStreamTarget {
+                        inner: weak_inner,
+                        manifest_save_lock: manifest_lock_loop,
+                        volumes_dir: volumes_dir_loop,
+                        volume_id,
+                        generation,
+                        notify,
+                    },
+                    scope: VolumeStreamScope {
+                        mount_root: loop_mount_root,
+                        active_root,
+                        filter,
+                        include_hidden,
+                    },
+                    store,
+                    initial_seen,
+                    gap_quiet: VOLUME_GAP_QUIET,
+                },
                 move |replay_since| {
                     let (new_tx, new_rx) = mpsc::channel();
                     let new_stream = open_volume_stream(
@@ -4207,28 +4176,211 @@ fn update_slot_journal_metadata_only(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_volume_stream_loop<R>(
-    mut rx: mpsc::Receiver<Vec<fsevents::Event>>,
-    stream_slot: Arc<Mutex<Option<fsevents::Stream>>>,
-    stop: Arc<AtomicBool>,
-    weak_inner: Weak<RwLock<CoordinatorInner>>,
+/// 外置卷事件流的监听范围：事件是否进入索引只取决于这里的根路径与过滤规则。
+struct VolumeStreamScope {
+    /// 整卷挂载点
+    mount_root: PathBuf,
+    /// 实际监听的根（整卷或卷内子路径）
+    active_root: PathBuf,
+    filter: CompiledFilter,
+    include_hidden: bool,
+}
+
+impl VolumeStreamScope {
+    fn admits(&self, path: &Path) -> bool {
+        path_starts_with_ci(path, &self.active_root)
+            && !self.filter.is_excluded(path)
+            && (self.include_hidden || !is_under_hidden_dir(&self.active_root, path))
+    }
+
+    fn is_subpath_root(&self) -> bool {
+        !paths_equal_ci(&self.active_root, &self.mount_root)
+    }
+}
+
+/// 卷内子路径根在收到删移类事件时的磁盘状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubpathRootState {
+    /// 整卷已卸载：交由挂载生命周期处理，事件流不动索引
+    MountGone,
+    /// 卷仍挂载而子路径根已不存在
+    RootMissing,
+    RootPresent,
+}
+
+fn probe_subpath_root(scope: &VolumeStreamScope) -> SubpathRootState {
+    if !scope.mount_root.exists() {
+        SubpathRootState::MountGone
+    } else if std::fs::symlink_metadata(&scope.active_root).is_err() {
+        SubpathRootState::RootMissing
+    } else {
+        SubpathRootState::RootPresent
+    }
+}
+
+/// 外置卷事件流对单个事件的处置。
+///
+/// 与主索引的处置不同：外置卷无法像主索引那样随时全量对账（可能是休眠的机械硬盘或慢速网络卷），
+/// 因此一切「本会话改动已确定丢失」的信号都升级为日志失效，保留旧缓存只读可搜并等待用户确认重扫。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeEventAction {
+    /// 历史事件已全部送达
+    HistoryDone,
+    /// 用户态丢事件：冻结已应用位置，静默后重放
+    UserDropped,
+    /// 事件日志不可恢复：停止实时流，升级为待确认
+    InvalidateJournal,
+    /// 合并进待刷入批次
+    Enqueue { flags: u32, inode: Option<u64> },
+    Ignore,
+}
+
+/// 事件流级信号：无论是否处于丢事件冻结期都必须立即处理
+fn volume_stream_signal(flags: u32) -> Option<VolumeEventAction> {
+    if flags & fsevents::HISTORY_DONE != 0 {
+        Some(VolumeEventAction::HistoryDone)
+    } else if flags & (fsevents::IDS_WRAPPED | fsevents::KERNEL_DROPPED) != 0 {
+        Some(VolumeEventAction::InvalidateJournal)
+    } else if flags & fsevents::USER_DROPPED != 0 {
+        Some(VolumeEventAction::UserDropped)
+    } else {
+        None
+    }
+}
+
+/// 内容级事件处置；`probe` 仅在子路径根收到删移类事件时才会被调用，避免对卷做多余的 stat。
+fn classify_volume_change(
+    ev: &fsevents::Event,
+    scope: &VolumeStreamScope,
+    probe: impl FnOnce() -> SubpathRootState,
+) -> VolumeEventAction {
+    // 仅检查 MUST_SCAN_SUBDIRS；不再监听 MOUNT_CHANGED（挂载生命周期由 NSWorkspace 与协调器管理）
+    if ev.flags & fsevents::MUST_SCAN_SUBDIRS != 0 {
+        if path_starts_with_ci(&scope.active_root, &ev.path) {
+            // 根级或根祖先 MUST_SCAN_SUBDIRS 表示本会话改动已明确丢失 -> 受控确认
+            return VolumeEventAction::InvalidateJournal;
+        }
+        if scope.admits(&ev.path) {
+            // 监听根内部局部子目录：按常规子树回扫处理
+            return VolumeEventAction::Enqueue {
+                flags: fsevents::ITEM_CREATED,
+                inode: None,
+            };
+        }
+        return VolumeEventAction::Ignore;
+    }
+    if ev.flags & fsevents::MOUNT_CHANGED != 0 {
+        return VolumeEventAction::Ignore;
+    }
+    // 根路径普通事件纵深防御：
+    // 1. 整卷挂载点根（active_root == mount_root）始终跳过：既防挂载幽灵事件触发同步全扫，也防卸载时误清离线缓存；
+    // 2. 卷内子路径根（active_root != mount_root）若在卷仍挂载时被删移，则仅清理该子树；
+    //    若被原位替换（ROOT_CHANGED）则标为日志失效交由用户确认。
+    if paths_equal_ci(&ev.path, &scope.active_root) {
+        let removal = fsevents::ITEM_REMOVED | fsevents::ITEM_RENAMED | fsevents::ROOT_CHANGED;
+        if !scope.is_subpath_root() || ev.flags & removal == 0 {
+            return VolumeEventAction::Ignore;
+        }
+        return match probe() {
+            SubpathRootState::MountGone => VolumeEventAction::Ignore,
+            SubpathRootState::RootMissing => VolumeEventAction::Enqueue {
+                flags: fsevents::ITEM_REMOVED,
+                inode: None,
+            },
+            SubpathRootState::RootPresent if ev.flags & fsevents::ROOT_CHANGED != 0 => {
+                VolumeEventAction::InvalidateJournal
+            }
+            SubpathRootState::RootPresent => VolumeEventAction::Ignore,
+        };
+    }
+    if !scope.admits(&ev.path) {
+        return VolumeEventAction::Ignore;
+    }
+    VolumeEventAction::Enqueue {
+        flags: ev.flags,
+        inode: ev.inode,
+    }
+}
+
+/// 事件流回写的目标槽位：按卷 ID 与代际定位，代际变化后（重挂载、重扫）旧流的写入自动失效。
+struct VolumeStreamTarget {
+    inner: Weak<RwLock<CoordinatorInner>>,
     manifest_save_lock: Arc<Mutex<()>>,
     volumes_dir: PathBuf,
     volume_id: String,
     generation: u64,
-    mount_root: PathBuf,
-    active_root: PathBuf,
+    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl VolumeStreamTarget {
+    /// 一批事件已写入卷分片：推进检查点并标记缓存待落盘
+    fn record_applied(&self, applied_id: u64, applied_events: usize, changed: bool) {
+        if let Some(arc) = self.inner.upgrade() {
+            let mut guard = arc.write();
+            if let Some(slot) = guard.slots.iter_mut().find(|s| {
+                s.volume_id == self.volume_id
+                    && s.generation == self.generation
+                    && s.live_stream_allowed()
+            }) {
+                slot.last_event_id = Some(applied_id);
+                slot.entry_count = slot.store.len() as u64;
+                slot.dirty_cache = true;
+                slot.cache_seq = slot.cache_seq.wrapping_add(1);
+                slot.cache_persistence.applied_events = slot
+                    .cache_persistence
+                    .applied_events
+                    .saturating_add(applied_events);
+                if slot.state == VolumeState::NeedsConfirmation {
+                    slot.dirty_upper_bound = true;
+                }
+            }
+        }
+        if changed {
+            if let Some(ref cb) = self.notify {
+                cb();
+            }
+        }
+    }
+
+    fn invalidate_journal(&self) {
+        if let Some(arc) = self.inner.upgrade() {
+            mark_journal_invalidated_from_stream(
+                &arc,
+                &self.manifest_save_lock,
+                &self.volumes_dir,
+                &self.volume_id,
+                self.generation,
+            );
+        }
+    }
+}
+
+/// 一条外置卷实时事件流的全部输入
+struct VolumeStreamTask {
+    target: VolumeStreamTarget,
+    scope: VolumeStreamScope,
     store: IndexStore,
-    filter: CompiledFilter,
-    include_hidden: bool,
+    /// 起始的已应用事件 ID（静默重放从这里重开）
     initial_seen: u64,
     gap_quiet: Duration,
-    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn run_volume_stream_loop<R>(
+    mut rx: mpsc::Receiver<Vec<fsevents::Event>>,
+    stream_slot: Arc<Mutex<Option<fsevents::Stream>>>,
+    stop: Arc<AtomicBool>,
+    task: VolumeStreamTask,
     mut reopen_stream: R,
 ) where
     R: FnMut(u64) -> Option<(fsevents::Stream, mpsc::Receiver<Vec<fsevents::Event>>)>,
 {
+    let VolumeStreamTask {
+        target,
+        scope,
+        store,
+        initial_seen,
+        gap_quiet,
+    } = task;
     let mut batch = EventBatcher::default();
     let mut applied_id = initial_seen;
     let mut seen = initial_seen;
@@ -4238,24 +4390,23 @@ fn run_volume_stream_loop<R>(
     while !stop.load(Ordering::Acquire) {
         // 丢事件时已拦截达到重放上限的情况，此处到期一律从已安全应用的 applied_id 重开设备级流补齐历史事件
         if gap.take_due().is_some() {
-            if let Some((new_stream, new_rx)) = reopen_stream(applied_id) {
-                let old_stream = {
-                    let mut slot_guard = stream_slot.lock();
-                    if stop.load(Ordering::Acquire) {
-                        drop(new_stream);
-                        break;
-                    }
-                    slot_guard.replace(new_stream)
-                };
-                drop(old_stream);
-                rx = new_rx;
-                batch.clear();
-                seen = applied_id;
-                continue;
-            } else {
+            let Some((new_stream, new_rx)) = reopen_stream(applied_id) else {
                 journal_invalidated = true;
                 break;
-            }
+            };
+            let old_stream = {
+                let mut slot_guard = stream_slot.lock();
+                if stop.load(Ordering::Acquire) {
+                    drop(new_stream);
+                    break;
+                }
+                slot_guard.replace(new_stream)
+            };
+            drop(old_stream);
+            rx = new_rx;
+            batch.clear();
+            seen = applied_id;
+            continue;
         }
 
         let timeout = match gap.remaining_quiet() {
@@ -4266,79 +4417,33 @@ fn run_volume_stream_loop<R>(
         let quiet = match rx.recv_timeout(timeout) {
             Ok(events) => {
                 for ev in events {
-                    if ev.flags & fsevents::HISTORY_DONE != 0 {
-                        gap.history_caught_up();
-                        continue;
-                    }
-                    if ev.flags & (fsevents::IDS_WRAPPED | fsevents::KERNEL_DROPPED) != 0 {
-                        journal_invalidated = true;
-                        break;
-                    }
-                    if ev.flags & fsevents::USER_DROPPED != 0 {
-                        if gap.next_replay_gives_up() {
-                            journal_invalidated = true;
-                            break;
-                        }
-                        // 纯 USER_DROPPED：冻结 applied_id，丢弃未刷盘暂存事件，待静默 2s 后历史重放
-                        gap.freeze();
-                        batch.clear();
-                        continue;
-                    }
-                    if gap.is_frozen() {
+                    let action = match volume_stream_signal(ev.flags) {
+                        Some(signal) => signal,
                         // 等待 USER_DROPPED 静默重放期间不推进 seen/applied_id
-                        continue;
-                    }
-                    seen = seen.max(ev.id);
-
-                    // 仅检查 MUST_SCAN_SUBDIRS；不再监听 MOUNT_CHANGED（挂载生命周期由 NSWorkspace 与协调器管理）
-                    if ev.flags & fsevents::MUST_SCAN_SUBDIRS != 0 {
-                        if path_starts_with_ci(&active_root, &ev.path) {
-                            // 根级或根祖先 MUST_SCAN_SUBDIRS 表示本会话改动已明确丢失 -> 受控确认
+                        None if gap.is_frozen() => continue,
+                        None => {
+                            seen = seen.max(ev.id);
+                            classify_volume_change(&ev, &scope, || probe_subpath_root(&scope))
+                        }
+                    };
+                    match action {
+                        VolumeEventAction::HistoryDone => gap.history_caught_up(),
+                        VolumeEventAction::UserDropped if gap.next_replay_gives_up() => {
                             journal_invalidated = true;
                             break;
                         }
-                        if path_starts_with_ci(&ev.path, &active_root)
-                            && !filter.is_excluded(&ev.path)
-                            && (include_hidden || !is_under_hidden_dir(&active_root, &ev.path))
-                        {
-                            // 监听根内部局部子目录：按常规子树回扫处理
-                            batch.enqueue(ev.path, fsevents::ITEM_CREATED, None);
+                        VolumeEventAction::UserDropped => {
+                            // 纯 USER_DROPPED：冻结 applied_id，丢弃未刷盘暂存事件，待静默后历史重放
+                            gap.freeze();
+                            batch.clear();
                         }
-                        continue;
-                    }
-                    if ev.flags & fsevents::MOUNT_CHANGED != 0 {
-                        continue;
-                    }
-                    // 根路径普通事件纵深防御：
-                    // 1. 整卷挂载点根（active_root == mount_root）始终跳过：既防挂载幽灵事件触发同步全扫，也防卸载时误清离线缓存；
-                    // 2. 卷内子路径根（active_root != mount_root）若在卷仍挂载时被删移，则仅清理该子树；
-                    //    若被原位替换（ROOT_CHANGED）则标为日志失效交由用户确认。
-                    if paths_equal_ci(&ev.path, &active_root) {
-                        let is_subpath_root = !paths_equal_ci(&active_root, &mount_root);
-                        if is_subpath_root
-                            && ev.flags
-                                & (fsevents::ITEM_REMOVED
-                                    | fsevents::ITEM_RENAMED
-                                    | fsevents::ROOT_CHANGED)
-                                != 0
-                            && mount_root.exists()
-                        {
-                            if std::fs::symlink_metadata(&active_root).is_err() {
-                                batch.enqueue(ev.path, fsevents::ITEM_REMOVED, None);
-                            } else if ev.flags & fsevents::ROOT_CHANGED != 0 {
-                                journal_invalidated = true;
-                                break;
-                            }
+                        VolumeEventAction::InvalidateJournal => {
+                            journal_invalidated = true;
+                            break;
                         }
-                        continue;
+                        VolumeEventAction::Enqueue { flags, inode } => batch.enqueue(ev.path, flags, inode),
+                        VolumeEventAction::Ignore => {}
                     }
-                    if !path_starts_with_ci(&ev.path, &active_root)
-                        || filter.is_excluded(&ev.path)
-                        || (!include_hidden && is_under_hidden_dir(&active_root, &ev.path))
-                    {
-                        continue;
-                    }
-                    batch.enqueue(ev.path, ev.flags, ev.inode);
                 }
                 false
             }
@@ -4356,34 +4461,10 @@ fn run_volume_stream_loop<R>(
         if !batch.is_empty() && batch.is_due(quiet) {
             let (drained, applied_events) = batch.take();
             let (resolved, renames) = resolve_changes(drained, &store);
-            match apply_batch(resolved, renames, &store, &filter, include_hidden) {
+            match apply_batch(resolved, renames, &store, &scope.filter, scope.include_hidden) {
                 Ok((added, removed)) => {
                     applied_id = seen;
-                    if let Some(arc) = weak_inner.upgrade() {
-                        let mut guard = arc.write();
-                        if let Some(slot) = guard.slots.iter_mut().find(|s| {
-                            s.volume_id == volume_id
-                                && s.generation == generation
-                                && s.live_stream_allowed()
-                        }) {
-                            slot.last_event_id = Some(applied_id);
-                            slot.entry_count = slot.store.len() as u64;
-                            slot.dirty_cache = true;
-                            slot.cache_seq = slot.cache_seq.wrapping_add(1);
-                            slot.cache_persistence.applied_events = slot
-                                .cache_persistence
-                                .applied_events
-                                .saturating_add(applied_events);
-                            if slot.state == VolumeState::NeedsConfirmation {
-                                slot.dirty_upper_bound = true;
-                            }
-                        }
-                    }
-                    if added + removed > 0 {
-                        if let Some(ref cb) = notify {
-                            cb();
-                        }
-                    }
+                    target.record_applied(applied_id, applied_events, added + removed > 0);
                 }
                 Err(_) => {
                     journal_invalidated = true;
@@ -4394,15 +4475,7 @@ fn run_volume_stream_loop<R>(
     }
 
     if journal_invalidated && !stop.load(Ordering::Acquire) {
-        if let Some(arc) = weak_inner.upgrade() {
-            mark_journal_invalidated_from_stream(
-                &arc,
-                &manifest_save_lock,
-                &volumes_dir,
-                &volume_id,
-                generation,
-            );
-        }
+        target.invalidate_journal();
     }
 }
 
@@ -4568,6 +4641,7 @@ fn current_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::{CaseSensitivity, SearchMode};
     use crate::cache;
     use crate::compact_index::CompactIndex;
     use crate::indexer::FileEntry;
@@ -4575,6 +4649,73 @@ mod tests {
     use parking_lot::Mutex;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
+
+    #[test]
+    fn volume_event_policy_table() {
+        use fsevents::{
+            HISTORY_DONE, IDS_WRAPPED, ITEM_CREATED, ITEM_REMOVED, KERNEL_DROPPED, MOUNT_CHANGED,
+            MUST_SCAN_SUBDIRS, ROOT_CHANGED, USER_DROPPED,
+        };
+        let mut config = AppConfig::default();
+        config.index.exclude = vec![];
+        let active = Path::new("/Volumes/Disk/Work");
+        let snap = VolumeScopeSnapshot::from_config(&config, Path::new("/Volumes/Disk"), active);
+        let scope = VolumeStreamScope {
+            mount_root: PathBuf::from("/Volumes/Disk"),
+            active_root: active.to_path_buf(),
+            filter: CompiledFilter::for_volume_snapshot(&snap, active),
+            include_hidden: true,
+        };
+        let ev = |path: &str, flags: u32| fsevents::Event {
+            path: PathBuf::from(path),
+            flags,
+            id: 1,
+            inode: Some(9),
+        };
+
+        // 事件流级信号：外置卷无法随时全量对账，ID 回绕与内核丢事件一律升级为日志失效
+        assert_eq!(volume_stream_signal(HISTORY_DONE), Some(VolumeEventAction::HistoryDone));
+        assert_eq!(volume_stream_signal(IDS_WRAPPED), Some(VolumeEventAction::InvalidateJournal));
+        assert_eq!(volume_stream_signal(KERNEL_DROPPED), Some(VolumeEventAction::InvalidateJournal));
+        assert_eq!(volume_stream_signal(USER_DROPPED | MUST_SCAN_SUBDIRS), Some(VolumeEventAction::UserDropped));
+        assert_eq!(volume_stream_signal(ITEM_CREATED), None);
+
+        let never_probed = || -> SubpathRootState { panic!("非子路径根删移事件不得探测磁盘") };
+        let cases: [(&str, u32, SubpathRootState, VolumeEventAction); 9] = [
+            ("/Volumes/Disk", MUST_SCAN_SUBDIRS, SubpathRootState::RootPresent, VolumeEventAction::InvalidateJournal),
+            ("/Volumes/Disk/Work", MUST_SCAN_SUBDIRS, SubpathRootState::RootPresent, VolumeEventAction::InvalidateJournal),
+            ("/Volumes/Disk/Work/sub", MUST_SCAN_SUBDIRS, SubpathRootState::RootPresent, VolumeEventAction::Enqueue { flags: ITEM_CREATED, inode: None }),
+            ("/Volumes/Disk/Other", MUST_SCAN_SUBDIRS, SubpathRootState::RootPresent, VolumeEventAction::Ignore),
+            ("/Volumes/Disk/Work/a", MOUNT_CHANGED, SubpathRootState::RootPresent, VolumeEventAction::Ignore),
+            ("/Volumes/Disk/Work", ITEM_REMOVED, SubpathRootState::RootMissing, VolumeEventAction::Enqueue { flags: ITEM_REMOVED, inode: None }),
+            ("/Volumes/Disk/Work", ROOT_CHANGED, SubpathRootState::RootPresent, VolumeEventAction::InvalidateJournal),
+            ("/Volumes/Disk/Work", ITEM_REMOVED, SubpathRootState::MountGone, VolumeEventAction::Ignore),
+            ("/Volumes/Disk/Work/a.txt", ITEM_CREATED, SubpathRootState::RootPresent, VolumeEventAction::Enqueue { flags: ITEM_CREATED, inode: Some(9) }),
+        ];
+        for (path, flags, root_state, expected) in cases {
+            let event = ev(path, flags);
+            let action = classify_volume_change(&event, &scope, || root_state);
+            assert_eq!(action, expected, "path={path} flags={flags:#x}");
+        }
+        assert_eq!(
+            classify_volume_change(&ev("/Volumes/Disk/Work", ITEM_CREATED), &scope, never_probed),
+            VolumeEventAction::Ignore
+        );
+        assert_eq!(
+            classify_volume_change(&ev("/Volumes/Other/a", ITEM_CREATED), &scope, never_probed),
+            VolumeEventAction::Ignore
+        );
+
+        // 整卷挂载点根的删移事件始终跳过：防卸载时误清离线缓存
+        let whole_volume = VolumeStreamScope {
+            active_root: PathBuf::from("/Volumes/Disk"),
+            ..scope
+        };
+        assert_eq!(
+            classify_volume_change(&ev("/Volumes/Disk", ITEM_REMOVED), &whole_volume, never_probed),
+            VolumeEventAction::Ignore
+        );
+    }
 
     fn make_entry(name: &str, path: &str, is_dir: bool) -> FileEntry {
         let extension = if is_dir {
@@ -8599,20 +8740,26 @@ mod tests {
                     rx1,
                     stream_slot,
                     stop_loop,
-                    weak_inner,
-                    manifest_lock,
-                    vdir,
-                    vid_loop,
-                    1,
-                    mount_loop,
-                    active_loop,
-                    store_loop,
-                    filter,
-                    false,
-                    500,
-                    Duration::from_millis(25),
-                    None,
-                    move |since| {
+                    VolumeStreamTask {
+                        target: VolumeStreamTarget {
+                            inner: weak_inner,
+                            manifest_save_lock: manifest_lock,
+                            volumes_dir: vdir,
+                            volume_id: vid_loop,
+                            generation: 1,
+                            notify: None,
+                        },
+                        scope: VolumeStreamScope {
+                            mount_root: mount_loop,
+                            active_root: active_loop,
+                            filter: filter,
+                            include_hidden: false,
+                        },
+                        store: store_loop,
+                        initial_seen: 500,
+                        gap_quiet: Duration::from_millis(25),
+                    },
+                                        move |since| {
                         reopen_ids_cb.lock().push(since);
                         let (ntx, nrx) = mpsc::channel();
                         reopen_txs_cb.lock().push(ntx);
@@ -8778,20 +8925,26 @@ mod tests {
                 rx,
                 Arc::new(Mutex::new(None)),
                 Arc::new(AtomicBool::new(false)),
-                Arc::downgrade(&coord.inner),
-                Arc::clone(&coord.manifest_save_lock),
-                volumes_dir,
-                vid,
-                1,
-                disk_root.clone(),
-                disk_root,
-                store.clone(),
-                filter,
-                false,
-                700,
-                Duration::from_millis(20),
-                None,
-                |_| None,
+                VolumeStreamTask {
+                    target: VolumeStreamTarget {
+                        inner: Arc::downgrade(&coord.inner),
+                        manifest_save_lock: Arc::clone(&coord.manifest_save_lock),
+                        volumes_dir: volumes_dir,
+                        volume_id: vid,
+                        generation: 1,
+                        notify: None,
+                    },
+                    scope: VolumeStreamScope {
+                        mount_root: disk_root.clone(),
+                        active_root: disk_root,
+                        filter: filter,
+                        include_hidden: false,
+                    },
+                    store: store.clone(),
+                    initial_seen: 700,
+                    gap_quiet: Duration::from_millis(20),
+                },
+                                |_| None,
             );
             assert_eq!(coord.scan_run_count(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
@@ -9585,20 +9738,26 @@ mod tests {
                 rx,
                 Arc::new(Mutex::new(None)),
                 stop_loop,
-                Arc::downgrade(&coord.inner),
-                Arc::clone(&coord.manifest_save_lock),
-                volumes_dir,
-                "subpath-vid".to_string(),
-                1,
-                mount_root,
-                subpath_root,
-                store_loop,
-                filter,
-                true,
-                100,
-                Duration::from_millis(20),
-                None,
-                |_| None,
+                VolumeStreamTask {
+                    target: VolumeStreamTarget {
+                        inner: Arc::downgrade(&coord.inner),
+                        manifest_save_lock: Arc::clone(&coord.manifest_save_lock),
+                        volumes_dir: volumes_dir,
+                        volume_id: "subpath-vid".to_string(),
+                        generation: 1,
+                        notify: None,
+                    },
+                    scope: VolumeStreamScope {
+                        mount_root: mount_root,
+                        active_root: subpath_root,
+                        filter: filter,
+                        include_hidden: true,
+                    },
+                    store: store_loop,
+                    initial_seen: 100,
+                    gap_quiet: Duration::from_millis(20),
+                },
+                                |_| None,
             );
         });
         tx.send(vec![fsevents::Event {
