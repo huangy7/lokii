@@ -1,0 +1,210 @@
+use super::*;
+
+#[uniffi::export]
+impl LokiiCore {
+    /// Snapshot current statuses of all configured mounted volume slots.
+    pub fn get_volume_statuses(&self) -> Vec<FfiVolumeStatus> {
+        self.volumes
+            .statuses()
+            .into_iter()
+            .map(FfiVolumeStatus::from)
+            .collect()
+    }
+
+    /// Remove a volume slot and delete its cached index shard and manifest record.
+    pub fn clear_volume_cache(&self, path_or_id: String) -> Result<bool, FfiError> {
+        self.volumes
+            .clear_volume_cache(&path_or_id)
+            .map_err(|message| FfiError::IoError { message })
+    }
+
+    /// Trigger an atomic background rescan for a mounted volume slot.
+    pub fn rescan_volume(&self, path_or_id: String) -> Result<bool, FfiError> {
+        self.volumes
+            .rescan_volume(&path_or_id)
+            .map_err(|message| FfiError::IoError { message })
+    }
+
+    /// Confirm and start scanning a single volume currently waiting in `NeedsConfirmation`.
+    pub fn confirm_volume_scan(&self, path_or_id: String) -> Result<bool, FfiError> {
+        self.volumes
+            .confirm_volume_scan(&path_or_id)
+            .map_err(|message| FfiError::IoError { message })
+    }
+
+    /// Confirm and start scanning all volumes currently waiting in `NeedsConfirmation`.
+    pub fn confirm_all_pending_volume_scans(&self) -> u32 {
+        self.volumes.confirm_all_pending_volume_scans()
+    }
+
+    /// Cancel an in-flight external/network volume scan without losing any prior cache.
+    pub fn cancel_volume_scan(&self, path_or_id: String) -> Result<bool, FfiError> {
+        self.volumes
+            .cancel_volume_scan(&path_or_id)
+            .map_err(|message| FfiError::IoError { message })
+    }
+
+    /// Notify the coordinator that a filesystem was mounted at `mount_path`.
+    pub fn notify_volume_mounted(&self, mount_path: String) {
+        self.volumes
+            .notify_volume_mounted(Path::new(&mount_path));
+    }
+
+    /// Notify the coordinator that `mount_path` is about to unmount so scans and
+    /// directory handles are cancelled immediately while preserving offline caches.
+    pub fn notify_volume_will_unmount(&self, mount_path: String) {
+        self.volumes
+            .notify_volume_will_unmount(Path::new(&mount_path));
+    }
+
+    /// Notify the coordinator that `mount_path` finished unmounting.
+    pub fn notify_volume_did_unmount(&self, mount_path: String) {
+        self.volumes
+            .notify_volume_did_unmount(Path::new(&mount_path));
+    }
+}
+
+/// Preview Smart Case and inline regex-sugar state using the core query parser.
+#[uniffi::export]
+pub fn preview_query_flags(query: String, mode: FfiSearchMode) -> FfiQueryPreview {
+    let preview = search::preview_query_flags(&query, SearchMode::from(&mode));
+    FfiQueryPreview {
+        has_effective_uppercase: preview.has_effective_uppercase,
+        has_regex_sugar: preview.has_regex_sugar,
+    }
+}
+
+// 过滤值语法（分类别名、大小单位、修改时间表达式）只由核心解析：前端的过滤胶囊与浮层
+// 据此判定词元是否生效，保证界面呈现的过滤状态与实际检索使用的条件一致。
+
+/// 解析 `type:` 分类名或别名（如 doc / img / zip），未知分类返回 `None`。
+#[uniffi::export]
+pub fn parse_filter_category(category: String) -> Option<FfiFileType> {
+    search::FileType::from_category(category.trim()).map(Into::into)
+}
+
+/// 解析 `size:` 过滤值中的单个容量（`10m`、`1.5gb`、`300bytes` 等，十进制单位），无法解析返回 `None`。
+/// 比较运算符与区间由前端按「用户书写的阈值」呈现，核心检索时再换算为闭区间。
+#[uniffi::export]
+pub fn parse_filter_size_bytes(raw: String) -> Option<u64> {
+    search::filter::parse_size_bytes(&raw)
+}
+
+/// 判断 `mtime:` / `modified:` 过滤值是否为有效的相对时长或日历日期表达式。
+#[uniffi::export]
+pub fn is_valid_modified_filter(payload: String) -> bool {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    search::filter::parse_modified_token(&payload, now_secs).is_some()
+}
+
+/// Return `AppConfig::default()` as a strongly-typed UniFFI record so the frontend
+/// shares Rust's single source of truth with compile-time schema verification.
+#[uniffi::export]
+pub fn default_app_config() -> FfiAppConfig {
+    FfiAppConfig::from(AppConfig::default())
+}
+
+/// 把局部 JSON 配置补丁叠加到当前生效配置上：补丁未出现的键保持原值，
+/// 使测试只需写出关心的字段。生产路径由 `FfiAppConfig::applied_to` 以强类型方式完成同样的叠加。
+#[cfg(test)]
+pub(super) fn merge_config_patch(base: &AppConfig, patch: &str) -> Option<AppConfig> {
+    let mut patch: serde_json::Value = serde_json::from_str(patch).ok()?;
+    normalize_legacy_general_patch(&mut patch);
+    let base = serde_json::to_value(base).ok()?;
+    serde_json::from_value(deep_merge(base, patch)).ok()
+}
+
+/// 将局部 JSON 补丁中仅携带遗留 `general.show_in_dock` 的场景转换为 `dock_icon_mode`，
+/// 避免 `deep_merge` 叠加基底的 `dock_icon_mode` 后使遗留补丁被静默覆盖。
+#[cfg(test)]
+pub(super) fn normalize_legacy_general_patch(patch: &mut serde_json::Value) {
+    let Some(general) = patch.get_mut("general").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    if general.contains_key("dock_icon_mode") {
+        general.remove("show_in_dock");
+        return;
+    }
+    if let Some(show_in_dock) = general.remove("show_in_dock") {
+        if let Some(flag) = show_in_dock.as_bool() {
+            let mode = if flag { "always" } else { "never" };
+            general.insert(
+                "dock_icon_mode".to_string(),
+                serde_json::Value::String(mode.to_string()),
+            );
+        } else {
+            // 非布尔值回写给反序列化阶段拒绝，确保畸形补丁仍返回 None
+            general.insert("show_in_dock".to_string(), show_in_dock);
+        }
+    }
+}
+
+/// Recursively overlay `patch` onto `base`: objects merge key by key, while
+/// arrays and scalars are replaced outright so a list can still be cleared.
+#[cfg(test)]
+pub(super) fn deep_merge(base: serde_json::Value, patch: serde_json::Value) -> serde_json::Value {
+    match (base, patch) {
+        (serde_json::Value::Object(mut base_map), serde_json::Value::Object(patch_map)) => {
+            for (key, patch_value) in patch_map {
+                let merged = match base_map.remove(&key) {
+                    Some(base_value) => deep_merge(base_value, patch_value),
+                    None => patch_value,
+                };
+                base_map.insert(key, merged);
+            }
+            serde_json::Value::Object(base_map)
+        }
+        (_, patch) => patch,
+    }
+}
+
+/// 测试便捷入口：以局部 JSON 补丁表达配置改动，便于测试只写出关心的字段。
+/// 前端已改用强类型 `FfiAppConfig`，这些入口不再导出。
+#[cfg(test)]
+impl LokiiCore {
+    /// Preview what action saving `draft_config_json` would trigger for the local primary index.
+    pub fn preview_primary_scope_action(
+        &self,
+        draft_config_json: String,
+    ) -> Result<FfiPrimaryScopeAction, FfiError> {
+        let current = self.config_store.read().clone();
+        let draft = merge_config_patch(&current, &draft_config_json).ok_or_else(|| {
+            FfiError::IoError {
+                message: "Invalid draft config JSON".to_string(),
+            }
+        })?;
+        Ok(self.preview_scope_action_for(&draft))
+    }
+
+    /// Diagnose why `path` is or is not indexed under `draft_config_json` without touching offline volumes.
+    pub fn diagnose_path(
+        &self,
+        path: String,
+        draft_config_json: String,
+    ) -> Result<FfiPathDiagnosis, FfiError> {
+        let current = self.config_store.read().clone();
+        let draft = merge_config_patch(&current, &draft_config_json).ok_or_else(|| {
+            FfiError::IoError {
+                message: "Invalid draft config JSON".to_string(),
+            }
+        })?;
+        Ok(self.diagnose_path_for(&path, &draft))
+    }
+
+    /// Update configuration from a JSON patch string. Returns true on success.
+    /// Atomically writes `config.toml` and publishes to ConfigStore only after rename succeeds,
+    /// then syncs primary store exclusions and VolumeCoordinator.
+    pub fn update_config_from_json(&self, json: String) -> bool {
+        self.commit_config_update(|current| {
+            let merged = merge_config_patch(current, &json);
+            if merged.is_none() {
+                eprintln!("[Lokii] Failed to parse config JSON patch: {json}");
+            }
+            merged
+        })
+    }
+
+}
