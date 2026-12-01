@@ -154,7 +154,24 @@ pub fn serve_with_coordinator(
     config_store: ConfigStore,
     max_connections: usize,
 ) {
-    let active = Arc::new(AtomicUsize::new(0));
+    serve_loop(
+        listener,
+        primary,
+        coordinator,
+        config_store,
+        max_connections,
+        Arc::new(AtomicUsize::new(0)),
+    );
+}
+
+fn serve_loop(
+    listener: UnixListener,
+    primary: IndexStore,
+    coordinator: Option<Arc<VolumeCoordinator>>,
+    config_store: ConfigStore,
+    max_connections: usize,
+    active: Arc<AtomicUsize>,
+) {
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -341,32 +358,67 @@ mod tests {
 
     #[test]
     fn drops_connections_beyond_the_limit_and_recovers() {
+        fn wait_until(desc: &str, pred: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if pred() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for: {desc}");
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("query.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let config_store = ConfigStore::new(AppConfig::default());
-        std::thread::spawn(move || serve(listener, IndexStore::new(), config_store, 1));
+        let active = Arc::new(AtomicUsize::new(0));
+        let active_srv = Arc::clone(&active);
+        std::thread::spawn(move || {
+            serve_loop(listener, IndexStore::new(), None, config_store, 1, active_srv);
+        });
 
-        // 占住唯一名额：只连不发，服务线程会阻塞在读上
+        // 占住唯一名额：只连不发，等待服务线程真正接管该连接后再测超限拒绝
         let holder = UnixStream::connect(&path).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        wait_until("holder occupies connection slot", || {
+            active.load(Ordering::SeqCst) == 1
+        });
 
+        let is_disconnect = |e: &std::io::Error| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+            )
+        };
         let mut rejected = UnixStream::connect(&path).unwrap();
-        rejected.write_all(b"{\"q\":\"x\"}\n").unwrap();
         let mut reply = String::new();
-        assert_eq!(BufReader::new(&rejected).read_line(&mut reply).unwrap(), 0);
+        let write_ok = match rejected.write_all(b"{\"q\":\"x\"}\n") {
+            Ok(()) => true,
+            Err(ref e) if is_disconnect(e) => false,
+            Err(e) => panic!("unexpected write error on rejected socket: {e}"),
+        };
+        if write_ok {
+            match BufReader::new(&rejected).read_line(&mut reply) {
+                Ok(n) => assert_eq!(n, 0, "rejected connection must not receive a response: {reply}"),
+                Err(ref e) if is_disconnect(e) => {}
+                Err(e) => panic!("unexpected read error on rejected socket: {e}"),
+            }
+        }
 
         drop(holder);
-        let recovered = (0..20).any(|_| {
-            std::thread::sleep(Duration::from_millis(100));
-            let mut stream = UnixStream::connect(&path).unwrap();
-            stream.write_all(b"{\"q\":\"x\"}\n").unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap() > 0
+        wait_until("holder releases connection slot", || {
+            active.load(Ordering::SeqCst) == 0
         });
+
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.write_all(b"{\"q\":\"x\"}\n").unwrap();
+        let mut line = String::new();
         assert!(
-            recovered,
-            "slot should be released after the holder disconnects"
+            BufReader::new(&stream).read_line(&mut line).unwrap() > 0,
+            "slot should accept queries immediately after the holder disconnects"
         );
     }
 
