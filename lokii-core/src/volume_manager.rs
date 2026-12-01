@@ -2060,6 +2060,7 @@ fn reset_slot_for_volume_swap(
     slot.last_sync_at = None;
     slot.last_event_id = None;
     slot.journal_uuid = None;
+    slot.stream_unavailable = false;
     slot.last_rescan_triggered = None;
     slot.last_scan_duration = None;
     slot.next_reconnect_retry = None;
@@ -3697,6 +3698,11 @@ fn on_commit_scan(
         return;
     };
     slot.state = VolumeState::Online;
+    // 扫描阶段已等待过事件日志就绪：持久日志卷仍拿不到 UUID 时先标记无实时流，避免上线瞬间闪烁「实时更新」；
+    // 仍入队 AttachStream 以便日志稍后出现时能自动恢复。
+    slot.stream_unavailable = commit.kind == VolumeKind::LocalExternal
+        && fstype_supports_persistent_fsevents_journal(&commit.fstype)
+        && commit.journal_uuid.is_none();
     let attach = (commit.kind == VolumeKind::LocalExternal).then(|| AttachStreamJob {
         volume_id: slot.volume_id.clone(),
         generation: slot.generation,
@@ -4013,8 +4019,12 @@ fn on_stream_attached(inner: &mut CoordinatorInner, attached: StreamAttached, vo
         slot.dirty_upper_bound = true;
         persist_manifest = true;
     }
+    let mode_changed = slot.stream_unavailable;
     slot.attached_stream = Some(generation);
     slot.stream_unavailable = false;
+    if mode_changed {
+        effects.notify = inner.on_status_change.clone();
+    }
     if persist_manifest {
         effects.save_manifest |= persist_slot_record(&mut inner.manifest, &inner.slots[idx], volumes_dir, false, &mut effects);
     }
@@ -4043,9 +4053,13 @@ fn on_stream_unavailable(
     };
     let slot = &mut inner.slots[idx];
     let changed = slot.journal_uuid != journal_uuid;
+    let mode_changed = !slot.stream_unavailable;
     slot.journal_uuid = journal_uuid;
     slot.stream_snapshot = None;
     slot.stream_unavailable = true;
+    if mode_changed {
+        effects.notify = inner.on_status_change.clone();
+    }
     if persist_manifest || changed {
         effects.save_manifest |= persist_slot_record(&mut inner.manifest, &inner.slots[idx], volumes_dir, false, &mut effects);
     }
@@ -11067,5 +11081,136 @@ mod tests {
         assert!(effects.cancelled.iter().any(|c| Arc::ptr_eq(&c.token, &old_token)), "旧令牌在锁外置位");
         assert!(effects.save_manifest && manifest_record_for(&inner, &vid).is_some(), "待确认原因持久化，重启后仍提示");
         assert!(effects.notify.is_some());
+    }
+
+    #[test]
+    fn stream_availability_changes_notify_ui_only_on_actual_transition() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let slot = pure_cached_disk_slot(&config);
+        let vid = slot.volume_id.clone();
+        let snap = slot.scope_snapshot.clone().unwrap();
+        let mut inner = pure_inner(config.clone(), vec![slot]);
+
+        // 首次确认无事件日志：从「实时更新」切为无实时流，必须通知前端刷新快照
+        let first_unavailable = pure_complete(
+            &mut inner,
+            WorkerEvent::StreamUnavailable {
+                volume_id: vid.clone(),
+                generation: 1,
+                journal_uuid: None,
+                persist_manifest: false,
+            },
+            now,
+        );
+        assert!(inner.slots[0].stream_unavailable);
+        assert!(first_unavailable.notify.is_some());
+        assert!(!matches!(inner.slots[0].update_mode(&config.index), VolumeUpdateMode::Live));
+
+        // 同一状态重复上报时不重复通知
+        let repeat_unavailable = pure_complete(
+            &mut inner,
+            WorkerEvent::StreamUnavailable {
+                volume_id: vid.clone(),
+                generation: 1,
+                journal_uuid: None,
+                persist_manifest: false,
+            },
+            now,
+        );
+        assert!(repeat_unavailable.notify.is_none());
+
+        // 后续重新挂上实时事件流：从无实时流恢复为 Live，必须通知前端刷新
+        let make_attach = |journal_uuid: &str| {
+            WorkerEvent::StreamAttached(Box::new(StreamAttached {
+                volume_id: vid.clone(),
+                generation: 1,
+                journal_uuid: Some(journal_uuid.to_string()),
+                persist_manifest: true,
+                target_snapshot: snap.clone(),
+                handle: VolumeStreamHandle {
+                    stream: Arc::new(Mutex::new(None)),
+                    stop: Arc::new(AtomicBool::new(false)),
+                    thread: None,
+                },
+            }))
+        };
+        let recovered = pure_complete(&mut inner, make_attach("J-1"), now);
+        assert!(!inner.slots[0].stream_unavailable);
+        assert!(recovered.notify.is_some());
+        assert_eq!(inner.slots[0].update_mode(&config.index), VolumeUpdateMode::Live);
+
+        // 本来就是 Live 时再次挂接不重复发状态变化通知
+        let already_live = pure_complete(&mut inner, make_attach("J-1"), now);
+        assert!(already_live.notify.is_none());
+    }
+
+    #[test]
+    fn volume_swap_resets_stream_unavailable_for_incoming_disk() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let old_slot = VolumeSlot {
+            stream_unavailable: true,
+            ..pure_cached_disk_slot(&config)
+        };
+        let mut inner = pure_inner(config, vec![old_slot]);
+        let mut other_disk = pure_disk_mount();
+        other_disk.uuid = Some("OTHER-DISK-UUID".to_string());
+        let mounts = [base_mounts(), vec![other_disk]].concat();
+
+        pure_transition(&mut inner, SlotEvent::MountsRefreshed, &mounts, now);
+        assert_eq!(inner.slots.len(), 1);
+        assert!(!inner.slots[0].stream_unavailable, "同路径换入新盘后不得沿用旧盘的无日志标记");
+    }
+
+    #[test]
+    fn commit_scan_marks_persistent_volume_without_journal_unavailable_immediately() {
+        let now = Instant::now();
+        let config = pure_disk_config();
+        let snap = VolumeScopeSnapshot::from_config(&config, Path::new("/Volumes/Disk"), Path::new("/Volumes/Disk"));
+
+        for (journal_uuid, expect_unavailable, expect_live) in [
+            (None, true, false),
+            (Some("J-APFS".to_string()), false, true),
+        ] {
+            let syncing = VolumeSlot {
+                state: VolumeState::Syncing,
+                has_cache: false,
+                scope_snapshot: None,
+                cache_seq: 1,
+                stream_unavailable: journal_uuid.is_some(),
+                ..pure_cached_disk_slot(&config)
+            };
+            let vid = syncing.volume_id.clone();
+            let store = syncing.store.clone();
+            let mut inner = pure_inner(config.clone(), vec![syncing]);
+            let save = CacheSave {
+                volume_id: vid.clone(),
+                generation: 1,
+                cache_path: PathBuf::from(PURE_VOLUMES_DIR).join(format!("{vid}.cache")),
+                cache_seq: 1,
+                applied_events: 0,
+                checkpoint: None,
+                store: store.clone(),
+                then: AfterSave::CommitScan(Box::new(ScanCommit {
+                    kind: VolumeKind::LocalExternal,
+                    mount_root: PathBuf::from("/Volumes/Disk"),
+                    subpath: String::new(),
+                    fstype: "apfs".to_string(),
+                    active_path: PathBuf::from("/Volumes/Disk"),
+                    target_snapshot: snap.clone(),
+                    journal_uuid: journal_uuid.clone(),
+                    checkpoint: None,
+                    store,
+                })),
+            };
+
+            let committed = pure_complete(&mut inner, pure_save_finished(save, SaveOutcome::Saved { cache_seq: 1 }), now);
+            assert_eq!(inner.slots[0].state, VolumeState::Online);
+            assert_eq!(inner.slots[0].stream_unavailable, expect_unavailable);
+            assert_eq!(matches!(inner.slots[0].update_mode(&config.index), VolumeUpdateMode::Live), expect_live);
+            assert_eq!(task_kinds(&committed), ["attach"]);
+            assert!(committed.notify.is_some());
+        }
     }
 }
