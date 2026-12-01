@@ -418,10 +418,16 @@ struct CoordinatorInner {
     /// 各卷实时事件流句柄（按卷 ID）。句柄析构会 join 线程，必须在锁外释放，故与槽位决策数据分开存放
     streams: HashMap<String, AttachedStream>,
     on_status_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 测试观测：执行器统计实际派发的扫描与推进了范围快照的裁剪，决策代码本身不记账
     #[cfg(test)]
-    prune_runs: usize,
-    #[cfg(test)]
-    scan_runs: usize,
+    activity: TestActivity,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestActivity {
+    scans_dispatched: usize,
+    prunes_committed: usize,
 }
 
 struct ScanJob {
@@ -699,6 +705,9 @@ struct TransitionEffects {
     tasks: Vec<WorkerTask>,
     save_manifest: bool,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 推进了范围快照的裁剪提交数，仅供测试观测
+    #[cfg(test)]
+    prunes_committed: usize,
 }
 
 impl TransitionEffects {
@@ -830,6 +839,15 @@ impl TransitionEffects {
         if self.save_manifest {
             save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
         }
+        #[cfg(test)]
+        {
+            let scans = self.tasks.iter().filter(|t| matches!(t, WorkerTask::Scan(_))).count();
+            if scans > 0 || self.prunes_committed > 0 {
+                let mut guard = inner.write();
+                guard.activity.scans_dispatched += scans;
+                guard.activity.prunes_committed += self.prunes_committed;
+            }
+        }
         for task in std::mem::take(&mut self.tasks) {
             queue.enqueue(task);
         }
@@ -942,9 +960,7 @@ impl VolumeCoordinator {
             streams: HashMap::new(),
             on_status_change: None,
             #[cfg(test)]
-            prune_runs: 0,
-            #[cfg(test)]
-            scan_runs: 0,
+            activity: TestActivity::default(),
         }));
         let worker_queue = Arc::new(WorkerQueue::new());
         Self {
@@ -1418,13 +1434,13 @@ impl VolumeCoordinator {
     }
 
     #[cfg(test)]
-    pub(crate) fn prune_run_count(&self) -> usize {
-        self.inner.read().prune_runs
+    pub(crate) fn prunes_committed(&self) -> usize {
+        self.inner.read().activity.prunes_committed
     }
 
     #[cfg(test)]
-    pub(crate) fn scan_run_count(&self) -> usize {
-        self.inner.read().scan_runs
+    pub(crate) fn scans_dispatched(&self) -> usize {
+        self.inner.read().activity.scans_dispatched
     }
 
     #[cfg(test)]
@@ -2542,10 +2558,6 @@ fn decide_uncached(
     } else if is_newly_added {
         // 设置页主动新加且当前已挂载、无既有缓存 -> 直接进入 Syncing
         prepare_slot_for_scan(slot, ctx.config, target_snapshot, ctx.now, effects);
-        #[cfg(test)]
-        {
-            inner.scan_runs += 1;
-        }
     } else {
         // 启动/热插拔/取消首扫等被动触发 -> NeedsConfirmation(InitialScan)
         stop_attached_stream(slot, effects);
@@ -3282,10 +3294,6 @@ fn on_start_scan(
         Path::new(&slot.active_configured_path),
     );
     prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, ctx.now, &mut effects);
-    #[cfg(test)]
-    {
-        inner.scan_runs += 1;
-    }
     effects.notify = inner.on_status_change.clone();
     Transition::accepted(effects, 1)
 }
@@ -3310,10 +3318,6 @@ fn on_confirm_all(inner: &mut CoordinatorInner, ctx: &TransitionCtx<'_>) -> Tran
         );
         prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, ctx.now, &mut effects);
         started += 1;
-    }
-    #[cfg(test)]
-    {
-        inner.scan_runs += started as usize;
     }
     if started > 0 {
         effects.notify = inner.on_status_change.clone();
@@ -3973,7 +3977,7 @@ fn on_commit_prune(inner: &mut CoordinatorInner, commit: PruneCommit, volumes_di
 
     #[cfg(test)]
     if can_advance_manifest {
-        inner.prune_runs += 1;
+        effects.prunes_committed += 1;
     }
 
     if should_upsert_manifest && !matches!(inner.slots[idx].identity, VolumeIdentity::PendingPath { .. }) {
@@ -5016,10 +5020,6 @@ fn network_rescan_tick(inner: &mut CoordinatorInner, now: Instant, now_unix: u64
             started += 1;
         }
     }
-    #[cfg(test)]
-    {
-        inner.scan_runs += started;
-    }
     if started > 0 {
         effects.notify = inner.on_status_change.clone();
     }
@@ -5159,8 +5159,7 @@ mod tests {
                 },
             )]),
             on_status_change: None,
-            prune_runs: 0,
-            scan_runs: 0,
+            activity: TestActivity::default(),
         };
 
         let mut effects = TransitionEffects::default();
@@ -5995,7 +5994,7 @@ mod tests {
         coord.notify_volume_mounted(&disk_root);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
-        assert_eq!(coord.scan_run_count(), 0);
+        assert_eq!(coord.scans_dispatched(), 0);
 
         let primary = IndexStore::new();
         let (keep_hits, _, _, _) = coord.search(
@@ -6424,7 +6423,7 @@ mod tests {
             coord.initialize(&config, Arc::new(|| {}));
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
             // 持久日志卷 UUID 缺失或不匹配：绝不静默全扫，转入 NeedsConfirmation(JournalInvalidated) 并保留旧缓存可搜
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
             assert_eq!(
                 coord.statuses()[0].confirm_reason,
@@ -7244,8 +7243,7 @@ mod tests {
             slots: vec![network("nas-a", "/Volumes/A"), local, network("nas-b", "/Volumes/B")],
             streams: HashMap::new(),
             on_status_change: None,
-            prune_runs: 0,
-            scan_runs: 0,
+            activity: TestActivity::default(),
         };
         inner.slots[2].last_sync_at = Some(now_unix);
         inner.config.index.network_rescan_enabled = true;
@@ -7701,7 +7699,7 @@ mod tests {
             coord.notify_volume_mounted(&disk_root);
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
             assert_eq!(coord.statuses()[0].state, VolumeState::Online);
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
         }
     }
 
@@ -7889,7 +7887,7 @@ mod tests {
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
         assert_eq!(
-            coord.scan_run_count(),
+            coord.scans_dispatched(),
             0,
             "FDA-only flip must NEVER trigger external volume rescan"
         );
@@ -7962,8 +7960,8 @@ mod tests {
             Arc::new(|| true),
         );
         coord.initialize(&config, Arc::new(|| {}));
-        assert_eq!(coord.prune_run_count(), 0);
-        assert_eq!(coord.scan_run_count(), 0);
+        assert_eq!(coord.prunes_committed(), 0);
+        assert_eq!(coord.scans_dispatched(), 0);
         assert_eq!(coord.statuses()[0].state, VolumeState::Offline);
 
         let upgraded = VolumeManifest::load_from_dir(&volumes_dir);
@@ -8101,11 +8099,11 @@ mod tests {
                 Arc::new(|| true),
             );
             coord.initialize(&config, Arc::new(|| {}));
-            assert_eq!(coord.prune_run_count(), 0);
+            assert_eq!(coord.prunes_committed(), 0);
 
             coord.on_config_updated(&edited_cfg);
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.prune_run_count(), 1);
+            assert_eq!(coord.prunes_committed(), 1);
             assert_eq!(
                 VolumeManifest::load_from_dir(&volumes_dir).records[0].scope_snapshot,
                 Some(expected_snap)
@@ -8116,7 +8114,7 @@ mod tests {
             coord.execute_effects(apply_event(&coord.inner, &dummy_mounts, &volumes_dir, SlotEvent::MountsRefreshed, Instant::now()).effects);
             coord.execute_effects(apply_event(&coord.inner, &dummy_mounts, &volumes_dir, SlotEvent::MountsRefreshed, Instant::now()).effects);
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.prune_run_count(), 1);
+            assert_eq!(coord.prunes_committed(), 1);
         }
 
         // Restarting with the same edited config still skips pruning because scope_snapshot persisted.
@@ -8128,7 +8126,7 @@ mod tests {
             );
             coord_restart.initialize(&edited_cfg, Arc::new(|| {}));
             assert!(coord_restart.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord_restart.prune_run_count(), 0);
+            assert_eq!(coord_restart.prunes_committed(), 0);
         }
 
         // Part 2: Mounted FilterWidened slot enters NeedsConfirmation and skips pruning on confirm scan.
@@ -8198,14 +8196,14 @@ mod tests {
             coord_mounted.statuses()[0].confirm_reason,
             Some(VolumeConfirmReason::FilterWidened)
         );
-        assert_eq!(coord_mounted.prune_run_count(), 0);
+        assert_eq!(coord_mounted.prunes_committed(), 0);
         assert_eq!(coord_mounted.confirm_all_pending_volume_scans(), 1);
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && coord_mounted.statuses()[0].state != VolumeState::Online {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(coord_mounted.statuses()[0].state, VolumeState::Online);
-        assert_eq!(coord_mounted.prune_run_count(), 0);
+        assert_eq!(coord_mounted.prunes_committed(), 0);
     }
 
     #[test]
@@ -8278,7 +8276,7 @@ mod tests {
         coord.execute_effects(stale_effects);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
 
-        assert_eq!(coord.prune_run_count(), 0, "drifted job must be skipped");
+        assert_eq!(coord.prunes_committed(), 0, "drifted job must be skipped");
         assert_eq!(store.len(), 3, "drifted store must not be wiped");
         assert_eq!(coord.inner.read().slots[0].scope_snapshot, None);
 
@@ -8297,7 +8295,7 @@ mod tests {
         coord.execute_effects(fresh_effects);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
 
-        assert_eq!(coord.prune_run_count(), 1);
+        assert_eq!(coord.prunes_committed(), 1);
         assert_eq!(coord.inner.read().slots[0].scope_snapshot, Some(drifted_snap));
         let remaining_paths: Vec<String> = store
             .read()
@@ -8369,7 +8367,7 @@ mod tests {
         };
         coord.execute_effects(stale_effects);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-        assert_eq!(coord.prune_run_count(), 0, "stale target_snapshot job must be skipped");
+        assert_eq!(coord.prunes_committed(), 0, "stale target_snapshot job must be skipped");
         assert_eq!(coord.inner.read().slots[0].store.len(), 2);
 
         // Reset inner.config to cfg_a, then narrow cfg_a -> cfg_b (PruneOnly) and widen cfg_b -> cfg_a (FilterWidened).
@@ -8380,14 +8378,14 @@ mod tests {
         }
         coord.on_config_updated(&cfg_b);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-        assert_eq!(coord.prune_run_count(), 1);
+        assert_eq!(coord.prunes_committed(), 1);
         assert_eq!(coord.inner.read().slots[0].scope_snapshot, Some(snap_b.clone()));
         assert_eq!(coord.inner.read().slots[0].store.len(), 1);
 
         // Removing "beta" from exclude widens relative to snap_b -> pending_confirm_reason = FilterWidened
         coord.on_config_updated(&cfg_a);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-        assert_eq!(coord.prune_run_count(), 1);
+        assert_eq!(coord.prunes_committed(), 1);
         assert_eq!(
             VolumeManifest::load_from_dir(&volumes_dir).records[0].pending_confirm_reason,
             Some(VolumeConfirmReason::FilterWidened)
@@ -9114,7 +9112,7 @@ mod tests {
         coord.notify_volume_mounted(&drifted_root);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
-        assert_eq!(coord.scan_run_count(), 0);
+        assert_eq!(coord.scans_dispatched(), 0);
 
         assert_eq!(coord.rescan_volume(&orig_str), Ok(true));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -9303,12 +9301,12 @@ mod tests {
         coord.initialize(&config, Arc::new(|| {}));
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
-        assert_eq!(coord.scan_run_count(), 0);
+        assert_eq!(coord.scans_dispatched(), 0);
         let gen_before = coord.slot_generation(&orig_str).unwrap();
         assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
         // 1. Mutate local index_paths, toggle index_apps, exclude a local path, flip has_fda:
-        //    external volume MUST stay Online with scan_runs == 0 and untouched generation/stream!
+        //    external volume MUST stay Online with no scan dispatched and untouched generation/stream!
         let mut cfg_local_edits = config.clone();
         cfg_local_edits.index.index_paths.push("/tmp".to_string());
         cfg_local_edits.index.index_apps = true;
@@ -9316,20 +9314,20 @@ mod tests {
         fda.store(true, Ordering::SeqCst);
         coord.on_config_updated(&cfg_local_edits);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-        assert_eq!(coord.scan_run_count(), 0);
-        assert_eq!(coord.prune_run_count(), 0);
+        assert_eq!(coord.scans_dispatched(), 0);
+        assert_eq!(coord.prunes_committed(), 0);
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
         assert_eq!(coord.slot_generation(&orig_str), Some(gen_before));
         assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
         // 2. Add configured exclude path `/Volumes/Work22T/Cache` while online in `-1` drifted state:
-        //    PruneOnly evicts Cache/junk.tmp, advances scope_snapshot, keeps Online, reattaches stream, scan_runs == 0!
+        //    PruneOnly evicts Cache/junk.tmp, advances scope_snapshot, keeps Online, reattaches stream, no scan dispatched!
         let mut cfg_vol_exclude = cfg_local_edits.clone();
         cfg_vol_exclude.index.exclude_paths.push(format!("{orig_str}/Cache"));
         coord.on_config_updated(&cfg_vol_exclude);
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-        assert_eq!(coord.scan_run_count(), 0);
-        assert_eq!(coord.prune_run_count(), 1);
+        assert_eq!(coord.scans_dispatched(), 0);
+        assert_eq!(coord.prunes_committed(), 1);
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
         assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
@@ -9485,7 +9483,7 @@ mod tests {
             .unwrap();
             std::thread::sleep(Duration::from_millis(250));
             assert_eq!(coord.statuses()[0].state, VolumeState::Online);
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(
                 store.len(),
                 1,
@@ -9528,7 +9526,7 @@ mod tests {
             }
 
             handle.join().unwrap();
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
             assert_eq!(
                 coord.statuses()[0].confirm_reason,
@@ -9623,7 +9621,7 @@ mod tests {
                 },
                                 |_| None,
             );
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
             assert_eq!(
                 coord.statuses()[0].confirm_reason,
@@ -9720,7 +9718,7 @@ mod tests {
             assert_eq!(st.state, *expected_state, "case {idx} ({fstype})");
             assert_eq!(st.confirm_reason, *expected_reason, "case {idx} ({fstype})");
             assert_eq!(st.supports_persistent_journal, *expected_persistent);
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(st.entry_count, 1, "old cache must remain intact");
             if *fstype == "apfs" && saved_uuid.is_none() && live_uuid.is_none() {
                 let slot_state = coord.inner.read();
@@ -9817,7 +9815,7 @@ mod tests {
 
             coord.on_config_updated(&widened_cfg);
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
             assert_eq!(
                 coord.statuses()[0].confirm_reason,
@@ -9857,7 +9855,7 @@ mod tests {
             );
             coord.initialize(&widened_cfg, Arc::new(|| {}));
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
             assert_eq!(
                 coord.statuses()[0].confirm_reason,
@@ -9868,8 +9866,8 @@ mod tests {
             // Online ABA rollback back to base_cfg -> auto PruneJob evicts .deferred_hidden.txt & restores Online!
             coord.on_config_updated(&base_cfg);
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.scan_run_count(), 0);
-            assert_eq!(coord.prune_run_count(), 1);
+            assert_eq!(coord.scans_dispatched(), 0);
+            assert_eq!(coord.prunes_committed(), 1);
             assert_eq!(coord.statuses()[0].state, VolumeState::Online);
             assert!(!coord.inner.read().slots[0].dirty_upper_bound);
             assert!(coord
@@ -10032,8 +10030,8 @@ mod tests {
                 Arc::new(|| true),
             );
             coord.initialize(&cfg, Arc::new(|| {}));
-            assert_eq!(coord.scan_run_count(), 0);
-            assert_eq!(coord.prune_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
+            assert_eq!(coord.prunes_committed(), 0);
             let saved = VolumeManifest::load_from_dir(&volumes_dir);
             assert!(saved.records[0].scope_snapshot.is_some());
             assert_eq!(saved.records[0].pending_confirm_reason, None);
@@ -10124,7 +10122,7 @@ mod tests {
             );
             coord.initialize(&cfg, Arc::new(|| {}));
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
             assert_eq!(
                 coord.statuses()[0].confirm_reason,
@@ -10137,7 +10135,7 @@ mod tests {
             next_cfg.index.exclude.push("unrelated".to_string());
             coord.on_config_updated(&next_cfg);
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.prune_run_count(), 0);
+            assert_eq!(coord.prunes_committed(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
         }
 
@@ -10192,7 +10190,7 @@ mod tests {
             );
             coord.initialize(&cfg, Arc::new(|| {}));
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
-            assert_eq!(coord.scan_run_count(), 0);
+            assert_eq!(coord.scans_dispatched(), 0);
             assert_eq!(coord.statuses()[0].state, VolumeState::NeedsConfirmation);
             assert_eq!(
                 coord.statuses()[0].confirm_reason,
@@ -10585,8 +10583,7 @@ mod tests {
             slots,
             streams: HashMap::new(),
             on_status_change: Some(Arc::new(|| {})),
-            prune_runs: 0,
-            scan_runs: 0,
+            activity: TestActivity::default(),
         }
     }
 
@@ -10813,6 +10810,39 @@ mod tests {
         // 重试用尽后不再复核，事件照常生效
         let last = pure_inputs(&inner, &config, &mounts);
         assert!(transition(&mut inner, SlotEvent::MountsRefreshed, ctx(last, false)).is_ok());
+    }
+
+    #[test]
+    fn executor_counts_dispatched_scans_so_zero_scan_assertions_stay_meaningful() {
+        // 其余测试多以「扫描派发数为 0」断言没有误扫；这里确认统计本身会计数，防止它悄悄失效
+        let cache_dir = TempDir::new().unwrap();
+        let disk_dir = TempDir::new().unwrap();
+        let disk_root = disk_dir.path().canonicalize().unwrap();
+        let disk_str = disk_root.to_string_lossy().to_string();
+        std::fs::write(disk_root.join("counted.txt"), "ok").unwrap();
+        let mut config = AppConfig::default();
+        config.index.index_paths = vec![disk_str.clone()];
+        let mut mounts = base_mounts();
+        mounts.push(MountedFsInfo {
+            mount_point: disk_str.clone(),
+            fstype: "smbfs".to_string(),
+            from_name: "//nas.local/Counted".to_string(),
+            is_local: false,
+            uuid: None,
+            total_bytes: 500_000,
+            volume_name: "Counted".to_string(),
+        });
+        let coord = VolumeCoordinator::with_mount_lister(cache_dir.path().to_path_buf(), Arc::new(move || mounts.clone()));
+        coord.initialize(&config, Arc::new(|| {}));
+        assert_eq!(coord.confirm_all_pending_volume_scans(), 1);
+        assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
+        assert_eq!(coord.scans_dispatched(), 1);
+
+        assert_eq!(coord.rescan_volume(&disk_str), Ok(true));
+        assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
+        assert_eq!(coord.scans_dispatched(), 2);
+        assert_eq!(coord.confirm_all_pending_volume_scans(), 0);
+        assert_eq!(coord.scans_dispatched(), 2, "没有待确认卷时不派发扫描");
     }
 
     #[test]

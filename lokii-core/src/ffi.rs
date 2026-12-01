@@ -3237,11 +3237,11 @@ mod tests {
         let handler = Arc::new(RecordingHandler::default());
         let _ = core.initialize(handler.clone());
         assert_eq!(core.get_volume_statuses()[0].state, FfiVolumeState::Online);
-        assert_eq!(core.volumes.scan_run_count(), 0);
+        assert_eq!(core.volumes.scans_dispatched(), 0);
 
         // rebuild_primary_index MUST NOT rescan the online external volume
         assert!(core.rebuild_primary_index(handler));
-        assert_eq!(core.volumes.scan_run_count(), 0);
+        assert_eq!(core.volumes.scans_dispatched(), 0);
         assert_eq!(core.get_volume_statuses()[0].state, FfiVolumeState::Online);
         assert!(core
             .search("ext_new_unindexed.txt".to_string(), FfiSearchMode::Substring, FfiCaseSensitivity::Auto)
