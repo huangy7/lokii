@@ -96,6 +96,7 @@ fn str_paths_equal_ci(a: &str, b: &str) -> bool {
     paths_equal_ci(Path::new(a), Path::new(b))
 }
 
+#[derive(Clone)]
 struct CachePersistence {
     applied_events: usize,
     saved_events: usize,
@@ -119,6 +120,8 @@ impl CachePersistence {
     }
 }
 
+/// 可克隆：纯状态转移测试可以在转移前后各留一份快照比较
+#[derive(Clone)]
 struct VolumeSlot {
     volume_id: String,
     configured_path: String,
@@ -153,7 +156,8 @@ struct VolumeSlot {
     generation: u64,
     cancel_token: Arc<AtomicBool>,
     store: IndexStore,
-    stream_handle: Option<VolumeStreamHandle>,
+    /// 实时事件流挂接时所在的代际；句柄本身存放在协调器的事件流表中，槽位因此可以克隆与比较
+    attached_stream: Option<u64>,
     last_rescan_triggered: Option<Instant>,
     /// 最近一次扫描耗时，用于对慢速网络卷做周期重扫自适应冷却，防止扫完立刻再扫
     last_scan_duration: Option<Duration>,
@@ -161,6 +165,94 @@ struct VolumeSlot {
     next_reconnect_retry: Option<Instant>,
     unmounting_until: Option<Instant>,
     skip_missing_rescan: bool,
+}
+
+impl VolumeSlot {
+    /// 新认领的槽位一律从离线开始：尚未核实挂载、无在途工作、无事件流，由本轮对账决定后续状态。
+    /// 分片条目数随传入的分片取得（预加载缓存后即为缓存条目数）。
+    fn offline(
+        volume_id: String,
+        configured_path: String,
+        active_configured_path: String,
+        display_name: String,
+        kind: VolumeKind,
+        identity: VolumeIdentity,
+        store: IndexStore,
+    ) -> Self {
+        Self {
+            volume_id,
+            configured_path,
+            active_configured_path,
+            active_mount_root: None,
+            subpath: String::new(),
+            display_name,
+            kind,
+            fstype: String::new(),
+            from_name: String::new(),
+            identity,
+            state: VolumeState::Offline,
+            entry_count: store.len() as u64,
+            last_sync_at: None,
+            last_event_id: None,
+            journal_uuid: None,
+            scope_snapshot: None,
+            dirty_upper_bound: false,
+            pending_confirm_reason: None,
+            in_flight_scan_snapshot: None,
+            in_flight_prune_snapshot: None,
+            stream_snapshot: None,
+            scanned_count: Arc::new(AtomicU64::new(0)),
+            is_remounted: false,
+            has_cache: false,
+            dirty_cache: false,
+            cache_seq: 0,
+            saved_cache_seq: 0,
+            cache_persistence: CachePersistence::default(),
+            generation: 0,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            store,
+            attached_stream: None,
+            last_rescan_triggered: None,
+            last_scan_duration: None,
+            next_reconnect_retry: None,
+            unmounting_until: None,
+            skip_missing_rescan: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl VolumeSlot {
+    /// 测试用槽位：只需给出身份与分片，其余字段取「已挂载在线、无缓存、无在途工作」的默认值，
+    /// 测试以结构体更新语法覆盖关心的字段，槽位增删字段时无需逐个改写测试。
+    fn for_test(
+        volume_id: impl Into<String>,
+        configured_path: impl Into<String>,
+        kind: VolumeKind,
+        identity: VolumeIdentity,
+        store: IndexStore,
+    ) -> Self {
+        let configured_path = configured_path.into();
+        let display_name = Path::new(&configured_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self {
+            state: VolumeState::Online,
+            active_mount_root: Some(configured_path.clone()),
+            entry_count: 0,
+            generation: 1,
+            ..Self::offline(
+                volume_id.into(),
+                configured_path.clone(),
+                configured_path,
+                display_name,
+                kind,
+                identity,
+                store,
+            )
+        }
+    }
 }
 
 impl VolumeSlot {
@@ -270,6 +362,8 @@ struct CoordinatorInner {
     config: AppConfig,
     manifest: VolumeManifest,
     slots: Vec<VolumeSlot>,
+    /// 各卷实时事件流句柄（按卷 ID）。句柄析构会 join 线程，必须在锁外释放，故与槽位决策数据分开存放
+    streams: HashMap<String, AttachedStream>,
     on_status_change: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     prune_runs: usize,
@@ -286,9 +380,19 @@ struct ScanJob {
     subpath: String,
     root: PathBuf,
     target_snapshot: VolumeScopeSnapshot,
-    use_serial_scan: bool,
+    /// 网络卷或用户指定串行扫描的路径：无论设备类型都按单线程扫描
+    serial_scan_required: bool,
+    /// 设备节点名；是否机械硬盘需查询 IOKit，留到 worker 线程中判定，不在协调器锁内阻塞
+    device_name: String,
     scanned_count: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+}
+
+impl ScanJob {
+    /// 机械硬盘并发随机读会严重寻道抖动，与网络卷一样改为串行扫描
+    fn uses_serial_scan(&self) -> bool {
+        self.serial_scan_required || is_rotational_device(&self.device_name)
+    }
 }
 
 struct AttachStreamJob {
@@ -474,10 +578,62 @@ struct PruneJob {
     store: IndexStore,
 }
 
+struct AttachedStream {
+    generation: u64,
+    handle: VolumeStreamHandle,
+}
+
+/// 停止某卷在指定代际挂接的事件流；若期间已换上更新代际的流则不受影响
+struct StreamStop {
+    volume_id: String,
+    generation: u64,
+}
+
+impl CoordinatorInner {
+    /// 摘下与停止请求代际一致的事件流句柄，交由调用方在锁外释放
+    fn detach_streams(&mut self, stops: Vec<StreamStop>) -> Vec<VolumeStreamHandle> {
+        stops
+            .into_iter()
+            .filter_map(|stop| {
+                let matches = self
+                    .streams
+                    .get(&stop.volume_id)
+                    .is_some_and(|attached| attached.generation == stop.generation);
+                matches
+                    .then(|| self.streams.remove(&stop.volume_id))
+                    .flatten()
+                    .map(|attached| attached.handle)
+            })
+            .collect()
+    }
+
+    fn drain_streams(&mut self) -> Vec<VolumeStreamHandle> {
+        self.streams.drain().map(|(_, attached)| attached.handle).collect()
+    }
+}
+
+/// 决策中停止槽位的实时事件流：只记录停止请求，句柄在执行副作用时于锁外释放
+fn stop_attached_stream(slot: &mut VolumeSlot, effects: &mut TransitionEffects) {
+    if let Some(generation) = slot.attached_stream.take() {
+        effects.streams_to_stop.push(StreamStop {
+            volume_id: slot.volume_id.clone(),
+            generation,
+        });
+    }
+}
+
+/// 被取消的在途工作：旧取消令牌在锁外统一置位。
+/// 延后置位是安全的：所有提交点都在锁内复核代际，代际已推进的旧 worker 结果一律丢弃。
+struct CancelledWork {
+    volume_id: String,
+    token: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct TransitionEffects {
     handles_to_drop: Vec<VolumeStreamHandle>,
-    cancelled_volume_ids: Vec<String>,
+    streams_to_stop: Vec<StreamStop>,
+    cancelled: Vec<CancelledWork>,
     files_to_delete: Vec<(String, PathBuf)>,
     cache_saves: Vec<CacheSave>,
     tasks: Vec<WorkerTask>,
@@ -585,29 +741,48 @@ fn save_latest_manifest_locked(
 }
 
 impl TransitionEffects {
+    /// 按固定顺序执行：通知在途 worker 停止 → 撤回排队任务 → 释放事件流 → 删除孤儿缓存
+    /// → 保存分片缓存 → 保存 manifest（必须晚于缓存，manifest 不得领先于磁盘上的分片）→ 入队新任务 → 通知界面。
     fn execute(
-        self,
+        mut self,
         inner: &Arc<RwLock<CoordinatorInner>>,
         manifest_save_lock: &Mutex<()>,
         volumes_dir: &Path,
         queue: &WorkerQueue,
     ) {
-        drop(self.handles_to_drop);
-        for volume_id in &self.cancelled_volume_ids {
-            queue.remove_volume(volume_id);
+        for work in std::mem::take(&mut self.cancelled) {
+            work.token.store(true, Ordering::SeqCst);
+            queue.remove_volume(&work.volume_id);
         }
-        for (volume_id, path) in self.files_to_delete {
+        let stops = std::mem::take(&mut self.streams_to_stop);
+        let stopped = if stops.is_empty() {
+            Vec::new()
+        } else {
+            inner.write().detach_streams(stops)
+        };
+        drop(stopped);
+        drop(std::mem::take(&mut self.handles_to_drop));
+        for (volume_id, path) in std::mem::take(&mut self.files_to_delete) {
             unlink_orphan_cache_if_still_absent(inner, &volume_id, &path);
         }
-        save_dirty_caches_and_mark(inner, self.cache_saves);
+        save_dirty_caches_and_mark(inner, std::mem::take(&mut self.cache_saves));
         if self.save_manifest {
             save_latest_manifest_locked(inner, manifest_save_lock, volumes_dir);
         }
-        for task in self.tasks {
+        for task in std::mem::take(&mut self.tasks) {
             queue.enqueue(task);
         }
-        if let Some(cb) = self.notify {
+        if let Some(cb) = self.notify.take() {
             cb();
+        }
+    }
+}
+
+impl Drop for TransitionEffects {
+    /// 未经执行就被丢弃的副作用（如早退路径或测试只检查决策结果）仍须让旧 worker 停下，避免白白扫完整个卷
+    fn drop(&mut self) {
+        for work in &self.cancelled {
+            work.token.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -701,6 +876,7 @@ impl VolumeCoordinator {
             config: default_cfg,
             manifest: VolumeManifest::default(),
             slots: Vec::new(),
+            streams: HashMap::new(),
             on_status_change: None,
             #[cfg(test)]
             prune_runs: 0,
@@ -837,13 +1013,10 @@ impl VolumeCoordinator {
         let (loaded_count, effects) = {
             let (old_handles, manifest_snapshot) = {
                 let mut inner = self.inner.write();
-                let mut handles = Vec::new();
                 for slot in inner.slots.drain(..) {
                     slot.cancel_token.store(true, Ordering::SeqCst);
-                    if let Some(h) = slot.stream_handle {
-                        handles.push(h);
-                    }
                 }
+                let handles = inner.drain_streams();
                 inner.config = config.clone();
                 inner.manifest = manifest;
                 inner.on_status_change = Some(on_status_change);
@@ -874,6 +1047,7 @@ impl VolumeCoordinator {
                 &mut preloaded,
                 false,
                 &empty_added,
+                Instant::now(),
                 &mut effects,
             );
             (loaded, effects)
@@ -972,7 +1146,7 @@ impl VolumeCoordinator {
                         last_index_cfg = Some(cfg.index.clone());
                         last_fast_sig = Some(fast_sig);
                         last_mounts = Some(mounts.clone());
-                        let effects = apply_config_update(&inner, &mounts, &volumes_dir, &cfg);
+                        let effects = apply_config_update(&inner, &mounts, &volumes_dir, &cfg, now);
                         effects.execute(&inner, &manifest_save_lock, &volumes_dir, &worker_queue);
                     } else if fast_changed || has_pending_grace_or_retry {
                         let mounts = (mount_lister)();
@@ -992,7 +1166,7 @@ impl VolumeCoordinator {
                         if mounts_changed || needs_slot_reconcile {
                             last_mounts = Some(mounts.clone());
                             let effects =
-                                refresh_mounts_locked(&inner, &mounts, &volumes_dir, false);
+                                refresh_mounts_locked(&inner, &mounts, &volumes_dir, false, now);
                             effects.execute(
                                 &inner,
                                 &manifest_save_lock,
@@ -1010,46 +1184,16 @@ impl VolumeCoordinator {
                         let any_due = {
                             let guard = inner.read();
                             guard.slots.iter().any(|slot| {
-                                network_slot_rescan_due(slot, base_interval, now_unix)
+                                network_slot_rescan_due(slot, base_interval, now, now_unix)
                             })
                         };
                         if any_due {
-                            let rescan_effects = {
-                                let mut guard = inner.write();
-                                let cfg_snap = guard.config.clone();
-                                let mut eff = TransitionEffects::default();
-                                let mut changed = false;
-                                #[cfg(test)]
-                                let mut started_scans = 0usize;
-                                for slot in &mut guard.slots {
-                                    if network_slot_rescan_due(slot, base_interval, now_unix) {
-                                        let target_snapshot = VolumeScopeSnapshot::from_config(
-                                            &cfg_snap,
-                                            Path::new(&slot.configured_path),
-                                            Path::new(&slot.active_configured_path),
-                                        );
-                                        prepare_slot_for_scan(
-                                            slot,
-                                            &cfg_snap,
-                                            target_snapshot,
-                                            &mut eff,
-                                        );
-                                        #[cfg(test)]
-                                        {
-                                            started_scans += 1;
-                                        }
-                                        changed = true;
-                                    }
-                                }
-                                #[cfg(test)]
-                                {
-                                    guard.scan_runs += started_scans;
-                                }
-                                if changed {
-                                    eff.notify = guard.on_status_change.clone();
-                                }
-                                eff
-                            };
+                            let rescan_effects = network_rescan_tick(
+                                &mut inner.write(),
+                                base_interval,
+                                now,
+                                now_unix,
+                            );
                             rescan_effects.execute(
                                 &inner,
                                 &manifest_save_lock,
@@ -1157,7 +1301,7 @@ impl VolumeCoordinator {
                 }
             }
         };
-        let effects = refresh_mounts_locked(&self.inner, &mounts, &volumes_dir, true);
+        let effects = refresh_mounts_locked(&self.inner, &mounts, &volumes_dir, true, Instant::now());
         self.execute_effects(effects);
     }
 
@@ -1214,7 +1358,7 @@ impl VolumeCoordinator {
                 }
             }
         }
-        let effects = refresh_mounts_locked(&self.inner, &mounts, &volumes_dir, false);
+        let effects = refresh_mounts_locked(&self.inner, &mounts, &volumes_dir, false, Instant::now());
         self.execute_effects(effects);
     }
 
@@ -1229,7 +1373,7 @@ impl VolumeCoordinator {
         }
         let volumes_dir = self.volumes_dir();
         let mounts = (self.mount_lister)();
-        let effects = apply_config_update(&self.inner, &mounts, &volumes_dir, new_config);
+        let effects = apply_config_update(&self.inner, &mounts, &volumes_dir, new_config, Instant::now());
         self.execute_effects(effects);
     }
 
@@ -1307,7 +1451,7 @@ impl VolumeCoordinator {
                     Path::new(&slot.configured_path),
                     Path::new(&slot.active_configured_path),
                 );
-                prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, &mut effects);
+                prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, Instant::now(), &mut effects);
                 started += 1;
             }
             #[cfg(test)]
@@ -1409,7 +1553,7 @@ impl VolumeCoordinator {
                 Path::new(&slot.configured_path),
                 Path::new(&slot.active_configured_path),
             );
-            prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, &mut effects);
+            prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, Instant::now(), &mut effects);
             #[cfg(test)]
             {
                 inner.scan_runs += 1;
@@ -1567,15 +1711,12 @@ impl Drop for VolumeCoordinator {
         // then drop handles and join background threads outside any lock.
         let handles_to_drop: Vec<VolumeStreamHandle> = {
             let mut inner = self.inner.write();
-            let mut handles = Vec::new();
             for slot in &mut inner.slots {
                 slot.cancel_token.store(true, Ordering::SeqCst);
                 slot.generation = slot.generation.wrapping_add(1);
-                if let Some(h) = slot.stream_handle.take() {
-                    handles.push(h);
-                }
+                slot.attached_stream = None;
             }
-            handles
+            inner.drain_streams()
         };
         drop(handles_to_drop);
 
@@ -1816,17 +1957,17 @@ fn resolve_mounted_for_target(
 }
 
 fn cancel_slot_work(slot: &mut VolumeSlot, effects: &mut TransitionEffects) {
-    slot.cancel_token.store(true, Ordering::SeqCst);
     slot.generation = slot.generation.wrapping_add(1);
-    slot.cancel_token = Arc::new(AtomicBool::new(false));
+    let old_token = std::mem::replace(&mut slot.cancel_token, Arc::new(AtomicBool::new(false)));
     slot.in_flight_scan_snapshot = None;
     slot.in_flight_prune_snapshot = None;
     slot.stream_snapshot = None;
     slot.scanned_count.store(0, Ordering::Relaxed);
-    effects.cancelled_volume_ids.push(slot.volume_id.clone());
-    if let Some(handle) = slot.stream_handle.take() {
-        effects.handles_to_drop.push(handle);
-    }
+    effects.cancelled.push(CancelledWork {
+        volume_id: slot.volume_id.clone(),
+        token: old_token,
+    });
+    stop_attached_stream(slot, effects);
 }
 
 fn config_matches_serial_scan_paths(
@@ -1852,12 +1993,13 @@ fn prepare_slot_for_scan(
     slot: &mut VolumeSlot,
     config: &AppConfig,
     target_snapshot: VolumeScopeSnapshot,
+    now: Instant,
     effects: &mut TransitionEffects,
 ) {
     cancel_slot_work(slot, effects);
     slot.state = VolumeState::Syncing;
     slot.skip_missing_rescan = false;
-    slot.last_rescan_triggered = Some(Instant::now());
+    slot.last_rescan_triggered = Some(now);
     slot.scanned_count.store(0, Ordering::Relaxed);
     slot.in_flight_scan_snapshot = Some(target_snapshot.clone());
 
@@ -1866,8 +2008,7 @@ fn prepare_slot_for_scan(
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&slot.active_configured_path));
-    let use_serial_scan = slot.kind == VolumeKind::Network
-        || is_rotational_device(&slot.from_name)
+    let serial_scan_required = slot.kind == VolumeKind::Network
         || config_matches_serial_scan_paths(
             config,
             &slot.configured_path,
@@ -1883,7 +2024,8 @@ fn prepare_slot_for_scan(
         subpath: slot.subpath.clone(),
         root: PathBuf::from(&slot.active_configured_path),
         target_snapshot,
-        use_serial_scan,
+        serial_scan_required,
+        device_name: slot.from_name.clone(),
         scanned_count: Arc::clone(&slot.scanned_count),
         cancel: Arc::clone(&slot.cancel_token),
     }));
@@ -1903,9 +2045,7 @@ fn enqueue_attach_stream_for_slot(
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&slot.active_configured_path));
-    if let Some(old) = slot.stream_handle.take() {
-        effects.handles_to_drop.push(old);
-    }
+    stop_attached_stream(slot, effects);
     slot.stream_snapshot = Some(target_snapshot.clone());
     effects.tasks.push(WorkerTask::AttachStream(AttachStreamJob {
         volume_id: slot.volume_id.clone(),
@@ -1940,9 +2080,7 @@ fn enqueue_prune_for_slot(
     {
         return;
     }
-    if let Some(old) = slot.stream_handle.take() {
-        effects.handles_to_drop.push(old);
-    }
+    stop_attached_stream(slot, effects);
     slot.stream_snapshot = None;
     slot.in_flight_prune_snapshot = Some(target_snapshot.clone());
     effects.tasks.push(WorkerTask::Prune(PruneJob {
@@ -2236,6 +2374,612 @@ fn reconcile_offline_slot_scope(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 本轮对账中一个配置路径的结果汇总
+#[derive(Default)]
+struct SlotOutcome {
+    loaded: u64,
+    manifest_changed: bool,
+    status_changed: bool,
+}
+
+/// 对账开始前槽位的可见状态，用于判定是否需要通知界面
+struct PrevSlot {
+    state: VolumeState,
+    active: Option<String>,
+    reason: Option<VolumeConfirmReason>,
+}
+
+/// 一轮对账共享的输入
+struct ReconcileCtx<'a> {
+    config: &'a AppConfig,
+    volumes_dir: &'a Path,
+    force_retry_missing: bool,
+    newly_added_paths: &'a HashSet<String>,
+    now: Instant,
+}
+
+/// 认领到的槽位：沿用现存槽位，或按 manifest 记录 / 当前挂载 / 待定路径新建（新建槽位一律从离线开始）
+struct ClaimedSlot {
+    slot: VolumeSlot,
+    loaded: u64,
+    /// 认领过程中升级了持久化记录（旧版范围快照认领、缓存尚存而 manifest 丢失）
+    manifest_dirty: bool,
+}
+
+/// 槽位持久化记录与 manifest 中现存记录不同时才写入并要求落盘；
+/// 卷状态等不持久化的字段变化不会触发写盘。待定路径槽位没有稳定身份，不进入 manifest。
+fn upsert_slot_record(manifest: &mut VolumeManifest, slot: &VolumeSlot) -> bool {
+    if matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
+        return false;
+    }
+    let record = slot.to_record();
+    if manifest.records.iter().any(|existing| *existing == record) {
+        return false;
+    }
+    manifest.upsert(record);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_or_create_slot(
+    inner: &mut CoordinatorInner,
+    target: &MountedPathTarget,
+    configured_str: &str,
+    existing_idx: Option<usize>,
+    manifest_record: Option<VolumeRecord>,
+    resolved: Option<&ResolvedMountMatch>,
+    preloaded: &mut HashMap<String, PreloadedCache>,
+    cfg: &AppConfig,
+) -> ClaimedSlot {
+    let mut loaded_entries = 0u64;
+    let mut manifest_dirty = false;
+    let slot = if let Some(idx) = existing_idx {
+        inner.slots.remove(idx)
+    } else if let Some(rec) = manifest_record.clone() {
+        let store = IndexStore::new();
+        let mut has_cache = false;
+        let mut loaded_event_id = None;
+        let mut loaded_cp_fp = None;
+        // Skip loading the old manifest record's cache if a different disk already
+        // occupies this configured path and will immediately swap the slot.
+        let keep_manifest_identity = resolved
+            .as_ref()
+            .is_none_or(|res| res.identity.volume_id() == rec.volume_id);
+        if keep_manifest_identity {
+            if let Some(loaded) = preloaded.remove(&rec.volume_id) {
+                let count = loaded.compact.len() as u64;
+                store.replace_compact(loaded.compact);
+                loaded_entries += count;
+                has_cache = true;
+                loaded_event_id = loaded.checkpoint.map(|cp| cp.event_id);
+                loaded_cp_fp = loaded
+                    .checkpoint
+                    .and_then(|cp| (cp.fingerprint != 0).then_some(cp.fingerprint));
+            }
+        }
+        let active_for_claim = resolved
+            .as_ref()
+            .map(|r| join_mount_subpath(&r.mount_root, &r.subpath))
+            .unwrap_or_else(|| rec.active_configured_path.clone());
+        let (scope_snapshot, dirty_upper_bound, pending_confirm_reason, upgraded) =
+            resolve_record_scope_on_load(
+                &rec,
+                cfg,
+                &active_for_claim,
+                has_cache,
+                loaded_cp_fp,
+            );
+        if upgraded {
+            manifest_dirty = true;
+        }
+        VolumeSlot {
+            active_mount_root: rec.active_mount_root,
+            subpath: rec.subpath,
+            fstype: rec.fstype,
+            from_name: resolved
+                .as_ref()
+                .map(|r| r.from_name.clone())
+                .unwrap_or_default(),
+            last_sync_at: rec.last_sync_at,
+            // 以 .cache 内嵌检查点为准，防止 manifest 超前导致漏重放 FSEvents 事件
+            last_event_id: if has_cache {
+                loaded_event_id.or(rec.last_event_id)
+            } else {
+                rec.last_event_id
+            },
+            journal_uuid: rec.journal_uuid,
+            scope_snapshot,
+            dirty_upper_bound,
+            pending_confirm_reason,
+            has_cache,
+            ..VolumeSlot::offline(
+                rec.volume_id,
+                configured_str.to_string(),
+                rec.active_configured_path,
+                rec.display_name,
+                rec.kind,
+                rec.identity,
+                store,
+            )
+        }
+    } else if let Some(ref res) = resolved {
+        let vid = res.identity.volume_id();
+        let active_str = join_mount_subpath(&res.mount_root, &res.subpath);
+        let store = IndexStore::new();
+        let mut has_cache = false;
+        let mut last_event_id = None;
+        let mut pending_confirm_reason = None;
+        if let Some(loaded) = preloaded.remove(&vid) {
+            let count = loaded.compact.len() as u64;
+            store.replace_compact(loaded.compact);
+            loaded_entries += count;
+            has_cache = true;
+            last_event_id = loaded.checkpoint.map(|cp| cp.event_id);
+            // manifest.json 损坏或丢失但分片 .cache 尚存：缺失 scope_snapshot 与 journal_uuid，
+            // 无论 APFS 还是 ExFAT 均直接进入 NeedsConfirmation(JournalInvalidated) 且不挂流
+            pending_confirm_reason = Some(VolumeConfirmReason::JournalInvalidated);
+            manifest_dirty = true;
+        }
+        VolumeSlot {
+            active_mount_root: Some(res.mount_root.to_string_lossy().to_string()),
+            subpath: res.subpath.clone(),
+            fstype: res.fstype.clone(),
+            from_name: res.from_name.clone(),
+            last_event_id,
+            pending_confirm_reason,
+            has_cache,
+            ..VolumeSlot::offline(
+                vid,
+                configured_str.to_string(),
+                active_str,
+                res.display_name.clone(),
+                res.kind,
+                res.identity.clone(),
+                store,
+            )
+        }
+    } else {
+        let pending_id = VolumeIdentity::PendingPath {
+            normalized_path: configured_str.trim_end_matches('/').to_ascii_lowercase(),
+        };
+        let display_name = target
+            .configured_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| configured_str.to_string());
+        VolumeSlot::offline(
+            pending_id.volume_id(),
+            configured_str.to_string(),
+            configured_str.to_string(),
+            display_name,
+            VolumeKind::Network,
+            pending_id,
+            IndexStore::new(),
+        )
+    };
+
+    ClaimedSlot {
+        slot,
+        loaded: loaded_entries,
+        manifest_dirty,
+    }
+}
+
+/// 卷已挂载：认领挂载身份（必要时换卷或重定位挂载根），再按缓存与范围差异决定在线、待确认、裁剪或扫描
+fn decide_mounted(
+    inner: &mut CoordinatorInner,
+    slot: &mut VolumeSlot,
+    res: ResolvedMountMatch,
+    prev: &PrevSlot,
+    preloaded: &mut HashMap<String, PreloadedCache>,
+    ctx: &ReconcileCtx<'_>,
+    effects: &mut TransitionEffects,
+) -> SlotOutcome {
+    let mut outcome = SlotOutcome::default();
+    slot.unmounting_until = None;
+    slot.next_reconnect_retry = None;
+    let new_vid = res.identity.volume_id();
+    let swapped = slot.volume_id != new_vid;
+    if swapped {
+        outcome.loaded += reset_slot_for_volume_swap(
+            slot,
+            &res,
+            &inner.manifest,
+            preloaded.remove(&new_vid),
+            ctx.config,
+            effects,
+        );
+        outcome.status_changed = true;
+    } else {
+        let meta_changed = slot.display_name != res.display_name
+            || slot.fstype != res.fstype
+            || slot.subpath != res.subpath;
+        slot.identity = res.identity;
+        slot.kind = res.kind;
+        slot.fstype = res.fstype;
+        slot.from_name = res.from_name;
+        slot.subpath = res.subpath;
+        slot.display_name = res.display_name;
+        if meta_changed {
+            outcome.status_changed = true;
+        }
+    }
+
+    let mount_root_str = res.mount_root.to_string_lossy().to_string();
+    let new_active_path = join_mount_subpath(&res.mount_root, &slot.subpath);
+    let is_remounted = !str_paths_equal_ci(&new_active_path, &slot.configured_path);
+
+    // Rebase in-memory paths when the OS shifted the mount root (for example -1 drift
+    // or restoring the canonical mount point).
+    // 重定位只改写内存分片中的路径前缀，不涉及磁盘 I/O，且后续状态决策依赖其成败，因此在决策内直接执行。
+    let path_shifted = !str_paths_equal_ci(&slot.active_configured_path, &new_active_path);
+    if path_shifted && slot.has_cache && !slot.store.is_empty() {
+        if let Err(err) = slot
+            .store
+            .write()
+            .rebase_mount_root(&slot.active_configured_path, &new_active_path)
+        {
+            eprintln!("[Lokii] failed to rebase volume {}: {err}", slot.display_name);
+            slot.has_cache = false;
+            slot.scope_snapshot = None;
+            slot.dirty_upper_bound = false;
+        } else {
+            slot.active_configured_path = new_active_path.clone();
+            slot.is_remounted = is_remounted;
+            slot.dirty_cache = true;
+            slot.cache_seq = slot.cache_seq.wrapping_add(1);
+            effects.cache_saves.push(slot.cache_save(ctx.volumes_dir));
+            outcome.manifest_changed = true;
+        }
+    } else {
+        slot.active_configured_path = new_active_path.clone();
+        slot.is_remounted = is_remounted;
+    }
+
+    if ctx.force_retry_missing {
+        slot.skip_missing_rescan = false;
+    }
+    let same_missing_mount = !swapped
+        && prev.state == VolumeState::Missing
+        && prev.active.as_deref() == Some(mount_root_str.as_str())
+        && slot.skip_missing_rescan
+        && !ctx.force_retry_missing;
+
+    slot.active_mount_root = Some(mount_root_str.clone());
+    slot.entry_count = slot.store.len() as u64;
+
+    let target_snapshot = VolumeScopeSnapshot::from_config(
+        ctx.config,
+        Path::new(&slot.configured_path),
+        Path::new(&slot.active_configured_path),
+    );
+    let is_newly_added =
+        ctx.newly_added_paths.contains(&slot.configured_path.to_ascii_lowercase());
+
+    // 若槽位正在同一挂载根上扫描：配置未影响本卷过滤快照时保持 Syncing 不中断；
+    // 若本卷过滤规则实际发生变化则取消旧扫并按新快照重新决策。
+    let keep_syncing = if !swapped
+        && prev.state == VolumeState::Syncing
+        && prev.active.as_deref() == Some(mount_root_str.as_str())
+    {
+        if slot
+            .in_flight_scan_snapshot
+            .as_ref()
+            .is_some_and(|s| s.semantically_eq(&target_snapshot))
+        {
+            true
+        } else {
+            cancel_slot_work(slot, effects);
+            false
+        }
+    } else {
+        false
+    };
+
+    if keep_syncing {
+        slot.state = VolumeState::Syncing;
+    } else if !slot.has_cache {
+        outcome.manifest_changed |= decide_uncached(
+            inner,
+            slot,
+            target_snapshot,
+            same_missing_mount,
+            is_newly_added,
+            ctx,
+            effects,
+        );
+    } else if let Some(old_snap) = slot.scope_snapshot.clone() {
+        outcome.manifest_changed |= decide_cached_scope(
+            inner,
+            slot,
+            &old_snap,
+            target_snapshot,
+            same_missing_mount,
+            prev,
+            effects,
+        );
+    } else {
+        outcome.manifest_changed |= decide_unclaimed_cache(inner, slot, target_snapshot, effects);
+    }
+    outcome
+}
+
+/// 已挂载但没有分片缓存：首次见到的卷需用户确认首扫，设置页刚加入的路径直接开扫，
+/// 上次扫描已判定根不可用的同一挂载保持缺失，避免反复无效重扫。
+fn decide_uncached(
+    inner: &mut CoordinatorInner,
+    slot: &mut VolumeSlot,
+    target_snapshot: VolumeScopeSnapshot,
+    same_missing_mount: bool,
+    is_newly_added: bool,
+    ctx: &ReconcileCtx<'_>,
+    effects: &mut TransitionEffects,
+) -> bool {
+    let mut manifest_changed = false;
+    if same_missing_mount {
+        slot.state = VolumeState::Missing;
+    } else if is_newly_added {
+        // 设置页主动新加且当前已挂载、无既有缓存 -> 直接进入 Syncing
+        prepare_slot_for_scan(slot, ctx.config, target_snapshot, ctx.now, effects);
+        #[cfg(test)]
+        {
+            inner.scan_runs += 1;
+        }
+    } else {
+        // 启动/热插拔/取消首扫等被动触发 -> NeedsConfirmation(InitialScan)
+        stop_attached_stream(slot, effects);
+        slot.stream_snapshot = None;
+        slot.pending_confirm_reason = Some(VolumeConfirmReason::merge(
+            slot.pending_confirm_reason,
+            VolumeConfirmReason::InitialScan,
+        ));
+        slot.state = VolumeState::NeedsConfirmation;
+        manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+    }
+
+    manifest_changed
+}
+
+/// 已挂载且分片缓存带有范围快照：按新旧范围差异决定继续在线、裁剪、挂接事件流或等待用户确认重扫
+fn decide_cached_scope(
+    inner: &mut CoordinatorInner,
+    slot: &mut VolumeSlot,
+    old_snap: &VolumeScopeSnapshot,
+    target_snapshot: VolumeScopeSnapshot,
+    same_missing_mount: bool,
+    prev: &PrevSlot,
+    effects: &mut TransitionEffects,
+) -> bool {
+    let mut manifest_changed = false;
+    let diff = diff_volume_scope(&old_snap, &target_snapshot, slot.dirty_upper_bound);
+    if same_missing_mount {
+        match diff {
+            VolumeScopeAction::NoOp => {
+                slot.state = VolumeState::Missing;
+            }
+            VolumeScopeAction::PruneOnly => {
+                slot.state = VolumeState::Missing;
+                let clear_widened = slot.pending_confirm_reason.is_none()
+                    || slot.pending_confirm_reason
+                        == Some(VolumeConfirmReason::FilterWidened);
+                if slot.store.is_empty() {
+                    slot.scope_snapshot = Some(target_snapshot);
+                    slot.dirty_upper_bound = false;
+                    if clear_widened
+                        && slot.pending_confirm_reason
+                            == Some(VolumeConfirmReason::FilterWidened)
+                    {
+                        slot.pending_confirm_reason = None;
+                    }
+                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                } else {
+                    enqueue_prune_for_slot(
+                        slot,
+                        target_snapshot,
+                        clear_widened,
+                        false,
+                        effects,
+                    );
+                }
+            }
+            VolumeScopeAction::FullRebuild { reason } => {
+                slot.skip_missing_rescan = false;
+                slot.pending_confirm_reason = Some(VolumeConfirmReason::merge(
+                    slot.pending_confirm_reason,
+                    reason,
+                ));
+                slot.state = VolumeState::NeedsConfirmation;
+                manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+            }
+        }
+    } else {
+        match diff {
+            VolumeScopeAction::FullRebuild { reason } => {
+                let merged =
+                    VolumeConfirmReason::merge(slot.pending_confirm_reason, reason);
+                slot.pending_confirm_reason = Some(merged);
+                slot.state = VolumeState::NeedsConfirmation;
+                slot.in_flight_prune_snapshot = None;
+
+                if merged.allows_live_stream() && slot.kind == VolumeKind::LocalExternal
+                {
+                    let stream_matches = slot.attached_stream.is_some()
+                        && slot
+                            .stream_snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.semantically_eq(&target_snapshot));
+                    if !stream_matches {
+                        enqueue_attach_stream_for_slot(
+                            slot,
+                            target_snapshot,
+                            true,
+                            effects,
+                        );
+                    }
+                } else {
+                    stop_attached_stream(slot, effects);
+                    slot.stream_snapshot = None;
+                }
+
+                manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+            }
+            VolumeScopeAction::PruneOnly => {
+                let blocked_by_higher = slot
+                    .pending_confirm_reason
+                    .is_some_and(|r| r != VolumeConfirmReason::FilterWidened);
+                let clear_widened = !blocked_by_higher;
+                let reattach_after =
+                    !blocked_by_higher && slot.kind == VolumeKind::LocalExternal;
+
+                if slot.store.is_empty() {
+                    slot.scope_snapshot = Some(target_snapshot.clone());
+                    slot.dirty_upper_bound = false;
+                    slot.in_flight_prune_snapshot = None;
+                    if clear_widened {
+                        slot.pending_confirm_reason = None;
+                        slot.state = VolumeState::Online;
+                        if slot.kind == VolumeKind::LocalExternal
+                            && slot.attached_stream.is_none()
+                        {
+                            enqueue_attach_stream_for_slot(
+                                slot,
+                                target_snapshot,
+                                true,
+                                effects,
+                            );
+                        }
+                    } else {
+                        slot.state = VolumeState::NeedsConfirmation;
+                        stop_attached_stream(slot, effects);
+                        slot.stream_snapshot = None;
+                    }
+                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                } else {
+                    slot.state = if blocked_by_higher
+                        || prev.state == VolumeState::NeedsConfirmation
+                    {
+                        VolumeState::NeedsConfirmation
+                    } else {
+                        VolumeState::Online
+                    };
+                    enqueue_prune_for_slot(
+                        slot,
+                        target_snapshot,
+                        clear_widened,
+                        reattach_after,
+                        effects,
+                    );
+                }
+            }
+            VolumeScopeAction::NoOp => {
+                if slot.pending_confirm_reason
+                    == Some(VolumeConfirmReason::FilterWidened)
+                {
+                    // 离线或网络卷放宽后未产生 dirty_upper_bound，ABA 回退直接恢复干净状态
+                    slot.pending_confirm_reason = None;
+                }
+                if slot.pending_confirm_reason.is_some() {
+                    // 存在高优先级原因（JournalInvalidated / SchemaUpgrade / InitialScan）
+                    slot.state = VolumeState::NeedsConfirmation;
+                    stop_attached_stream(slot, effects);
+                    slot.stream_snapshot = None;
+                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                } else {
+                    slot.state = VolumeState::Online;
+                    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+                    if slot.kind == VolumeKind::LocalExternal
+                        && slot.attached_stream.is_none()
+                    {
+                        enqueue_attach_stream_for_slot(
+                            slot,
+                            target_snapshot,
+                            true,
+                            effects,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    manifest_changed
+}
+
+/// 已挂载且有缓存但缺少范围快照（旧版未认领或 manifest 损坏）：不做自动回退，按有效原因决定能否挂接事件流
+fn decide_unclaimed_cache(
+    inner: &mut CoordinatorInner,
+    slot: &mut VolumeSlot,
+    target_snapshot: VolumeScopeSnapshot,
+    effects: &mut TransitionEffects,
+) -> bool {
+    let mut manifest_changed = false;
+    // has_cache == true 且 scope_snapshot == None（旧版未认领或损坏 manifest）：
+    // 不做 ABA 自动回退；按有效原因决定是否允许挂实时流
+    let reason = slot
+        .pending_confirm_reason
+        .unwrap_or(VolumeConfirmReason::FilterWidened);
+    slot.pending_confirm_reason = Some(reason);
+    slot.state = VolumeState::NeedsConfirmation;
+
+    if reason.allows_live_stream() && slot.kind == VolumeKind::LocalExternal {
+        let stream_matches = slot.attached_stream.is_some()
+            && slot
+                .stream_snapshot
+                .as_ref()
+                .is_some_and(|s| s.semantically_eq(&target_snapshot));
+        if !stream_matches {
+            enqueue_attach_stream_for_slot(slot, target_snapshot, true, effects);
+        }
+    } else {
+        stop_attached_stream(slot, effects);
+        slot.stream_snapshot = None;
+    }
+
+    manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+
+    manifest_changed
+}
+
+/// 卷未挂载（或处于卸载宽限期内）：停止在途工作转为离线，并按新配置调整离线分片范围
+fn decide_unmounted(
+    inner: &mut CoordinatorInner,
+    slot: &mut VolumeSlot,
+    prev: &PrevSlot,
+    suppressed_by_unmount: bool,
+    mut slot_manifest_dirty: bool,
+    ctx: &ReconcileCtx<'_>,
+    effects: &mut TransitionEffects,
+) -> SlotOutcome {
+    let mut outcome = SlotOutcome::default();
+    if prev.state != VolumeState::Offline || slot.attached_stream.is_some() {
+        cancel_slot_work(slot, effects);
+    }
+    if !suppressed_by_unmount
+        && slot
+            .unmounting_until
+            .is_some_and(|until| ctx.now >= until)
+    {
+        slot.unmounting_until = None;
+    }
+    slot.state = VolumeState::Offline;
+    slot.active_mount_root = None;
+    slot.is_remounted = false;
+    slot.skip_missing_rescan = false;
+    if reconcile_offline_slot_scope(slot, ctx.config, effects) {
+        slot_manifest_dirty = true;
+    }
+    slot.entry_count = slot.store.len() as u64;
+    if (prev.state != VolumeState::Offline || slot_manifest_dirty)
+        && !matches!(slot.identity, VolumeIdentity::PendingPath { .. })
+    {
+        if slot.dirty_cache {
+            effects.cache_saves.push(slot.cache_save(ctx.volumes_dir));
+        }
+        outcome.manifest_changed |= upsert_slot_record(&mut inner.manifest, slot);
+    }
+    outcome
+}
+
 fn reconcile_partition_locked(
     inner: &mut CoordinatorInner,
     targets: &[MountedPathTarget],
@@ -2244,6 +2988,7 @@ fn reconcile_partition_locked(
     preloaded: &mut HashMap<String, PreloadedCache>,
     force_retry_missing: bool,
     newly_added_paths: &HashSet<String>,
+    now: Instant,
     effects: &mut TransitionEffects,
 ) -> u64 {
     let mut loaded_total = 0u64;
@@ -2253,11 +2998,17 @@ fn reconcile_partition_locked(
     // 防止同批次不同配置路径在循环中途互相抢占刚完成对账的槽位。
     let mut reconciled_slots = Vec::with_capacity(targets.len());
     let cfg_snap = inner.config.clone();
+    let ctx = ReconcileCtx {
+        config: &cfg_snap,
+        volumes_dir,
+        force_retry_missing,
+        newly_added_paths,
+        now,
+    };
 
     for target in targets {
         let configured_str = target.configured_path.to_string_lossy().to_string();
         let manifest_record = inner.manifest.find_by_path(&configured_str).cloned();
-        let mut slot_manifest_dirty = false;
 
         let existing_idx = inner.slots.iter().position(|s| {
             str_paths_equal_ci(&s.configured_path, &configured_str)
@@ -2277,208 +3028,33 @@ fn reconcile_partition_locked(
             mounts,
         );
 
-        let mut slot = if let Some(idx) = existing_idx {
-            inner.slots.remove(idx)
-        } else if let Some(rec) = manifest_record.clone() {
-            let store = IndexStore::new();
-            let mut has_cache = false;
-            let mut loaded_event_id = None;
-            let mut loaded_cp_fp = None;
-            // Skip loading the old manifest record's cache if a different disk already
-            // occupies this configured path and will immediately swap the slot.
-            let keep_manifest_identity = resolved
-                .as_ref()
-                .is_none_or(|res| res.identity.volume_id() == rec.volume_id);
-            if keep_manifest_identity {
-                if let Some(loaded) = preloaded.remove(&rec.volume_id) {
-                    let count = loaded.compact.len() as u64;
-                    store.replace_compact(loaded.compact);
-                    loaded_total += count;
-                    has_cache = true;
-                    loaded_event_id = loaded.checkpoint.map(|cp| cp.event_id);
-                    loaded_cp_fp = loaded
-                        .checkpoint
-                        .and_then(|cp| (cp.fingerprint != 0).then_some(cp.fingerprint));
-                }
-            }
-            let active_for_claim = resolved
-                .as_ref()
-                .map(|r| join_mount_subpath(&r.mount_root, &r.subpath))
-                .unwrap_or_else(|| rec.active_configured_path.clone());
-            let (scope_snapshot, dirty_upper_bound, pending_confirm_reason, upgraded) =
-                resolve_record_scope_on_load(
-                    &rec,
-                    &cfg_snap,
-                    &active_for_claim,
-                    has_cache,
-                    loaded_cp_fp,
-                );
-            if upgraded {
-                slot_manifest_dirty = true;
-            }
-            VolumeSlot {
-                volume_id: rec.volume_id,
-                configured_path: configured_str.clone(),
-                active_configured_path: rec.active_configured_path,
-                active_mount_root: rec.active_mount_root,
-                subpath: rec.subpath,
-                display_name: rec.display_name,
-                kind: rec.kind,
-                fstype: rec.fstype,
-                from_name: resolved
-                    .as_ref()
-                    .map(|r| r.from_name.clone())
-                    .unwrap_or_default(),
-                identity: rec.identity,
-                state: VolumeState::Offline,
-                entry_count: store.len() as u64,
-                last_sync_at: rec.last_sync_at,
-                // 以 .cache 内嵌检查点为准，防止 manifest 超前导致漏重放 FSEvents 事件
-                last_event_id: if has_cache {
-                    loaded_event_id.or(rec.last_event_id)
-                } else {
-                    rec.last_event_id
-                },
-                journal_uuid: rec.journal_uuid,
-                scope_snapshot,
-                dirty_upper_bound,
-                pending_confirm_reason,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
-                has_cache,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 0,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store,
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
-            }
-        } else if let Some(ref res) = resolved {
-            let vid = res.identity.volume_id();
-            let active_str = join_mount_subpath(&res.mount_root, &res.subpath);
-            let store = IndexStore::new();
-            let mut has_cache = false;
-            let mut last_event_id = None;
-            let mut pending_confirm_reason = None;
-            if let Some(loaded) = preloaded.remove(&vid) {
-                let count = loaded.compact.len() as u64;
-                store.replace_compact(loaded.compact);
-                loaded_total += count;
-                has_cache = true;
-                last_event_id = loaded.checkpoint.map(|cp| cp.event_id);
-                // manifest.json 损坏或丢失但分片 .cache 尚存：缺失 scope_snapshot 与 journal_uuid，
-                // 无论 APFS 还是 ExFAT 均直接进入 NeedsConfirmation(JournalInvalidated) 且不挂流
-                pending_confirm_reason = Some(VolumeConfirmReason::JournalInvalidated);
-                slot_manifest_dirty = true;
-            }
-            VolumeSlot {
-                volume_id: vid,
-                configured_path: configured_str.clone(),
-                active_configured_path: active_str,
-                active_mount_root: Some(res.mount_root.to_string_lossy().to_string()),
-                subpath: res.subpath.clone(),
-                display_name: res.display_name.clone(),
-                kind: res.kind,
-                fstype: res.fstype.clone(),
-                from_name: res.from_name.clone(),
-                identity: res.identity.clone(),
-                state: VolumeState::Offline,
-                entry_count: store.len() as u64,
-                last_sync_at: None,
-                last_event_id,
-                journal_uuid: None,
-                scope_snapshot: None,
-                dirty_upper_bound: false,
-                pending_confirm_reason,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
-                has_cache,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 0,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store,
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
-            }
-        } else {
-            let pending_id = VolumeIdentity::PendingPath {
-                normalized_path: configured_str.trim_end_matches('/').to_ascii_lowercase(),
-            };
-            let display_name = target
-                .configured_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| configured_str.clone());
-            VolumeSlot {
-                volume_id: pending_id.volume_id(),
-                configured_path: configured_str.clone(),
-                active_configured_path: configured_str.clone(),
-                active_mount_root: None,
-                subpath: String::new(),
-                display_name,
-                kind: VolumeKind::Network,
-                fstype: String::new(),
-                from_name: String::new(),
-                identity: pending_id,
-                state: VolumeState::Offline,
-                entry_count: 0,
-                last_sync_at: None,
-                last_event_id: None,
-                journal_uuid: None,
-                scope_snapshot: None,
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
-                has_cache: false,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 0,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store: IndexStore::new(),
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
-            }
-        };
+        let ClaimedSlot {
+            mut slot,
+            loaded,
+            manifest_dirty: slot_manifest_dirty,
+        } = claim_or_create_slot(
+            inner,
+            target,
+            &configured_str,
+            existing_idx,
+            manifest_record,
+            resolved.as_ref(),
+            preloaded,
+            &cfg_snap,
+        );
+        loaded_total += loaded;
 
-        let prev_state = slot.state;
-        let prev_active = slot.active_mount_root.clone();
-        let prev_reason = slot.pending_confirm_reason;
+        let prev = PrevSlot {
+            state: slot.state,
+            active: slot.active_mount_root.clone(),
+            reason: slot.pending_confirm_reason,
+        };
 
         let suppressed_by_unmount = resolved.as_ref().is_some_and(|res| {
             slot.volume_id == res.identity.volume_id()
                 && slot
                     .unmounting_until
-                    .is_some_and(|until| Instant::now() < until)
+                    .is_some_and(|until| now < until)
         });
         let effective_resolved = if suppressed_by_unmount {
             None
@@ -2486,400 +3062,25 @@ fn reconcile_partition_locked(
             resolved
         };
 
-        if let Some(res) = effective_resolved {
-            slot.unmounting_until = None;
-            slot.next_reconnect_retry = None;
-            let new_vid = res.identity.volume_id();
-            let swapped = slot.volume_id != new_vid;
-            let mut meta_changed = false;
-            if swapped {
-                loaded_total += reset_slot_for_volume_swap(
-                    &mut slot,
-                    &res,
-                    &inner.manifest,
-                    preloaded.remove(&new_vid),
-                    &cfg_snap,
-                    effects,
-                );
-                status_changed = true;
-            } else {
-                meta_changed = slot.display_name != res.display_name
-                    || slot.fstype != res.fstype
-                    || slot.subpath != res.subpath;
-                slot.identity = res.identity;
-                slot.kind = res.kind;
-                slot.fstype = res.fstype;
-                slot.from_name = res.from_name;
-                slot.subpath = res.subpath;
-                slot.display_name = res.display_name;
-                if meta_changed {
-                    status_changed = true;
-                }
-            }
+        let outcome = match effective_resolved {
+            Some(res) => decide_mounted(inner, &mut slot, res, &prev, preloaded, &ctx, effects),
+            None => decide_unmounted(
+                inner,
+                &mut slot,
+                &prev,
+                suppressed_by_unmount,
+                slot_manifest_dirty,
+                &ctx,
+                effects,
+            ),
+        };
+        loaded_total += outcome.loaded;
+        manifest_changed |= outcome.manifest_changed;
+        status_changed |= outcome.status_changed;
 
-            let mount_root_str = res.mount_root.to_string_lossy().to_string();
-            let new_active_path = join_mount_subpath(&res.mount_root, &slot.subpath);
-            let is_remounted = !str_paths_equal_ci(&new_active_path, &slot.configured_path);
-
-            // Rebase in-memory paths when the OS shifted the mount root (for example -1 drift
-            // or restoring the canonical mount point).
-            let path_shifted = !str_paths_equal_ci(&slot.active_configured_path, &new_active_path);
-            if path_shifted && slot.has_cache && !slot.store.is_empty() {
-                if let Err(err) = slot
-                    .store
-                    .write()
-                    .rebase_mount_root(&slot.active_configured_path, &new_active_path)
-                {
-                    eprintln!("[Lokii] failed to rebase volume {}: {err}", slot.display_name);
-                    slot.has_cache = false;
-                    slot.scope_snapshot = None;
-                    slot.dirty_upper_bound = false;
-                } else {
-                    slot.active_configured_path = new_active_path.clone();
-                    slot.is_remounted = is_remounted;
-                    slot.dirty_cache = true;
-                    slot.cache_seq = slot.cache_seq.wrapping_add(1);
-                    effects.cache_saves.push(slot.cache_save(volumes_dir));
-                    manifest_changed = true;
-                }
-            } else {
-                slot.active_configured_path = new_active_path.clone();
-                slot.is_remounted = is_remounted;
-            }
-
-            if force_retry_missing {
-                slot.skip_missing_rescan = false;
-            }
-            let same_missing_mount = !swapped
-                && prev_state == VolumeState::Missing
-                && prev_active.as_deref() == Some(mount_root_str.as_str())
-                && slot.skip_missing_rescan
-                && !force_retry_missing;
-
-            slot.active_mount_root = Some(mount_root_str.clone());
-            slot.entry_count = slot.store.len() as u64;
-
-            let target_snapshot = VolumeScopeSnapshot::from_config(
-                &cfg_snap,
-                Path::new(&slot.configured_path),
-                Path::new(&slot.active_configured_path),
-            );
-            let is_newly_added =
-                newly_added_paths.contains(&slot.configured_path.to_ascii_lowercase());
-
-            // 若槽位正在同一挂载根上扫描：配置未影响本卷过滤快照时保持 Syncing 不中断；
-            // 若本卷过滤规则实际发生变化则取消旧扫并按新快照重新决策。
-            let keep_syncing = if !swapped
-                && prev_state == VolumeState::Syncing
-                && prev_active.as_deref() == Some(mount_root_str.as_str())
-            {
-                if slot
-                    .in_flight_scan_snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.semantically_eq(&target_snapshot))
-                {
-                    true
-                } else {
-                    cancel_slot_work(&mut slot, effects);
-                    false
-                }
-            } else {
-                false
-            };
-
-            if keep_syncing {
-                slot.state = VolumeState::Syncing;
-            } else if !slot.has_cache {
-                if same_missing_mount {
-                    slot.state = VolumeState::Missing;
-                } else if is_newly_added {
-                    // 设置页主动新加且当前已挂载、无既有缓存 -> 直接进入 Syncing
-                    prepare_slot_for_scan(&mut slot, &cfg_snap, target_snapshot, effects);
-                    #[cfg(test)]
-                    {
-                        inner.scan_runs += 1;
-                    }
-                } else {
-                    // 启动/热插拔/取消首扫等被动触发 -> NeedsConfirmation(InitialScan)
-                    if let Some(h) = slot.stream_handle.take() {
-                        effects.handles_to_drop.push(h);
-                    }
-                    slot.stream_snapshot = None;
-                    slot.pending_confirm_reason = Some(VolumeConfirmReason::merge(
-                        slot.pending_confirm_reason,
-                        VolumeConfirmReason::InitialScan,
-                    ));
-                    slot.state = VolumeState::NeedsConfirmation;
-                    if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                        inner.manifest.upsert(slot.to_record());
-                        manifest_changed = manifest_changed
-                            || slot_manifest_dirty
-                            || swapped
-                            || prev_state != VolumeState::NeedsConfirmation
-                            || prev_reason != slot.pending_confirm_reason;
-                    }
-                }
-            } else if let Some(old_snap) = slot.scope_snapshot.clone() {
-                let diff = diff_volume_scope(&old_snap, &target_snapshot, slot.dirty_upper_bound);
-                if same_missing_mount {
-                    match diff {
-                        VolumeScopeAction::NoOp => {
-                            slot.state = VolumeState::Missing;
-                        }
-                        VolumeScopeAction::PruneOnly => {
-                            slot.state = VolumeState::Missing;
-                            let clear_widened = slot.pending_confirm_reason.is_none()
-                                || slot.pending_confirm_reason
-                                    == Some(VolumeConfirmReason::FilterWidened);
-                            if slot.store.is_empty() {
-                                slot.scope_snapshot = Some(target_snapshot);
-                                slot.dirty_upper_bound = false;
-                                if clear_widened
-                                    && slot.pending_confirm_reason
-                                        == Some(VolumeConfirmReason::FilterWidened)
-                                {
-                                    slot.pending_confirm_reason = None;
-                                }
-                                inner.manifest.upsert(slot.to_record());
-                                manifest_changed = true;
-                            } else {
-                                enqueue_prune_for_slot(
-                                    &mut slot,
-                                    target_snapshot,
-                                    clear_widened,
-                                    false,
-                                    effects,
-                                );
-                            }
-                        }
-                        VolumeScopeAction::FullRebuild { reason } => {
-                            slot.skip_missing_rescan = false;
-                            slot.pending_confirm_reason = Some(VolumeConfirmReason::merge(
-                                slot.pending_confirm_reason,
-                                reason,
-                            ));
-                            slot.state = VolumeState::NeedsConfirmation;
-                            if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                                inner.manifest.upsert(slot.to_record());
-                                manifest_changed = true;
-                            }
-                        }
-                    }
-                } else {
-                    match diff {
-                        VolumeScopeAction::FullRebuild { reason } => {
-                            let merged =
-                                VolumeConfirmReason::merge(slot.pending_confirm_reason, reason);
-                            slot.pending_confirm_reason = Some(merged);
-                            slot.state = VolumeState::NeedsConfirmation;
-                            slot.in_flight_prune_snapshot = None;
-
-                            if merged.allows_live_stream() && slot.kind == VolumeKind::LocalExternal
-                            {
-                                let stream_matches = slot.stream_handle.is_some()
-                                    && slot
-                                        .stream_snapshot
-                                        .as_ref()
-                                        .is_some_and(|s| s.semantically_eq(&target_snapshot));
-                                if !stream_matches {
-                                    enqueue_attach_stream_for_slot(
-                                        &mut slot,
-                                        target_snapshot,
-                                        true,
-                                        effects,
-                                    );
-                                }
-                            } else {
-                                if let Some(h) = slot.stream_handle.take() {
-                                    effects.handles_to_drop.push(h);
-                                }
-                                slot.stream_snapshot = None;
-                            }
-
-                            if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                                inner.manifest.upsert(slot.to_record());
-                                manifest_changed = manifest_changed
-                                    || slot_manifest_dirty
-                                    || swapped
-                                    || path_shifted
-                                    || meta_changed
-                                    || prev_state != VolumeState::NeedsConfirmation
-                                    || prev_reason != slot.pending_confirm_reason;
-                            }
-                        }
-                        VolumeScopeAction::PruneOnly => {
-                            let blocked_by_higher = slot
-                                .pending_confirm_reason
-                                .is_some_and(|r| r != VolumeConfirmReason::FilterWidened);
-                            let clear_widened = !blocked_by_higher;
-                            let reattach_after =
-                                !blocked_by_higher && slot.kind == VolumeKind::LocalExternal;
-
-                            if slot.store.is_empty() {
-                                slot.scope_snapshot = Some(target_snapshot.clone());
-                                slot.dirty_upper_bound = false;
-                                slot.in_flight_prune_snapshot = None;
-                                if clear_widened {
-                                    slot.pending_confirm_reason = None;
-                                    slot.state = VolumeState::Online;
-                                    if slot.kind == VolumeKind::LocalExternal
-                                        && slot.stream_handle.is_none()
-                                    {
-                                        enqueue_attach_stream_for_slot(
-                                            &mut slot,
-                                            target_snapshot,
-                                            true,
-                                            effects,
-                                        );
-                                    }
-                                } else {
-                                    slot.state = VolumeState::NeedsConfirmation;
-                                    if let Some(h) = slot.stream_handle.take() {
-                                        effects.handles_to_drop.push(h);
-                                    }
-                                    slot.stream_snapshot = None;
-                                }
-                                if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                                    inner.manifest.upsert(slot.to_record());
-                                    manifest_changed = true;
-                                }
-                            } else {
-                                slot.state = if blocked_by_higher
-                                    || prev_state == VolumeState::NeedsConfirmation
-                                {
-                                    VolumeState::NeedsConfirmation
-                                } else {
-                                    VolumeState::Online
-                                };
-                                enqueue_prune_for_slot(
-                                    &mut slot,
-                                    target_snapshot,
-                                    clear_widened,
-                                    reattach_after,
-                                    effects,
-                                );
-                            }
-                        }
-                        VolumeScopeAction::NoOp => {
-                            if slot.pending_confirm_reason
-                                == Some(VolumeConfirmReason::FilterWidened)
-                            {
-                                // 离线或网络卷放宽后未产生 dirty_upper_bound，ABA 回退直接恢复干净状态
-                                slot.pending_confirm_reason = None;
-                                slot_manifest_dirty = true;
-                            }
-                            if slot.pending_confirm_reason.is_some() {
-                                // 存在高优先级原因（JournalInvalidated / SchemaUpgrade / InitialScan）
-                                slot.state = VolumeState::NeedsConfirmation;
-                                if let Some(h) = slot.stream_handle.take() {
-                                    effects.handles_to_drop.push(h);
-                                }
-                                slot.stream_snapshot = None;
-                                if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                                    inner.manifest.upsert(slot.to_record());
-                                    manifest_changed = manifest_changed
-                                        || slot_manifest_dirty
-                                        || swapped
-                                        || path_shifted
-                                        || meta_changed
-                                        || prev_state != VolumeState::NeedsConfirmation
-                                        || prev_reason != slot.pending_confirm_reason;
-                                }
-                            } else {
-                                slot.state = VolumeState::Online;
-                                if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                                    inner.manifest.upsert(slot.to_record());
-                                    manifest_changed = manifest_changed
-                                        || slot_manifest_dirty
-                                        || swapped
-                                        || path_shifted
-                                        || meta_changed
-                                        || prev_state != VolumeState::Online
-                                        || prev_reason != slot.pending_confirm_reason;
-                                }
-                                if slot.kind == VolumeKind::LocalExternal
-                                    && slot.stream_handle.is_none()
-                                {
-                                    enqueue_attach_stream_for_slot(
-                                        &mut slot,
-                                        target_snapshot,
-                                        true,
-                                        effects,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                // has_cache == true 且 scope_snapshot == None（旧版未认领或损坏 manifest）：
-                // 不做 ABA 自动回退；按有效原因决定是否允许挂实时流
-                let reason = slot
-                    .pending_confirm_reason
-                    .unwrap_or(VolumeConfirmReason::FilterWidened);
-                slot.pending_confirm_reason = Some(reason);
-                slot.state = VolumeState::NeedsConfirmation;
-
-                if reason.allows_live_stream() && slot.kind == VolumeKind::LocalExternal {
-                    let stream_matches = slot.stream_handle.is_some()
-                        && slot
-                            .stream_snapshot
-                            .as_ref()
-                            .is_some_and(|s| s.semantically_eq(&target_snapshot));
-                    if !stream_matches {
-                        enqueue_attach_stream_for_slot(&mut slot, target_snapshot, true, effects);
-                    }
-                } else {
-                    if let Some(h) = slot.stream_handle.take() {
-                        effects.handles_to_drop.push(h);
-                    }
-                    slot.stream_snapshot = None;
-                }
-
-                if !matches!(slot.identity, VolumeIdentity::PendingPath { .. }) {
-                    inner.manifest.upsert(slot.to_record());
-                    manifest_changed = manifest_changed
-                        || slot_manifest_dirty
-                        || swapped
-                        || path_shifted
-                        || meta_changed
-                        || prev_state != VolumeState::NeedsConfirmation
-                        || prev_reason != slot.pending_confirm_reason;
-                }
-            }
-        } else {
-            if prev_state != VolumeState::Offline || slot.stream_handle.is_some() {
-                cancel_slot_work(&mut slot, effects);
-            }
-            if !suppressed_by_unmount
-                && slot
-                    .unmounting_until
-                    .is_some_and(|until| Instant::now() >= until)
-            {
-                slot.unmounting_until = None;
-            }
-            slot.state = VolumeState::Offline;
-            slot.active_mount_root = None;
-            slot.is_remounted = false;
-            slot.skip_missing_rescan = false;
-            if reconcile_offline_slot_scope(&mut slot, &cfg_snap, effects) {
-                slot_manifest_dirty = true;
-            }
-            slot.entry_count = slot.store.len() as u64;
-            if (prev_state != VolumeState::Offline || slot_manifest_dirty)
-                && !matches!(slot.identity, VolumeIdentity::PendingPath { .. })
-            {
-                if slot.dirty_cache {
-                    effects.cache_saves.push(slot.cache_save(volumes_dir));
-                }
-                inner.manifest.upsert(slot.to_record());
-                manifest_changed = true;
-            }
-        }
-
-        if slot.state != prev_state
-            || slot.active_mount_root != prev_active
-            || slot.pending_confirm_reason != prev_reason
+        if slot.state != prev.state
+            || slot.active_mount_root != prev.active
+            || slot.pending_confirm_reason != prev.reason
         {
             status_changed = true;
         }
@@ -3070,7 +3271,7 @@ fn execute_prune_job(
                         if job.reattach_stream_after
                             && slot.state == VolumeState::Online
                             && slot.kind == VolumeKind::LocalExternal
-                            && slot.stream_handle.is_none()
+                            && slot.attached_stream.is_none()
                         {
                             if let Some(mr) = slot.active_mount_root.as_deref() {
                                 slot.stream_snapshot = Some(job.target_snapshot.clone());
@@ -3108,7 +3309,7 @@ fn execute_prune_job(
                                 if slot.state == VolumeState::NeedsConfirmation
                                     && merged.allows_live_stream()
                                     && slot.kind == VolumeKind::LocalExternal
-                                    && slot.stream_handle.is_none()
+                                    && slot.attached_stream.is_none()
                                 {
                                     if let Some(mr) = slot.active_mount_root.as_deref() {
                                         slot.stream_snapshot = Some(live_target.clone());
@@ -3192,8 +3393,12 @@ fn execute_prune_job(
                 PruneCommitState::Ready {
                     manifest_to_save,
                     reattach_job,
-                    follow_up_handles: follow_up_eff.handles_to_drop,
-                    follow_up_tasks: follow_up_eff.tasks,
+                    follow_up_handles: {
+                        let mut handles = std::mem::take(&mut follow_up_eff.handles_to_drop);
+                        handles.extend(guard.detach_streams(std::mem::take(&mut follow_up_eff.streams_to_stop)));
+                        handles
+                    },
+                    follow_up_tasks: std::mem::take(&mut follow_up_eff.tasks),
                     notify,
                 }
             }
@@ -3259,6 +3464,7 @@ fn apply_config_update(
     mounts: &[MountedFsInfo],
     volumes_dir: &Path,
     new_config: &AppConfig,
+    now: Instant,
 ) -> TransitionEffects {
     let manifest_snapshot = inner.read().manifest.clone();
     let partition = partition_index_paths(new_config, &manifest_snapshot, mounts);
@@ -3343,6 +3549,7 @@ fn apply_config_update(
         &mut preloaded,
         false,
         &newly_added_paths,
+        now,
         &mut effects,
     );
 
@@ -3360,6 +3567,7 @@ fn refresh_mounts_locked(
     mounts: &[MountedFsInfo],
     volumes_dir: &Path,
     force_retry_missing: bool,
+    now: Instant,
 ) -> TransitionEffects {
     let (config_snapshot, manifest_snapshot) = {
         let guard = inner.read();
@@ -3384,6 +3592,7 @@ fn refresh_mounts_locked(
         &mut preloaded,
         force_retry_missing,
         &empty_added,
+        now,
         &mut effects,
     );
     effects
@@ -3622,7 +3831,7 @@ fn execute_scan_job(
     };
 
     // 非旋转本地外置卷（SSD）启用多线程并行扫描；机械硬盘（HDD）、用户指定串行卷与网络卷采用单线程批量读取
-    let scan_result = if job.kind == VolumeKind::LocalExternal && !job.use_serial_scan {
+    let scan_result = if job.kind == VolumeKind::LocalExternal && !job.uses_serial_scan() {
         scanner::scan_volume_compact_atomic_parallel(
             &job.root,
             &filter,
@@ -3659,7 +3868,7 @@ fn execute_scan_job(
                     return;
                 };
 
-                let stale_handle = slot.stream_handle.take();
+                slot.attached_stream = None;
                 slot.stream_snapshot = None;
                 slot.in_flight_scan_snapshot = None;
                 slot.in_flight_prune_snapshot = None;
@@ -3681,6 +3890,7 @@ fn execute_scan_job(
                 let cp = slot.checkpoint();
                 let cache_save = slot.cache_save(volumes_dir);
                 let store_clone = slot.store.clone();
+                let stale_handle = guard.streams.remove(&job.volume_id).map(|a| a.handle);
                 (stale_handle, cache_save, store_clone, cp)
             };
 
@@ -3760,9 +3970,13 @@ fn execute_scan_job(
                     guard.manifest.upsert(rec);
                 }
                 (
-                    eff.handles_to_drop,
+                    {
+                        let mut handles = std::mem::take(&mut eff.handles_to_drop);
+                        handles.extend(guard.detach_streams(std::mem::take(&mut eff.streams_to_stop)));
+                        handles
+                    },
                     save,
-                    eff.tasks,
+                    std::mem::take(&mut eff.tasks),
                     guard.on_status_change.clone(),
                 )
             };
@@ -3793,16 +4007,22 @@ fn execute_scan_job(
                     return;
                 };
                 let mut eff = TransitionEffects::default();
-                if let Some(h) = slot.stream_handle.take() {
-                    eff.handles_to_drop.push(h);
-                }
+                stop_attached_stream(slot, &mut eff);
                 slot.in_flight_scan_snapshot = None;
                 slot.stream_snapshot = None;
                 slot.scanned_count.store(0, Ordering::Relaxed);
                 slot.state = VolumeState::Missing;
                 slot.skip_missing_rescan = true;
                 reconcile_offline_slot_scope(slot, &cfg_snap, &mut eff);
-                (eff.handles_to_drop, eff.tasks, guard.on_status_change.clone())
+                (
+                    {
+                        let mut handles = std::mem::take(&mut eff.handles_to_drop);
+                        handles.extend(guard.detach_streams(std::mem::take(&mut eff.streams_to_stop)));
+                        handles
+                    },
+                    std::mem::take(&mut eff.tasks),
+                    guard.on_status_change.clone(),
+                )
             };
             drop(stale_handles);
             for task in pending_prune {
@@ -4117,7 +4337,7 @@ fn attach_stream_for_job(
                 slot.dirty_upper_bound = true;
                 persist_manifest = true;
             }
-            let stale_handle = slot.stream_handle.replace(handle);
+            slot.attached_stream = Some(job.generation);
             let save = if persist_manifest
                 && !matches!(slot.identity, VolumeIdentity::PendingPath { .. })
             {
@@ -4127,6 +4347,16 @@ fn attach_stream_for_job(
             } else {
                 false
             };
+            let stale_handle = guard
+                .streams
+                .insert(
+                    job.volume_id.clone(),
+                    AttachedStream {
+                        generation: job.generation,
+                        handle,
+                    },
+                )
+                .map(|a| a.handle);
             (stale_handle, save)
         } else {
             (Some(handle), false)
@@ -4505,7 +4735,7 @@ fn mark_journal_invalidated_from_stream(
         slot.cancel_token = Arc::new(AtomicBool::new(false));
         slot.stream_snapshot = None;
         slot.in_flight_prune_snapshot = None;
-        let stale = slot.stream_handle.take();
+        slot.attached_stream = None;
         slot.pending_confirm_reason = Some(VolumeConfirmReason::merge(
             slot.pending_confirm_reason,
             VolumeConfirmReason::JournalInvalidated,
@@ -4518,6 +4748,7 @@ fn mark_journal_invalidated_from_stream(
         } else {
             false
         };
+        let stale = guard.streams.remove(volume_id).map(|a| a.handle);
         (stale, save, guard.on_status_change.clone())
     };
     // VolumeStreamHandle::drop 内已规避当前线程 self-join，可安全在 vol-fs-* 线程上释放流句柄
@@ -4548,7 +4779,44 @@ fn effective_network_rescan_interval(enabled: bool, minutes: u64) -> Option<Dura
 
 /// 判断在线网络卷是否到达周期重扫时机：仅允许干净 `Online` 且无待确认原因的网络卷触发，
 /// 在用户配置间隔基础上引入上次扫描耗时 5 倍的自适应冷却（上限 6 小时）。
-fn network_slot_rescan_due(slot: &VolumeSlot, base_interval: Duration, now_unix: u64) -> bool {
+/// 网络卷定时重扫：对到期的在线网络卷槽位发起扫描。网络卷没有可回放的持久事件日志，
+/// 只能靠定期全量扫描发现远端改动；到期判定含按上次扫描耗时自适应的冷却期。
+fn network_rescan_tick(
+    inner: &mut CoordinatorInner,
+    base_interval: Duration,
+    now: Instant,
+    now_unix: u64,
+) -> TransitionEffects {
+    let cfg_snap = inner.config.clone();
+    let mut effects = TransitionEffects::default();
+    let mut started = 0usize;
+    for slot in &mut inner.slots {
+        if network_slot_rescan_due(slot, base_interval, now, now_unix) {
+            let target_snapshot = VolumeScopeSnapshot::from_config(
+                &cfg_snap,
+                Path::new(&slot.configured_path),
+                Path::new(&slot.active_configured_path),
+            );
+            prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, now, &mut effects);
+            started += 1;
+        }
+    }
+    #[cfg(test)]
+    {
+        inner.scan_runs += started;
+    }
+    if started > 0 {
+        effects.notify = inner.on_status_change.clone();
+    }
+    effects
+}
+
+fn network_slot_rescan_due(
+    slot: &VolumeSlot,
+    base_interval: Duration,
+    now: Instant,
+    now_unix: u64,
+) -> bool {
     if slot.kind != VolumeKind::Network
         || slot.state != VolumeState::Online
         || slot.pending_confirm_reason.is_some()
@@ -4568,7 +4836,7 @@ fn network_slot_rescan_due(slot: &VolumeSlot, base_interval: Duration, now_unix:
         .unwrap_or(true);
     let recently_triggered = slot
         .last_rescan_triggered
-        .is_some_and(|at| at.elapsed() < effective_interval);
+        .is_some_and(|at| now.saturating_duration_since(at) < effective_interval);
     elapsed_since_sync && !recently_triggered
 }
 
@@ -4649,6 +4917,124 @@ mod tests {
     use parking_lot::Mutex;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
+
+    #[test]
+    fn cancelling_slot_work_defers_token_until_effects_run_or_drop() {
+        let mut slot = VolumeSlot::for_test(
+            "vid",
+            "/Volumes/Disk",
+            VolumeKind::LocalExternal,
+            VolumeIdentity::PendingPath {
+                normalized_path: "/Volumes/Disk".to_string(),
+            },
+            IndexStore::new(),
+        );
+        let worker_token = Arc::clone(&slot.cancel_token);
+        let generation = slot.generation;
+
+        let mut effects = TransitionEffects::default();
+        cancel_slot_work(&mut slot, &mut effects);
+        assert_eq!(slot.generation, generation + 1, "代际在锁内立即推进，旧 worker 的提交被拒绝");
+        assert!(!Arc::ptr_eq(&worker_token, &slot.cancel_token), "槽位换上新令牌");
+        assert!(!worker_token.load(Ordering::SeqCst), "旧令牌留到锁外置位");
+
+        drop(effects);
+        assert!(worker_token.load(Ordering::SeqCst), "未执行即丢弃的副作用也必须让旧 worker 停下");
+    }
+
+    #[test]
+    fn stopping_a_stream_only_detaches_the_generation_it_was_attached_under() {
+        let idle_handle = || VolumeStreamHandle {
+            stream: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        };
+        let mut inner = CoordinatorInner {
+            config: AppConfig::default(),
+            manifest: VolumeManifest::default(),
+            slots: vec![VolumeSlot {
+                attached_stream: Some(3),
+                ..VolumeSlot::for_test(
+                    "vid",
+                    "/Volumes/Disk",
+                    VolumeKind::LocalExternal,
+                    VolumeIdentity::PendingPath {
+                        normalized_path: "/Volumes/Disk".to_string(),
+                    },
+                    IndexStore::new(),
+                )
+            }],
+            streams: HashMap::from([(
+                "vid".to_string(),
+                AttachedStream {
+                    generation: 3,
+                    handle: idle_handle(),
+                },
+            )]),
+            on_status_change: None,
+            prune_runs: 0,
+            scan_runs: 0,
+        };
+
+        let mut effects = TransitionEffects::default();
+        stop_attached_stream(&mut inner.slots[0], &mut effects);
+        assert!(inner.slots[0].attached_stream.is_none(), "决策立即反映在槽位上");
+        assert!(inner.streams.contains_key("vid"), "句柄留到执行副作用时才摘下");
+
+        // 停止请求执行前，事件流已按更新代际重新挂接：旧请求不得误停新流
+        inner.streams.insert(
+            "vid".to_string(),
+            AttachedStream {
+                generation: 4,
+                handle: idle_handle(),
+            },
+        );
+        let stale_stop = std::mem::take(&mut effects.streams_to_stop);
+        assert!(inner.detach_streams(stale_stop).is_empty());
+        assert!(inner.streams.contains_key("vid"));
+
+        let current = vec![StreamStop {
+            volume_id: "vid".to_string(),
+            generation: 4,
+        }];
+        assert_eq!(inner.detach_streams(current).len(), 1);
+        assert!(inner.streams.is_empty());
+    }
+
+    #[test]
+    fn manifest_is_written_only_when_the_persisted_record_changes() {
+        let mut slot = VolumeSlot::for_test(
+            "vid",
+            "/Volumes/Disk",
+            VolumeKind::LocalExternal,
+            VolumeIdentity::LocalUuid {
+                uuid: "uuid".to_string(),
+                subpath: String::new(),
+            },
+            IndexStore::new(),
+        );
+        let mut manifest = VolumeManifest::default();
+        assert!(upsert_slot_record(&mut manifest, &slot), "新记录需要落盘");
+        assert!(!upsert_slot_record(&mut manifest, &slot), "记录未变不重复写盘");
+
+        slot.state = VolumeState::NeedsConfirmation;
+        assert!(!upsert_slot_record(&mut manifest, &slot), "卷状态不持久化，仅状态变化不写盘");
+
+        slot.pending_confirm_reason = Some(VolumeConfirmReason::InitialScan);
+        assert!(upsert_slot_record(&mut manifest, &slot), "待确认原因属于持久化记录");
+        assert_eq!(manifest.records.len(), 1);
+
+        let pending = VolumeSlot::for_test(
+            "pending",
+            "/Volumes/Later",
+            VolumeKind::Network,
+            VolumeIdentity::PendingPath {
+                normalized_path: "/volumes/later".to_string(),
+            },
+            IndexStore::new(),
+        );
+        assert!(!upsert_slot_record(&mut manifest, &pending), "待定路径没有稳定身份，不进入 manifest");
+    }
 
     #[test]
     fn volume_event_policy_table() {
@@ -5949,7 +6335,8 @@ mod tests {
             subpath: String::new(),
             root: PathBuf::from("/Volumes/A"),
             target_snapshot: snap.clone(),
-            use_serial_scan: false,
+            serial_scan_required: false,
+            device_name: String::new(),
             scanned_count: Arc::new(AtomicU64::new(0)),
             cancel: Arc::clone(&active_cancel_2),
         }));
@@ -5996,7 +6383,8 @@ mod tests {
             subpath: String::new(),
             root: PathBuf::from("/Volumes/B"),
             target_snapshot: snap.clone(),
-            use_serial_scan: true,
+            serial_scan_required: true,
+            device_name: String::new(),
             scanned_count: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
         }));
@@ -6019,7 +6407,8 @@ mod tests {
             subpath: String::new(),
             root: PathBuf::from("/Volumes/A"),
             target_snapshot: snap.clone(),
-            use_serial_scan: false,
+            serial_scan_required: false,
+            device_name: String::new(),
             scanned_count: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
         }));
@@ -6032,7 +6421,8 @@ mod tests {
             subpath: String::new(),
             root: PathBuf::from("/Volumes/A"),
             target_snapshot: snap,
-            use_serial_scan: false,
+            serial_scan_required: false,
+            device_name: String::new(),
             scanned_count: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
         }));
@@ -6192,47 +6582,26 @@ mod tests {
         {
             let mut inner = coord.inner.write();
             inner.slots.push(VolumeSlot {
-                volume_id: vid.clone(),
-                configured_path: "/Volumes/Orphan".to_string(),
-                active_configured_path: "/Volumes/Orphan".to_string(),
-                active_mount_root: Some("/Volumes/Orphan".to_string()),
-                subpath: String::new(),
                 display_name: "Orphan".to_string(),
-                kind: VolumeKind::Network,
                 fstype: "smbfs".to_string(),
                 from_name: "//nas/orphan".to_string(),
-                identity: VolumeIdentity::Network {
-                    fstype: "smbfs".to_string(),
-                    normalized_source: "//nas/orphan".to_string(),
-                    subpath: String::new(),
-                },
                 state: VolumeState::Syncing,
                 entry_count: 1,
                 last_sync_at: Some(1_700_000_000),
-                last_event_id: None,
-                journal_uuid: None,
-                scope_snapshot: None,
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
                 dirty_cache: true,
                 cache_seq: 1,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 1,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store: store.clone(),
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid.clone(),
+                    "/Volumes/Orphan",
+                    VolumeKind::Network,
+                    VolumeIdentity::Network {
+                        fstype: "smbfs".to_string(),
+                        normalized_source: "//nas/orphan".to_string(),
+                        subpath: String::new(),
+                    },
+                    store.clone(),
+                )
             });
         }
 
@@ -6284,47 +6653,27 @@ mod tests {
         let cache_save2 = {
             let mut inner = coord2.inner.write();
             inner.slots.push(VolumeSlot {
-                volume_id: vid2.clone(),
-                configured_path: "/Volumes/Race".to_string(),
-                active_configured_path: "/Volumes/Race".to_string(),
-                active_mount_root: Some("/Volumes/Race".to_string()),
-                subpath: String::new(),
                 display_name: "Race".to_string(),
-                kind: VolumeKind::Network,
                 fstype: "smbfs".to_string(),
                 from_name: "//nas/race".to_string(),
-                identity: VolumeIdentity::Network {
-                    fstype: "smbfs".to_string(),
-                    normalized_source: "//nas/race".to_string(),
-                    subpath: String::new(),
-                },
                 state: VolumeState::Syncing,
                 entry_count: 1,
                 last_sync_at: Some(1_700_000_000),
                 last_event_id: Some(77),
-                journal_uuid: None,
-                scope_snapshot: None,
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
                 dirty_cache: true,
                 cache_seq: 1,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 1,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store: store2.clone(),
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid2.clone(),
+                    "/Volumes/Race",
+                    VolumeKind::Network,
+                    VolumeIdentity::Network {
+                        fstype: "smbfs".to_string(),
+                        normalized_source: "//nas/race".to_string(),
+                        subpath: String::new(),
+                    },
+                    store2.clone(),
+                )
             });
             inner.slots[0].cache_save(&volumes_dir2)
         };
@@ -6435,47 +6784,28 @@ mod tests {
                 Path::new("/Volumes/NasSync"),
             );
             inner.slots.push(VolumeSlot {
-                volume_id: vid,
-                configured_path: "/Volumes/NasSync".to_string(),
-                active_configured_path: "/Volumes/NasSync".to_string(),
-                active_mount_root: Some("/Volumes/NasSync".to_string()),
-                subpath: String::new(),
                 display_name: "NasSync".to_string(),
-                kind: VolumeKind::Network,
                 fstype: "smbfs".to_string(),
                 from_name: "//nas.local/NasSync".to_string(),
-                identity: VolumeIdentity::Network {
-                    fstype: "smbfs".to_string(),
-                    normalized_source: "//nas.local/NasSync".to_string(),
-                    subpath: String::new(),
-                },
                 state: VolumeState::Syncing,
                 entry_count: 1,
                 last_sync_at: Some(1_700_000_000),
-                last_event_id: None,
-                journal_uuid: None,
                 scope_snapshot: Some(snap.clone()),
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
                 in_flight_scan_snapshot: Some(snap),
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
                 generation: 2,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store,
-                stream_handle: None,
                 last_rescan_triggered: Some(Instant::now()),
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid,
+                    "/Volumes/NasSync",
+                    VolumeKind::Network,
+                    VolumeIdentity::Network {
+                        fstype: "smbfs".to_string(),
+                        normalized_source: "//nas.local/NasSync".to_string(),
+                        subpath: String::new(),
+                    },
+                    store,
+                )
             });
         }
 
@@ -6484,6 +6814,7 @@ mod tests {
             std::slice::from_ref(&mount),
             &volumes_dir,
             false,
+            Instant::now(),
         );
         assert!(effects.tasks.is_empty(), "in-flight rescan must not be duplicated");
         assert!(effects.notify.is_none(), "unchanged Syncing state should not emit spurious status notifications");
@@ -6492,63 +6823,41 @@ mod tests {
 
     #[test]
     fn network_periodic_rescan_applies_adaptive_cooldown_for_slow_scans() {
+        let now = Instant::now();
         let now_unix = current_unix_secs();
         let mut slot = VolumeSlot {
-            volume_id: "slow-nas".to_string(),
-            configured_path: "/Volumes/SlowNas".to_string(),
-            active_configured_path: "/Volumes/SlowNas".to_string(),
-            active_mount_root: Some("/Volumes/SlowNas".to_string()),
-            subpath: String::new(),
             display_name: "SlowNas".to_string(),
-            kind: VolumeKind::Network,
             fstype: "smbfs".to_string(),
             from_name: "//nas.local/SlowNas".to_string(),
-            identity: VolumeIdentity::Network {
-                fstype: "smbfs".to_string(),
-                normalized_source: "//nas.local/SlowNas".to_string(),
-                subpath: String::new(),
-            },
-            state: VolumeState::Online,
             entry_count: 100,
             last_sync_at: Some(now_unix.saturating_sub(120)),
-            last_event_id: None,
-            journal_uuid: None,
-            scope_snapshot: None,
-            dirty_upper_bound: false,
-            pending_confirm_reason: None,
-            in_flight_scan_snapshot: None,
-            in_flight_prune_snapshot: None,
-            stream_snapshot: None,
-            scanned_count: Arc::new(AtomicU64::new(0)),
-            is_remounted: false,
             has_cache: true,
-            dirty_cache: false,
-            cache_seq: 0,
-            saved_cache_seq: 0,
-            cache_persistence: CachePersistence::default(),
-            generation: 1,
-            cancel_token: Arc::new(AtomicBool::new(false)),
-            store: IndexStore::new(),
-            stream_handle: None,
-            last_rescan_triggered: None,
             // 上次扫描耗了 60 秒，自适应冷却至少 300 秒，即使配置了 60 秒基础间隔也不应立刻重扫
             last_scan_duration: Some(Duration::from_secs(60)),
-            next_reconnect_retry: None,
-            unmounting_until: None,
-            skip_missing_rescan: false,
+            ..VolumeSlot::for_test(
+                "slow-nas",
+                "/Volumes/SlowNas",
+                VolumeKind::Network,
+                VolumeIdentity::Network {
+                    fstype: "smbfs".to_string(),
+                    normalized_source: "//nas.local/SlowNas".to_string(),
+                    subpath: String::new(),
+                },
+                IndexStore::new(),
+            )
         };
 
-        assert!(!network_slot_rescan_due(&slot, Duration::from_secs(60), now_unix));
+        assert!(!network_slot_rescan_due(&slot, Duration::from_secs(60), now, now_unix));
 
         // 超过 300 秒冷却期后应触发周期重扫
         slot.last_sync_at = Some(now_unix.saturating_sub(305));
-        assert!(network_slot_rescan_due(&slot, Duration::from_secs(60), now_unix));
+        assert!(network_slot_rescan_due(&slot, Duration::from_secs(60), now, now_unix));
 
         // 存在待确认原因或处于 NeedsConfirmation 时禁止周期重扫越权覆盖
         slot.pending_confirm_reason = Some(VolumeConfirmReason::FilterWidened);
-        assert!(!network_slot_rescan_due(&slot, Duration::from_secs(60), now_unix));
+        assert!(!network_slot_rescan_due(&slot, Duration::from_secs(60), now, now_unix));
         slot.state = VolumeState::NeedsConfirmation;
-        assert!(!network_slot_rescan_due(&slot, Duration::from_secs(60), now_unix));
+        assert!(!network_slot_rescan_due(&slot, Duration::from_secs(60), now, now_unix));
 
         // 开关关闭或间隔为 0 时一律不调度周期重扫；超大分钟数使用饱和乘法避免溢出
         assert_eq!(effective_network_rescan_interval(false, 1440), None);
@@ -6561,6 +6870,67 @@ mod tests {
             effective_network_rescan_interval(true, u64::MAX),
             Some(Duration::from_secs(u64::MAX))
         );
+    }
+
+    #[test]
+    fn network_rescan_tick_starts_due_network_slots_only_and_respects_recent_trigger() {
+        let now = Instant::now();
+        let now_unix = current_unix_secs();
+        let network = |id: &str, path: &str| VolumeSlot {
+            last_sync_at: Some(now_unix.saturating_sub(3600)),
+            has_cache: true,
+            ..VolumeSlot::for_test(
+                id,
+                path,
+                VolumeKind::Network,
+                VolumeIdentity::Network {
+                    fstype: "smbfs".to_string(),
+                    normalized_source: format!("//nas{path}"),
+                    subpath: String::new(),
+                },
+                IndexStore::new(),
+            )
+        };
+        let local = VolumeSlot {
+            last_sync_at: Some(now_unix.saturating_sub(3600)),
+            ..VolumeSlot::for_test(
+                "local",
+                "/Volumes/Disk",
+                VolumeKind::LocalExternal,
+                VolumeIdentity::PendingPath {
+                    normalized_path: "/Volumes/Disk".to_string(),
+                },
+                IndexStore::new(),
+            )
+        };
+        let mut inner = CoordinatorInner {
+            config: AppConfig::default(),
+            manifest: VolumeManifest::default(),
+            slots: vec![network("nas-a", "/Volumes/A"), local, network("nas-b", "/Volumes/B")],
+            streams: HashMap::new(),
+            on_status_change: None,
+            prune_runs: 0,
+            scan_runs: 0,
+        };
+        inner.slots[2].last_sync_at = Some(now_unix);
+
+        let effects = network_rescan_tick(&mut inner, Duration::from_secs(60), now, now_unix);
+        let scanned: Vec<_> = effects
+            .tasks
+            .iter()
+            .filter_map(|task| match task {
+                WorkerTask::Scan(job) => Some(job.volume_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scanned, ["nas-a"], "仅到期的在线网络卷发起重扫");
+        assert_eq!(inner.slots[0].state, VolumeState::Syncing);
+        assert_eq!(inner.slots[0].last_rescan_triggered, Some(now));
+        assert!(effects.tasks.iter().all(|task| matches!(task, WorkerTask::Scan(job) if job.serial_scan_required)));
+
+        inner.slots[0].state = VolumeState::Online;
+        let again = network_rescan_tick(&mut inner, Duration::from_secs(60), now + Duration::from_secs(1), now_unix);
+        assert!(again.tasks.is_empty(), "刚触发过的槽位在冷却期内不重复发起");
     }
 
     #[test]
@@ -7411,12 +7781,14 @@ mod tests {
                 &dummy_mounts,
                 &volumes_dir,
                 false,
+                Instant::now(),
             ));
             coord.execute_effects(refresh_mounts_locked(
                 &coord.inner,
                 &dummy_mounts,
                 &volumes_dir,
                 false,
+                Instant::now(),
             ));
             assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
             assert_eq!(coord.prune_run_count(), 1);
@@ -7551,43 +7923,21 @@ mod tests {
             let mut inner = coord.inner.write();
             inner.config = config.clone();
             inner.slots.push(VolumeSlot {
-                volume_id: vid.clone(),
-                configured_path: orig_root.to_string(),
-                active_configured_path: orig_root.to_string(),
                 active_mount_root: None,
-                subpath: String::new(),
                 display_name: "Drive".to_string(),
-                kind: VolumeKind::LocalExternal,
                 fstype: "apfs".to_string(),
                 from_name: "/dev/disk45s1".to_string(),
-                identity,
                 state: VolumeState::Offline,
                 entry_count: 3,
                 last_sync_at: Some(1_700_000_000),
-                last_event_id: None,
-                journal_uuid: None,
-                scope_snapshot: None,
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 1,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store: store.clone(),
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid.clone(),
+                    orig_root.to_string(),
+                    VolumeKind::LocalExternal,
+                    identity,
+                    store.clone(),
+                )
             });
             let mut effects = TransitionEffects::default();
             enqueue_prune_for_slot(&mut inner.slots[0], target_snap.clone(), true, false, &mut effects);
@@ -7784,7 +8134,7 @@ mod tests {
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
         assert!(
-            coord.inner.read().slots[0].stream_handle.is_some(),
+            coord.inner.read().slots[0].attached_stream.is_some(),
             "AttachStreamJob must not be dropped on hot replug after willUnmount"
         );
     }
@@ -7897,6 +8247,7 @@ mod tests {
             &dummy_mounts,
             &volumes_dir,
             false,
+            Instant::now(),
         ));
         assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         let flushed_manifest = VolumeManifest::load_from_dir(&volumes_dir);
@@ -7948,43 +8299,24 @@ mod tests {
         {
             let mut inner = coord.inner.write();
             inner.slots.push(VolumeSlot {
-                volume_id: vid.clone(),
-                configured_path: root_str.to_string(),
-                active_configured_path: root_str.to_string(),
-                active_mount_root: Some(root_str.to_string()),
-                subpath: String::new(),
                 display_name: "StaleGenSave".to_string(),
-                kind: VolumeKind::LocalExternal,
                 fstype: "apfs".to_string(),
                 from_name: "/dev/disk50s1".to_string(),
-                identity,
-                state: VolumeState::Online,
                 entry_count: 2,
                 last_sync_at: Some(1_700_000_000),
                 last_event_id: Some(200),
-                journal_uuid: None,
-                scope_snapshot: None,
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
                 dirty_cache: true,
                 cache_seq: 3,
                 saved_cache_seq: 2,
-                cache_persistence: CachePersistence::default(),
                 generation: 2,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store: new_store.clone(),
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid.clone(),
+                    root_str.to_string(),
+                    VolumeKind::LocalExternal,
+                    identity,
+                    new_store.clone(),
+                )
             });
         }
 
@@ -8441,43 +8773,21 @@ mod tests {
             let mut inner = coord.inner.write();
             inner.config = cfg;
             inner.slots.push(VolumeSlot {
-                volume_id: vid,
-                configured_path: root_str.to_string(),
-                active_configured_path: root_str.to_string(),
-                active_mount_root: Some(root_str.to_string()),
-                subpath: String::new(),
                 display_name: "WillUnmountPrune".to_string(),
-                kind: VolumeKind::LocalExternal,
                 fstype: "apfs".to_string(),
                 from_name: "/dev/disk73s1".to_string(),
-                identity,
                 state: VolumeState::Syncing,
                 entry_count: 2,
                 last_sync_at: Some(1_700_000_000),
-                last_event_id: None,
-                journal_uuid: None,
                 scope_snapshot: Some(old_snap),
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 1,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store,
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid,
+                    root_str.to_string(),
+                    VolumeKind::LocalExternal,
+                    identity,
+                    store,
+                )
             });
         }
 
@@ -8589,7 +8899,7 @@ mod tests {
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
         assert_eq!(coord.scan_run_count(), 0);
         let gen_before = coord.slot_generation(&orig_str).unwrap();
-        assert!(coord.inner.read().slots[0].stream_handle.is_some());
+        assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
         // 1. Mutate local index_paths, toggle index_apps, exclude a local path, flip has_fda:
         //    external volume MUST stay Online with scan_runs == 0 and untouched generation/stream!
@@ -8604,7 +8914,7 @@ mod tests {
         assert_eq!(coord.prune_run_count(), 0);
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
         assert_eq!(coord.slot_generation(&orig_str), Some(gen_before));
-        assert!(coord.inner.read().slots[0].stream_handle.is_some());
+        assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
         // 2. Add configured exclude path `/Volumes/Work22T/Cache` while online in `-1` drifted state:
         //    PruneOnly evicts Cache/junk.tmp, advances scope_snapshot, keeps Online, reattaches stream, scan_runs == 0!
@@ -8615,7 +8925,7 @@ mod tests {
         assert_eq!(coord.scan_run_count(), 0);
         assert_eq!(coord.prune_run_count(), 1);
         assert_eq!(coord.statuses()[0].state, VolumeState::Online);
-        assert!(coord.inner.read().slots[0].stream_handle.is_some());
+        assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
         let primary = IndexStore::new();
         assert!(coord
@@ -8674,43 +8984,23 @@ mod tests {
             {
                 let mut inner = coord.inner.write();
                 inner.slots.push(VolumeSlot {
-                    volume_id: vid.clone(),
-                    configured_path: disk_str.clone(),
-                    active_configured_path: disk_str.clone(),
-                    active_mount_root: Some(disk_str.clone()),
-                    subpath: String::new(),
                     display_name: "StreamGuard".to_string(),
-                    kind: VolumeKind::LocalExternal,
                     fstype: fstype.to_string(),
                     from_name: "/dev/disk81s1".to_string(),
-                    identity,
-                    state: VolumeState::Online,
                     entry_count: 1,
                     last_sync_at: Some(1_700_000_000),
                     last_event_id: Some(500),
                     journal_uuid: Some("UUID-1".to_string()),
                     scope_snapshot: Some(snap.clone()),
-                    dirty_upper_bound: false,
-                    pending_confirm_reason: None,
-                    in_flight_scan_snapshot: None,
-                    in_flight_prune_snapshot: None,
                     stream_snapshot: Some(snap.clone()),
-                    scanned_count: Arc::new(AtomicU64::new(0)),
-                    is_remounted: false,
                     has_cache: true,
-                    dirty_cache: false,
-                    cache_seq: 0,
-                    saved_cache_seq: 0,
-                    cache_persistence: CachePersistence::default(),
-                    generation: 1,
-                    cancel_token: Arc::new(AtomicBool::new(false)),
-                    store: store.clone(),
-                    stream_handle: None,
-                    last_rescan_triggered: None,
-                    last_scan_duration: None,
-                    next_reconnect_retry: None,
-                    unmounting_until: None,
-                    skip_missing_rescan: false,
+                    ..VolumeSlot::for_test(
+                        vid.clone(),
+                        disk_str.clone(),
+                        VolumeKind::LocalExternal,
+                        identity,
+                        store.clone(),
+                    )
                 });
             }
 
@@ -8872,43 +9162,23 @@ mod tests {
             {
                 let mut inner = coord.inner.write();
                 inner.slots.push(VolumeSlot {
-                    volume_id: vid.clone(),
-                    configured_path: "/Volumes/DropMatrix".to_string(),
-                    active_configured_path: "/Volumes/DropMatrix".to_string(),
-                    active_mount_root: Some("/Volumes/DropMatrix".to_string()),
-                    subpath: String::new(),
                     display_name: "DropMatrix".to_string(),
-                    kind: VolumeKind::LocalExternal,
                     fstype: fstype.to_string(),
                     from_name: "/dev/disk82s1".to_string(),
-                    identity,
-                    state: VolumeState::Online,
                     entry_count: 1,
                     last_sync_at: Some(1_700_000_000),
                     last_event_id: Some(700),
                     journal_uuid: Some("UUID-2".to_string()),
                     scope_snapshot: Some(snap.clone()),
-                    dirty_upper_bound: false,
-                    pending_confirm_reason: None,
-                    in_flight_scan_snapshot: None,
-                    in_flight_prune_snapshot: None,
                     stream_snapshot: Some(snap.clone()),
-                    scanned_count: Arc::new(AtomicU64::new(0)),
-                    is_remounted: false,
                     has_cache: true,
-                    dirty_cache: false,
-                    cache_seq: 0,
-                    saved_cache_seq: 0,
-                    cache_persistence: CachePersistence::default(),
-                    generation: 1,
-                    cancel_token: Arc::new(AtomicBool::new(false)),
-                    store: store.clone(),
-                    stream_handle: None,
-                    last_rescan_triggered: None,
-                    last_scan_duration: None,
-                    next_reconnect_retry: None,
-                    unmounting_until: None,
-                    skip_missing_rescan: false,
+                    ..VolumeSlot::for_test(
+                        vid.clone(),
+                        "/Volumes/DropMatrix",
+                        VolumeKind::LocalExternal,
+                        identity,
+                        store.clone(),
+                    )
                 });
             }
 
@@ -9139,7 +9409,7 @@ mod tests {
                 Some(VolumeConfirmReason::FilterWidened)
             );
             assert!(coord.inner.read().slots[0].dirty_upper_bound);
-            assert!(coord.inner.read().slots[0].stream_handle.is_some());
+            assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
             // Write a hidden file during deferral -> ingested via widened live stream!
             std::thread::sleep(Duration::from_millis(250));
@@ -9178,7 +9448,7 @@ mod tests {
                 coord.statuses()[0].confirm_reason,
                 Some(VolumeConfirmReason::FilterWidened)
             );
-            assert!(coord.inner.read().slots[0].stream_handle.is_some());
+            assert!(coord.inner.read().slots[0].attached_stream.is_some());
 
             // Online ABA rollback back to base_cfg -> auto PruneJob evicts .deferred_hidden.txt & restores Online!
             coord.on_config_updated(&base_cfg);
@@ -9208,7 +9478,7 @@ mod tests {
                 Some(VolumeConfirmReason::JournalInvalidated)
             );
             assert!(
-                coord.inner.read().slots[0].stream_handle.is_none(),
+                coord.inner.read().slots[0].attached_stream.is_none(),
                 "JournalInvalidated must NOT attach live stream"
             );
             assert_eq!(coord.inner.read().slots[0].last_event_id, saved_ev_id);
@@ -9514,7 +9784,7 @@ mod tests {
                 Some(VolumeConfirmReason::JournalInvalidated)
             );
             assert!(
-                coord.inner.read().slots[0].stream_handle.is_none(),
+                coord.inner.read().slots[0].attached_stream.is_none(),
                 "corrupt manifest must not attach live stream even on {fstype}"
             );
             assert_eq!(coord.inner.read().slots[0].last_event_id, Some(99));
@@ -9604,43 +9874,24 @@ mod tests {
             let mut guard = coord.inner.write();
             guard.config = cfg_s1.clone();
             guard.slots.push(VolumeSlot {
-                volume_id: vid.clone(),
-                configured_path: disk_str.clone(),
-                active_configured_path: disk_str.clone(),
                 active_mount_root: None,
-                subpath: String::new(),
                 display_name: "OfflinePruneAbort".to_string(),
-                kind: VolumeKind::LocalExternal,
                 fstype: "apfs".to_string(),
                 from_name: "/dev/disk91s1".to_string(),
-                identity,
                 state: VolumeState::Offline,
                 entry_count: 2,
                 last_sync_at: Some(1_700_000_000),
                 last_event_id: Some(10),
                 journal_uuid: Some("ABORT-JUUID".to_string()),
                 scope_snapshot: Some(snap_s0),
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 1,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store: store.clone(),
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid.clone(),
+                    disk_str.clone(),
+                    VolumeKind::LocalExternal,
+                    identity,
+                    store.clone(),
+                )
             });
         }
 
@@ -9818,43 +10069,24 @@ mod tests {
             let mut guard = coord.inner.write();
             guard.config = cfg_a.clone();
             guard.slots.push(VolumeSlot {
-                volume_id: vid.clone(),
-                configured_path: disk_str.clone(),
-                active_configured_path: disk_str.clone(),
                 active_mount_root: None,
-                subpath: String::new(),
                 display_name: "MidFlightPruneRevert".to_string(),
-                kind: VolumeKind::LocalExternal,
                 fstype: "apfs".to_string(),
                 from_name: "/dev/disk92s1".to_string(),
-                identity,
                 state: VolumeState::Offline,
                 entry_count: 2,
                 last_sync_at: Some(1_700_000_000),
                 last_event_id: Some(10),
                 journal_uuid: Some("MID-FLIGHT-JUUID".to_string()),
                 scope_snapshot: Some(snap_o),
-                dirty_upper_bound: false,
-                pending_confirm_reason: None,
-                in_flight_scan_snapshot: None,
-                in_flight_prune_snapshot: None,
-                stream_snapshot: None,
-                scanned_count: Arc::new(AtomicU64::new(0)),
-                is_remounted: false,
                 has_cache: true,
-                dirty_cache: false,
-                cache_seq: 0,
-                saved_cache_seq: 0,
-                cache_persistence: CachePersistence::default(),
-                generation: 1,
-                cancel_token: Arc::new(AtomicBool::new(false)),
-                store: store.clone(),
-                stream_handle: None,
-                last_rescan_triggered: None,
-                last_scan_duration: None,
-                next_reconnect_retry: None,
-                unmounting_until: None,
-                skip_missing_rescan: false,
+                ..VolumeSlot::for_test(
+                    vid.clone(),
+                    disk_str.clone(),
+                    VolumeKind::LocalExternal,
+                    identity,
+                    store.clone(),
+                )
             });
         }
 
