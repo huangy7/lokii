@@ -18,8 +18,9 @@ use crate::volumes::{
     MountedPathTarget, ResolvedMountMatch, VolumeIdentity, VolumeKind, VolumeManifest,
     VolumeRecord,
 };
+use crate::event_session::{EventBatcher, GapReplay};
 use crate::watcher::{
-    self, apply_batch, resolve_changes, Change, DEFAULT_DEBOUNCE_MS, MAX_BATCH_SIZE, MAX_DEBOUNCE,
+    self, apply_batch, resolve_changes,
     PERSIST_EVENTS, PERSIST_EVERY,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -41,7 +42,6 @@ const UNMOUNT_GRACE_PERIOD: Duration = Duration::from_secs(15);
 /// shortcut: 固定 4 个卷任务 worker；每个卡死的卷各占住一个，其余卷继续，卷更多且多个同时卡死时仍会排队，按实测再调。
 const WORKER_THREADS: usize = 4;
 const VOLUME_GAP_QUIET: Duration = Duration::from_secs(2);
-const VOLUME_GAP_REPLAYS: u8 = 3;
 const SCAN_PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(150);
 
 type JournalUuidProvider = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
@@ -724,7 +724,7 @@ impl VolumeCoordinator {
     }
 
     fn volumes_dir(&self) -> PathBuf {
-        self.cache_dir.join("volumes")
+        crate::primary_index::volumes_dir(&self.cache_dir)
     }
 
     fn ensure_worker_started(&self) {
@@ -772,7 +772,7 @@ impl VolumeCoordinator {
     }
 
     pub fn peek_has_any_cache(&self, config: &AppConfig) -> bool {
-        if self.cache_dir.join("index.cache").exists() {
+        if crate::primary_index::cache_file(&self.cache_dir).exists() {
             return true;
         }
         let volumes_dir = self.volumes_dir();
@@ -803,6 +803,25 @@ impl VolumeCoordinator {
     /// 供文件打开/定位可达性校验调用，避免唤醒休眠机械硬盘。
     pub fn mounted_volumes_fast(&self) -> Vec<MountedFsInfo> {
         (self.fast_mount_lister)()
+    }
+
+    /// 打开、显示于访达等动作前的可达性守卫：目标位于离线或未挂载的卷上时返回原因。
+    /// 只读取槽位状态与免 getattrlist 的轻量挂载快照，绝不唤醒休眠外置机械硬盘或挂起的网络卷。
+    pub fn ensure_path_accessible(&self, path: &str) -> Result<(), String> {
+        let statuses = self.statuses();
+        let live_mounts = self.mounted_volumes_fast();
+        crate::path_access::ensure_path_accessible_with(path, &statuses, &live_mounts, &|top_entry| {
+            crate::path_access::read_volumes_boot_symlink(top_entry, &live_mounts)
+        })
+    }
+
+    /// 基于当前卷状态快照的离线路径判定器，供路径诊断在一次调用内反复使用
+    pub fn offline_volume_probe(&self) -> impl Fn(&Path) -> bool {
+        let statuses = self.statuses();
+        let live_mounts = self.mounted_volumes_fast();
+        move |candidate: &Path| {
+            crate::path_access::is_offline_volume_path(candidate, &statuses, &live_mounts)
+        }
     }
 
     pub fn initialize(
@@ -4210,63 +4229,45 @@ fn run_volume_stream_loop<R>(
 ) where
     R: FnMut(u64) -> Option<(fsevents::Stream, mpsc::Receiver<Vec<fsevents::Event>>)>,
 {
-    let mut pending: HashMap<PathBuf, Change> = HashMap::new();
-    let mut pending_events = 0usize;
-    let mut first_pending: Option<Instant> = None;
+    let mut batch = EventBatcher::default();
     let mut applied_id = initial_seen;
     let mut seen = initial_seen;
-    let mut gap_at: Option<Instant> = None;
-    let mut gap_replays: u8 = 0;
+    let mut gap = GapReplay::new(gap_quiet);
     let mut journal_invalidated = false;
 
     while !stop.load(Ordering::Acquire) {
-        if let Some(drop_instant) = gap_at {
-            if drop_instant.elapsed() >= gap_quiet {
-                // 静默窗口结束，从已安全应用的 applied_id 重开设备级流补齐历史事件
-                if let Some((new_stream, new_rx)) = reopen_stream(applied_id) {
-                    let old_stream = {
-                        let mut slot_guard = stream_slot.lock();
-                        if stop.load(Ordering::Acquire) {
-                            drop(new_stream);
-                            break;
-                        }
-                        slot_guard.replace(new_stream)
-                    };
-                    drop(old_stream);
-                    rx = new_rx;
-                    gap_replays = gap_replays.saturating_add(1);
-                    gap_at = None;
-                    pending.clear();
-                    pending_events = 0;
-                    first_pending = None;
-                    seen = applied_id;
-                    continue;
-                } else {
-                    journal_invalidated = true;
-                    break;
-                }
+        // 丢事件时已拦截达到重放上限的情况，此处到期一律从已安全应用的 applied_id 重开设备级流补齐历史事件
+        if gap.take_due().is_some() {
+            if let Some((new_stream, new_rx)) = reopen_stream(applied_id) {
+                let old_stream = {
+                    let mut slot_guard = stream_slot.lock();
+                    if stop.load(Ordering::Acquire) {
+                        drop(new_stream);
+                        break;
+                    }
+                    slot_guard.replace(new_stream)
+                };
+                drop(old_stream);
+                rx = new_rx;
+                batch.clear();
+                seen = applied_id;
+                continue;
+            } else {
+                journal_invalidated = true;
+                break;
             }
         }
 
-        let timeout = if let Some(drop_instant) = gap_at {
-            gap_quiet
-                .saturating_sub(drop_instant.elapsed())
-                .max(Duration::from_millis(5))
-        } else {
-            match first_pending {
-                Some(first) => Duration::from_millis(DEFAULT_DEBOUNCE_MS)
-                    .min(MAX_DEBOUNCE.saturating_sub(first.elapsed())),
-                None => Duration::from_millis(DEFAULT_DEBOUNCE_MS),
-            }
+        let timeout = match gap.remaining_quiet() {
+            Some(remaining) => remaining.max(Duration::from_millis(5)),
+            None => batch.debounce_timeout(),
         };
 
         let quiet = match rx.recv_timeout(timeout) {
-            Ok(batch) => {
-                for ev in batch {
+            Ok(events) => {
+                for ev in events {
                     if ev.flags & fsevents::HISTORY_DONE != 0 {
-                        if gap_at.is_none() {
-                            gap_replays = 0;
-                        }
+                        gap.history_caught_up();
                         continue;
                     }
                     if ev.flags & (fsevents::IDS_WRAPPED | fsevents::KERNEL_DROPPED) != 0 {
@@ -4274,18 +4275,16 @@ fn run_volume_stream_loop<R>(
                         break;
                     }
                     if ev.flags & fsevents::USER_DROPPED != 0 {
-                        if gap_replays >= VOLUME_GAP_REPLAYS {
+                        if gap.next_replay_gives_up() {
                             journal_invalidated = true;
                             break;
                         }
                         // 纯 USER_DROPPED：冻结 applied_id，丢弃未刷盘暂存事件，待静默 2s 后历史重放
-                        gap_at = Some(Instant::now());
-                        pending.clear();
-                        pending_events = 0;
-                        first_pending = None;
+                        gap.freeze();
+                        batch.clear();
                         continue;
                     }
-                    if gap_at.is_some() {
+                    if gap.is_frozen() {
                         // 等待 USER_DROPPED 静默重放期间不推进 seen/applied_id
                         continue;
                     }
@@ -4303,10 +4302,7 @@ fn run_volume_stream_loop<R>(
                             && (include_hidden || !is_under_hidden_dir(&active_root, &ev.path))
                         {
                             // 监听根内部局部子目录：按常规子树回扫处理
-                            let entry = pending.entry(ev.path).or_default();
-                            entry.flags |= fsevents::ITEM_CREATED;
-                            pending_events += 1;
-                            first_pending.get_or_insert_with(Instant::now);
+                            batch.enqueue(ev.path, fsevents::ITEM_CREATED, None);
                         }
                         continue;
                     }
@@ -4328,10 +4324,7 @@ fn run_volume_stream_loop<R>(
                             && mount_root.exists()
                         {
                             if std::fs::symlink_metadata(&active_root).is_err() {
-                                let entry = pending.entry(ev.path).or_default();
-                                entry.flags |= fsevents::ITEM_REMOVED;
-                                pending_events += 1;
-                                first_pending.get_or_insert_with(Instant::now);
+                                batch.enqueue(ev.path, fsevents::ITEM_REMOVED, None);
                             } else if ev.flags & fsevents::ROOT_CHANGED != 0 {
                                 journal_invalidated = true;
                                 break;
@@ -4345,13 +4338,7 @@ fn run_volume_stream_loop<R>(
                     {
                         continue;
                     }
-                    let entry = pending.entry(ev.path).or_default();
-                    entry.flags |= ev.flags;
-                    pending_events += 1;
-                    if ev.inode.is_some() {
-                        entry.inode = ev.inode;
-                    }
-                    first_pending.get_or_insert_with(Instant::now);
+                    batch.enqueue(ev.path, ev.flags, ev.inode);
                 }
                 false
             }
@@ -4362,17 +4349,14 @@ fn run_volume_stream_loop<R>(
         if journal_invalidated || stop.load(Ordering::Acquire) {
             break;
         }
-        if gap_at.is_some() {
+        if gap.is_frozen() {
             continue;
         }
 
-        let overdue = first_pending.is_some_and(|t| t.elapsed() >= MAX_DEBOUNCE);
-        if !pending.is_empty() && (quiet || overdue || pending.len() >= MAX_BATCH_SIZE) {
-            let drained = std::mem::take(&mut pending);
-            let applied_events = std::mem::take(&mut pending_events);
-            first_pending = None;
-            let (batch, renames) = resolve_changes(drained, &store);
-            match apply_batch(batch, renames, &store, &filter, include_hidden) {
+        if !batch.is_empty() && batch.is_due(quiet) {
+            let (drained, applied_events) = batch.take();
+            let (resolved, renames) = resolve_changes(drained, &store);
+            match apply_batch(resolved, renames, &store, &filter, include_hidden) {
                 Ok((added, removed)) => {
                     applied_id = seen;
                     if let Some(arc) = weak_inner.upgrade() {

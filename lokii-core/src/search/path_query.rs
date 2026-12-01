@@ -507,23 +507,11 @@ pub(crate) fn collapse_consecutive_slashes(path: &str) -> String {
 }
 
 /// 展开路径开头的 '~' 为用户家目录。
+/// 无法取得家目录时保留原文，交由后续匹配按字面处理。
 pub(crate) fn expand_tilde(path: &str) -> String {
-    if path == "~" {
-        dirs::home_dir()
-            .map(|h| h.to_string_lossy().to_string())
-            .unwrap_or_else(|| "~".to_string())
-    } else if let Some(stripped) = path.strip_prefix("~/") {
-        match dirs::home_dir() {
-            Some(home) => {
-                let home_str = home.to_string_lossy();
-                let trimmed = home_str.trim_end_matches('/');
-                format!("{trimmed}/{stripped}")
-            }
-            None => path.to_string(),
-        }
-    } else {
-        path.to_string()
-    }
+    crate::path_utils::expand_tilde_with(path, dirs::home_dir())
+        .map(|expanded| expanded.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
 }
 
 #[cfg(test)]

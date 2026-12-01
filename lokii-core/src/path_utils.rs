@@ -1,4 +1,4 @@
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 fn component_eq_ci(a: Component<'_>, b: Component<'_>) -> bool {
@@ -17,6 +17,73 @@ fn component_eq_ci(a: Component<'_>, b: Component<'_>) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// 纯词法规范化：消解 `.` 与 `..`（不越过根目录），绝不触碰磁盘；空结果返回 `.`。
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir) | Some(Component::ParentDir)
+                ) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// 展开开头的 `~` / `~/...`；`home` 为 `None`（无法取得家目录）时返回 `None`，由调用方决定回退策略。
+/// 不以 `~` 开头的输入原样返回。
+pub fn expand_tilde_with(raw: &str, home: Option<PathBuf>) -> Option<PathBuf> {
+    if raw == "~" {
+        home
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.map(|h| h.join(rest))
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+/// 解码 `%XX` 转义字节；非法十六进制转义原样保留。UTF-8 合法性由调用方按场景处理。
+pub fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (nibble(bytes[i + 1]), nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Compare two paths by components, treating normal segments case-insensitively on macOS.
@@ -109,5 +176,35 @@ mod tests {
             Path::new("/Volumes/共享盘"),
             Path::new("/Volumes/共享盘2")
         ));
+    }
+}
+
+#[cfg(test)]
+mod shared_helper_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_lexical_resolves_dots_without_escaping_root() {
+        assert_eq!(normalize_lexical(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(normalize_lexical(Path::new("/../x")), PathBuf::from("/x"));
+        assert_eq!(normalize_lexical(Path::new("../x")), PathBuf::from("../x"));
+        assert_eq!(normalize_lexical(Path::new("")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn expand_tilde_with_leaves_fallback_to_caller() {
+        let home = Some(PathBuf::from("/Users/me"));
+        assert_eq!(expand_tilde_with("~", home.clone()), Some(PathBuf::from("/Users/me")));
+        assert_eq!(expand_tilde_with("~/a", home.clone()), Some(PathBuf::from("/Users/me/a")));
+        assert_eq!(expand_tilde_with("~other", home), Some(PathBuf::from("~other")));
+        assert_eq!(expand_tilde_with("~/a", None), None);
+        assert_eq!(expand_tilde_with("/abs", None), Some(PathBuf::from("/abs")));
+    }
+
+    #[test]
+    fn percent_decode_keeps_invalid_escapes() {
+        assert_eq!(percent_decode_bytes("a%20b"), b"a b");
+        assert_eq!(percent_decode_bytes("100%zz"), b"100%zz");
+        assert_eq!(percent_decode_bytes("%E4%B8%AD"), "中".as_bytes());
     }
 }

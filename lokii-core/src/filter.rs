@@ -644,39 +644,11 @@ pub struct PathDiagnosis {
     pub exists_on_disk: Option<bool>,
 }
 
-/// 纯词法规范化路径，处理 `.`、`..` 与冗余斜杠，绝不触碰磁盘。
-fn normalize_lexical_pathbuf_resolved(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir) | Some(Component::ParentDir)
-                ) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
 /// 若 `path` 位于用户主目录 `home` 之下或等于 `home`，折叠为 `~` / `~/...` 便于界面展示与配置持久化。
 pub(crate) fn collapse_home_tilde_with(path: &Path, home: Option<&Path>) -> String {
-    let normalized = normalize_lexical_pathbuf_resolved(path);
+    let normalized = crate::path_utils::normalize_lexical(path);
     if let Some(home_dir) = home {
-        let norm_home = normalize_lexical_pathbuf_resolved(home_dir);
+        let norm_home = crate::path_utils::normalize_lexical(home_dir);
         if paths_equal_ci(&normalized, &norm_home) {
             return "~".to_string();
         }
@@ -695,24 +667,9 @@ pub(crate) fn collapse_home_tilde_with(path: &Path, home: Option<&Path>) -> Stri
     normalized.to_string_lossy().into_owned()
 }
 
+/// 诊断输入宽容解码：非法 UTF-8 以替换字符呈现，保证用户粘贴的任何 URL 都能得到诊断结果
 fn decode_percent_bytes(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&crate::path_utils::percent_decode_bytes(input)).into_owned()
 }
 
 /// 清洗诊断输入：去除首尾空白、成对引号、shell 转义空格 `\ `，并将 `file://` URL 解码为本地路径。
@@ -753,7 +710,7 @@ fn compute_piercing_suggestion(
     } else {
         target.parent().unwrap_or(target)
     };
-    let norm_base = normalize_lexical_pathbuf_resolved(base_dir);
+    let norm_base = crate::path_utils::normalize_lexical(base_dir);
     let base_depth = norm_base.components().count();
 
     let can_pierce = |candidate: &Path| -> bool {
@@ -767,7 +724,7 @@ fn compute_piercing_suggestion(
     };
 
     if let Some(home_dir) = home {
-        let norm_home = normalize_lexical_pathbuf_resolved(home_dir);
+        let norm_home = crate::path_utils::normalize_lexical(home_dir);
         let home_depth = norm_home.components().count();
 
         let cloud_storage_root = norm_home.join("Library").join("CloudStorage");
@@ -821,7 +778,7 @@ pub(crate) fn diagnose_path_lexical_with(
     protected: &[PathBuf],
     home: Option<&Path>,
 ) -> PathDiagnosis {
-    let normalized = normalize_lexical_pathbuf_resolved(path);
+    let normalized = crate::path_utils::normalize_lexical(path);
     let normalized_display = collapse_home_tilde_with(&normalized, home);
     let path_str = normalized.to_string_lossy().into_owned();
 
@@ -1071,7 +1028,7 @@ pub fn diagnose_path_runtime(
 ) -> PathDiagnosis {
     let cleaned = clean_diagnostic_path_input(raw_path);
     let expanded = expand_tilde(&cleaned);
-    let normalized = normalize_lexical_pathbuf_resolved(&expanded);
+    let normalized = crate::path_utils::normalize_lexical(&expanded);
     let home = dirs::home_dir();
 
     if is_offline_volume(&normalized) {
@@ -1132,7 +1089,7 @@ pub fn diagnose_path_runtime(
                                 .unwrap_or_else(|| Path::new("/"))
                                 .join(link_target)
                         };
-                        normalize_lexical_pathbuf_resolved(&joined)
+                        crate::path_utils::normalize_lexical(&joined)
                     })
                     .unwrap_or_else(|_| {
                         std::fs::canonicalize(&prefix_path)
@@ -1143,7 +1100,7 @@ pub fn diagnose_path_runtime(
                 for suffix_comp in &all_comps[(idx + 1)..] {
                     resolved_full.push(suffix_comp.as_os_str());
                 }
-                resolved_full = normalize_lexical_pathbuf_resolved(&resolved_full);
+                resolved_full = crate::path_utils::normalize_lexical(&resolved_full);
 
                 let target_diag =
                     diagnose_path_lexical(&resolved_full, is_dir, config, has_fda);

@@ -125,19 +125,16 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Search, Position & Mode State
     private var results: [FfiSearchResult] = []
-    private var lastQuery: String = ""
-    private var currentMode: FfiSearchMode = .auto
-    private var currentCaseSensitivity: FfiCaseSensitivity = .auto
+    /// 检索意图、防抖与代际淘汰统一由检索会话持有，本悬浮条只负责渲染
+    let session: SearchSession
     private var hasAppliedFilterSyntaxHighlighting = false
-    private var searchWorkItem: DispatchWorkItem?
     private var isIndexingActive: Bool = false
+    private var indexStatusCancellable: AnyCancellable?
     private var expansionState: FloatingSearchBarLayout.ExpansionState = .collapsed
 
     private var shouldRememberWindowPosition = false
     private var isApplyingProgrammaticFrame = false
 
-    private let searchGenerationLock = NSLock()
-    private var latestSearchGeneration: UInt64 = 0
     private var hideAnimationToken: UInt64 = 0
     private var temporaryStatusWorkItem: DispatchWorkItem?
     private var isLiveScrolling = false
@@ -190,14 +187,9 @@ final class FloatingSearchWindowController: NSWindowController {
 
     private var volumeStatusCancellable: AnyCancellable?
 
-    private static let recentSearchesKey = "LokiiRecentSearches"
-    private var recentSearches: [String] {
-        get { Array((UserDefaults.standard.stringArray(forKey: Self.recentSearchesKey) ?? []).prefix(SearchWindow.maxRecentSearches)) }
-        set { UserDefaults.standard.set(Array(newValue.prefix(SearchWindow.maxRecentSearches)), forKey: Self.recentSearchesKey) }
-    }
-
     init(engine: SearchEngine) {
         self.engine = engine
+        self.session = SearchSession(engine: engine)
 
         let screen = NSScreen.main ?? NSScreen.screens.first
         let initialRect = screen.map {
@@ -241,7 +233,7 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     deinit {
-        searchWorkItem?.cancel()
+        session.invalidate()
         temporaryStatusWorkItem?.cancel()
         scrollSnapWorkItem?.cancel()
         volumeStatusCancellable?.cancel()
@@ -392,10 +384,9 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     private func resetToCollapsedIdleState(animate: Bool) {
-        searchWorkItem?.cancel()
+        session.invalidate()
         scrollSnapWorkItem?.cancel()
-        _ = nextSearchGeneration()
-        lastQuery = ""
+        session.adoptQuery("")
         hasAppliedFilterSyntaxHighlighting = false
         isFilterBarExpanded = false
         results = []
@@ -413,18 +404,12 @@ final class FloatingSearchWindowController: NSWindowController {
     // MARK: - Handoff Between Modes
 
     func currentHandoffState() -> SearchHandoffState {
-        SearchHandoffState(
-            query: searchField?.stringValue ?? "",
-            mode: currentMode,
-            caseSensitivity: currentCaseSensitivity
-        )
+        session.handoffState(query: searchField?.stringValue ?? "")
     }
 
     func applyHandoffState(_ state: SearchHandoffState) {
-        currentMode = state.mode
-        currentCaseSensitivity = state.caseSensitivity
+        session.apply(state)
         searchField.stringValue = state.query
-        lastQuery = state.query
         clearButton.isHidden = state.query.isEmpty
         updateCaseSensitivityButtonState()
         updateFuzzyModeButtonState()
@@ -693,7 +678,7 @@ final class FloatingSearchWindowController: NSWindowController {
             guard let self else { return }
             self.filterCoordinator.updateQueryFromUI(state: newState, searchField: self.searchField) { [weak self] newQuery in
                 guard let self else { return }
-                self.lastQuery = newQuery
+                self.session.adoptQuery(newQuery)
                 self.clearButton.isHidden = newQuery.isEmpty
                 self.updateFilterButton(state: newState)
                 self.applyQuerySyntaxHighlighting()
@@ -996,9 +981,8 @@ final class FloatingSearchWindowController: NSWindowController {
     private func setupNotifications() {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(refreshLocalization), name: L10n.languageChangedNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onIndexProgress(_:)), name: SearchEngine.indexProgressNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onIndexReady(_:)), name: SearchEngine.indexReadyNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onStartupMode(_:)), name: SearchEngine.startupModeNotification, object: nil)
+        indexStatusCancellable = engine.indexStatus.effects
+            .sink { [weak self] effect in self?.render(effect) }
         nc.addObserver(self, selector: #selector(onVolumeStatusesChanged), name: SearchEngine.volumeStatusesChangedNotification, object: nil)
         nc.addObserver(self, selector: #selector(onConfigReloaded), name: SearchEngine.configReloadedNotification, object: nil)
         nc.addObserver(self, selector: #selector(resetSavedPosition), name: .lokiiResetWindowSize, object: nil)
@@ -1043,24 +1027,24 @@ final class FloatingSearchWindowController: NSWindowController {
         tableView.reloadData()
     }
 
-    @objc private func onStartupMode(_ note: Notification) {
-        isIndexingActive = true
-        updateIndexingSpinner()
-    }
-
-    @objc private func onIndexProgress(_ note: Notification) {
-        let phase = note.userInfo?["phase"] as? String ?? ""
-        guard phase != "verifying" else { return }
-        isIndexingActive = true
-        updateIndexingSpinner()
-    }
-
-    @objc private func onIndexReady(_ note: Notification) {
-        isIndexingActive = false
-        updateIndexingSpinner()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
+    /// 悬浮条只以检索图标位的转圈指示后台建库 / 重建，阶段结束后按当前输入刷新结果
+    private func render(_ effect: IndexStatusEffect) {
+        switch effect {
+        case .startup, .rebuildStarted, .progress:
+            isIndexingActive = true
+            updateIndexingSpinner()
+        case .finished, .refreshResults:
+            isIndexingActive = false
+            updateIndexingSpinner()
+            let query = searchField.stringValue
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                performSearch(query: query)
+            }
+        case .rebuildFailed, .initializationFailed:
+            isIndexingActive = false
+            updateIndexingSpinner()
+        case .totalChanged:
+            break
         }
     }
 
@@ -1089,27 +1073,12 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Search Execution
 
-    private func nextSearchGeneration() -> UInt64 {
-        searchGenerationLock.lock()
-        latestSearchGeneration &+= 1
-        let gen = latestSearchGeneration
-        searchGenerationLock.unlock()
-        return gen
-    }
-
-    private func isCurrentSearchGeneration(_ generation: UInt64) -> Bool {
-        searchGenerationLock.lock()
-        let current = (latestSearchGeneration == generation)
-        searchGenerationLock.unlock()
-        return current
-    }
-
     @objc private func searchChanged() {
         let fieldEditor = searchField.currentEditor() as? NSTextView
         if fieldEditor?.hasMarkedText() != true,
            filterCoordinator.flushPendingStateIfNeeded(searchField: searchField, performSearch: { [weak self] newQuery in
                guard let self else { return }
-               self.lastQuery = newQuery
+               self.session.adoptQuery(newQuery)
                self.clearButton.isHidden = newQuery.isEmpty
                self.updateFilterButtonState(forQuery: newQuery)
                self.applyQuerySyntaxHighlighting()
@@ -1127,19 +1096,13 @@ final class FloatingSearchWindowController: NSWindowController {
         } else {
             updateFilterButtonState(forQuery: query)
         }
-        guard query != lastQuery else { return }
-        lastQuery = query
+        guard session.noteQuery(query) else { return }
         evaluateQueryAndSearch(query: query)
     }
 
     private func evaluateQueryAndSearch(query: String) {
-        searchWorkItem?.cancel()
-
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filterState = FilterQuerySyncCoordinator.deserialize(query: query).state
-
-        if trimmed.isEmpty && filterState.isUnconstrained {
-            _ = nextSearchGeneration()
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            session.invalidate()
             results = []
             updateCaseSensitivityButtonState()
             updateRegexModeButtonState()
@@ -1148,42 +1111,28 @@ final class FloatingSearchWindowController: NSWindowController {
             return
         }
 
-        let item = DispatchWorkItem { [weak self] in
-            self?.performSearch(query: query)
-        }
-        searchWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: item)
+        performSearch(query: query, debounce: true)
     }
 
-    private func performSearch(query: String) {
-        let generation = nextSearchGeneration()
-        let mode = currentMode
-        let caseSensitivity = currentCaseSensitivity
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+    private func performSearch(query: String, debounce: Bool = false) {
+        session.run(session.request(for: query), debounce: debounce) { [weak self] response in
             guard let self else { return }
-            let response = self.engine.search(query: query, mode: mode, caseSensitivity: caseSensitivity)
-            guard self.isCurrentSearchGeneration(generation) else { return }
+            self.results = response.results
+            self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
+            self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
+            self.tableView.reloadData()
 
-            DispatchQueue.main.async {
-                guard self.isCurrentSearchGeneration(generation) else { return }
-                self.results = response.results
-                self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
-                self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
-                self.tableView.reloadData()
-
-                if response.results.isEmpty {
-                    self.configureMessageView(for: response)
-                    self.applyExpansionState(.message, animate: true)
-                } else {
-                    self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                    self.tableView.scrollRowToVisible(0)
-                    self.updateSelectedPreviewBadge(for: response.results.first)
-                    self.applyExpansionState(.results(count: response.results.count), animate: true)
-                }
-                if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-                    QLPreviewPanel.shared().reloadData()
-                }
+            if response.results.isEmpty {
+                self.configureMessageView(for: response)
+                self.applyExpansionState(.message, animate: true)
+            } else {
+                self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                self.tableView.scrollRowToVisible(0)
+                self.updateSelectedPreviewBadge(for: response.results.first)
+                self.applyExpansionState(.results(count: response.results.count), animate: true)
+            }
+            if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
+                QLPreviewPanel.shared().reloadData()
             }
         }
     }
@@ -1247,7 +1196,7 @@ final class FloatingSearchWindowController: NSWindowController {
                 actionTitle: L("search.empty.manageRules"),
                 onAction: { [weak self] in
                     guard let self else { return }
-                    let pathHint = SearchWindow.extractDiagnosticPathCandidate(from: self.searchField.stringValue)
+                    let pathHint = SearchSession.diagnosticPathCandidate(from: self.searchField.stringValue)
                     self.hideWindow(animated: false)
                     self.onOpenIndexPreferences?(pathHint)
                 }
@@ -1281,7 +1230,7 @@ final class FloatingSearchWindowController: NSWindowController {
             return
         }
 
-        if currentMode != .fuzzy {
+        if session.mode != .fuzzy {
             emptyStateView.apply(.init(
                 symbolName: "magnifyingglass",
                 title: L("floatingBar.noMatches"),
@@ -1431,11 +1380,7 @@ final class FloatingSearchWindowController: NSWindowController {
     // MARK: - Mode Toggles & Filter Popover
 
     @objc private func caseSensitivityButtonClicked() {
-        switch currentCaseSensitivity {
-        case .auto: currentCaseSensitivity = .sensitive
-        case .sensitive: currentCaseSensitivity = .insensitive
-        case .insensitive: currentCaseSensitivity = .auto
-        }
+        session.cycleCaseSensitivity()
         updateCaseSensitivityButtonState()
         let query = searchField.stringValue
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1444,19 +1389,10 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     private func updateCaseSensitivityButtonState(responseCaseSensitive: Bool? = nil) {
-        switch currentCaseSensitivity {
-        case .sensitive:
-            caseSensitivityButton.visualState = .locked
-        case .insensitive:
-            caseSensitivityButton.visualState = .inactiveSlashed
-        case .auto:
-            if let effective = responseCaseSensitive {
-                caseSensitivityButton.visualState = effective ? .autoActive : .inactive
-            } else {
-                let hasUpper = SearchWindow.hasEffectiveUppercase(query: searchField?.stringValue ?? "", mode: currentMode)
-                caseSensitivityButton.visualState = hasUpper ? .autoActive : .inactive
-            }
-        }
+        caseSensitivityButton.visualState = session.caseIndicator(
+            query: searchField?.stringValue ?? "",
+            responseCaseSensitive: responseCaseSensitive
+        )
         updateControlVisualOpacity()
     }
 
@@ -1464,7 +1400,7 @@ final class FloatingSearchWindowController: NSWindowController {
     @objc private func regexModeButtonClicked() { toggleMode(.regex) }
 
     private func toggleMode(_ mode: FfiSearchMode) {
-        currentMode = (currentMode == mode) ? .auto : mode
+        session.toggleMode(mode)
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
         let query = searchField.stringValue
@@ -1474,19 +1410,15 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     private func updateFuzzyModeButtonState() {
-        fuzzyModeButton.visualState = (currentMode == .fuzzy) ? .locked : .inactive
+        fuzzyModeButton.visualState = session.fuzzyIndicator
         updateControlVisualOpacity()
     }
 
     private func updateRegexModeButtonState(effectiveMode: FfiSearchMode? = nil) {
-        if currentMode == .regex {
-            regexModeButton.visualState = .locked
-        } else if let effective = effectiveMode {
-            regexModeButton.visualState = (effective == .regex) ? .autoActive : .inactive
-        } else {
-            let hasSugar = SearchWindow.hasRegexSugar(query: searchField?.stringValue ?? "")
-            regexModeButton.visualState = hasSugar ? .autoActive : .inactive
-        }
+        regexModeButton.visualState = session.regexIndicator(
+            query: searchField?.stringValue ?? "",
+            effectiveMode: effectiveMode
+        )
         updateControlVisualOpacity()
     }
 
@@ -1544,7 +1476,7 @@ final class FloatingSearchWindowController: NSWindowController {
         header.isEnabled = false
         menu.addItem(header)
 
-        let history = recentSearches
+        let history = session.history.entries
         if history.isEmpty {
             let emptyItem = NSMenuItem(title: L("search.history.empty"), action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
@@ -1555,7 +1487,7 @@ final class FloatingSearchWindowController: NSWindowController {
             clockIcon?.isTemplate = true
             for query in history {
                 let item = NSMenuItem(
-                    title: SearchWindow.truncatedHistoryDisplayTitle(query),
+                    title: RecentSearchHistory.truncatedDisplayTitle(query),
                     action: #selector(recentSearchSelected(_:)),
                     keyEquivalent: ""
                 )
@@ -1578,7 +1510,7 @@ final class FloatingSearchWindowController: NSWindowController {
     @objc private func recentSearchSelected(_ sender: NSMenuItem) {
         guard let query = sender.representedObject as? String else { return }
         searchField.stringValue = query
-        lastQuery = query
+        session.adoptQuery(query)
         clearButton.isHidden = query.isEmpty
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
@@ -1588,17 +1520,11 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     @objc private func clearRecentSearches() {
-        recentSearches = []
+        session.history.clear()
     }
 
     private func recordCurrentSearchQueryIfNeeded() {
-        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !results.isEmpty, trimmed.count >= 2 else { return }
-        let lowerTrimmed = trimmed.lowercased()
-        let current = recentSearches
-        let updated = Array(([trimmed] + current.filter { !lowerTrimmed.hasPrefix($0.lowercased()) }).prefix(SearchWindow.maxRecentSearches))
-        guard updated != current else { return }
-        recentSearches = updated
+        session.history.record(searchField.stringValue, hasResults: !results.isEmpty)
     }
 
     // MARK: - Syntax Highlighting & Escape / Focus
@@ -1774,9 +1700,9 @@ extension FloatingSearchWindowController: NSSearchFieldDelegate {
         }
 
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            if (textView.string as NSString).length == 0, let last = recentSearches.first {
+            if (textView.string as NSString).length == 0, let last = session.history.entries.first {
                 searchField.stringValue = last
-                lastQuery = last
+                session.adoptQuery(last)
                 clearButton.isHidden = false
                 focusSearchField()
                 evaluateQueryAndSearch(query: last)

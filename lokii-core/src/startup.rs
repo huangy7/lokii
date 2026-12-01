@@ -2,7 +2,6 @@ use crate::cache;
 use crate::config::AppConfig;
 use crate::indexer::IndexStore;
 use crate::path_utils::{path_starts_with_ci, paths_equal_ci};
-use crate::scanner;
 use crate::scope_diff::PrimaryScopeSnapshot;
 
 use std::path::{Path, PathBuf};
@@ -56,42 +55,6 @@ impl From<crate::compact_index::IndexError> for InitError {
     fn from(err: crate::compact_index::IndexError) -> Self {
         InitError::Index(err)
     }
-}
-
-/// Capture a checkpoint for a snapshot about to be scanned or replayed: the
-/// event id is read first, so anything that changes during the work is
-/// replayed again next time rather than lost.
-#[cfg(test)]
-fn checkpoint(config: &AppConfig) -> cache::Checkpoint {
-    let event_id = crate::fsevents::current_event_id();
-    cache::Checkpoint {
-        event_id,
-        fingerprint: scope_fingerprint(config),
-    }
-}
-
-/// Hash of everything that decides which paths get indexed: roots, exclusion
-/// rules, hidden files and Full Disk Access.
-#[cfg(test)]
-fn scope_fingerprint(config: &AppConfig) -> u64 {
-    scope_fingerprint_with_fda(config, crate::permissions::has_full_disk_access())
-}
-
-/// 复用已探测的 `has_fda` 状态计算全量索引范围指纹（仅保留给旧单域测试校验）。
-#[cfg(test)]
-pub(crate) fn scope_fingerprint_with_fda(config: &AppConfig, has_fda: bool) -> u64 {
-    use std::hash::{Hash, Hasher};
-    // A different binary may hash differently; that only costs one full scan.
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    config.resolve_paths().hash(&mut hasher);
-    config.resolve_exclude_paths().hash(&mut hasher);
-    config.index.exclude.hash(&mut hasher);
-    config.index.include_hidden.hash(&mut hasher);
-    config.index.exclude_sensitive.hash(&mut hasher);
-    config.index.sensitive_names.hash(&mut hasher);
-    config.index.index_apps.hash(&mut hasher);
-    has_fda.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// Calculate deterministic 64-bit FNV-1a scope fingerprint for the primary local index domain.
@@ -181,96 +144,6 @@ fn collect_v5_non_shallow_app_dirs(
     app_dirs
 }
 
-/// Save `index` with the replay checkpoint it reflects.
-#[cfg(test)]
-fn save_index(
-    index: &crate::compact_index::CompactIndex,
-    checkpoint: cache::Checkpoint,
-    cache_file: &Path,
-) {
-    if let Err(error) = cache::save_compact(index, Some(checkpoint), cache_file) {
-        eprintln!("[Lokii] index cache save failed: {error}");
-    }
-}
-
-/// 将已在短读锁内完成内存编码的索引字节流连同检查点与结构化快照原子落盘为 v6 缓存。
-pub fn save_encoded_index_with_snapshot(
-    encoded: &[u8],
-    checkpoint: cache::Checkpoint,
-    snapshot: &PrimaryScopeSnapshot,
-    cache_file: &Path,
-) {
-    if let Err(error) =
-        cache::save_encoded_compact_with_snapshot(encoded, checkpoint, snapshot, cache_file)
-    {
-        eprintln!("[Lokii] index cache save failed: {error}");
-    }
-}
-
-/// 将已在短读锁内完成内存编码的索引字节流连同检查点落盘（v5 兼容入口）。
-pub fn save_encoded_index(encoded: &[u8], checkpoint: cache::Checkpoint, cache_file: &Path) {
-    if let Err(error) = cache::save_encoded_compact(encoded, Some(checkpoint), cache_file) {
-        eprintln!("[Lokii] index cache save failed: {error}");
-    }
-}
-
-/// Initialize the index: try cache first, fall back to full scan (legacy single-domain path, test-only).
-#[cfg(test)]
-fn initialize_index(
-    store: &IndexStore,
-    config: &AppConfig,
-    progress: Arc<AtomicUsize>,
-    cache_file: &Path,
-) -> StartupMode {
-    let paths = config.resolve_paths();
-
-    // Try hot start from cache
-    match cache::load_compact(cache_file) {
-        Ok((entries, saved)) => {
-            let count = entries.len();
-            store.replace_compact(entries);
-
-            // Report cached count as initial progress
-            progress.store(count, std::sync::atomic::Ordering::Relaxed);
-
-            let fingerprint = scope_fingerprint(config);
-            StartupMode::HotStart {
-                cached_count: count,
-                checkpoint: saved.filter(|saved| saved.fingerprint == fingerprint),
-                saved_snapshot: None,
-                upgrade_rescans: Vec::new(),
-                needs_v6_persist: false,
-            }
-        }
-        Err(_) => {
-            // Cold start: full scan (silently fall back on any cache error)
-            let checkpoint = checkpoint(config);
-            let filter = Arc::new(crate::filter::CompiledFilter::from_config(config));
-            let fresh = match scanner::scan_compact(
-                &paths,
-                filter,
-                config.index.include_hidden,
-                progress,
-            ) {
-                Ok(fresh) => fresh,
-                Err(error) => return StartupMode::Failed(error),
-            };
-            let count = fresh.len();
-            // 先将新索引发布进 store 立即可搜，再在读锁外执行落盘与 sync_data()
-            store.replace_compact(fresh);
-            let encoded = {
-                let guard = store.read();
-                cache::encode_compact(&guard)
-            };
-            let _ = cache::save_encoded_compact(&encoded, Some(checkpoint), cache_file);
-            StartupMode::ColdStart {
-                scanned_count: count,
-                event_id: checkpoint.event_id,
-            }
-        }
-    }
-}
-
 /// Initialize the primary index: try cache first, fall back to full scan.
 pub fn initialize_primary_index(
     store: &IndexStore,
@@ -316,12 +189,7 @@ pub fn initialize_primary_index_with_progress(
             let guard = store.read();
             cache::encode_compact(&guard)
         };
-        let _ = cache::save_encoded_compact_with_snapshot(
-            &encoded,
-            checkpoint,
-            &snapshot,
-            cache_path,
-        );
+        crate::primary_index::persist(&encoded, checkpoint, &snapshot, cache_path);
     }
     Ok(mode)
 }
@@ -442,34 +310,28 @@ pub(crate) fn initialize_primary_index_deferred_persist(
             }
         }
         Err(_) => {
-            let current_event_id = crate::fsevents::current_event_id();
-            let checkpoint = cache::Checkpoint {
-                event_id: current_event_id,
-                fingerprint: current_snapshot.fingerprint_fnv1a(),
-            };
             let filter = Arc::new(crate::filter::CompiledFilter::from_primary_config(
                 config,
                 primary_roots,
                 excluded_mount_roots,
             ));
-            let fresh = match scanner::scan_compact(
+            let scanned = crate::primary_index::scan(
+                current_snapshot,
                 primary_roots,
                 filter,
                 config.index.include_hidden,
                 progress,
-            ) {
-                Ok(fresh) => fresh,
-                Err(error) => return Err(InitError::Index(error)),
-            };
-            let count = fresh.len();
+            )
+            .map_err(InitError::Index)?;
+            let count = scanned.index.len();
             on_progress("scanned", count as u64);
-            store.replace_compact(fresh);
+            store.replace_compact(scanned.index);
             Ok((
                 StartupMode::ColdStart {
                     scanned_count: count,
-                    event_id: checkpoint.event_id,
+                    event_id: scanned.checkpoint.event_id,
                 },
-                Some((checkpoint, current_snapshot)),
+                Some((scanned.checkpoint, scanned.snapshot)),
             ))
         }
     }
@@ -509,6 +371,22 @@ mod tests {
             .collect()
     }
 
+    /// 走生产启动路径（主索引范围推导 + 冷启动即时落盘），而非任何仅供测试的旁路实现
+    fn init(store: &IndexStore, config: &AppConfig, cache_file: &Path) -> StartupMode {
+        let volumes_dir = cache_file.with_file_name("volumes");
+        let (roots, excluded) = crate::watcher::primary_scope_inputs(config, &volumes_dir);
+        initialize_primary_index_with_progress(
+            store,
+            config,
+            &roots,
+            &excluded,
+            make_progress(),
+            &mut |_, _| {},
+            cache_file,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_cold_start_no_cache() {
         let scan_dir = TempDir::new().unwrap();
@@ -521,50 +399,43 @@ mod tests {
         let store = IndexStore::new();
         let config = make_test_config(scan_dir.path());
 
-        let mode = initialize_index(&store, &config, make_progress(), &cache_file);
-
-        match mode {
+        match init(&store, &config, &cache_file) {
             StartupMode::ColdStart { scanned_count, .. } => {
                 assert!(scanned_count > 0, "Should have scanned some entries");
             }
             other => panic!("Expected ColdStart, got: {other:?}"),
         }
 
-        assert!(
-            store.len() > 0,
-            "Store should have entries after cold start"
-        );
-        assert!(
-            cache_file.exists(),
-            "Cache file should be saved after cold start"
-        );
+        assert!(store.len() > 0, "Store should have entries after cold start");
+        let (_, checkpoint, snapshot) = cache::load_compact_with_snapshot(&cache_file)
+            .expect("Cache file should be saved after cold start");
+        assert!(checkpoint.is_some() && snapshot.is_some(), "冷启动应写出带检查点与快照的 v6 缓存");
     }
 
     #[test]
-    fn test_hot_start_with_cache() {
+    fn test_hot_start_with_legacy_cache_keeps_cached_entries() {
         let cache_dir = TempDir::new().unwrap();
         let cache_file = cache_dir.path().join("index.cache");
-        let entries = make_entries(10);
+        cache::save_cache(&make_entries(10), &cache_file).unwrap();
 
-        // Pre-save cache
-        cache::save_cache(&entries, &cache_file).unwrap();
-
-        // Use a scan dir that exists but is empty (verification scan will run)
         let scan_dir = TempDir::new().unwrap();
         let store = IndexStore::new();
         let config = make_test_config(scan_dir.path());
 
-        let mode = initialize_index(&store, &config, make_progress(), &cache_file);
-
-        match mode {
-            StartupMode::HotStart { cached_count, .. } => {
+        match init(&store, &config, &cache_file) {
+            StartupMode::HotStart {
+                cached_count,
+                checkpoint,
+                needs_v6_persist,
+                ..
+            } => {
                 assert_eq!(cached_count, 10);
+                assert!(checkpoint.is_none(), "无检查点的旧缓存须交由 watcher 全量核对");
+                assert!(needs_v6_persist);
             }
             other => panic!("Expected HotStart, got: {other:?}"),
         }
-
-        // After blocking verification, store has been updated with fresh scan
-        // (empty dir = 0 entries after verification replaces cached data)
+        assert_eq!(store.len(), 10, "热启动先以缓存内容立即提供检索");
     }
 
     #[test]
@@ -574,16 +445,12 @@ mod tests {
 
         let cache_dir = TempDir::new().unwrap();
         let cache_file = cache_dir.path().join("index.cache");
-
-        // Write garbage to cache
         fs::write(&cache_file, b"garbage data that is not a valid cache").unwrap();
 
         let store = IndexStore::new();
         let config = make_test_config(scan_dir.path());
 
-        let mode = initialize_index(&store, &config, make_progress(), &cache_file);
-
-        match mode {
+        match init(&store, &config, &cache_file) {
             StartupMode::ColdStart { scanned_count, .. } => {
                 assert!(scanned_count > 0, "Should fall back to full scan");
             }
@@ -594,85 +461,85 @@ mod tests {
     #[test]
     fn saved_index_resumes_from_its_checkpoint() {
         let scan_dir = TempDir::new().unwrap();
+        fs::write(scan_dir.path().join("a.txt"), "a").unwrap();
         let cache_dir = TempDir::new().unwrap();
         let cache_file = cache_dir.path().join("index.cache");
         let config = make_test_config(scan_dir.path());
-        let store = IndexStore::new();
-        store.replace(make_entries(3));
+        let cold_store = IndexStore::new();
+        init(&cold_store, &config, &cache_file);
 
-        let checkpoint = cache::Checkpoint {
+        let (_, saved_cp, saved_snapshot) = cache::load_compact_with_snapshot(&cache_file).unwrap();
+        let rewound = cache::Checkpoint {
             event_id: 99,
-            fingerprint: scope_fingerprint(&config),
+            ..saved_cp.unwrap()
         };
-        save_index(&store.read(), checkpoint, &cache_file);
-        let mode = initialize_index(&IndexStore::new(), &config, make_progress(), &cache_file);
+        let encoded = cache::encode_compact(&cold_store.read());
+        crate::primary_index::persist(&encoded, rewound, &saved_snapshot.unwrap(), &cache_file);
+
+        let mode = init(&IndexStore::new(), &config, &cache_file);
         assert!(matches!(
             mode,
             StartupMode::HotStart {
-                cached_count: 3,
                 checkpoint: Some(cache::Checkpoint { event_id: 99, .. }),
+                saved_snapshot: Some(_),
                 ..
             }
         ));
     }
 
     #[test]
-    fn changed_config_discards_checkpoint() {
+    fn changed_config_hands_stale_snapshot_to_watcher_diff() {
         let scan_dir = TempDir::new().unwrap();
         fs::write(scan_dir.path().join("a.txt"), "a").unwrap();
         let cache_dir = TempDir::new().unwrap();
         let cache_file = cache_dir.path().join("index.cache");
         let mut config = make_test_config(scan_dir.path());
-        initialize_index(&IndexStore::new(), &config, make_progress(), &cache_file);
+        init(&IndexStore::new(), &config, &cache_file);
 
         config.index.include_hidden = false;
-        let mode = initialize_index(&IndexStore::new(), &config, make_progress(), &cache_file);
-        assert!(matches!(
-            mode,
+        let volumes_dir = cache_dir.path().join("volumes");
+        let (roots, excluded) = crate::watcher::primary_scope_inputs(&config, &volumes_dir);
+        let current = PrimaryScopeSnapshot::from_inputs(
+            &config,
+            &roots,
+            &excluded,
+            crate::permissions::has_full_disk_access(),
+        );
+        match init(&IndexStore::new(), &config, &cache_file) {
             StartupMode::HotStart {
-                checkpoint: None,
+                saved_snapshot: Some(saved),
                 ..
-            }
-        ));
+            } => assert_ne!(
+                saved.fingerprint_fnv1a(),
+                current.fingerprint_fnv1a(),
+                "范围已变化时返回旧快照，由 watcher 依据差异决定裁剪、补扫或重建"
+            ),
+            other => panic!("Expected HotStart with saved snapshot, got: {other:?}"),
+        }
     }
 
-    #[test]
-    fn test_blocking_verify_on_hot_start() {
-        let cache_dir = TempDir::new().unwrap();
-        let cache_file = cache_dir.path().join("index.cache");
-        let entries = make_entries(5);
-
-        cache::save_cache(&entries, &cache_file).unwrap();
-
-        // Scan dir with actual files
-        let scan_dir = TempDir::new().unwrap();
-        fs::write(scan_dir.path().join("real.txt"), "content").unwrap();
-
-        let store = IndexStore::new();
-        let config = make_test_config(scan_dir.path());
-
-        let mode = initialize_index(&store, &config, make_progress(), &cache_file);
-        assert!(matches!(mode, StartupMode::HotStart { .. }));
-
-        // Verification is now blocking, so store is already updated
-        // with fresh scan results (which differ from cached data)
-        assert!(
-            store.len() > 0,
-            "Store should have entries after blocking verify"
-        );
+    /// v5 时代的单域范围指纹参考实现，用于校验旧缓存认领逻辑的兼容性
+    fn v5_scope_fingerprint(config: &AppConfig, has_fda: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        config.resolve_paths().hash(&mut hasher);
+        config.resolve_exclude_paths().hash(&mut hasher);
+        config.index.exclude.hash(&mut hasher);
+        config.index.include_hidden.hash(&mut hasher);
+        config.index.exclude_sensitive.hash(&mut hasher);
+        config.index.sensitive_names.hash(&mut hasher);
+        config.index.index_apps.hash(&mut hasher);
+        has_fda.hash(&mut hasher);
+        hasher.finish()
     }
 
     #[test]
     fn test_legacy_primary_scope_fingerprint_matches_legacy_when_no_mounted_excluded() {
         let config = AppConfig::default();
-        let legacy_fp = scope_fingerprint(&config);
-        let primary_fp = legacy_primary_scope_fingerprint_with_fda(
-            &config,
-            &config.resolve_paths(),
-            &[],
-            crate::permissions::has_full_disk_access(),
-        );
-        assert_eq!(primary_fp, legacy_fp);
+        let has_fda = crate::permissions::has_full_disk_access();
+        let primary_fp =
+            legacy_primary_scope_fingerprint_with_fda(&config, &config.resolve_paths(), &[], has_fda);
+        assert_eq!(primary_fp, v5_scope_fingerprint(&config, has_fda));
     }
 
     #[test]

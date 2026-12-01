@@ -677,15 +677,14 @@ class PreferencesViewModel: ObservableObject {
     /// 索引配置保存失败提示
     @Published var indexSaveErrorMessage: String? = nil
     /// 后台主索引重建进行中标记与实时扫描计数，用于设置页底部闭环反馈
-    @Published var isRebuildingIndex: Bool = false
+    /// 镜像引擎共享索引状态的重建阶段，与主视窗、悬浮条对「是否正在重建」的判断保持一致
+    @Published private(set) var isRebuildingIndex: Bool = false
     @Published var rebuildScannedCount: UInt64 = 0
     /// 缓存当前索引草稿保存是否触发全量重建：仅在草稿/已存配置/卷挂载生命周期/FDA 变更时重算，避免 SwiftUI 高频重绘反复跨 FFI。
     @Published private(set) var pendingSaveRequiresRebuild: Bool = false
 
     private var volumeStatusObserver: NSObjectProtocol?
-    private var indexProgressObserver: NSObjectProtocol?
-    private var indexReadyObserver: NSObjectProtocol?
-    private var watcherErrorObserver: NSObjectProtocol?
+    private var indexStatusSubscriptions: Set<AnyCancellable> = []
     private var volumeStatusSubscription: AnyCancellable?
     private var workspaceVolumeObservers: [NSObjectProtocol] = []
     private let pathProbeQueue = DispatchQueue(label: "com.lokii.prefs.pathProbe", qos: .utility)
@@ -695,17 +694,45 @@ class PreferencesViewModel: ObservableObject {
     private var diagnosticGeneration: UInt64 = 0
     private var highlightClearWorkItem: DispatchWorkItem?
 
-    // 已持久化的索引配置，用于脏状态比对与放弃更改恢复
-    @Published var savedIndexPaths: [String] = LokiiConfig.IndexConfig.defaultIndexPaths
-    @Published var savedIndexApps: Bool = false
-    @Published var savedExcludePatterns: [String] = LokiiConfig.IndexConfig.defaultExclude
-    @Published var savedExcludePaths: [String] = LokiiConfig.IndexConfig.defaultExcludePaths
-    @Published var savedIncludeHidden: Bool = false
-    @Published var savedExcludeSensitive: Bool = true
+    /// 已持久化的索引配置，用于脏状态比对与放弃更改恢复
+    @Published private(set) var savedIndex: IndexSettings = .defaults
     private var sensitiveNames: [String] = LokiiConfig.IndexConfig.defaultSensitiveNames
     private var serialScanPaths: [String] = LokiiConfig.IndexConfig.defaultSerialScanPaths
-    @Published var savedNetworkRescanEnabled: Bool = LokiiConfig.IndexConfig.defaultNetworkRescanEnabled
-    @Published var savedNetworkRescanMinutes: Int = LokiiConfig.IndexConfig.defaultNetworkRescanMinutes
+
+    /// 当前索引草稿：各字段仍以独立 @Published 属性绑定到表单控件，整体读写经由此值完成
+    var indexDraft: IndexSettings {
+        get {
+            var draft = IndexSettings.defaults
+            draft.indexPaths = indexPaths
+            draft.indexApps = indexApps
+            draft.excludePatterns = excludePatterns
+            draft.excludePaths = excludePaths
+            draft.includeHidden = includeHidden
+            draft.excludeSensitive = excludeSensitive
+            draft.networkRescanEnabled = networkRescanEnabled
+            draft.networkRescanMinutes = networkRescanMinutes
+            return draft
+        }
+        set {
+            indexPaths = newValue.indexPaths
+            indexApps = newValue.indexApps
+            excludePatterns = newValue.excludePatterns
+            excludePaths = newValue.excludePaths
+            includeHidden = newValue.includeHidden
+            excludeSensitive = newValue.excludeSensitive
+            networkRescanEnabled = newValue.networkRescanEnabled
+            networkRescanMinutes = newValue.networkRescanMinutes
+        }
+    }
+
+    /// 设置页不编辑、但保存时必须原样写回的索引字段
+    private var nonEditableIndexBase: LokiiConfig.IndexConfig {
+        LokiiConfig.IndexConfig(
+            sensitiveNames: sensitiveNames,
+            maxResults: maxResults,
+            serialScanPaths: serialScanPaths
+        )
+    }
 
     @Published var hasFullDiskAccess: Bool = false
     @Published var selectedTab: String = "general"
@@ -738,47 +765,30 @@ class PreferencesViewModel: ObservableObject {
             self?.refreshMountedVolumes()
             self?.recomputePendingSaveRequiresRebuild()
         }
-        indexProgressObserver = NotificationCenter.default.addObserver(
-            forName: SearchEngine.indexProgressNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let self else { return }
-            let source = note.userInfo?["source"] as? String ?? ""
-            guard source == "rebuild" || self.isRebuildingIndex else { return }
-            let count = note.userInfo?["scannedFiles"] as? UInt64 ?? 0
-            self.isRebuildingIndex = true
-            self.rebuildScannedCount = count
-        }
-        indexReadyObserver = NotificationCenter.default.addObserver(
-            forName: SearchEngine.indexReadyNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let self else { return }
-            let source = note.userInfo?["source"] as? String ?? ""
-            if source == "rebuild" || self.isRebuildingIndex {
-                self.isRebuildingIndex = false
-                self.rebuildScannedCount = 0
+        engine.indexStatus.$phase
+            .sink { [weak self] phase in
+                guard let self else { return }
+                let rebuilding = phase == .rebuilding
+                if rebuilding != self.isRebuildingIndex {
+                    self.isRebuildingIndex = rebuilding
+                    self.rebuildScannedCount = 0
+                }
             }
-        }
-        watcherErrorObserver = NotificationCenter.default.addObserver(
-            forName: SearchEngine.watcherErrorNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let self else { return }
-            let source = note.userInfo?["source"] as? String ?? ""
-            guard source == "rebuild" && self.isRebuildingIndex else { return }
-            self.isRebuildingIndex = false
-            self.rebuildScannedCount = 0
-            let msg = (note.userInfo?["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let msg, !msg.isEmpty {
-                self.indexSaveErrorMessage = msg
-            } else {
-                self.indexSaveErrorMessage = L("prefs.index.saveFailed")
+            .store(in: &indexStatusSubscriptions)
+        engine.indexStatus.effects
+            .sink { [weak self] effect in
+                guard let self else { return }
+                switch effect {
+                case let .progress(scanned, _) where self.isRebuildingIndex:
+                    self.rebuildScannedCount = scanned
+                case let .rebuildFailed(message):
+                    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.indexSaveErrorMessage = trimmed.isEmpty ? L("prefs.index.saveFailed") : trimmed
+                default:
+                    break
+                }
             }
-        }
+            .store(in: &indexStatusSubscriptions)
         windowSizeObserver = NotificationCenter.default.addObserver(
             forName: .lokiiWindowSizesDidChange,
             object: nil,
@@ -810,15 +820,6 @@ class PreferencesViewModel: ObservableObject {
         if let observer = volumeStatusObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        if let observer = indexProgressObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = indexReadyObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = watcherErrorObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
         if let observer = windowSizeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -844,7 +845,7 @@ class PreferencesViewModel: ObservableObject {
     /// 供「本机云盘」分组展示的统一云盘清单（合并后台发现云盘与已配置云盘根路径）
     var managedCloudDrives: [ManagedCloudDriveItem] {
         let indexedSet = Set(indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
-        let savedIndexedSet = Set(savedIndexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
+        let savedIndexedSet = Set(savedIndex.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
         var seenKeys: Set<String> = []
         var items: [ManagedCloudDriveItem] = []
 
@@ -863,7 +864,7 @@ class PreferencesViewModel: ObservableObject {
             ))
         }
 
-        for rawPath in (indexPaths + savedIndexPaths) where CloudDriveDiscovery.isCloudDriveRootPath(rawPath) {
+        for rawPath in (indexPaths + savedIndex.indexPaths) where CloudDriveDiscovery.isCloudDriveRootPath(rawPath) {
             let normPath = SettingsPathStatusResolver.normalizePath(rawPath)
             let key = normPath.lowercased()
             guard seenKeys.insert(key).inserted else { continue }
@@ -925,7 +926,7 @@ class PreferencesViewModel: ObservableObject {
         var seenConfiguredKeys: Set<String> = []
 
         let indexedSet = Set(indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
-        let savedIndexedSet = Set(savedIndexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
+        let savedIndexedSet = Set(savedIndex.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
         let mountedByKey = Dictionary(
             mountedVolumes.map { ($0.path.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
@@ -1114,7 +1115,7 @@ class PreferencesViewModel: ObservableObject {
     /// 精确匹配已保存索引路径对应的后端卷槽位，用于安全绑定行级「重新扫描 / 清除缓存」动作
     func exactSavedVolumeStatus(for path: String) -> FfiVolumeStatus? {
         let normalized = SettingsPathStatusResolver.normalizePath(path)
-        let isSaved = savedIndexPaths.contains {
+        let isSaved = savedIndex.indexPaths.contains {
             SettingsPathStatusResolver.normalizePath($0).caseInsensitiveCompare(normalized) == .orderedSame
         }
         guard isSaved else { return nil }
@@ -1462,25 +1463,11 @@ class PreferencesViewModel: ObservableObject {
         self.theme = ThemeManager.shared.currentTheme
         self.windowPresentationMode = WindowPresentationModeStore.shared.currentMode
 
-        self.indexPaths = config.index.indexPaths
-        self.indexApps = config.index.indexApps
-        self.excludePatterns = config.index.exclude
-        self.excludePaths = config.index.excludePaths
-        self.includeHidden = config.index.includeHidden
-        self.excludeSensitive = config.index.excludeSensitive
-        self.networkRescanEnabled = config.index.networkRescanEnabled
-        self.networkRescanMinutes = config.index.networkRescanMinutes
-
-        self.savedIndexPaths = config.index.indexPaths
-        self.savedIndexApps = config.index.indexApps
-        self.savedExcludePatterns = config.index.exclude
-        self.savedExcludePaths = config.index.excludePaths
-        self.savedIncludeHidden = config.index.includeHidden
-        self.savedExcludeSensitive = config.index.excludeSensitive
+        let loadedIndex = IndexSettings(config.index)
+        self.indexDraft = loadedIndex
+        self.savedIndex = loadedIndex
         self.sensitiveNames = config.index.sensitiveNames
         self.serialScanPaths = config.index.serialScanPaths
-        self.savedNetworkRescanEnabled = config.index.networkRescanEnabled
-        self.savedNetworkRescanMinutes = config.index.networkRescanMinutes
         self.includeOfflineResults = engine.includeOfflineResults
         isLoading = false
         recomputePendingSaveRequiresRebuild()
@@ -1502,19 +1489,7 @@ class PreferencesViewModel: ObservableObject {
                 terminalBundleId: terminalBundleId,
                 hideResultsWhenEmpty: hideResultsWhenEmpty
             ),
-            index: .init(
-                indexPaths: savedIndexPaths,
-                indexApps: savedIndexApps,
-                exclude: savedExcludePatterns,
-                excludePaths: savedExcludePaths,
-                includeHidden: savedIncludeHidden,
-                excludeSensitive: savedExcludeSensitive,
-                sensitiveNames: sensitiveNames,
-                maxResults: maxResults,
-                networkRescanEnabled: savedNetworkRescanEnabled,
-                networkRescanMinutes: savedNetworkRescanMinutes,
-                serialScanPaths: serialScanPaths
-            ),
+            index: savedIndex.applied(to: nonEditableIndexBase),
             window: .init(
                 hideOnBlur: hideOnBlur,
                 rememberPosition: rememberPosition
@@ -1531,44 +1506,18 @@ class PreferencesViewModel: ObservableObject {
                 terminalBundleId: terminalBundleId,
                 hideResultsWhenEmpty: hideResultsWhenEmpty
             ),
-            index: .init(
-                indexPaths: indexPaths,
-                indexApps: indexApps,
-                exclude: excludePatterns,
-                excludePaths: excludePaths,
-                includeHidden: includeHidden,
-                excludeSensitive: excludeSensitive,
-                sensitiveNames: sensitiveNames,
-                maxResults: maxResults,
-                networkRescanEnabled: networkRescanEnabled,
-                networkRescanMinutes: networkRescanMinutes,
-                serialScanPaths: serialScanPaths
-            ),
+            index: nonEditableIndexBase,
             window: .init(
                 hideOnBlur: hideOnBlur,
                 rememberPosition: rememberPosition
             )
         )
-        config.index.indexPaths = indexPaths
-        config.index.indexApps = indexApps
-        config.index.exclude = excludePatterns
-        config.index.excludePaths = excludePaths
-        config.index.includeHidden = includeHidden
-        config.index.excludeSensitive = excludeSensitive
-        config.index.networkRescanEnabled = networkRescanEnabled
-        config.index.networkRescanMinutes = networkRescanMinutes
+        config.index = indexDraft.applied(to: config.index)
         return config
     }
 
     var isIndexDirty: Bool {
-        indexPaths != savedIndexPaths ||
-        indexApps != savedIndexApps ||
-        excludePatterns != savedExcludePatterns ||
-        excludePaths != savedExcludePaths ||
-        includeHidden != savedIncludeHidden ||
-        excludeSensitive != savedExcludeSensitive ||
-        networkRescanEnabled != savedNetworkRescanEnabled ||
-        networkRescanMinutes != savedNetworkRescanMinutes
+        indexDraft != savedIndex
     }
 
     /// 重算当前草稿保存是否需要主索引全量重建（直接委托 Rust `preview_primary_scope_action` 单一真相源），
@@ -1600,8 +1549,7 @@ class PreferencesViewModel: ObservableObject {
     private func startManualRebuild(includeExternal: Bool) {
         guard !isIndexDirty, !isRebuildingIndex, !engine.isScanning else { return }
         indexSaveErrorMessage = nil
-        isRebuildingIndex = true
-        rebuildScannedCount = 0
+        guard engine.indexStatus.beginRebuild() else { return }
         if includeExternal {
             engine.rebuildIndex()
         } else {
@@ -1616,25 +1564,15 @@ class PreferencesViewModel: ObservableObject {
             return false
         }
         let draftConfig = draftIndexConfig(base: currentConfig)
-        let needsRebuild = engine.previewPrimaryScopeAction(draftConfig) == .fullRebuild
 
         // 单一路径驱动：无论是否宽化均只调用 updateConfig，由 Rust watcher 唯一负责裁剪/增量补扫/主索引重建，
         // 绝不在此重复调用 rebuildIndex 或 rebuildPrimaryIndex，彻底消除双扫竞态与外置卷连坐。
         let success = engine.updateConfig(draftConfig)
         if success {
-            savedIndexPaths = indexPaths
-            savedIndexApps = indexApps
-            savedExcludePatterns = excludePatterns
-            savedExcludePaths = excludePaths
-            savedIncludeHidden = includeHidden
-            savedExcludeSensitive = excludeSensitive
-            savedNetworkRescanEnabled = networkRescanEnabled
-            savedNetworkRescanMinutes = networkRescanMinutes
+            savedIndex = indexDraft
             recomputePendingSaveRequiresRebuild()
-            if needsRebuild {
-                isRebuildingIndex = true
-                rebuildScannedCount = 0
-            }
+            // 不在此预先进入重建阶段：watcher 开始全量对账时会以重建来源上报进度，共享索引状态随之进入重建；
+            // 若由界面抢先进入而 watcher 最终判定无需重建，主视窗重建按钮将一直保持禁用。
             refreshDiagnosticIfNeeded()
         } else {
             indexSaveErrorMessage = L("prefs.index.saveFailed")
@@ -1645,14 +1583,7 @@ class PreferencesViewModel: ObservableObject {
     func discardIndexChanges() {
         let wasLoading = isLoading
         isLoading = true
-        indexPaths = savedIndexPaths
-        indexApps = savedIndexApps
-        excludePatterns = savedExcludePatterns
-        excludePaths = savedExcludePaths
-        includeHidden = savedIncludeHidden
-        excludeSensitive = savedExcludeSensitive
-        networkRescanEnabled = savedNetworkRescanEnabled
-        networkRescanMinutes = savedNetworkRescanMinutes
+        indexDraft = savedIndex
         isLoading = wasLoading
         refreshLocalPathChecks()
         recomputePendingSaveRequiresRebuild()
@@ -1660,17 +1591,9 @@ class PreferencesViewModel: ObservableObject {
     }
 
     func restoreIndexDefaults() {
-        let defaults = LokiiConfig.defaultConfig.index
         let wasLoading = isLoading
         isLoading = true
-        indexPaths = defaults.indexPaths
-        indexApps = defaults.indexApps
-        excludePatterns = defaults.exclude
-        excludePaths = defaults.excludePaths
-        includeHidden = defaults.includeHidden
-        excludeSensitive = defaults.excludeSensitive
-        networkRescanEnabled = defaults.networkRescanEnabled
-        networkRescanMinutes = defaults.networkRescanMinutes
+        indexDraft = .defaults
         isLoading = wasLoading
         refreshLocalPathChecks()
         recomputePendingSaveRequiresRebuild()
@@ -1783,19 +1706,7 @@ class PreferencesViewModel: ObservableObject {
                 terminalBundleId: terminalBundleId,
                 hideResultsWhenEmpty: hideResultsWhenEmpty
             ),
-            index: .init(
-                indexPaths: savedIndexPaths,
-                indexApps: savedIndexApps,
-                exclude: savedExcludePatterns,
-                excludePaths: savedExcludePaths,
-                includeHidden: savedIncludeHidden,
-                excludeSensitive: savedExcludeSensitive,
-                sensitiveNames: sensitiveNames,
-                maxResults: maxResults,
-                networkRescanEnabled: savedNetworkRescanEnabled,
-                networkRescanMinutes: savedNetworkRescanMinutes,
-                serialScanPaths: serialScanPaths
-            ),
+            index: savedIndex.applied(to: nonEditableIndexBase),
             window: .init(
                 hideOnBlur: hideOnBlur,
                 rememberPosition: rememberPosition

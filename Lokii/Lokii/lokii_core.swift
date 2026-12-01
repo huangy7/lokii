@@ -3730,6 +3730,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiFileType: FfiConverterRustBuffer {
+    typealias SwiftType = FfiFileType?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiFileType.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiFileType.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiVolumeConfirmReason: FfiConverterRustBuffer {
     typealias SwiftType = FfiVolumeConfirmReason?
 
@@ -3861,6 +3885,37 @@ public func defaultAppConfig() -> FfiAppConfig  {
 })
 }
 /**
+ * 判断 `mtime:` / `modified:` 过滤值是否为有效的相对时长或日历日期表达式。
+ */
+public func isValidModifiedFilter(payload: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_is_valid_modified_filter(
+        FfiConverterString.lower(payload),$0
+    )
+})
+}
+/**
+ * 解析 `type:` 分类名或别名（如 doc / img / zip），未知分类返回 `None`。
+ */
+public func parseFilterCategory(category: String) -> FfiFileType?  {
+    return try!  FfiConverterOptionTypeFfiFileType.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_parse_filter_category(
+        FfiConverterString.lower(category),$0
+    )
+})
+}
+/**
+ * 解析 `size:` 过滤值中的单个容量（`10m`、`1.5gb`、`300bytes` 等，十进制单位），无法解析返回 `None`。
+ * 比较运算符与区间由前端按「用户书写的阈值」呈现，核心检索时再换算为闭区间。
+ */
+public func parseFilterSizeBytes(raw: String) -> UInt64?  {
+    return try!  FfiConverterOptionUInt64.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_parse_filter_size_bytes(
+        FfiConverterString.lower(raw),$0
+    )
+})
+}
+/**
  * Preview Smart Case and inline regex-sugar state using the core query parser.
  */
 public func previewQueryFlags(query: String, mode: FfiSearchMode) -> FfiQueryPreview  {
@@ -3888,6 +3943,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.contractVersionMismatch
     }
     if (uniffi_lokii_core_checksum_func_default_app_config() != 14390) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_is_valid_modified_filter() != 4119) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_parse_filter_category() != 35744) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_parse_filter_size_bytes() != 57266) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_func_preview_query_flags() != 27255) {

@@ -167,8 +167,8 @@ pub(crate) fn apply_batch(
         .apply_event_batch(&renames, &excluded_renames, &remove_roots, creates)
 }
 
-/// 无新事件多久后落一批。
-pub(crate) const DEFAULT_DEBOUNCE_MS: u64 = 500;
+pub(crate) use crate::event_session::DEFAULT_DEBOUNCE_MS;
+use crate::event_session::{EventBatcher, GapDecision, GapReplay, GAP_QUIET};
 
 // ── Safe Watch Paths ───────────────────────────────────────────────────────
 
@@ -346,12 +346,6 @@ pub(crate) fn resolve_changes(
 
 // ── Index Service ──────────────────────────────────────────────────────────
 
-/// 连续事件最长合并窗口，与一批最多容纳的路径数。
-pub(crate) const MAX_DEBOUNCE: Duration = Duration::from_millis(2000);
-pub(crate) const MAX_BATCH_SIZE: usize = 10_000;
-/// 仅用户态丢事件时，静默这么久后从已应用位置重开流重放；连续这么多次仍丢则改为全量对账。
-const GAP_QUIET: Duration = Duration::from_secs(2);
-const GAP_REPLAYS: u32 = 3;
 /// 兜底：变更再少也最多隔这么久落一次盘，避免检查点比 FSEvents 历史还旧。
 pub(crate) const PERSIST_EVERY: Duration = Duration::from_secs(12 * 3600);
 /// 未落盘的索引事件达到这么多条就先落一次盘：与启动回放要处理的事件数一一对应；取 REPLAY_PATH_LIMIT 的 1/4 留余量。
@@ -493,6 +487,20 @@ impl WatcherHandle {
             return None;
         }
         Some((checkpoint, snapshot))
+    }
+
+    /// 在索引读锁内取检查点与快照并完成内存编码，编码后二次校验无并发预裁或半途补扫。
+    /// 返回 `None` 表示当前不可安全落盘；调用方随后可在完全无锁状态下写盘。
+    pub fn encode_persistable(
+        &self,
+        store: &IndexStore,
+    ) -> Option<(Vec<u8>, crate::cache::Checkpoint, PrimaryScopeSnapshot)> {
+        let payload = {
+            let index = store.read();
+            self.checkpoint_with_snapshot()
+                .map(|(checkpoint, snapshot)| (crate::cache::encode_compact(&index), checkpoint, snapshot))
+        }?;
+        self.is_persist_safe().then_some(payload)
     }
 
     /// 由服务线程换入整体重建的索引；`checkpoint` 是重建扫描开始前取的，服务会从其事件 ID 起重放补齐。
@@ -784,10 +792,10 @@ struct Service<F, P> {
     pending_scope_seq: Option<u64>,
     /// 纯 15 秒周期自检中本地主根首次缺失的时刻表，超 `MISSING_ROOT_GRACE` 后停止补回。
     missing_root_since: Vec<(PathBuf, Instant)>,
-    pending: HashMap<PathBuf, Change>,
+    /// 按路径合并的待刷入事件与合并窗口计时（与外置卷事件流共用同一套时序规则）。
+    batch: EventBatcher,
     /// 已收下（含已应用）事件的最大 ID；一批应用完后 `applied` 推进到这里。
     seen: u64,
-    first_pending: Option<Instant>,
     /// 与范围 diff 无关的回扫队列（v5->v6 `.app` 升级补扫、MUST_SCAN_SUBDIRS、ROOT_CHANGED 原位替换），
     /// 配置热切换走 NoOp/PruneOnly/IncrementalUpdate 时必须保留，直至 flush 扫完。
     rescans: Vec<PathBuf>,
@@ -801,9 +809,8 @@ struct Service<F, P> {
     reconcile_after: u64,
     /// 全量对账失败（重建占着扫描锁、扫描出错）后，下次重试的最早时刻。
     reconcile_retry: Option<Instant>,
-    /// 用户态丢事件的最近时刻；存在期间 `applied` 冻结。
-    gap: Option<Instant>,
-    gap_replays: u32,
+    /// 用户态丢事件后的静默重放计数；冻结期间 `applied` 不推进，连续重放失败后改为全量对账。
+    gap: GapReplay,
     catching_up: bool,
     history_done: bool,
     history_paths: usize,
@@ -858,7 +865,7 @@ where
                             if !upgrade_rescans.is_empty() {
                                 self.rescans.extend(upgrade_rescans);
                                 self.set_pending_snapshot(Some(self.scope.snapshot.clone()), None);
-                                self.first_pending = Some(Instant::now());
+                                self.batch.restart_window();
                             } else {
                                 *self.applied_snapshot.write() = self.scope.snapshot.clone();
                                 self.fingerprint
@@ -880,7 +887,7 @@ where
                             if !upgrade_rescans.is_empty() {
                                 self.rescans.extend(upgrade_rescans);
                                 self.set_pending_snapshot(Some(self.scope.snapshot.clone()), None);
-                                self.first_pending = Some(Instant::now());
+                                self.batch.restart_window();
                             } else {
                                 *self.applied_snapshot.write() = self.scope.snapshot.clone();
                                 self.fingerprint
@@ -903,7 +910,7 @@ where
                             }
                             self.pending_prune = prune_first;
                             self.set_pending_snapshot(Some(self.scope.snapshot.clone()), None);
-                            self.first_pending = Some(Instant::now());
+                            self.batch.restart_window();
                         }
                         PrimaryScopeAction::FullRebuild => {
                             self.applied.store(0, Ordering::Release);
@@ -916,7 +923,7 @@ where
                     if !upgrade_rescans.is_empty() {
                         self.rescans.extend(upgrade_rescans);
                         self.set_pending_snapshot(Some(self.scope.snapshot.clone()), None);
-                        self.first_pending = Some(Instant::now());
+                        self.batch.restart_window();
                     } else if needs_v6_persist {
                         self.dirty = true;
                     }
@@ -932,11 +939,7 @@ where
             self.poll_control();
             self.poll_scope(false);
             self.poll_gap();
-            let timeout = match self.first_pending {
-                Some(first) => Duration::from_millis(DEFAULT_DEBOUNCE_MS)
-                    .min(MAX_DEBOUNCE.saturating_sub(first.elapsed())),
-                None => Duration::from_millis(DEFAULT_DEBOUNCE_MS),
-            };
+            let timeout = self.batch.debounce_timeout();
             let quiet = match self.events.recv_timeout(timeout) {
                 Ok(batch) => {
                     self.intake(batch);
@@ -949,8 +952,7 @@ where
                     true
                 }
             };
-            let overdue = self.first_pending.is_some_and(|t| t.elapsed() >= MAX_DEBOUNCE);
-            if quiet || overdue || self.pending.len() >= MAX_BATCH_SIZE {
+            if self.batch.is_due(quiet) {
                 self.flush();
             }
             self.persist_if_due();
@@ -1039,7 +1041,7 @@ where
                 && event.flags & (USER_DROPPED | KERNEL_DROPPED) == USER_DROPPED
             {
                 // fseventsd 仍记着它没送达的事件：静默后从已应用位置重放即可补齐。
-                self.gap = Some(Instant::now());
+                self.gap.freeze();
             } else if event.flags & MUST_SCAN_SUBDIRS != 0 {
                 self.request_rescan(event.path, event.id);
             } else if self
@@ -1061,24 +1063,19 @@ where
                     if std::fs::symlink_metadata(&event.path).is_err() {
                         self.metrics.events_enqueued.fetch_add(1, Ordering::Relaxed);
                         self.unpersisted_events += 1;
-                        let change = self.pending.entry(event.path).or_default();
-                        change.flags |= crate::fsevents::ITEM_REMOVED;
-                        self.first_pending.get_or_insert_with(Instant::now);
+                        self.batch.enqueue(event.path, crate::fsevents::ITEM_REMOVED, None);
                         self.history_paths += usize::from(self.catching_up);
                     } else if event.flags & crate::fsevents::ROOT_CHANGED != 0 {
                         self.rescans.push(event.path);
                         self.root_changed_restart = true;
-                        self.first_pending.get_or_insert_with(Instant::now);
+                        self.batch.touch();
                     }
                 }
                 continue;
             } else if self.scope.admits(&event.path) {
                 self.metrics.events_enqueued.fetch_add(1, Ordering::Relaxed);
                 self.unpersisted_events += 1;
-                let change = self.pending.entry(event.path).or_default();
-                change.flags |= event.flags;
-                change.inode = event.inode.or(change.inode);
-                self.first_pending.get_or_insert_with(Instant::now);
+                self.batch.enqueue(event.path, event.flags, event.inode);
                 self.history_paths += usize::from(self.catching_up);
             } else {
                 self.metrics
@@ -1095,23 +1092,22 @@ where
         } else if self.scope.admits(&path) {
             self.rescans.push(path);
         }
-        self.first_pending.get_or_insert_with(Instant::now);
+        self.batch.touch();
     }
 
     fn flush(&mut self) {
         if self.reconcile_pending() {
-            self.pending.clear();
+            self.batch.clear();
             self.rescans.clear();
             self.scope_rescans.clear();
             self.pending_prune = false;
             self.root_changed_restart = false;
-            self.first_pending = None;
             if self.reconcile_retry.is_none_or(|at| Instant::now() >= at) {
                 self.reconcile_all();
             }
             return;
         }
-        let mut changes = std::mem::take(&mut self.pending);
+        let (mut changes, _) = self.batch.take();
         // 子树对账即"把该目录当作新建目录回扫"，并入同一批以便与其下的事件去重。
         for dir in self.scope_rescans.drain(..) {
             changes.entry(dir).or_default().flags |= crate::fsevents::ITEM_CREATED;
@@ -1123,7 +1119,6 @@ where
                 changes.entry(dir).or_default().flags |= crate::fsevents::ITEM_CREATED;
             }
         }
-        self.first_pending = None;
         let changed = !changes.is_empty();
         if changed {
             let (batch, renames) = resolve_changes(changes, &self.store);
@@ -1165,7 +1160,7 @@ where
             self.dirty = true;
             completed_incremental_snapshot = true;
         }
-        if self.gap.is_none() {
+        if !self.gap.is_frozen() {
             self.applied.fetch_max(self.seen, Ordering::Release);
         }
         if std::mem::take(&mut self.root_changed_restart) {
@@ -1182,9 +1177,7 @@ where
         }
         let history_finished = std::mem::take(&mut self.history_done);
         if history_finished {
-            if self.gap.is_none() {
-                self.gap_replays = 0;
-            }
+            self.gap.history_caught_up();
             if std::mem::take(&mut self.catching_up) {
                 self.history_paths = 0;
                 self.persist_now();
@@ -1208,17 +1201,13 @@ where
             return;
         };
         let target_seq = self.scope_dirty_seq.load(Ordering::Acquire);
-        let snapshot = self.scope.snapshot.clone();
-        let checkpoint = crate::cache::Checkpoint {
-            event_id: crate::fsevents::current_event_id(),
-            fingerprint: snapshot.fingerprint_fnv1a(),
-        };
         let progress = Arc::new(AtomicUsize::new(0));
         let poller = self
             .on_reconcile_progress
             .as_ref()
             .map(|cb| ReconcileProgressPoller::start(Arc::clone(&progress), Arc::clone(cb)));
-        let scan_res = scanner::scan_compact(
+        let scan_res = crate::primary_index::scan(
+            self.scope.snapshot.clone(),
             &self.scope.scan_paths,
             Arc::new(self.scope.filter.clone()),
             self.scope.include_hidden,
@@ -1227,7 +1216,7 @@ where
         drop(poller);
         match scan_res {
             Ok(fresh) => {
-                self.swap_in(fresh, checkpoint, snapshot);
+                self.swap_in(fresh.index, fresh.checkpoint, fresh.snapshot);
                 self.applied_scope_seq
                     .fetch_max(target_seq, Ordering::Release);
             }
@@ -1273,8 +1262,7 @@ where
         // 扫描开始之后才发生的丢事件，这次扫描覆盖不到。
         self.full_reconcile &= from < self.reconcile_after;
         self.reconcile_retry = None;
-        self.gap = None;
-        self.gap_replays = 0;
+        self.gap.reset();
         self.catching_up = false;
         self.history_paths = 0;
         self.rescans.clear();
@@ -1290,8 +1278,7 @@ where
         let (tx, rx) = mpsc::channel();
         *self.wake_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         self.events = rx;
-        self.pending.clear();
-        self.first_pending = None;
+        self.batch.clear();
         self.history_done = false;
         self.seen = from;
         self.stream = crate::fsevents::watch(&self.scope.watch_paths, from, tx);
@@ -1484,7 +1471,7 @@ where
                         // 仍有未 flush 的升级补扫或事件回扫：保留 pending_snapshot 直到 flush 完成，绝不丢弃回扫
                         self.restart(self.applied.load(Ordering::Acquire));
                         self.set_pending_snapshot(Some(self.scope.snapshot.clone()), Some(target_seq));
-                        self.first_pending = Some(Instant::now());
+                        self.batch.restart_window();
                         if force {
                             self.flush();
                         }
@@ -1520,7 +1507,7 @@ where
                     self.restart(self.applied.load(Ordering::Acquire));
                     if !self.rescans.is_empty() {
                         self.set_pending_snapshot(Some(self.scope.snapshot.clone()), Some(target_seq));
-                        self.first_pending = Some(Instant::now());
+                        self.batch.restart_window();
                         (self.on_batch)(self.store.len());
                         if force {
                             self.flush();
@@ -1549,7 +1536,7 @@ where
                     self.scope_rescans = scan_roots;
                     self.pending_prune = prune_first;
                     self.set_pending_snapshot(Some(self.scope.snapshot.clone()), Some(target_seq));
-                    self.first_pending = Some(Instant::now());
+                    self.batch.restart_window();
                     if force {
                         self.flush();
                     }
@@ -1574,19 +1561,13 @@ where
     }
 
     fn poll_gap(&mut self) {
-        let Some(at) = self.gap else {
-            return;
-        };
-        if at.elapsed() < GAP_QUIET {
-            return;
-        }
-        self.gap = None;
-        self.gap_replays += 1;
-        if self.gap_replays > GAP_REPLAYS {
-            self.demand_reconcile(self.seen);
-            self.flush();
-        } else {
-            self.restart(self.applied.load(Ordering::Acquire));
+        match self.gap.take_due() {
+            None => {}
+            Some(GapDecision::GiveUp) => {
+                self.demand_reconcile(self.seen);
+                self.flush();
+            }
+            Some(GapDecision::Replay) => self.restart(self.applied.load(Ordering::Acquire)),
         }
     }
 }
@@ -1747,17 +1728,15 @@ where
             applied_scope_seq,
             pending_scope_seq: None,
             missing_root_since: Vec::new(),
-            pending: HashMap::new(),
+            batch: EventBatcher::default(),
             seen: 0,
-            first_pending: None,
             rescans: Vec::new(),
             scope_rescans: Vec::new(),
             root_changed_restart: false,
             full_reconcile: false,
             reconcile_after: 0,
             reconcile_retry: None,
-            gap: None,
-            gap_replays: 0,
+            gap: GapReplay::new(GAP_QUIET),
             catching_up: false,
             history_done: false,
             history_paths: 0,
@@ -2037,17 +2016,15 @@ mod tests {
             applied_scope_seq: Arc::new(AtomicU64::new(0)),
             pending_scope_seq: None,
             missing_root_since: Vec::new(),
-            pending: HashMap::new(),
+            batch: EventBatcher::default(),
             seen: 5,
-            first_pending: None,
             rescans: Vec::new(),
             scope_rescans: Vec::new(),
             root_changed_restart: false,
             full_reconcile: false,
             reconcile_after: 0,
             reconcile_retry: None,
-            gap: None,
-            gap_replays: 0,
+            gap: GapReplay::new(GAP_QUIET),
             catching_up: false,
             history_done: false,
             history_paths: 0,
@@ -2227,9 +2204,9 @@ mod tests {
         assert_eq!(service.applied.load(Ordering::Relaxed), 5, "gap must hold the checkpoint");
         assert!(!service.full_reconcile);
 
-        service.gap = Some(Instant::now() - GAP_QUIET);
+        service.gap.backdate(GAP_QUIET);
         service.poll_gap();
-        assert_eq!(service.gap_replays, 1);
+        assert_eq!(service.gap.replays(), 1);
         assert!(service.stream.is_some(), "replays from the checkpoint");
         assert_eq!(service.seen, 5);
     }
@@ -2436,10 +2413,10 @@ mod tests {
         let scan_lock = Arc::clone(&service.scan_lock);
         let _rebuilding = scan_lock.lock().unwrap();
         service.demand_reconcile(0);
-        service.first_pending = Some(Instant::now() - MAX_DEBOUNCE);
+        service.batch.backdate_window(crate::event_session::MAX_DEBOUNCE);
 
         service.flush();
-        assert!(service.first_pending.is_none(), "no zero-timeout spin");
+        assert!(!service.batch.has_window(), "no zero-timeout spin");
         let retry = service.reconcile_retry.expect("retry scheduled");
         service.flush();
         assert_eq!(service.reconcile_retry, Some(retry), "not retried before it is due");
@@ -2447,7 +2424,7 @@ mod tests {
         let file = root.join("a.txt");
         fs::write(&file, "x").unwrap();
         service.intake(vec![event(file, crate::fsevents::ITEM_CREATED, 70)]);
-        assert!(service.pending.is_empty(), "events wait for the reconciliation");
+        assert!(service.batch.is_empty(), "events wait for the reconciliation");
     }
 
     #[test]
@@ -3310,17 +3287,15 @@ mod tests {
             applied_scope_seq: Arc::new(AtomicU64::new(0)),
             pending_scope_seq: None,
             missing_root_since: Vec::new(),
-            pending: HashMap::new(),
+            batch: EventBatcher::default(),
             seen: 10,
-            first_pending: None,
             rescans: Vec::new(),
             scope_rescans: Vec::new(),
             root_changed_restart: false,
             full_reconcile: false,
             reconcile_after: 0,
             reconcile_retry: None,
-            gap: None,
-            gap_replays: 0,
+            gap: GapReplay::new(GAP_QUIET),
             catching_up: false,
             history_done: false,
             history_paths: 0,
@@ -3379,7 +3354,7 @@ mod tests {
             event(root_a.clone(), crate::fsevents::ITEM_CREATED, 11),
             event(root_a.clone(), crate::fsevents::MOUNT_CHANGED, 12),
         ]);
-        assert!(service.pending.is_empty());
+        assert!(service.batch.is_empty());
         assert!(!service.full_reconcile);
     }
 
@@ -3452,17 +3427,15 @@ mod tests {
             applied_scope_seq: Arc::new(AtomicU64::new(0)),
             pending_scope_seq: None,
             missing_root_since: Vec::new(),
-            pending: HashMap::new(),
+            batch: EventBatcher::default(),
             seen: 10,
-            first_pending: None,
             rescans: Vec::new(),
             scope_rescans: Vec::new(),
             root_changed_restart: false,
             full_reconcile: false,
             reconcile_after: 0,
             reconcile_retry: None,
-            gap: None,
-            gap_replays: 0,
+            gap: GapReplay::new(GAP_QUIET),
             catching_up: false,
             history_done: false,
             history_paths: 0,
@@ -3578,17 +3551,15 @@ mod tests {
             applied_scope_seq: Arc::new(AtomicU64::new(0)),
             pending_scope_seq: None,
             missing_root_since: Vec::new(),
-            pending: HashMap::new(),
+            batch: EventBatcher::default(),
             seen: 10,
-            first_pending: None,
             rescans: Vec::new(),
             scope_rescans: Vec::new(),
             root_changed_restart: false,
             full_reconcile: false,
             reconcile_after: 0,
             reconcile_retry: None,
-            gap: None,
-            gap_replays: 0,
+            gap: GapReplay::new(GAP_QUIET),
             catching_up: false,
             history_done: false,
             history_paths: 0,
@@ -3626,7 +3597,7 @@ mod tests {
             event(root_a.clone(), crate::fsevents::ITEM_CREATED, 13),
             event(root_a.clone(), crate::fsevents::ITEM_RENAMED, 14),
         ]);
-        assert!(service.pending.is_empty());
+        assert!(service.batch.is_empty());
         assert!(service.rescans.is_empty());
         assert!(!service.full_reconcile);
     }
@@ -3756,17 +3727,19 @@ mod tests {
             applied_scope_seq: Arc::new(AtomicU64::new(0)),
             pending_scope_seq: None,
             missing_root_since: Vec::new(),
-            pending: HashMap::new(),
+            batch: {
+                let mut batch = EventBatcher::default();
+                batch.restart_window();
+                batch
+            },
             seen: 10,
-            first_pending: Some(Instant::now()),
             rescans: vec![app_dir.clone()],
             scope_rescans: Vec::new(),
             root_changed_restart: false,
             full_reconcile: false,
             reconcile_after: 0,
             reconcile_retry: None,
-            gap: None,
-            gap_replays: 0,
+            gap: GapReplay::new(GAP_QUIET),
             catching_up: false,
             history_done: false,
             history_paths: 0,

@@ -279,3 +279,35 @@ fn test_in_scope_orthogonal_with_regex_sugar_and_prefix() {
 }
 
 
+
+/// 工具栏预览与实际派发必须对「是否按正则检索」给出相同结论
+#[test]
+fn preview_regex_flag_agrees_with_dispatch_effective_mode() {
+    use lokii_core::indexer::IndexStore;
+    use lokii_core::search::{dispatch_with_details, preview_query_flags, CaseSensitivity, SearchMode};
+
+    let store = IndexStore::new();
+    for query in [
+        "/[a-z]+/",
+        "/[a-z]+/i",
+        "regex:^main",
+        "in:src /^test_.*\\.rs/",
+        "foo /ba[rz]/",
+        "foo | /ba[rz]/",
+        "foo | bar",
+        "\"regex:foo\"",
+        "/usr/local/bin/",
+        "plain text",
+        "*.rs",
+    ] {
+        let preview = preview_query_flags(query, SearchMode::Auto);
+        let (_, _, _, effective) =
+            dispatch_with_details(&store, query, SearchMode::Auto, CaseSensitivity::Auto, 10);
+        assert_eq!(
+            preview.has_regex_sugar,
+            effective == SearchMode::Regex,
+            "query {query:?}: preview={} effective={effective:?}",
+            preview.has_regex_sugar
+        );
+    }
+}

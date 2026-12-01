@@ -159,43 +159,12 @@ final class SingleInstanceGuard {
     }
 }
 
-/// 状态栏图标点击与失焦自动收起的竞态抑制守卫：
-/// 点击状态栏图标时，系统会先激活菜单栏宿主窗口导致 `applicationDidResignActive` 隐藏当前浮窗；
-/// 若随后的 `statusItemClicked` 见窗口已不可见而再次执行显示分支，就会表现为“点不闭反而重开”。
-/// 记录最近一次因失焦触发的自动收起时间戳，并在极短窗口内消费一次以完成原本的“点击关闭”意图。
-struct StatusItemResignToggleGuard {
-    static let defaultSuppressionWindow: TimeInterval = 0.25
-
-    private let suppressionWindow: TimeInterval
-    private var lastResignAutoHideUptime: TimeInterval?
-
-    init(suppressionWindow: TimeInterval = StatusItemResignToggleGuard.defaultSuppressionWindow) {
-        self.suppressionWindow = suppressionWindow
-    }
-
-    mutating func recordResignAutoHide(at uptime: TimeInterval) {
-        lastResignAutoHideUptime = uptime
-    }
-
-    mutating func clear() {
-        lastResignAutoHideUptime = nil
-    }
-
-    mutating func consumeRecentResignHide(at uptime: TimeInterval) -> Bool {
-        guard let recorded = lastResignAutoHideUptime else { return false }
-        lastResignAutoHideUptime = nil
-        let delta = uptime - recorded
-        return delta >= 0 && delta <= suppressionWindow
-    }
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindow: SearchWindow?
     private var floatingSearchWindow: FloatingSearchWindowController?
     private let presentationModeStore = WindowPresentationModeStore.shared
-    private var isSwitchingPresentationMode = false
+    private var presentation: PresentationController?
     private var statusItem: NSStatusItem?
-    private var statusItemToggleGuard = StatusItemResignToggleGuard()
     private lazy var engine = SearchEngine()
     private var preferencesController: PreferencesWindowController?
     private var dockCoordinator: DockVisibilityCoordinator?
@@ -232,31 +201,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                name: WindowPresentationModeStore.didChangeNotification, object: nil)
         registerGlobalShortcut()
 
-        mainWindow = SearchWindow(engine: engine)
-        mainWindow?.onWillShow = { [weak self] in
+        let mainWindow = SearchWindow(engine: engine)
+        self.mainWindow = mainWindow
+        mainWindow.onWillShow = { [weak self] in
             self?.dockCoordinator?.prepareForWindowPresentation() ?? false
         }
-        mainWindow?.onDidHide = { [weak self] in
+        mainWindow.onDidHide = { [weak self] in
             self?.dockCoordinator?.schedulePolicySync()
         }
-        mainWindow?.onRequestSwitchToFloatingBar = { [weak self] state in
-            self?.switchToFloatingBar(handoff: state)
+        mainWindow.onRequestSwitchToFloatingBar = { [weak self] state in
+            self?.presentation?.switchMode(to: .floatingBar, handoff: state)
         }
 
-        floatingSearchWindow = FloatingSearchWindowController(engine: engine)
-        floatingSearchWindow?.onRequestSwitchToStandardWindow = { [weak self] state in
-            self?.switchToStandardWindow(handoff: state)
+        let floatingSearchWindow = FloatingSearchWindowController(engine: engine)
+        self.floatingSearchWindow = floatingSearchWindow
+        floatingSearchWindow.onRequestSwitchToStandardWindow = { [weak self] state in
+            self?.presentation?.switchMode(to: .standardWindow, handoff: state)
         }
-        floatingSearchWindow?.onOpenIndexPreferences = { [weak self] pathHint in
+        floatingSearchWindow.onOpenIndexPreferences = { [weak self] pathHint in
             self?.openIndexPreferences(diagnosticPath: pathHint)
         }
 
-        if presentationModeStore.currentMode == .floatingBar {
-            floatingSearchWindow?.showWindow(nil)
-        } else {
-            mainWindow?.showWindow(nil)
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        let presentation = PresentationController(
+            standard: mainWindow,
+            floating: floatingSearchWindow,
+            modeStore: presentationModeStore,
+            isResignHideSuppressed: { [weak self] in
+                self?.dockCoordinator?.isPreservingActiveWindow == true || FDAGuideWindowController.isPresenting
+            }
+        )
+        self.presentation = presentation
+        presentation.presentInitial()
         engine.initialize()
 
         // 热启动直接就绪场景下，延迟 0.3 秒主动弹出授权提醒浮窗
@@ -279,11 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if presentationModeStore.currentMode == .floatingBar {
-            floatingSearchWindow?.showWindow(nil)
-        } else {
-            mainWindow?.showWindow(nil)
-        }
+        presentation?.reopen()
         return true
     }
 
@@ -292,27 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
-        if dockCoordinator?.isPreservingActiveWindow == true {
-            return
-        }
-        if FDAGuideWindowController.isPresenting {
-            return
-        }
-        var hiddenByResign = false
-        if floatingSearchWindow?.window?.isVisible == true,
-           floatingSearchWindow?.isDraggingOut != true {
-            floatingSearchWindow?.hideWindow(animated: false)
-            hiddenByResign = true
-        }
-        if mainWindow?.isPinned != true,
-           (engine.getConfig()?.window.hideOnBlur ?? true),
-           mainWindow?.window?.isVisible == true {
-            mainWindow?.hideWindow(animated: false)
-            hiddenByResign = true
-        }
-        if hiddenByResign {
-            statusItemToggleGuard.recordResignAutoHide(at: ProcessInfo.processInfo.systemUptime)
-        }
+        presentation?.resignActive()
     }
 
     // MARK: - Global Shortcut
@@ -502,79 +453,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Actions
 
     @objc private func toggleWindow() {
-        toggleWindow(anchorRect: nil)
+        presentation?.toggle()
     }
 
     private func toggleWindow(anchorRect: NSRect?, fromStatusItem: Bool = false) {
-        // 以窗口是否实际可见判定收起：点击状态栏图标不会激活应用，依赖 NSApp.isActive 会在失焦后误判为显示；
-        // 对无标题栏透明浮动面板不依赖 occlusionState，直接以 isVisible && isOnActiveSpace 判定，避免误判导致点不开或关不掉。
-        if let window = mainWindow?.window, window.isVisible, window.occlusionState.contains(.visible) {
-            statusItemToggleGuard.clear()
-            mainWindow?.hideWindow(animated: false)
-        } else if let panel = floatingSearchWindow?.window, panel.isVisible, panel.isOnActiveSpace {
-            statusItemToggleGuard.clear()
-            floatingSearchWindow?.hideWindow(animated: false)
-        } else {
-            if fromStatusItem && statusItemToggleGuard.consumeRecentResignHide(at: ProcessInfo.processInfo.systemUptime) {
-                return
-            }
-            statusItemToggleGuard.clear()
-            if presentationModeStore.currentMode == .floatingBar {
-                floatingSearchWindow?.showWindow(anchorRect: anchorRect)
-            } else {
-                mainWindow?.showWindow(nil)
-            }
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        presentation?.toggle(anchorRect: anchorRect, fromStatusItem: fromStatusItem)
     }
 
     @objc private func togglePresentationMode() {
-        if presentationModeStore.currentMode == .floatingBar {
-            let handoff = floatingSearchWindow?.currentHandoffState()
-                ?? SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto)
-            switchToStandardWindow(handoff: handoff)
-        } else {
-            let handoff = mainWindow?.currentHandoffState()
-                ?? SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto)
-            switchToFloatingBar(handoff: handoff)
-        }
-    }
-
-    private func switchToFloatingBar(handoff: SearchHandoffState) {
-        isSwitchingPresentationMode = true
-        presentationModeStore.currentMode = .floatingBar
-        isSwitchingPresentationMode = false
-        mainWindow?.hideWindow(animated: false)
-        floatingSearchWindow?.applyHandoffState(handoff)
-        floatingSearchWindow?.showWindow(nil)
-    }
-
-    private func switchToStandardWindow(handoff: SearchHandoffState) {
-        isSwitchingPresentationMode = true
-        presentationModeStore.currentMode = .standardWindow
-        isSwitchingPresentationMode = false
-        floatingSearchWindow?.hideWindow(animated: false)
-        mainWindow?.applyHandoffState(handoff)
-        mainWindow?.showWindow(nil)
+        presentation?.togglePresentationMode()
     }
 
     @objc private func onPresentationModeChanged() {
-        guard !isSwitchingPresentationMode else { return }
-        if presentationModeStore.currentMode == .floatingBar {
-            if mainWindow?.window?.isVisible == true {
-                let handoff = mainWindow?.currentHandoffState()
-                    ?? SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto)
-                mainWindow?.hideWindow(animated: false)
-                floatingSearchWindow?.applyHandoffState(handoff)
-                floatingSearchWindow?.showWindow(nil)
-            }
-        } else if floatingSearchWindow?.window?.isVisible == true {
-            let handoff = floatingSearchWindow?.currentHandoffState()
-                ?? SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto)
-            floatingSearchWindow?.hideWindow(animated: false)
-            mainWindow?.applyHandoffState(handoff)
-            mainWindow?.showWindow(nil)
-        }
+        presentation?.modeStoreDidChange()
     }
 
     @objc private func showAboutPanel() {

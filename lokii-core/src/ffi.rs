@@ -1,6 +1,4 @@
-use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,16 +6,15 @@ use crate::cache;
 use crate::config::{self, AppConfig, ConfigStore};
 use crate::indexer::IndexStore;
 use crate::metrics::WatcherMetrics;
-use crate::path_utils::path_starts_with_ci;
 use crate::permissions;
-use crate::scanner;
+use crate::primary_index;
 use crate::scope_diff::{
     diff_primary_scope_lexical, PrimaryScopeAction, PrimaryScopeSnapshot, VolumeConfirmReason,
 };
 use crate::search::{self, MultiSearchResult, SearchMode};
 use crate::startup;
 use crate::volume_manager::{VolumeCoordinator, VolumeState, VolumeStatusInfo};
-use crate::volumes::{self, VolumeKind};
+use crate::volumes::VolumeKind;
 use crate::watcher;
 
 // ── UniFFI Records ──────────────────────────────────────────────────────
@@ -458,305 +455,6 @@ fn convert_ranges(ranges: Vec<(usize, usize)>) -> Vec<FfiMatchRange> {
         .collect()
 }
 
-const MAX_LOCAL_SYMLINK_HOPS: usize = 40;
-const MAX_VOLUME_GUARD_HOPS: usize = 8;
-
-#[derive(Clone, Debug)]
-enum LexComp {
-    Root,
-    Parent,
-    Normal(OsString),
-}
-
-fn push_path_components_front(queue: &mut VecDeque<LexComp>, path: &Path) {
-    let mut comps = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::RootDir => comps.push(LexComp::Root),
-            Component::ParentDir => comps.push(LexComp::Parent),
-            Component::Normal(s) => comps.push(LexComp::Normal(s.to_os_string())),
-            Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-    for c in comps.into_iter().rev() {
-        queue.push_front(c);
-    }
-}
-
-/// Normalize `.` and `..` lexically without querying the filesystem.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir) | Some(Component::ParentDir)
-                ) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn assemble_normalized(prefix: &Path, remaining: &VecDeque<LexComp>) -> PathBuf {
-    let mut combined = prefix.to_path_buf();
-    for comp in remaining {
-        match comp {
-            LexComp::Root => combined = PathBuf::from("/"),
-            LexComp::Parent => {
-                combined.push("..");
-            }
-            LexComp::Normal(s) => combined.push(s),
-        }
-    }
-    normalize_lexical(&combined)
-}
-
-/// Extract `(<first_component>, <remaining_subpath>)` if `path` lies inside `/Volumes/<entry>`.
-fn volumes_first_component(path: &Path) -> Option<(&std::ffi::OsStr, PathBuf)> {
-    let mut comps = path.components();
-    if !matches!(comps.next(), Some(Component::RootDir)) {
-        return None;
-    }
-    let Some(Component::Normal(volumes_dir)) = comps.next() else {
-        return None;
-    };
-    if !volumes_dir.to_string_lossy().eq_ignore_ascii_case("Volumes") {
-        return None;
-    }
-    let Some(Component::Normal(first_entry)) = comps.next() else {
-        return None;
-    };
-    let mut rest = PathBuf::new();
-    for comp in comps {
-        rest.push(comp.as_os_str());
-    }
-    Some((first_entry, rest))
-}
-
-fn find_matching_slot<'a>(
-    candidate: &Path,
-    statuses: &'a [VolumeStatusInfo],
-) -> Option<&'a VolumeStatusInfo> {
-    let mut best_match: Option<(usize, &VolumeStatusInfo)> = None;
-    for status in statuses {
-        for slot_path in [
-            Some(status.configured_path.as_str()),
-            status.active_path.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path_starts_with_ci(candidate, Path::new(slot_path)) {
-                let depth = slot_path.len();
-                if best_match.is_none_or(|(best_len, _)| depth > best_len) {
-                    best_match = Some((depth, status));
-                }
-            }
-        }
-    }
-    best_match.map(|(_, status)| status)
-}
-
-fn matches_live_non_system_mount(
-    candidate: &Path,
-    live_mounts: &[volumes::MountedFsInfo],
-) -> bool {
-    live_mounts.iter().any(|m| {
-        !volumes::is_system_mount_point(&m.mount_point)
-            && path_starts_with_ci(candidate, Path::new(&m.mount_point))
-    })
-}
-
-fn has_volume_or_slot_boundary(
-    candidate: &Path,
-    statuses: &[VolumeStatusInfo],
-    live_mounts: &[volumes::MountedFsInfo],
-) -> bool {
-    find_matching_slot(candidate, statuses).is_some()
-        || matches_live_non_system_mount(candidate, live_mounts)
-        || volumes_first_component(candidate).is_some()
-}
-
-/// Inspect a top-level `/Volumes/<entry>` entry only when neither configured slots nor kernel
-/// mounts match it, so macOS boot volume symlinks (e.g. `/Volumes/Macintosh HD -> /`) can be
-/// resolved without ever calling `lstat`/`stat` on mounted or hung network mountpoints.
-fn read_volumes_boot_symlink(
-    top_entry: &Path,
-    live_mounts: &[volumes::MountedFsInfo],
-) -> Option<PathBuf> {
-    if matches_live_non_system_mount(top_entry, live_mounts) {
-        return None;
-    }
-    let meta = std::fs::symlink_metadata(top_entry).ok()?;
-    if !meta.file_type().is_symlink() {
-        return None;
-    }
-    std::fs::read_link(top_entry).ok()
-}
-
-enum VolumeGuard {
-    Allow,
-    Deny(String),
-    FollowBootSymlink(PathBuf),
-    LocalPath,
-}
-
-fn check_volume_guard_with(
-    candidate: &Path,
-    statuses: &[VolumeStatusInfo],
-    live_mounts: &[volumes::MountedFsInfo],
-    read_boot_symlink: &impl Fn(&Path) -> Option<PathBuf>,
-) -> VolumeGuard {
-    if let Some(status) = find_matching_slot(candidate, statuses) {
-        if matches!(
-            status.state,
-            VolumeState::Online | VolumeState::Syncing | VolumeState::NeedsConfirmation
-        ) {
-            return VolumeGuard::Allow;
-        }
-        return VolumeGuard::Deny(format!("Volume '{}' is offline", status.display_name));
-    }
-
-    if matches_live_non_system_mount(candidate, live_mounts) {
-        return VolumeGuard::Allow;
-    }
-
-    if let Some((first_entry, rest)) = volumes_first_component(candidate) {
-        let top_entry = Path::new("/Volumes").join(first_entry);
-        if let Some(target) = read_boot_symlink(&top_entry) {
-            let base = if target.is_absolute() {
-                target
-            } else {
-                Path::new("/Volumes").join(target)
-            };
-            let remapped = normalize_lexical(&base.join(rest));
-            return VolumeGuard::FollowBootSymlink(remapped);
-        }
-        return VolumeGuard::Deny(format!(
-            "Volume for path '{}' is not mounted",
-            candidate.to_string_lossy()
-        ));
-    }
-
-    VolumeGuard::LocalPath
-}
-
-/// Walk local path components safely to detect symlinks targeting offline or unmounted
-/// volumes, stopping immediately before querying metadata on any volume boundary.
-fn resolve_local_symlinks_safely(
-    normalized: &Path,
-    statuses: &[VolumeStatusInfo],
-    live_mounts: &[volumes::MountedFsInfo],
-) -> Result<PathBuf, FfiError> {
-    let mut queue = VecDeque::new();
-    push_path_components_front(&mut queue, normalized);
-    let mut resolved = PathBuf::new();
-    let mut symlink_hops = 0usize;
-
-    while let Some(comp) = queue.pop_front() {
-        match comp {
-            LexComp::Root => {
-                resolved = PathBuf::from("/");
-                continue;
-            }
-            LexComp::Parent => {
-                if !matches!(
-                    resolved.components().next_back(),
-                    None | Some(Component::RootDir) | Some(Component::ParentDir)
-                ) {
-                    resolved.pop();
-                } else if !resolved.has_root() {
-                    resolved.push("..");
-                }
-                continue;
-            }
-            LexComp::Normal(seg) => {
-                resolved.push(&seg);
-            }
-        }
-
-        if has_volume_or_slot_boundary(&resolved, statuses, live_mounts) {
-            return Ok(assemble_normalized(&resolved, &queue));
-        }
-
-        match std::fs::symlink_metadata(&resolved) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                symlink_hops += 1;
-                if symlink_hops > MAX_LOCAL_SYMLINK_HOPS {
-                    return Err(FfiError::IoError {
-                        message: format!(
-                            "Too many symbolic links while resolving '{}'",
-                            normalized.to_string_lossy()
-                        ),
-                    });
-                }
-                if let Ok(target) = std::fs::read_link(&resolved) {
-                    if target.is_absolute() {
-                        resolved.clear();
-                    } else {
-                        resolved.pop();
-                    }
-                    push_path_components_front(&mut queue, &target);
-                    let rewritten = assemble_normalized(&resolved, &queue);
-                    if has_volume_or_slot_boundary(&rewritten, statuses, live_mounts) {
-                        return Ok(rewritten);
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(_) => {
-                return Ok(assemble_normalized(&resolved, &queue));
-            }
-        }
-    }
-
-    Ok(normalize_lexical(&resolved))
-}
-
-fn ensure_path_accessible_with(
-    path: &str,
-    statuses: &[VolumeStatusInfo],
-    live_mounts: &[volumes::MountedFsInfo],
-    read_boot_symlink: &impl Fn(&Path) -> Option<PathBuf>,
-) -> Result<(), FfiError> {
-    let mut current = normalize_lexical(Path::new(path));
-
-    for _hop in 0..MAX_VOLUME_GUARD_HOPS {
-        match check_volume_guard_with(&current, statuses, live_mounts, read_boot_symlink) {
-            VolumeGuard::Allow => return Ok(()),
-            VolumeGuard::Deny(message) => return Err(FfiError::IoError { message }),
-            VolumeGuard::FollowBootSymlink(remapped) => {
-                current = remapped;
-            }
-            VolumeGuard::LocalPath => {
-                let resolved = resolve_local_symlinks_safely(&current, statuses, live_mounts)?;
-                if resolved == current {
-                    return Ok(());
-                }
-                current = resolved;
-            }
-        }
-    }
-
-    Err(FfiError::IoError {
-        message: format!("Too many symlink redirects while checking path '{path}'"),
-    })
-}
-
 /// RAII progress polling guard that emits live scan counts every 50ms and cleanly
 /// joins its background thread when the scan completes or unwinds.
 struct ProgressPoller {
@@ -879,8 +577,8 @@ impl LokiiCore {
             event_handler.on_watcher_error(err);
         }
         let config = self.config_store.read().clone();
-        let cache_file = self.cache_dir.join("index.cache");
-        let volumes_dir = self.cache_dir.join("volumes");
+        let cache_file = primary_index::cache_file(&self.cache_dir);
+        let volumes_dir = primary_index::volumes_dir(&self.cache_dir);
         let (primary_roots, excluded_mount_roots) =
             watcher::primary_scope_inputs(&config, &volumes_dir);
 
@@ -926,7 +624,7 @@ impl LokiiCore {
     fn for_test(
         cache_dir: PathBuf,
         config: AppConfig,
-        mount_lister: Arc<dyn Fn() -> Vec<volumes::MountedFsInfo> + Send + Sync>,
+        mount_lister: Arc<dyn Fn() -> Vec<crate::volumes::MountedFsInfo> + Send + Sync>,
     ) -> Self {
         Self {
             store: IndexStore::new(),
@@ -1050,8 +748,12 @@ impl LokiiCore {
                 let guard = self.store.read();
                 cache::encode_compact(&guard)
             };
-            let cache_file = self.cache_dir.join("index.cache");
-            startup::save_encoded_index_with_snapshot(&encoded, checkpoint, &snapshot, &cache_file);
+            primary_index::persist(
+                &encoded,
+                checkpoint,
+                &snapshot,
+                &primary_index::cache_file(&self.cache_dir),
+            );
         }
 
         match mode {
@@ -1068,12 +770,9 @@ impl LokiiCore {
     /// Guard file/Finder actions against offline or unmounted volume paths so we never
     /// wake Finder or stall on a disconnected share.
     fn ensure_path_accessible(&self, path: &str) -> Result<(), FfiError> {
-        let statuses = self.volumes.statuses();
-        // 可达性检查仅依赖挂载点路径，走免 getattrlist 的轻量内核快照，杜绝唤醒休眠外置机械硬盘
-        let live_mounts = self.volumes.mounted_volumes_fast();
-        ensure_path_accessible_with(path, &statuses, &live_mounts, &|top_entry| {
-            read_volumes_boot_symlink(top_entry, &live_mounts)
-        })
+        self.volumes
+            .ensure_path_accessible(path)
+            .map_err(|message| FfiError::IoError { message })
     }
 
     fn run_open_command(&self, args: &[&str], target_path: &str) -> Result<bool, FfiError> {
@@ -1109,20 +808,10 @@ impl LokiiCore {
             }
         }
 
-        let volumes_dir = self.cache_dir.join("volumes");
+        let volumes_dir = primary_index::volumes_dir(&self.cache_dir);
         let (primary_roots, excluded_mount_roots) =
             watcher::primary_scope_inputs(&config, &volumes_dir);
         let has_fda = permissions::has_full_disk_access();
-        let snapshot = PrimaryScopeSnapshot::from_inputs(
-            &config,
-            &primary_roots,
-            &excluded_mount_roots,
-            has_fda,
-        );
-        let checkpoint = cache::Checkpoint {
-            event_id: crate::fsevents::current_event_id(),
-            fingerprint: snapshot.fingerprint_fnv1a(),
-        };
 
         let progress = Arc::new(AtomicUsize::new(0));
         let poller = ProgressPoller::start(
@@ -1130,22 +819,21 @@ impl LokiiCore {
             Arc::clone(&progress),
             Arc::clone(&event_handler),
         );
-
-        let filter = Arc::new(crate::filter::CompiledFilter::from_primary_config(
+        let scan_res = primary_index::scan_config(
             &config,
             &primary_roots,
             &excluded_mount_roots,
-        ));
-        let scan_res = scanner::scan_compact(
-            &primary_roots,
-            filter,
-            config.index.include_hidden,
+            has_fda,
             progress,
         );
         drop(poller);
 
-        let fresh = match scan_res {
-            Ok(fresh) => fresh,
+        let primary_index::PrimaryScan {
+            index: fresh,
+            checkpoint,
+            snapshot,
+        } = match scan_res {
+            Ok(scanned) => scanned,
             Err(error) => {
                 event_handler.on_watcher_error(format!("Index rebuild failed: {error}"));
                 return false;
@@ -1153,6 +841,8 @@ impl LokiiCore {
         };
 
         // 先在锁外对新索引完成内存编码，随后立即发布新索引并通知 UI 就绪，最后在完全无锁状态下写盘与 sync_data()。
+        // 写出的是「扫描结果 + 扫描前检查点 + 扫描所依据的快照」这一自洽三元组，
+        // 即使随后服务线程已因配置变更裁剪了内存索引，下次启动也会按快照差异与事件重放收敛。
         let encoded = cache::encode_compact(&fresh);
 
         let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1169,9 +859,12 @@ impl LokiiCore {
 
         drop(guard);
         event_handler.on_index_ready(self.volumes.total_entry_count(&self.store));
-        let cache_file = self.cache_dir.join("index.cache");
-        let _ =
-            cache::save_encoded_compact_with_snapshot(&encoded, checkpoint, &snapshot, &cache_file);
+        primary_index::persist(
+            &encoded,
+            checkpoint,
+            &snapshot,
+            &primary_index::cache_file(&self.cache_dir),
+        );
         true
     }
 
@@ -1199,7 +892,7 @@ impl LokiiCore {
         let weak_volumes_for_batch = Arc::downgrade(&self.volumes);
         let store_for_batch = self.store.clone();
         let weak_volumes_for_cfg = Arc::downgrade(&self.volumes);
-        let cache_dir_for_persist = self.cache_dir.clone();
+        let cache_file_for_persist = primary_index::cache_file(&self.cache_dir);
 
         let reconcile_progress_handler = Arc::clone(&event_handler);
         let reconcile_ready_handler = Arc::clone(&event_handler);
@@ -1247,8 +940,7 @@ impl LokiiCore {
                 batch_handler.on_index_updated(total);
             },
             move |encoded, checkpoint, snapshot| {
-                let cache_file = cache_dir_for_persist.join("index.cache");
-                startup::save_encoded_index_with_snapshot(encoded, checkpoint, snapshot, &cache_file);
+                primary_index::persist(encoded, checkpoint, snapshot, &cache_file_for_persist);
             },
         );
         *self.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -1436,44 +1128,22 @@ impl LokiiCore {
             }
         })?;
         let has_fda = permissions::has_full_disk_access();
-        let statuses = self.volumes.statuses();
-        let live_mounts = self.volumes.mounted_volumes_fast();
-        let is_offline_volume = |candidate: &Path| -> bool {
-            if let Some(status) = find_matching_slot(candidate, &statuses) {
-                return matches!(status.state, VolumeState::Offline | VolumeState::Missing);
-            }
-            if let Some((first_entry, _)) = volumes_first_component(candidate) {
-                if !matches_live_non_system_mount(candidate, &live_mounts) {
-                    let top_entry = Path::new("/Volumes").join(first_entry);
-                    return read_volumes_boot_symlink(&top_entry, &live_mounts).is_none();
-                }
-            }
-            false
-        };
+        let is_offline_volume = self.volumes.offline_volume_probe();
         Ok(crate::filter::diagnose_path_runtime(&path, &draft, has_fda, is_offline_volume).into())
     }
 
     /// Save the primary index checkpoint and all dirty volume shard caches/manifest.
     pub fn persist_index(&self) {
-        if let Some(watcher) = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            // 先持索引读锁再取检查点与快照并完成内存编码，编码后二次校验无并发预裁/半途补扫再无锁落盘。
-            let payload = {
-                let index = self.store.read();
-                watcher
-                    .checkpoint_with_snapshot()
-                    .map(|(checkpoint, snapshot)| (cache::encode_compact(&index), checkpoint, snapshot))
-            };
-            if let Some((encoded, checkpoint, snapshot)) = payload {
-                if watcher.is_persist_safe() {
-                    let cache_file = self.cache_dir.join("index.cache");
-                    startup::save_encoded_index_with_snapshot(
-                        &encoded,
-                        checkpoint,
-                        &snapshot,
-                        &cache_file,
-                    );
-                }
-            }
+        let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((encoded, checkpoint, snapshot)) =
+            watcher.and_then(|watcher| watcher.encode_persistable(&self.store))
+        {
+            primary_index::persist(
+                &encoded,
+                checkpoint,
+                &snapshot,
+                &primary_index::cache_file(&self.cache_dir),
+            );
         }
         self.volumes.persist_all();
     }
@@ -1628,6 +1298,46 @@ pub fn preview_query_flags(query: String, mode: FfiSearchMode) -> FfiQueryPrevie
     }
 }
 
+impl From<search::FileType> for FfiFileType {
+    fn from(value: search::FileType) -> Self {
+        match value {
+            search::FileType::All => Self::All,
+            search::FileType::Document => Self::Document,
+            search::FileType::Code => Self::Code,
+            search::FileType::Image => Self::Image,
+            search::FileType::Media => Self::Media,
+            search::FileType::Archive => Self::Archive,
+            search::FileType::Folder => Self::Folder,
+        }
+    }
+}
+
+// 过滤值语法（分类别名、大小单位、修改时间表达式）只由核心解析：前端的过滤胶囊与浮层
+// 据此判定词元是否生效，保证界面呈现的过滤状态与实际检索使用的条件一致。
+
+/// 解析 `type:` 分类名或别名（如 doc / img / zip），未知分类返回 `None`。
+#[uniffi::export]
+pub fn parse_filter_category(category: String) -> Option<FfiFileType> {
+    search::FileType::from_category(category.trim()).map(Into::into)
+}
+
+/// 解析 `size:` 过滤值中的单个容量（`10m`、`1.5gb`、`300bytes` 等，十进制单位），无法解析返回 `None`。
+/// 比较运算符与区间由前端按「用户书写的阈值」呈现，核心检索时再换算为闭区间。
+#[uniffi::export]
+pub fn parse_filter_size_bytes(raw: String) -> Option<u64> {
+    search::filter::parse_size_bytes(&raw)
+}
+
+/// 判断 `mtime:` / `modified:` 过滤值是否为有效的相对时长或日历日期表达式。
+#[uniffi::export]
+pub fn is_valid_modified_filter(payload: String) -> bool {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    search::filter::parse_modified_token(&payload, now_secs).is_some()
+}
+
 /// Return `AppConfig::default()` as a strongly-typed UniFFI record so the frontend
 /// shares Rust's single source of truth with compile-time schema verification.
 #[uniffi::export]
@@ -1720,7 +1430,25 @@ fn deep_merge(base: serde_json::Value, patch: serde_json::Value) -> serde_json::
 mod tests {
     use super::*;
     use crate::compact_index::IndexError;
+    use crate::path_access::{check_volume_guard_with, ensure_path_accessible_with, VolumeGuard};
     use crate::volumes::VolumeManifest;
+
+    #[test]
+    fn filter_value_grammar_is_exported_from_the_core_parser() {
+        assert_eq!(parse_filter_category(" IMG ".into()), Some(FfiFileType::Image));
+        assert_eq!(parse_filter_category("zip".into()), Some(FfiFileType::Archive));
+        assert_eq!(parse_filter_category("spreadsheet".into()), None);
+
+        assert_eq!(parse_filter_size_bytes("10m".into()), Some(10_000_000));
+        assert_eq!(parse_filter_size_bytes("1.5GB".into()), Some(1_500_000_000));
+        assert_eq!(parse_filter_size_bytes("300bytes".into()), Some(300));
+        assert_eq!(parse_filter_size_bytes("huge".into()), None);
+
+        assert!(is_valid_modified_filter("<7d".into()));
+        assert!(is_valid_modified_filter("2024-02-29".into()));
+        assert!(!is_valid_modified_filter("2023-02-29".into()));
+        assert!(!is_valid_modified_filter("soon".into()));
+    }
 
     #[test]
     fn preview_query_flags_matches_smart_case_and_regex_sugar_rules() {
@@ -2877,7 +2605,7 @@ mod tests {
                 &mounts,
                 &boot_reader
             ),
-            Err(FfiError::IoError { .. })
+            Err(_)
         ));
     }
 

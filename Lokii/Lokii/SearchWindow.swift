@@ -62,6 +62,8 @@ final class SearchWindow: NSWindowController {
 
     // MARK: - Pin State & Window Level
     private(set) var isPinned: Bool = false
+    /// 失焦自动隐藏开关以磁盘配置为准，每次失焦时实时读取
+    var hideOnBlurEnabled: Bool { engine.getConfig()?.window.hideOnBlur ?? true }
     private let pinButton = NSButton()
     /// 窗口即将显示前的钩子（用于同步升格应用激活策略）；返回 true 表示本次刚从 `.accessory` 切至 `.regular`。
     var onWillShow: (() -> Bool)?
@@ -96,12 +98,8 @@ final class SearchWindow: NSWindowController {
     private let regexModeButton = RegexModeButton()
     private let filterButton = FilterTriggerButton()
     private let filterPopoverController = FilterPopoverController()
-    private var searchWorkItem: DispatchWorkItem?
-    static let maxRecentSearches = 8
-    static let maxHistoryDisplayLength = 36
-    private var currentMode: FfiSearchMode = .auto
-    private var currentCaseSensitivity: FfiCaseSensitivity = .auto
-    private var currentSort: FfiSearchSort = .relevance
+    /// 检索意图、防抖与代际淘汰统一由检索会话持有，本视窗只负责渲染
+    let session: SearchSession
     private var statusText: LocalizedText = .key("search.indexing") {
         didSet { updateStatusLabel() }
     }
@@ -113,7 +111,6 @@ final class SearchWindow: NSWindowController {
     private var loadingOverlay: NSView?
     private var overlayState: IndexingOverlayState?
     private var overlayShownAt: Date?
-    private var isColdStart: Bool = true  // Default true until startup mode known
     private var isInlineProgressActive: Bool = false
     private var originalSearchPlaceholder: String { L("search.placeholder") }
 
@@ -121,18 +118,16 @@ final class SearchWindow: NSWindowController {
         loadingOverlay != nil
     }
 
-    /// Tracks why the loading overlay is showing, so `onIndexReady` from
-    /// a concurrent initialize/verify doesn't accidentally dismiss a rebuild overlay.
-    private enum IndexingState { case idle, initializing, rebuilding, failed }
-    private var indexingState: IndexingState = .initializing {
-        didSet { updateEmptyState() }
-    }
+    /// 索引阶段由引擎的共享索引状态统一裁决（并发 initialize / rebuild 事件不会误结束对方阶段），本视窗只渲染
+    private var indexingState: IndexPhase { engine.indexStatus.phase }
+    private var indexStatusCancellables: Set<AnyCancellable> = []
     private var volumeStatusCancellable: AnyCancellable?
     /// 本次会话中用户点「稍后再说」收起的待确认卷 ID 集合；有新卷进入待确认或重启后自动重新展示。
     private var dismissedConfirmVolumeIds: Set<String> = []
 
     init(engine: SearchEngine) {
         self.engine = engine
+        self.session = SearchSession(engine: engine)
 
         let window = LokiiWindow(
             contentRect: Self.calculateDefaultWindowFrame(),
@@ -186,7 +181,7 @@ final class SearchWindow: NSWindowController {
         searchResultsViewController.onManageIndexRules = { [weak self] in
             let pathHint: String?
             if let self, self.lastExclusionHint != nil {
-                pathHint = Self.extractDiagnosticPathCandidate(from: self.searchField?.stringValue ?? "")
+                pathHint = SearchSession.diagnosticPathCandidate(from: self.searchField?.stringValue ?? "")
             } else {
                 pathHint = nil
             }
@@ -232,7 +227,7 @@ final class SearchWindow: NSWindowController {
             self?.focusSearchField()
         }
         searchResultsViewController.onEnableFuzzyMode = { [weak self] in
-            guard let self, self.currentMode != .fuzzy else { return }
+            guard let self, self.session.mode != .fuzzy else { return }
             self.toggleMode(.fuzzy)
         }
         searchResultsViewController.onOpenFilterPopover = { [weak self] in
@@ -283,19 +278,12 @@ final class SearchWindow: NSWindowController {
     }
 
     func currentHandoffState() -> SearchHandoffState {
-        SearchHandoffState(
-            query: searchField?.stringValue ?? "",
-            mode: currentMode,
-            caseSensitivity: currentCaseSensitivity
-        )
+        session.handoffState(query: searchField?.stringValue ?? "")
     }
 
     func applyHandoffState(_ state: SearchHandoffState) {
-        currentMode = state.mode
-        currentCaseSensitivity = state.caseSensitivity
-        currentSort = .relevance
+        session.apply(state)
         searchField.stringValue = state.query
-        lastQuery = state.query
         updateCaseSensitivityButtonState()
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
@@ -574,8 +562,7 @@ final class SearchWindow: NSWindowController {
             searchField: searchField,
             onSearch: { [weak self] query in
                 guard let self = self else { return }
-                self.currentSort = .relevance
-                self.lastQuery = query
+                self.session.adoptQuery(query)
                 if query.isEmpty {
                     self.searchResultsViewController.updateBottomPath(for: nil)
                     self.loadDefaultResults()
@@ -601,44 +588,15 @@ final class SearchWindow: NSWindowController {
 
     // MARK: - Recent Searches Menu (on the magnifying glass)
 
-    private let recentSearchesKey = "LokiiRecentSearches"
-    private var recentSearches: [String] {
-        get { Array((UserDefaults.standard.stringArray(forKey: recentSearchesKey) ?? []).prefix(Self.maxRecentSearches)) }
-        set { UserDefaults.standard.set(Array(newValue.prefix(Self.maxRecentSearches)), forKey: recentSearchesKey) }
-    }
-
-    /// 针对菜单展示层对超长历史检索词执行中间省略（保留首尾关键字符），
-    /// 防止深层目录路径将下拉菜单横向撑爆，完整检索词仍保存在 `representedObject` 与 `toolTip` 中。
-    static func truncatedHistoryDisplayTitle(_ query: String) -> String {
-        let maxLength = maxHistoryDisplayLength
-        guard query.count > maxLength else { return query }
-        let headCount = (maxLength - 1) / 2
-        let tailCount = maxLength - 1 - headCount
-        let head = query.prefix(headCount)
-        let tail = query.suffix(tailCount)
-        return "\(head)…\(tail)"
-    }
-
-    /// 归档当前检索词：
-    /// 1. 要求存在实际命中结果且首尾裁剪后长度 >= 2，拦截零命中错别字与单字符碎片；
-    /// 2. 前缀演进合并：仅移除与新词相同或为其更短前缀的旧记录（忽略大小写，如先搜 "v2ray" 后搜 "v2rayn"），
-    ///    保护已归档的更长完整检索词（如已存在 "lokii_promo_optimized.mp4" 时再搜 "lokii" 不会误删前者）；
-    /// 3. 队列未变化时跳过写盘与菜单重建，避免连续消费动作重复开销。
+    /// 记录当前检索词，队列变化时重建历史下拉菜单
     private func recordCurrentSearchQueryIfNeeded() {
-        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !splitViewController.rawResults.isEmpty, trimmed.count >= 2 else { return }
-        let lowerTrimmed = trimmed.lowercased()
-        let current = recentSearches
-        let updated = Array(([trimmed] + current.filter { !lowerTrimmed.hasPrefix($0.lowercased()) }).prefix(Self.maxRecentSearches))
-        guard updated != current else { return }
-        recentSearches = updated
+        guard session.history.record(searchField.stringValue, hasResults: !splitViewController.rawResults.isEmpty) else { return }
         setupRecentSearchesMenu()
     }
 
     @objc private func recentSearchSelected(_ sender: NSMenuItem) {
         guard let query = sender.representedObject as? String else { return }
-        currentSort = .relevance
-        lastQuery = query
+        session.adoptQuery(query)
         searchField.stringValue = query
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
@@ -649,12 +607,12 @@ final class SearchWindow: NSWindowController {
 
     @objc private func removeRecentSearchItem(_ sender: NSMenuItem) {
         guard let query = sender.representedObject as? String else { return }
-        recentSearches = recentSearches.filter { $0.caseInsensitiveCompare(query) != .orderedSame }
+        session.history.remove(query)
         setupRecentSearchesMenu()
     }
 
     @objc private func clearRecentSearches() {
-        recentSearches = []
+        session.history.clear()
         setupRecentSearchesMenu()
     }
 
@@ -666,7 +624,7 @@ final class SearchWindow: NSWindowController {
         headerItem.isEnabled = false
         menu.addItem(headerItem)
 
-        let history = recentSearches
+        let history = session.history.entries
         if history.isEmpty {
             let emptyItem = NSMenuItem(title: L("search.history.empty"), action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
@@ -679,7 +637,7 @@ final class SearchWindow: NSWindowController {
             trashIcon?.isTemplate = true
 
             for query in history {
-                let displayTitle = Self.truncatedHistoryDisplayTitle(query)
+                let displayTitle = RecentSearchHistory.truncatedDisplayTitle(query)
                 let item = NSMenuItem(title: displayTitle, action: #selector(recentSearchSelected(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = query
@@ -727,18 +685,17 @@ final class SearchWindow: NSWindowController {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(onLanguageChanged),
                        name: L10n.languageChangedNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onIndexProgress(_:)),
-                       name: SearchEngine.indexProgressNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onIndexReady(_:)),
-                       name: SearchEngine.indexReadyNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onIndexUpdated(_:)),
-                       name: SearchEngine.indexUpdatedNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onWatcherError(_:)),
-                       name: SearchEngine.watcherErrorNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onStartupMode(_:)),
-                       name: SearchEngine.startupModeNotification, object: nil)
-        nc.addObserver(self, selector: #selector(onInitializationFailed(_:)),
-                       name: SearchEngine.initializationFailedNotification, object: nil)
+        engine.indexStatus.effects
+            .sink { [weak self] effect in self?.render(effect) }
+            .store(in: &indexStatusCancellables)
+        engine.indexStatus.$phase
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                // @Published 在赋值前发出，推迟到本轮结束后按新阶段刷新空态
+                DispatchQueue.main.async { self?.updateEmptyState() }
+            }
+            .store(in: &indexStatusCancellables)
         nc.addObserver(self, selector: #selector(onConfigReloaded(_:)),
                        name: SearchEngine.configReloadedNotification, object: nil)
         nc.addObserver(self, selector: #selector(onVolumeStatusesChanged),
@@ -810,129 +767,80 @@ final class SearchWindow: NSWindowController {
         searchResultsViewController.updateStatusText(formatted)
     }
 
-    @objc private func onIndexProgress(_ note: Notification) {
-        guard indexingState != .failed else { return }
-        let phase = note.userInfo?["phase"] as? String ?? ""
-        let source = note.userInfo?["source"] as? String ?? ""
-        // 偏好设置页或外部入口触发手动重建时，同步将主视窗切入 rebuilding 态以保持双端进度与完成刷表一致
-        if indexingState == .idle && source == "rebuild" {
-            indexingState = .rebuilding
+    /// 渲染索引状态副作用：冷启动以全窗遮罩呈现进度，热启动与重建以内联指示器呈现
+    private func render(_ effect: IndexStatusEffect) {
+        switch effect {
+        case let .startup(isColdStart):
+            if isColdStart {
+                showLoadingOverlay(heading: L("search.buildingIndex"))
+            } else {
+                statusText = .key("search.loadingIndex")
+            }
+
+        case .rebuildStarted:
             searchResultsViewController.setRebuildEnabled(false)
             searchResultsViewController.setRebuildSpinning(true)
             showInlineProgress()
-        }
-        guard phase != "verifying", indexingState != .idle else { return }
-        if indexingState == .initializing && !isColdStart { return }
-        if indexingState == .rebuilding && source != "rebuild" { return }
-        if indexingState == .initializing && source == "rebuild" { return }
 
-        let count = note.userInfo?["scannedFiles"] as? UInt64 ?? 0
-        let formatted = formatFileCount(count)
+        case let .progress(scanned, isColdStartScan):
+            statusText = .formatted("search.indexingCount", formatFileCount(scanned))
+            if isColdStartScan {
+                overlayState?.scannedCount = scanned
+            }
 
-        statusText = .formatted("search.indexingCount", formatted)
-        // 冷启动期间额外把扫描计数同步到全屏建库遮罩卡片
-        if isColdStart && indexingState == .initializing {
-            overlayState?.scannedCount = count
+        case let .totalChanged(total):
+            statusText = .formatted("search.indexedCount", formatFileCount(total))
+            overlayState?.scannedCount = total
+
+        case let .finished(fromColdStart):
+            if fromColdStart {
+                hideLoadingOverlay()
+            } else {
+                hideInlineProgress()
+            }
+            searchResultsViewController.setRebuildSpinning(false)
+            searchResultsViewController.setRebuildEnabled(true)
+            searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
+            refreshCurrentResults()
+
+        case .refreshResults:
+            searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
+            refreshCurrentResults()
+
+        case .rebuildFailed:
+            hideInlineProgress()
+            searchResultsViewController.setRebuildSpinning(false)
+            searchResultsViewController.setRebuildEnabled(true)
+            statusText = .formatted("search.indexedCount", formatFileCount(engine.stats.totalCount))
+
+        case let .initializationFailed(message):
+            session.invalidate()
+            loadingOverlay?.removeFromSuperview()
+            loadingOverlay = nil
+            overlayState = nil
+            hideInlineProgress()
+            searchField.isEnabled = false
+            searchResultsViewController.setRebuildEnabled(false)
+            searchResultsViewController.setRebuildSpinning(false)
+            statusText = .key("search.initializationFailed")
+
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = L("search.initializationFailed")
+            alert.informativeText = L("search.initializationFailedHelp") + "\n\n" + message
+            alert.addButton(withTitle: L("ok"))
+            if let window {
+                alert.beginSheetModal(for: window)
+            }
         }
     }
 
-    @objc private func onIndexReady(_ note: Notification) {
-        let total = note.userInfo?["total"] as? UInt64 ?? 0
-        let source = note.userInfo?["source"] as? String ?? ""
-
-        guard indexingState != .failed else { return }
-        statusText = .formatted("search.indexedCount", formatFileCount(total))
-
-        // 完成事件必须与当前所处阶段同源：并发触发的 initialize/rebuild 事件
-        // 到达时仅刷新计数，不得据此结束当前阶段；但若外部触发的快速重建在进度轮询前即已完成，仍需刷新当前视图结果
-        switch indexingState {
-        case .idle:
-            if source == "rebuild" {
-                searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
-                let currentText = searchField.stringValue
-                if currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    loadDefaultResults()
-                } else {
-                    performSearch(query: currentText)
-                }
-            }
-            return
-        case .initializing where source == "rebuild":
-            return
-        case .rebuilding where source != "rebuild":
-            return
-        default:
-            break
-        }
-
-        // 冷启动以全窗遮罩呈现进度，热启动与重建以内联指示器呈现，故收起方式不同
-        if indexingState == .initializing && isColdStart {
-            hideLoadingOverlay()
-        } else {
-            hideInlineProgress()
-        }
-        searchResultsViewController.setRebuildSpinning(false)
-        searchResultsViewController.setRebuildEnabled(true)
-        searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
-        indexingState = .idle
+    private func refreshCurrentResults() {
         let currentText = searchField.stringValue
         if currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             loadDefaultResults()
         } else {
             performSearch(query: currentText)
-        }
-    }
-
-    @objc private func onIndexUpdated(_ note: Notification) {
-        guard indexingState != .failed else { return }
-        let total = note.userInfo?["total"] as? UInt64 ?? 0
-        statusText = .formatted("search.indexedCount", formatFileCount(total))
-        overlayState?.scannedCount = total
-    }
-
-    @objc private func onWatcherError(_ note: Notification) {
-        guard indexingState == .rebuilding else { return }
-        let source = note.userInfo?["source"] as? String ?? ""
-        guard source == "rebuild" else { return }
-        hideInlineProgress()
-        searchResultsViewController.setRebuildSpinning(false)
-        searchResultsViewController.setRebuildEnabled(true)
-        indexingState = .idle
-        statusText = .formatted("search.indexedCount", formatFileCount(engine.stats.totalCount))
-    }
-
-    @objc private func onStartupMode(_ note: Notification) {
-        guard indexingState != .failed else { return }
-        let coldStart = note.userInfo?["isColdStart"] as? Bool ?? true
-        isColdStart = coldStart
-        if coldStart {
-            // Cold start — show overlay
-            showLoadingOverlay(heading: L("search.buildingIndex"))
-        } else {
-            statusText = .key("search.loadingIndex")
-        }
-    }
-
-    @objc private func onInitializationFailed(_ note: Notification) {
-        indexingState = .failed
-        searchWorkItem?.cancel()
-        loadingOverlay?.removeFromSuperview()
-        loadingOverlay = nil
-        overlayState = nil
-        hideInlineProgress()
-        searchField.isEnabled = false
-        searchResultsViewController.setRebuildEnabled(false)
-        searchResultsViewController.setRebuildSpinning(false)
-        statusText = .key("search.initializationFailed")
-
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = L("search.initializationFailed")
-        alert.informativeText = L("search.initializationFailedHelp") + "\n\n"
-            + (note.userInfo?["message"] as? String ?? "")
-        alert.addButton(withTitle: L("ok"))
-        if let window {
-            alert.beginSheetModal(for: window)
         }
     }
 
@@ -1239,10 +1147,7 @@ final class SearchWindow: NSWindowController {
             return
         }
 
-        indexingState = .rebuilding
-        searchResultsViewController.setRebuildEnabled(false)
-        searchResultsViewController.setRebuildSpinning(true)
-        showInlineProgress()
+        guard engine.indexStatus.beginRebuild() else { return }
         statusText = .key("search.indexing")
         if includeExternal {
             engine.rebuildIndex()
@@ -1252,8 +1157,6 @@ final class SearchWindow: NSWindowController {
     }
 
     // MARK: - Search
-
-    private var lastQuery: String = ""
 
     @objc private func searchChanged() {
         guard indexingState != .failed else { return }
@@ -1268,10 +1171,7 @@ final class SearchWindow: NSWindowController {
         if filterPopoverController.isShown {
             filterPopoverController.syncStateFromQuery(query)
         }
-        guard query != lastQuery else { return }
-        lastQuery = query
-        currentSort = .relevance
-        searchWorkItem?.cancel()
+        guard session.noteQuery(query) else { return }
 
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             filterPopoverController.syncStateFromQuery("")
@@ -1282,32 +1182,10 @@ final class SearchWindow: NSWindowController {
             return
         }
 
-        let item = DispatchWorkItem { [weak self] in
-            self?.performSearch(query: query)
-        }
-        searchWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: item)
+        performSearch(query: query, debounce: true)
     }
 
-    /// 递增检索代际令牌，用于淘汰陈旧后台检索并杜绝过期结果在主线程触发冗余刷表
-    private let searchGenerationLock = NSLock()
-    private var latestSearchGeneration: UInt64 = 0
     private var lastSearchError: String? = nil
-
-    private func nextSearchGeneration() -> UInt64 {
-        searchGenerationLock.lock()
-        latestSearchGeneration &+= 1
-        let gen = latestSearchGeneration
-        searchGenerationLock.unlock()
-        return gen
-    }
-
-    private func isCurrentSearchGeneration(_ generation: UInt64) -> Bool {
-        searchGenerationLock.lock()
-        let isCurrent = (latestSearchGeneration == generation)
-        searchGenerationLock.unlock()
-        return isCurrent
-    }
 
     private func updateMatchCountText(_ count: Int) {
         if count == 1 {
@@ -1339,7 +1217,7 @@ final class SearchWindow: NSWindowController {
             guard !isApplyingIdleEmptyState else { return }
             isApplyingIdleEmptyState = true
             defer { isApplyingIdleEmptyState = false }
-            _ = nextSearchGeneration()
+            session.invalidate()
             lastExclusionHint = nil
             lastSearchError = nil
             searchMatchText = nil
@@ -1349,15 +1227,12 @@ final class SearchWindow: NSWindowController {
             searchResultsViewController.updateBottomPath(for: nil)
             return
         }
-        let generation = nextSearchGeneration()
         let shouldBuildTree = splitViewController.needsDirectoryTree
-        let sort = currentSort
+        let sort = session.sort
+        let request = SearchSession.Request(query: "*", mode: .wildcard, caseSensitivity: .auto, sort: sort)
+        let engine = self.engine
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let response = self.engine.search(query: "*", mode: .wildcard, sort: sort)
-            guard self.isCurrentSearchGeneration(generation) else { return }
-
+        session.run(request, prepare: { response, isCurrent -> (items: [FfiSearchResult], tree: ResultDirectoryTree?)? in
             let sorted: [FfiSearchResult]
             if sort == .relevance {
                 // 默认未检索状态下按修改时间倒序排列（最近活跃优先），时间相同时按文件名自然字母顺序排列
@@ -1370,10 +1245,10 @@ final class SearchWindow: NSWindowController {
             } else {
                 sorted = response.results
             }
-            guard self.isCurrentSearchGeneration(generation) else { return }
+            guard isCurrent() else { return nil }
 
             // 循环外一次性预归一化卷状态快照；无外部卷且后端已返回空高亮区间时零拷贝直通
-            let volumeStatuses = self.engine.getVolumeStatuses()
+            let volumeStatuses = engine.getVolumeStatuses()
             let items: [FfiSearchResult]
             if volumeStatuses.isEmpty && sorted.allSatisfy({ $0.matchPositions.isEmpty && $0.parentMatchPositions.isEmpty }) {
                 items = sorted
@@ -1400,77 +1275,67 @@ final class SearchWindow: NSWindowController {
                     )
                 }
             }
-            guard self.isCurrentSearchGeneration(generation) else { return }
+            guard isCurrent() else { return nil }
 
             let tree: ResultDirectoryTree? = (shouldBuildTree && !items.isEmpty)
                 ? ResultDirectoryTree.build(from: items)
                 : nil
-            guard self.isCurrentSearchGeneration(generation) else { return }
-
-            DispatchQueue.main.async {
-                guard self.indexingState != .failed, self.isCurrentSearchGeneration(generation) else { return }
-                self.updateFilterButtonState(forQuery: self.searchField.stringValue)
-                self.lastExclusionHint = nil
-                self.lastSearchError = nil
-                self.updateEmptyState()
-                self.splitViewController.updateSearchResults(
-                    rawResults: items,
-                    tree: tree,
-                    deferTreeBuild: !shouldBuildTree,
-                    autoSelectFirstRow: false,
-                    preserveSortDescriptors: sort != .relevance,
-                    skipLocalSort: sort != .relevance
-                )
-                if self.sidebarTreeViewController.selectedPath == nil {
-                    self.searchMatchText = nil
-                }
-                self.updateStatusLabel()
+            return (items, tree)
+        }, deliver: { [weak self] payload in
+            guard let self, self.indexingState != .failed else { return }
+            self.updateFilterButtonState(forQuery: self.searchField.stringValue)
+            self.lastExclusionHint = nil
+            self.lastSearchError = nil
+            self.updateEmptyState()
+            self.splitViewController.updateSearchResults(
+                rawResults: payload.items,
+                tree: payload.tree,
+                deferTreeBuild: !shouldBuildTree,
+                autoSelectFirstRow: false,
+                preserveSortDescriptors: sort != .relevance,
+                skipLocalSort: sort != .relevance
+            )
+            if self.sidebarTreeViewController.selectedPath == nil {
+                self.searchMatchText = nil
             }
-        }
+            self.updateStatusLabel()
+        })
     }
 
-    private func performSearch(query: String, autoSelectFirstRow: Bool = true) {
+    private func performSearch(query: String, autoSelectFirstRow: Bool = true, debounce: Bool = false) {
         guard indexingState != .failed else { return }
-        let generation = nextSearchGeneration()
-        let mode = currentMode
-        let caseSensitivity = currentCaseSensitivity
-        let sort = currentSort
+        let request = session.request(for: query)
         let shouldBuildTree = splitViewController.needsDirectoryTree
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let response = self.engine.search(query: query, mode: mode, caseSensitivity: caseSensitivity, sort: sort)
-            guard self.isCurrentSearchGeneration(generation) else { return }
-
+        session.run(request, debounce: debounce, prepare: { response, _ -> (response: FfiSearchResponse, tree: ResultDirectoryTree?)? in
             let tree: ResultDirectoryTree? = (shouldBuildTree && !response.results.isEmpty)
                 ? ResultDirectoryTree.build(from: response.results)
                 : nil
-            guard self.isCurrentSearchGeneration(generation) else { return }
+            return (response, tree)
+        }, deliver: { [weak self] payload in
+            guard let self, self.indexingState != .failed else { return }
+            let response = payload.response
+            self.lastExclusionHint = response.hint
+            self.lastSearchError = response.error
+            self.updateEmptyState()
+            self.splitViewController.updateSearchResults(
+                rawResults: response.results,
+                tree: payload.tree,
+                deferTreeBuild: !shouldBuildTree,
+                autoSelectFirstRow: autoSelectFirstRow,
+                preserveSortDescriptors: request.sort != .relevance,
+                skipLocalSort: request.sort != .relevance
+            )
+            self.updateFilterButtonState(forQuery: self.searchField.stringValue)
+            self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
+            self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
 
-            DispatchQueue.main.async {
-                guard self.indexingState != .failed, self.isCurrentSearchGeneration(generation) else { return }
-                self.lastExclusionHint = response.hint
-                self.lastSearchError = response.error
-                self.updateEmptyState()
-                self.splitViewController.updateSearchResults(
-                    rawResults: response.results,
-                    tree: tree,
-                    deferTreeBuild: !shouldBuildTree,
-                    autoSelectFirstRow: autoSelectFirstRow,
-                    preserveSortDescriptors: sort != .relevance,
-                    skipLocalSort: sort != .relevance
-                )
-                self.updateFilterButtonState(forQuery: self.searchField.stringValue)
-                self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
-                self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
-
-                if let error = response.error {
-                    self.searchMatchText = .verbatim(error)
-                } else {
-                    self.updateMatchCountText(self.searchResultsViewController.results.count)
-                }
+            if let error = response.error {
+                self.searchMatchText = .verbatim(error)
+            } else {
+                self.updateMatchCountText(self.searchResultsViewController.results.count)
             }
-        }
+        })
     }
 
     // MARK: - Actions
@@ -1529,14 +1394,7 @@ final class SearchWindow: NSWindowController {
     }
 
     private func cycleCaseSensitivity() {
-        switch currentCaseSensitivity {
-        case .auto:
-            currentCaseSensitivity = .sensitive
-        case .sensitive:
-            currentCaseSensitivity = .insensitive
-        case .insensitive:
-            currentCaseSensitivity = .auto
-        }
+        session.cycleCaseSensitivity()
         updateCaseSensitivityButtonState()
         if let query = searchField?.stringValue, !query.isEmpty {
             performSearch(query: query)
@@ -1544,24 +1402,10 @@ final class SearchWindow: NSWindowController {
     }
 
     private func updateCaseSensitivityButtonState(responseCaseSensitive: Bool? = nil) {
-        switch currentCaseSensitivity {
-        case .sensitive:
-            caseSensitivityButton.visualState = .locked
-        case .insensitive:
-            caseSensitivityButton.visualState = .inactiveSlashed
-        case .auto:
-            if let effective = responseCaseSensitive {
-                caseSensitivityButton.visualState = effective ? .autoActive : .inactive
-            } else {
-                let query = searchField?.stringValue ?? ""
-                let hasUpper = Self.hasEffectiveUppercase(query: query, mode: currentMode)
-                caseSensitivityButton.visualState = hasUpper ? .autoActive : .inactive
-            }
-        }
-    }
-
-    static func hasEffectiveUppercase(query: String, mode: FfiSearchMode = .auto) -> Bool {
-        previewQueryFlags(query: query, mode: mode).hasEffectiveUppercase
+        caseSensitivityButton.visualState = session.caseIndicator(
+            query: searchField?.stringValue ?? "",
+            responseCaseSensitive: responseCaseSensitive
+        )
     }
 
     // MARK: - Fuzzy & Regex Mode Actions & State
@@ -1575,12 +1419,12 @@ final class SearchWindow: NSWindowController {
     }
 
     private func toggleMode(_ mode: FfiSearchMode) {
-        currentMode = (currentMode == mode) ? .auto : mode
+        session.toggleMode(mode)
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
         searchResultsViewController.updateEmptyContext(
             query: searchField?.stringValue ?? "",
-            isFuzzyActive: currentMode == .fuzzy
+            isFuzzyActive: session.mode == .fuzzy
         )
         if let query = searchField?.stringValue, !query.isEmpty {
             performSearch(query: query)
@@ -1588,22 +1432,14 @@ final class SearchWindow: NSWindowController {
     }
 
     private func updateFuzzyModeButtonState() {
-        fuzzyModeButton.visualState = (currentMode == .fuzzy) ? .locked : .inactive
+        fuzzyModeButton.visualState = session.fuzzyIndicator
     }
 
     private func updateRegexModeButtonState(effectiveMode: FfiSearchMode? = nil) {
-        if currentMode == .regex {
-            regexModeButton.visualState = .locked
-        } else if let effective = effectiveMode {
-            regexModeButton.visualState = (effective == .regex) ? .autoActive : .inactive
-        } else {
-            let hasSugar = Self.hasRegexSugar(query: searchField?.stringValue ?? "")
-            regexModeButton.visualState = hasSugar ? .autoActive : .inactive
-        }
-    }
-
-    static func hasRegexSugar(query: String) -> Bool {
-        previewQueryFlags(query: query, mode: .auto).hasRegexSugar
+        regexModeButton.visualState = session.regexIndicator(
+            query: searchField?.stringValue ?? "",
+            effectiveMode: effectiveMode
+        )
     }
 
     // MARK: - Filter Popover Actions & State
@@ -1648,37 +1484,10 @@ final class SearchWindow: NSWindowController {
     /// 最近一次空结果检索命中的排除规则；索引状态变化后重算空态时沿用它，避免退回普通无结果
     private var lastExclusionHint: String?
 
-    /// 从搜索框文本中提取首个包含 `/` 的路径词元（兼容 `in:` 前缀与带引号的含空格路径）
-    static func extractDiagnosticPathCandidate(from query: String) -> String? {
-        var tokens: [String] = []
-        var current = ""
-        var inQuotes = false
-        for ch in query {
-            if ch == "\"" {
-                inQuotes.toggle()
-                continue
-            }
-            if ch.isWhitespace && !inQuotes {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-            } else {
-                current.append(ch)
-            }
-        }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-        return tokens
-            .map { $0.hasPrefix("in:") ? String($0.dropFirst(3)) : $0 }
-            .first { $0.contains("/") }
-    }
-
     private func updateEmptyState() {
         searchResultsViewController.updateEmptyContext(
             query: searchField?.stringValue ?? "",
-            isFuzzyActive: currentMode == .fuzzy
+            isFuzzyActive: session.mode == .fuzzy
         )
         switch indexingState {
         case .initializing, .rebuilding:
@@ -1828,7 +1637,7 @@ extension SearchWindow: SearchMainSplitViewControllerDelegate {
 
     func searchMainSplitViewDidChangeServerSort(_ sort: FfiSearchSort) {
         guard indexingState != .failed else { return }
-        currentSort = sort
+        session.sort = sort
         let query = searchField.stringValue
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             loadDefaultResults()
@@ -1838,7 +1647,7 @@ extension SearchWindow: SearchMainSplitViewControllerDelegate {
     }
 
     func searchMainSplitViewDidSwitchToClientSort() {
-        currentSort = .relevance
+        session.sort = .relevance
     }
 }
 
@@ -1903,9 +1712,8 @@ extension SearchWindow: NSSearchFieldDelegate {
         // 方向上键语义命令：当输入为空时，按向上键回填上一次搜索词
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
             let length = (textView.string as NSString).length
-            if length == 0, let lastQuery = recentSearches.first {
-                currentSort = .relevance
-                self.lastQuery = lastQuery
+            if length == 0, let lastQuery = session.history.entries.first {
+                session.adoptQuery(lastQuery)
                 searchField.stringValue = lastQuery
                 focusSearchField()
                 performSearch(query: lastQuery)
