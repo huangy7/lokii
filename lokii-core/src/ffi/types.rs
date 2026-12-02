@@ -312,6 +312,67 @@ pub trait EventHandler: Send + Sync {
     fn on_volume_statuses_changed(&self);
 }
 
+// ── Large Files UniFFI Types ─────────────────────────────────────────
+
+/// Pure in-memory scope and threshold parameters passed across UniFFI for large file discovery.
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiLargeFilesRequest {
+    pub include_primary: bool,
+    pub volume_ids: Vec<String>,
+    pub scope_path: Option<String>,
+    pub min_size_bytes: u64,
+    pub category: Option<String>,
+    pub max_results: u32,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiLargeFileItem {
+    pub path: String,
+    pub name: String,
+    pub parent: String,
+    pub extension: String,
+    pub size: u64,
+    pub modified: u64,
+    pub created_at: u64,
+    pub volume_id: Option<String>,
+    pub volume_name: Option<String>,
+}
+
+#[derive(uniffi::Record, Clone, Debug, Default)]
+pub struct FfiLargeFilesCategoryStat {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+#[derive(uniffi::Record, Clone, Debug, Default)]
+pub struct FfiLargeFilesCategoryBreakdown {
+    pub all: FfiLargeFilesCategoryStat,
+    pub video: FfiLargeFilesCategoryStat,
+    pub audio: FfiLargeFilesCategoryStat,
+    pub image: FfiLargeFilesCategoryStat,
+    pub document: FfiLargeFilesCategoryStat,
+    pub archive: FfiLargeFilesCategoryStat,
+    pub code: FfiLargeFilesCategoryStat,
+    pub other: FfiLargeFilesCategoryStat,
+}
+
+#[derive(uniffi::Record, Clone, Debug, Default)]
+pub struct FfiLargeFilesStats {
+    pub matched_files: u64,
+    pub matched_bytes: u64,
+    pub truncated_count: u64,
+    pub skipped_offline_volumes: u64,
+    pub duration_ms: u64,
+    pub categories: FfiLargeFilesCategoryBreakdown,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiLargeFilesResponse {
+    pub items: Vec<FfiLargeFileItem>,
+    pub stats: FfiLargeFilesStats,
+    pub error: Option<String>,
+}
+
 // ── Conversion helpers ──────────────────────────────────────────────────
 
 impl From<&FfiSearchMode> for SearchMode {
@@ -574,6 +635,82 @@ impl From<AppConfig> for FfiAppConfig {
             hide_on_blur: cfg.window.hide_on_blur,
             remember_position: cfg.window.remember_position,
         },
+        }
+    }
+}
+
+impl From<FfiLargeFilesRequest> for crate::large_files::LargeFilesRequest {
+    fn from(req: FfiLargeFilesRequest) -> Self {
+        Self {
+            include_primary: req.include_primary,
+            volume_ids: req.volume_ids,
+            scope_path: req.scope_path,
+            min_size_bytes: req.min_size_bytes,
+            category: req.category,
+            max_results: req.max_results,
+        }
+    }
+}
+
+impl From<crate::large_files::LargeFileItem> for FfiLargeFileItem {
+    fn from(item: crate::large_files::LargeFileItem) -> Self {
+        Self {
+            path: item.path,
+            name: item.name,
+            parent: item.parent,
+            extension: item.extension,
+            size: item.size,
+            modified: item.modified,
+            created_at: item.created_at,
+            volume_id: item.volume_id,
+            volume_name: item.volume_name,
+        }
+    }
+}
+
+impl From<crate::large_files::LargeFilesCategoryStat> for FfiLargeFilesCategoryStat {
+    fn from(stat: crate::large_files::LargeFilesCategoryStat) -> Self {
+        Self {
+            count: stat.count,
+            bytes: stat.bytes,
+        }
+    }
+}
+
+impl From<crate::large_files::LargeFilesCategoryBreakdown> for FfiLargeFilesCategoryBreakdown {
+    fn from(breakdown: crate::large_files::LargeFilesCategoryBreakdown) -> Self {
+        Self {
+            all: breakdown.all.into(),
+            video: breakdown.video.into(),
+            audio: breakdown.audio.into(),
+            image: breakdown.image.into(),
+            document: breakdown.document.into(),
+            archive: breakdown.archive.into(),
+            code: breakdown.code.into(),
+            other: breakdown.other.into(),
+        }
+    }
+}
+
+impl From<crate::large_files::LargeFilesStats> for FfiLargeFilesStats {
+    fn from(stats: crate::large_files::LargeFilesStats) -> Self {
+        Self {
+            matched_files: stats.matched_files,
+            matched_bytes: stats.matched_bytes,
+            truncated_count: stats.truncated_count,
+            skipped_offline_volumes: stats.skipped_offline_volumes,
+            duration_ms: stats.duration_ms,
+            categories: stats.categories.into(),
+        }
+    }
+}
+
+impl From<crate::large_files::LargeFilesReport> for FfiLargeFilesResponse {
+    fn from(report: crate::large_files::LargeFilesReport) -> Self {
+        Self {
+            items: report.items.into_iter().map(Into::into).collect(),
+            stats: report.stats.into(),
+            error: None,
         }
     }
 }

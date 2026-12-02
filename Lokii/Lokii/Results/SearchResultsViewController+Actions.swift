@@ -316,124 +316,61 @@ extension SearchResultsViewController {
         onExcludeDirectory?(dirURL.path)
     }
 
+    @objc func findLargeFilesInDirectorySelected(_ sender: Any? = nil) {
+        guard selectedResults.count == 1,
+              let item = selectedResults.first,
+              !isResultOffline(item),
+              let targetDir = scopeFilterDirectory(for: item) else {
+            return
+        }
+        onFindLargeFilesInDirectory?(targetDir)
+    }
+
     @objc func moveToTrashSelected(_ sender: Any? = nil) {
         guard !isTrashPreflightInFlight else { return }
         let selected = selectedResults
         guard requireAllOnline(selected) else { return }
 
+        let targets = selected.map { SafeTrashTarget(path: $0.path, name: $0.name, isDir: $0.isDir) }
         let datalessChecker = self.datalessCheckHandler
+        let trashHandler = self.trashItemHandler
+        let customConfirmTrash = self.confirmTrashHandler
+        let customConfirmDataless = self.confirmDatalessTrashHandler
+
         isTrashPreflightInFlight = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let datalessCount = datalessChecker(selected)
-            DispatchQueue.main.async { [weak self] in
+        SafeTrashService.executeTrashBatch(
+            targets: targets,
+            in: view.window,
+            // 测试注入 confirmTrashHandler 时即便选中不超过阈值也需触发自定义确认回调
+            alwaysConfirmMessage: customConfirmTrash != nil ? L("search.trash.confirmMessage") : nil,
+            datalessCounter: { _ in
+                datalessChecker(selected)
+            },
+            trashHandler: trashHandler,
+            confirmStandard: customConfirmTrash.map { handler in
+                { count, _, proceed in
+                    handler(count, proceed)
+                }
+            },
+            confirmDataless: customConfirmDataless.map { handler in
+                { totalCount, datalessCount, proceed in
+                    handler(totalCount, datalessCount, proceed)
+                }
+            },
+            onPreflightCompleted: { [weak self] in
+                self?.isTrashPreflightInFlight = false
+            },
+            completion: { [weak self] outcome in
                 guard let self = self else { return }
-                self.isTrashPreflightInFlight = false
-                let proceedToTrash: (Bool) -> Void = { [weak self] confirmed in
-                    guard let self = self, confirmed else { return }
-                    self.performMoveToTrash(selected)
+                if !outcome.trashedPaths.isEmpty {
+                    self.applyTrashedItems(outcome.trashedPaths)
+                    SafeTrashService.playTrashSound()
                 }
-                if datalessCount > 0 {
-                    self.confirmDatalessTrashIfNeeded(
-                        totalCount: selected.count,
-                        datalessCount: datalessCount,
-                        completion: proceedToTrash
-                    )
-                } else {
-                    self.confirmTrashIfNeeded(count: selected.count, completion: proceedToTrash)
+                if !outcome.failures.isEmpty {
+                    SafeTrashService.showTrashErrors(outcome.failures, in: self.view.window)
                 }
             }
-        }
-    }
-
-    private func performMoveToTrash(_ selected: [FfiSearchResult]) {
-        let handler = self.trashItemHandler
-        // 调度至后台用户交互队列执行同步阻塞式文件系统 I/O，规避大目录或外接磁盘下的主线程掉帧
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var trashedPaths = Set<String>()
-            var errors: [(String, Error)] = []
-
-            for item in selected {
-                let url = URL(fileURLWithPath: item.path)
-                do {
-                    _ = try handler(url)
-                    trashedPaths.insert(item.path)
-                } catch {
-                    let nsError = error as NSError
-                    if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
-                        // 边界守卫与自愈容错：若目标文件在物理文件系统上已不存在（如已在终端被清理），
-                        // 表明该项目在源路径消除的业务诉求已达成，直接顺势将其作为已移除项从视图与结果集中剔除，
-                        // 规避误报弹窗打扰用户
-                        trashedPaths.insert(item.path)
-                    } else {
-                        errors.append((item.name, error))
-                    }
-                }
-            }
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                if !trashedPaths.isEmpty {
-                    self.applyTrashedItems(trashedPaths)
-                    self.playTrashSound()
-                }
-                if !errors.isEmpty {
-                    self.showTrashErrors(errors)
-                }
-            }
-        }
-    }
-
-    /// 批量删除安全阈值确认：超过 5 项时弹出原生警示表单，防止误触全选造成破坏性删除
-    private func confirmTrashIfNeeded(count: Int, completion: @escaping (Bool) -> Void) {
-        if let customHandler = confirmTrashHandler {
-            customHandler(count, completion)
-            return
-        }
-        guard count > 5, let window = view.window else {
-            completion(true)
-            return
-        }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = String(format: L("search.trash.confirmTitle"), count)
-        alert.informativeText = L("search.trash.confirmMessage")
-        alert.addButton(withTitle: L("search.trash.confirmButton"))
-        alert.addButton(withTitle: L("search.trash.cancelButton"))
-        alert.beginSheetModal(for: window) { response in
-            completion(response == .alertFirstButtonReturn)
-        }
-    }
-
-    /// 仅云端占位文件删除警示：提醒用户移入废纸篓不会释放本地空间且会删除云端副本
-    private func confirmDatalessTrashIfNeeded(
-        totalCount: Int,
-        datalessCount: Int,
-        completion: @escaping (Bool) -> Void
-    ) {
-        if let customHandler = confirmDatalessTrashHandler {
-            customHandler(totalCount, datalessCount, completion)
-            return
-        }
-        guard let window = view.window else {
-            completion(true)
-            return
-        }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        if totalCount == 1 {
-            alert.messageText = L("search.trash.dataless.singleTitle")
-        } else if datalessCount == 1 {
-            alert.messageText = String(format: L("search.trash.dataless.multiOneTitle"), totalCount)
-        } else {
-            alert.messageText = String(format: L("search.trash.dataless.multiTitle"), totalCount, datalessCount)
-        }
-        alert.informativeText = L("search.trash.dataless.message")
-        let confirmButton = alert.addButton(withTitle: L("search.trash.dataless.confirmButton"))
-        confirmButton.hasDestructiveAction = true
-        alert.addButton(withTitle: L("search.trash.cancelButton"))
-        alert.beginSheetModal(for: window) { response in
-            completion(response == .alertFirstButtonReturn)
-        }
+        )
     }
 
     /// 乐观更新：在主列表内使用原生行滑动与淡出动画即时剔除已移入废纸篓的项目，并自动维护选区顺延
@@ -464,28 +401,6 @@ extension SearchResultsViewController {
 
         notifySelectionChanged()
         delegate?.searchResultsDidTrashItems(paths: trashedPaths)
-    }
-
-    private func showTrashErrors(_ errors: [(String, Error)]) {
-        guard let window = view.window else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L("search.trash.failedTitle")
-        let detail = errors.map { "\($0.0): \($0.1.localizedDescription)" }.joined(separator: "\n")
-        alert.informativeText = String(format: L("search.trash.failedMessage"), errors.count, detail)
-        alert.addButton(withTitle: L("ok"))
-        alert.beginSheetModal(for: window, completionHandler: nil)
-    }
-
-    private static let trashSound: NSSound? = {
-        let soundPath = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/dock/drag to trash.aif"
-        guard FileManager.default.fileExists(atPath: soundPath) else { return nil }
-        return NSSound(contentsOfFile: soundPath, byReference: true)
-    }()
-
-    private func playTrashSound() {
-        Self.trashSound?.stop()
-        Self.trashSound?.play()
     }
 
     func sortResults(by key: String, ascending: Bool) {

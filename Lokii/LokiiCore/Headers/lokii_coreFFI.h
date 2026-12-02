@@ -462,6 +462,11 @@ void uniffi_lokii_core_fn_method_lokiicore_persist_index(void*_Nonnull ptr, Rust
 RustBuffer uniffi_lokii_core_fn_method_lokiicore_preview_scope_action(void*_Nonnull ptr, RustBuffer draft, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_QUERY_LARGE_FILES
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_QUERY_LARGE_FILES
+RustBuffer uniffi_lokii_core_fn_method_lokiicore_query_large_files(void*_Nonnull ptr, RustBuffer request, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REBUILD_INDEX
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REBUILD_INDEX
 int8_t uniffi_lokii_core_fn_method_lokiicore_rebuild_index(void*_Nonnull ptr, void*_Nonnull event_handler, RustCallStatus *_Nonnull out_status
@@ -1005,6 +1010,12 @@ uint16_t uniffi_lokii_core_checksum_method_lokiicore_persist_index(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_PREVIEW_SCOPE_ACTION
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_PREVIEW_SCOPE_ACTION
 uint16_t uniffi_lokii_core_checksum_method_lokiicore_preview_scope_action(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_QUERY_LARGE_FILES
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_QUERY_LARGE_FILES
+uint16_t uniffi_lokii_core_checksum_method_lokiicore_query_large_files(void
     
 );
 #endif

@@ -557,3 +557,89 @@
 "floatingBar.filter.sizeOver100MB" = "Over 100 MB";
 "floatingBar.filter.sizeUnder1MB" = "Under 1 MB";
 "floatingBar.ctx.openInStandard" = "View in Standard Window";
+
+/* Toolkit & Large Files */
+"menu.toolkit" = "Toolkit…";
+"tray.toolkit" = "Toolkit…";
+"search.ctx.findLargeFilesInDirectory" = "Show Large Files in This Directory";
+"toolkit.windowTitle" = "Lokii Toolkit";
+"toolkit.sidebar.subtitle" = "Disk Cleanup & Storage";
+"toolkit.sidebar.sectionCleanup" = "Disk Cleanup";
+"toolkit.sidebar.scanSettings" = "Scan & Exclusions";
+"toolkit.badge.comingSoon" = "Soon";
+"toolkit.action.backToLargeFiles" = "Back to Large Files";
+"toolkit.section.largeFiles" = "Large Files";
+"toolkit.section.largeFiles.subtitle" = "Zero disk reads — surface the largest indexed files instantaneously";
+"toolkit.section.uninstaller" = "App Uninstaller";
+"toolkit.section.uninstaller.subtitle" = "Planned: inspect installed applications along with their containers, caches, and preference remnants.";
+
+"toolkit.scope.summary.scopedPath" = "Scope: %@ (Scoped)";
+"toolkit.scope.summary.primaryOnly" = "Mac Only";
+"toolkit.scope.summary.primaryPlusVolumes" = "Mac + %d Vol(s)";
+"toolkit.scope.summary.externalOnly" = "%d External Vol(s)";
+"toolkit.scope.summary.none" = "No Scope Selected";
+"toolkit.scope.pinnedFolder" = "Pinned Folder";
+"toolkit.scope.selectFolder" = "Select Folder Scope…";
+"toolkit.scope.clearFolder" = "Clear Folder Scope";
+"toolkit.scope.includeLocations" = "Include Locations";
+"toolkit.scope.primaryLocation" = "Mac Primary Index";
+"toolkit.scope.networkTag" = "Network";
+"toolkit.scope.offlineTag" = "Offline";
+
+"toolkit.minSize.all" = "All Sizes";
+"toolkit.minSize.hundredMB" = "≥ 100 MB";
+"toolkit.minSize.oneGB" = "≥ 1 GB";
+"toolkit.minSize.customTitle" = "Custom Minimum Size";
+"toolkit.minSize.customPlaceholder" = "Value";
+"toolkit.minSize.apply" = "Apply";
+"toolkit.minSize.invalidHint" = "Enter a valid non-negative number";
+
+"toolkit.largeFiles.refresh" = "Refresh";
+"toolkit.largeFiles.refreshTooltip" = "Refresh Index Results (⌘R)";
+"toolkit.largeFiles.searchPlaceholder" = "Search name or path";
+"toolkit.largeFiles.zeroBytes" = "0 B";
+"toolkit.largeFiles.category.all" = "All Files";
+"toolkit.largeFiles.category.video" = "Videos";
+"toolkit.largeFiles.category.audio" = "Audio";
+"toolkit.largeFiles.category.image" = "Images";
+"toolkit.largeFiles.category.document" = "Documents";
+"toolkit.largeFiles.category.archive" = "Archives & Images";
+"toolkit.largeFiles.category.code" = "Code";
+"toolkit.largeFiles.category.other" = "Other";
+
+"toolkit.largeFiles.filterLocationPrefix" = "Location:";
+"toolkit.largeFiles.filterMinSizePrefix" = "Min Size:";
+"toolkit.largeFiles.column.name" = "Name";
+"toolkit.largeFiles.column.modified" = "Modified";
+"toolkit.largeFiles.column.size" = "Size";
+"toolkit.largeFiles.infoDetailsTitle" = "Scope & Display Details";
+"toolkit.largeFiles.info.offlineVolumes" = "%d offline volume(s) skipped";
+"toolkit.largeFiles.info.truncatedCount" = "Showing largest top results; %d smaller item(s) omitted";
+
+"toolkit.largeFiles.selectAll" = "Select All";
+"toolkit.largeFiles.deselectAll" = "Deselect All";
+
+"toolkit.largeFiles.noScopeTitle" = "No Scope Selected";
+"toolkit.largeFiles.noScopeDescription" = "Enable your Mac primary index, an online external volume, or choose a folder to view the largest files.";
+"toolkit.largeFiles.includePrimaryAction" = "Include Mac Index";
+"toolkit.largeFiles.summary.empty" = "No large files match your criteria";
+"toolkit.largeFiles.emptySuggestDescription" = "Try lowering the minimum size threshold, switching to All Files, or choosing another folder.";
+"toolkit.largeFiles.quickThresholdHundredMB" = "Show ≥ 100 MB";
+"toolkit.largeFiles.quickThresholdAll" = "Show All Sizes";
+"toolkit.largeFiles.quickResetCategory" = "All Files";
+"toolkit.largeFiles.quickChooseFolder" = "Choose Folder…";
+"toolkit.largeFiles.searchNoMatch" = "No large files match the current filter";
+"toolkit.largeFiles.clearSearch" = "Clear Filter";
+
+"toolkit.largeFiles.bottomSelectedLabel" = "Selected";
+"toolkit.largeFiles.bottomSelectedCountLabel" = "%d selected";
+"toolkit.largeFiles.bottomTotalLabel" = "Total";
+"toolkit.largeFiles.clearSelection" = "Clear Selection";
+"toolkit.largeFiles.moveToTrash" = "Move to Trash";
+"toolkit.largeFiles.trashConfirmMessage" = "Move %1$d selected file(s) to the Trash to reclaim approximately %2$@.";
+
+"toolkit.largeFiles.action.quickLook" = "Quick Look";
+"toolkit.largeFiles.action.open" = "Open";
+"toolkit.largeFiles.action.revealInFinder" = "Reveal in Finder";
+"toolkit.largeFiles.action.copyPath" = "Copy Path";
+"toolkit.largeFiles.action.more" = "More Actions";

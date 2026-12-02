@@ -733,6 +733,19 @@ impl LokiiCore {
         let draft = draft.applied_to(&self.config_store.read());
         self.diagnose_path_for(&path, &draft)
     }
+
+    /// Pure in-memory aggregation of largest indexed files across selected scopes.
+    pub fn query_large_files(&self, request: FfiLargeFilesRequest) -> FfiLargeFilesResponse {
+        let core_request: crate::large_files::LargeFilesRequest = request.into();
+        match crate::large_files::query_large_files(&self.store, &self.volumes, &core_request) {
+            Ok(report) => report.into(),
+            Err(message) => FfiLargeFilesResponse {
+                items: Vec::new(),
+                stats: FfiLargeFilesStats::default(),
+                error: Some(message),
+            },
+        }
+    }
 }
 
 impl LokiiCore {
