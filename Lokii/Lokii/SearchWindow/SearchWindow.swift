@@ -71,6 +71,8 @@ final class SearchWindow: NSWindowController {
     var onDidHide: (() -> Void)?
     /// 请求切换至悬浮搜索条形态时回调，并携带当前查询上下文。
     var onRequestSwitchToFloatingBar: ((SearchHandoffState) -> Void)?
+    /// 请求在指定目录启动重复文件查找时回调。
+    var onFindDuplicatesInDirectory: ((String) -> Void)?
     /// 淡出隐藏动画世代令牌：快速重新唤起时递增，取消尚未落地的旧淡出回调防止误收起。
     private var hideAnimationToken: UInt64 = 0
 
@@ -261,6 +263,9 @@ final class SearchWindow: NSWindowController {
                 }
             }
         }
+        searchResultsViewController.onFindDuplicatesInDirectory = { [weak self] dirPath in
+            self?.onFindDuplicatesInDirectory?(dirPath)
+        }
         // 终端唤起按当前配置派发，闭包在装配点注入而非依赖进程级全局状态
         searchResultsViewController.openInTerminalHandler = { [weak engine] urls in
             TerminalLauncher.openBatch(
@@ -435,8 +440,14 @@ final class SearchWindow: NSWindowController {
         if filterPopoverController.isShown {
             filterPopoverController.close()
         }
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
+        if QLPreviewPanel.sharedPreviewPanelExists() {
+            let panel = QLPreviewPanel.shared()
+            // 仅在面板由搜索结果控制器或本窗口持有时收起，避免误关工具箱的快速查看面板
+            let ownsPanel = (panel?.currentController as AnyObject?) === searchResultsViewController
+                || (panel?.currentController as? NSView)?.window === self.window
+            if panel?.isVisible == true && ownsPanel {
+                panel?.orderOut(nil)
+            }
         }
         guard let window = window, window.isVisible else { return }
 

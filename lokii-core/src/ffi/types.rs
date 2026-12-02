@@ -312,6 +312,88 @@ pub trait EventHandler: Send + Sync {
     fn on_volume_statuses_changed(&self);
 }
 
+// ── Duplicate Finder UniFFI Types ───────────────────────────────────────
+
+/// Scan scope and threshold parameters passed across UniFFI for duplicate file discovery.
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiDuplicateScanRequest {
+    pub include_primary: bool,
+    pub volume_ids: Vec<String>,
+    pub scope_path: Option<String>,
+    pub min_size_bytes: u64,
+    pub category: Option<String>,
+    pub max_groups: u32,
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiDuplicateScanPhase {
+    Collecting,
+    Sampling,
+    Hashing,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiDuplicateScanProgress {
+    pub task_id: u64,
+    pub phase: FfiDuplicateScanPhase,
+    pub processed_items: u64,
+    pub total_items: u64,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiDuplicateItem {
+    pub path: String,
+    pub name: String,
+    pub parent: String,
+    pub size: u64,
+    pub modified: u64,
+    pub created_at: u64,
+    pub volume_id: Option<String>,
+    pub volume_name: Option<String>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiDuplicateGroup {
+    pub content_hash: String,
+    pub file_size: u64,
+    pub reclaimable_bytes: u64,
+    pub items: Vec<FfiDuplicateItem>,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiDuplicateScanStats {
+    pub bucketed_candidates: u64,
+    pub sampling_eliminated: u64,
+    pub verified_groups: u64,
+    pub total_reclaimable_bytes: u64,
+    pub truncated_group_count: u64,
+    pub skipped_offline_volumes: u64,
+    pub skipped_dataless_files: u64,
+    pub skipped_hardlink_aliases: u64,
+    pub skipped_symlinks: u64,
+    pub skipped_unreadable_files: u64,
+    pub skipped_missing_or_changed: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FfiDuplicateScanReport {
+    pub task_id: u64,
+    pub groups: Vec<FfiDuplicateGroup>,
+    pub stats: FfiDuplicateScanStats,
+}
+
+/// Callback interface for asynchronous duplicate scan progress and terminal outcomes.
+#[uniffi::export(with_foreign)]
+pub trait DuplicateScanCallback: Send + Sync {
+    fn on_progress(&self, progress: FfiDuplicateScanProgress);
+    fn on_completed(&self, report: FfiDuplicateScanReport);
+    fn on_cancelled(&self, task_id: u64);
+    fn on_error(&self, task_id: u64, message: String);
+}
+
 // ── Conversion helpers ──────────────────────────────────────────────────
 
 impl From<&FfiSearchMode> for SearchMode {
@@ -574,6 +656,97 @@ impl From<AppConfig> for FfiAppConfig {
             hide_on_blur: cfg.window.hide_on_blur,
             remember_position: cfg.window.remember_position,
         },
+        }
+    }
+}
+
+impl From<FfiDuplicateScanRequest> for crate::duplicates::DuplicateScanRequest {
+    fn from(req: FfiDuplicateScanRequest) -> Self {
+        Self {
+            include_primary: req.include_primary,
+            volume_ids: req.volume_ids,
+            scope_path: req.scope_path,
+            min_size_bytes: req.min_size_bytes,
+            category: req.category,
+            max_groups: req.max_groups,
+        }
+    }
+}
+
+impl From<crate::duplicates::DuplicateScanPhase> for FfiDuplicateScanPhase {
+    fn from(phase: crate::duplicates::DuplicateScanPhase) -> Self {
+        match phase {
+            crate::duplicates::DuplicateScanPhase::Collecting => Self::Collecting,
+            crate::duplicates::DuplicateScanPhase::Sampling => Self::Sampling,
+            crate::duplicates::DuplicateScanPhase::Hashing => Self::Hashing,
+        }
+    }
+}
+
+impl From<(u64, crate::duplicates::DuplicateScanProgress)> for FfiDuplicateScanProgress {
+    fn from((task_id, progress): (u64, crate::duplicates::DuplicateScanProgress)) -> Self {
+        Self {
+            task_id,
+            phase: progress.phase.into(),
+            processed_items: progress.processed_items,
+            total_items: progress.total_items,
+            processed_bytes: progress.processed_bytes,
+            total_bytes: progress.total_bytes,
+        }
+    }
+}
+
+impl From<crate::duplicates::DuplicateItem> for FfiDuplicateItem {
+    fn from(item: crate::duplicates::DuplicateItem) -> Self {
+        Self {
+            path: item.path,
+            name: item.name,
+            parent: item.parent,
+            size: item.size,
+            modified: item.modified,
+            created_at: item.created_at,
+            volume_id: item.volume_id,
+            volume_name: item.volume_name,
+        }
+    }
+}
+
+impl From<crate::duplicates::DuplicateGroup> for FfiDuplicateGroup {
+    fn from(group: crate::duplicates::DuplicateGroup) -> Self {
+        Self {
+            content_hash: group.content_hash,
+            file_size: group.file_size,
+            reclaimable_bytes: group.reclaimable_bytes,
+            items: group.items.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<crate::duplicates::DuplicateScanStats> for FfiDuplicateScanStats {
+    fn from(stats: crate::duplicates::DuplicateScanStats) -> Self {
+        Self {
+            bucketed_candidates: stats.bucketed_candidates,
+            sampling_eliminated: stats.sampling_eliminated,
+            verified_groups: stats.verified_groups,
+            total_reclaimable_bytes: stats.total_reclaimable_bytes,
+            truncated_group_count: stats.truncated_group_count,
+            skipped_offline_volumes: stats.skipped_offline_volumes,
+            skipped_dataless_files: stats.skipped_dataless_files,
+            skipped_hardlink_aliases: stats.skipped_hardlink_aliases,
+            skipped_symlinks: stats.skipped_symlinks,
+            skipped_unreadable_files: stats.skipped_unreadable_files,
+            skipped_missing_or_changed: stats.skipped_missing_or_changed,
+            duration_ms: stats.duration_ms,
+        }
+    }
+}
+
+impl From<(u64, crate::duplicates::DuplicateScanReport)> for FfiDuplicateScanReport {
+    fn from((task_id, report): (u64, crate::duplicates::DuplicateScanReport)) -> Self {
+        Self {
+            task_id,
+            groups: report.groups.into_iter().map(Into::into).collect(),
+            stats: report.stats.into(),
         }
     }
 }

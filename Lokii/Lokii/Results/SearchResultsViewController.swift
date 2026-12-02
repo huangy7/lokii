@@ -207,11 +207,9 @@ final class SearchResultsViewController: NSViewController {
     private(set) var fontCache = TableFontCache(fontSize: CGFloat(TableDensity.defaultFontSize))
     private(set) var currentIconSize: CGFloat = TableDensity.calculateIconSize(for: CGFloat(TableDensity.defaultFontSize))
 
-    /// 注入式废纸篓操作闭包，默认调用系统 Foundation 标准接口
-    var trashItemHandler: (URL) throws -> URL = { url in
-        var resultingURL: NSURL?
-        try FileManager.default.trashItem(at: url, resultingItemURL: &resultingURL)
-        return (resultingURL as URL?) ?? url
+    /// 注入式废纸篓操作闭包，默认委托 SafeTrashService 调用系统 Foundation 标准接口
+    var trashItemHandler: @Sendable (URL) throws -> URL = { url in
+        try SafeTrashService.defaultTrashItem(at: url)
     }
 
     /// 注入式访达定位操作闭包，默认调用系统 NSWorkspace 接口在父级视窗选中高亮目标条目
@@ -227,20 +225,21 @@ final class SearchResultsViewController: NSViewController {
     /// 注入式将目录加入排除配置操作闭包
     var onExcludeDirectory: ((String) -> Void)?
 
-    /// 注入式确认弹窗闭包，默认通过主视窗弹出原生确认 Sheet，返回用户是否确认执行
-    var confirmTrashHandler: ((Int, @escaping (Bool) -> Void) -> Void)?
+    /// 注入式在当前目录查找重复文件操作闭包
+    var onFindDuplicatesInDirectory: ((String) -> Void)?
 
-    /// 注入式仅云端占位文件检测闭包，默认使用无触发按需下载的 `lstat(2)` 只读检测
-    var datalessCheckHandler: ([FfiSearchResult]) -> Int = { items in
-        items.reduce(into: 0) { count, item in
-            if !item.isDir, SearchResultsViewController.isCloudDatalessFile(atPath: item.path) {
-                count += 1
-            }
-        }
+    /// 注入式确认弹窗闭包，默认通过主视窗弹出原生确认 Sheet，返回用户是否确认执行
+    var confirmTrashHandler: (@MainActor (Int, @escaping @MainActor (Bool) -> Void) -> Void)?
+
+    /// 注入式仅云端占位文件检测闭包，默认通过 SafeTrashService 使用无触发按需下载的 `lstat(2)` 只读检测
+    var datalessCheckHandler: @Sendable ([FfiSearchResult]) -> Int = { items in
+        SafeTrashService.countDatalessFiles(items.map {
+            SafeTrashTarget(path: $0.path, name: $0.name, isDir: $0.isDir)
+        })
     }
 
     /// 注入式云端占位文件删除确认弹窗闭包（参数：总选中数、云端占位文件数、确认回调）
-    var confirmDatalessTrashHandler: ((Int, Int, @escaping (Bool) -> Void) -> Void)?
+    var confirmDatalessTrashHandler: (@MainActor (Int, Int, @escaping @MainActor (Bool) -> Void) -> Void)?
 
     /// 废纸篓删除前预检标记，避免连续快捷键重复触发并发弹窗
     var isTrashPreflightInFlight: Bool = false
@@ -1407,6 +1406,7 @@ final class SearchResultsViewController: NSViewController {
         copyNameItem.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(NSMenuItem.separator())
         menu.addLocalizedItem("search.ctx.excludeDirectory", action: #selector(excludeDirectorySelected), keyEquivalent: "")
+        menu.addLocalizedItem("search.ctx.findDuplicatesInDirectory", action: #selector(findDuplicatesInDirectorySelected), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
         let trashItem = menu.addLocalizedItem(
             "search.ctx.moveToTrash",

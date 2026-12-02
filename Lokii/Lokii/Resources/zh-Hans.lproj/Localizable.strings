@@ -557,3 +557,77 @@
 "floatingBar.filter.sizeOver100MB" = "大于 100 MB";
 "floatingBar.filter.sizeUnder1MB" = "小于 1 MB";
 "floatingBar.ctx.openInStandard" = "在标准窗口中查看";
+
+/* Toolkit & Duplicate Finder */
+"menu.toolkit" = "工具箱…";
+"tray.toolkit" = "工具箱…";
+"search.ctx.findDuplicatesInDirectory" = "在此目录查找重复文件";
+"toolkit.windowTitle" = "Lokii 工具箱";
+"toolkit.section.duplicates" = "重复文件";
+
+"toolkit.scope.summary.scopedPath" = "范围：%@ (已限定)";
+"toolkit.scope.summary.primaryOnly" = "仅本机";
+"toolkit.scope.summary.primaryPlusVolumes" = "本机 + %d 卷";
+"toolkit.scope.summary.externalOnly" = "%d 个外置卷";
+"toolkit.scope.summary.none" = "未选择范围";
+"toolkit.scope.pinnedFolder" = "已限定目录";
+"toolkit.scope.selectFolder" = "选择文件夹限定…";
+"toolkit.scope.clearFolder" = "清除目录限定";
+"toolkit.scope.includeLocations" = "包含位置";
+"toolkit.scope.primaryLocation" = "本机主索引";
+"toolkit.scope.networkTag" = "网络卷";
+"toolkit.scope.offlineTag" = "离线";
+
+"toolkit.duplicates.minSizeLabel" = "最小体积";
+"toolkit.duplicates.minSize.all" = "全部";
+"toolkit.duplicates.minSize.oneMB" = "≥1 MB";
+"toolkit.duplicates.minSize.tenMB" = "≥10 MB";
+"toolkit.duplicates.minSize.hundredMB" = "≥100 MB";
+"toolkit.duplicates.categoryLabel" = "类型";
+"toolkit.duplicates.category.all" = "全部";
+"toolkit.duplicates.category.image" = "图片";
+"toolkit.duplicates.category.media" = "多媒体";
+"toolkit.duplicates.category.document" = "文档";
+"toolkit.duplicates.category.archive" = "压缩包";
+"toolkit.duplicates.category.code" = "代码";
+"toolkit.duplicates.startScan" = "开始扫描";
+"toolkit.duplicates.rescan" = "重新扫描";
+"toolkit.duplicates.cancelScan" = "取消";
+"toolkit.duplicates.scanNow" = "立即扫描";
+
+"toolkit.duplicates.phase.collecting" = "正在从索引按体积分桶…";
+"toolkit.duplicates.phase.sampling" = "正在检查文件并抽样比对…";
+"toolkit.duplicates.phase.hashing" = "正在全文件精确校验…";
+"toolkit.duplicates.progress.items" = "%1$@ / %2$@ 项";
+"toolkit.duplicates.progress.itemsCountOnly" = "已处理 %@ 项";
+"toolkit.duplicates.summary.found" = "发现 %1$d 组重复，最多可释放 %2$@";
+"toolkit.duplicates.summary.empty" = "未发现满足条件的重复大文件";
+"toolkit.duplicates.emptyTitle" = "查找重复文件";
+"toolkit.duplicates.emptyDescription" = "基于现有索引按体积分桶、首尾抽样与全文件精确校验，安全发现可回收的重复大文件。";
+"toolkit.duplicates.skip.offlineVolumes" = "已跳过 %d 个离线卷";
+"toolkit.duplicates.skip.datalessFiles" = "已跳过 %d 个云端占位文件";
+"toolkit.duplicates.skip.hardlinkAliases" = "已跳过 %d 个硬链接副本";
+"toolkit.duplicates.skip.symlinks" = "已跳过 %d 个符号链接";
+"toolkit.duplicates.skip.unreadableFiles" = "已跳过 %d 个无权限读取文件";
+"toolkit.duplicates.skip.missingOrChanged" = "已跳过 %d 个已移动或变更文件";
+"toolkit.duplicates.skip.truncatedGroups" = "结果仅展示前段，另有 %d 组已截断";
+
+"toolkit.duplicates.retainNewest" = "保留最新";
+"toolkit.duplicates.retainOldest" = "保留最早";
+"toolkit.duplicates.retainShortestPath" = "保留最短路径";
+"toolkit.duplicates.clearSelection" = "清空勾选";
+"toolkit.duplicates.expandAll" = "全部展开";
+"toolkit.duplicates.collapseAll" = "全部折叠";
+"toolkit.duplicates.copyCountBadge" = "%d 份";
+"toolkit.duplicates.reclaimableBadge" = "可释放 %@";
+"toolkit.duplicates.selectedInGroupBadge" = "已选 %d";
+"toolkit.duplicates.keepAtLeastOneTip" = "每组至少保留 1 份，防止误全删";
+"toolkit.duplicates.action.quickLook" = "快速查看";
+"toolkit.duplicates.action.open" = "打开";
+"toolkit.duplicates.action.revealInFinder" = "在访达中显示";
+"toolkit.duplicates.action.copyPath" = "拷贝路径";
+
+"toolkit.duplicates.selectedSummary" = "已选 %1$d 个文件，预计释放 %2$@";
+"toolkit.duplicates.noneSelected" = "未选择待清理文件";
+"toolkit.duplicates.moveToTrash" = "移入废纸篓";
+"toolkit.duplicates.trashConfirmMessage" = "将把已勾选的 %1$d 个重复文件移入废纸篓，预计可释放 %2$@。每组均已自动保留至少 1 份副本。";

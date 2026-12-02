@@ -251,6 +251,34 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureStr
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD0
+typedef void (*UniffiCallbackInterfaceDuplicateScanCallbackMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD1
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD1
+typedef void (*UniffiCallbackInterfaceDuplicateScanCallbackMethod1)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD2
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD2
+typedef void (*UniffiCallbackInterfaceDuplicateScanCallbackMethod2)(uint64_t, uint64_t, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD3
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK_METHOD3
+typedef void (*UniffiCallbackInterfaceDuplicateScanCallbackMethod3)(uint64_t, uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_EVENT_HANDLER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_EVENT_HANDLER_METHOD0
 typedef void (*UniffiCallbackInterfaceEventHandlerMethod0)(uint64_t, RustBuffer, uint64_t, void* _Nonnull, 
@@ -293,6 +321,17 @@ typedef void (*UniffiCallbackInterfaceEventHandlerMethod5)(uint64_t, void* _Nonn
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_DUPLICATE_SCAN_CALLBACK
+typedef struct UniffiVTableCallbackInterfaceDuplicateScanCallback {
+    UniffiCallbackInterfaceDuplicateScanCallbackMethod0 _Nonnull onProgress;
+    UniffiCallbackInterfaceDuplicateScanCallbackMethod1 _Nonnull onCompleted;
+    UniffiCallbackInterfaceDuplicateScanCallbackMethod2 _Nonnull onCancelled;
+    UniffiCallbackInterfaceDuplicateScanCallbackMethod3 _Nonnull onError;
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+} UniffiVTableCallbackInterfaceDuplicateScanCallback;
+
+#endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_EVENT_HANDLER
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_EVENT_HANDLER
 typedef struct UniffiVTableCallbackInterfaceEventHandler {
@@ -305,6 +344,41 @@ typedef struct UniffiVTableCallbackInterfaceEventHandler {
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceEventHandler;
 
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_CLONE_DUPLICATESCANCALLBACK
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_CLONE_DUPLICATESCANCALLBACK
+void*_Nonnull uniffi_lokii_core_fn_clone_duplicatescancallback(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FREE_DUPLICATESCANCALLBACK
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FREE_DUPLICATESCANCALLBACK
+void uniffi_lokii_core_fn_free_duplicatescancallback(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_INIT_CALLBACK_VTABLE_DUPLICATESCANCALLBACK
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_INIT_CALLBACK_VTABLE_DUPLICATESCANCALLBACK
+void uniffi_lokii_core_fn_init_callback_vtable_duplicatescancallback(const UniffiVTableCallbackInterfaceDuplicateScanCallback* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_PROGRESS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_PROGRESS
+void uniffi_lokii_core_fn_method_duplicatescancallback_on_progress(void*_Nonnull ptr, RustBuffer progress, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_COMPLETED
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_COMPLETED
+void uniffi_lokii_core_fn_method_duplicatescancallback_on_completed(void*_Nonnull ptr, RustBuffer report, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_CANCELLED
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_CANCELLED
+void uniffi_lokii_core_fn_method_duplicatescancallback_on_cancelled(void*_Nonnull ptr, uint64_t task_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_ERROR
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_DUPLICATESCANCALLBACK_ON_ERROR
+void uniffi_lokii_core_fn_method_duplicatescancallback_on_error(void*_Nonnull ptr, uint64_t task_id, RustBuffer message, RustCallStatus *_Nonnull out_status
+);
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_CLONE_EVENTHANDLER
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_CLONE_EVENTHANDLER
@@ -365,6 +439,11 @@ void uniffi_lokii_core_fn_free_lokiicore(void*_Nonnull ptr, RustCallStatus *_Non
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_CONSTRUCTOR_LOKIICORE_NEW
 void*_Nonnull uniffi_lokii_core_fn_constructor_lokiicore_new(RustCallStatus *_Nonnull out_status
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_CANCEL_DUPLICATE_SCAN
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_CANCEL_DUPLICATE_SCAN
+void uniffi_lokii_core_fn_method_lokiicore_cancel_duplicate_scan(void*_Nonnull ptr, uint64_t task_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_CANCEL_VOLUME_SCAN
@@ -505,6 +584,11 @@ int8_t uniffi_lokii_core_fn_method_lokiicore_set_volume_rescan(void*_Nonnull ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_START_CONFIG_WATCHER
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_START_CONFIG_WATCHER
 void uniffi_lokii_core_fn_method_lokiicore_start_config_watcher(void*_Nonnull ptr, void*_Nonnull event_handler, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_START_DUPLICATE_SCAN
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_START_DUPLICATE_SCAN
+uint64_t uniffi_lokii_core_fn_method_lokiicore_start_duplicate_scan(void*_Nonnull ptr, RustBuffer request, void*_Nonnull callback, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_START_QUERY_SERVER
@@ -858,6 +942,30 @@ uint16_t uniffi_lokii_core_checksum_func_preview_query_flags(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_PROGRESS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_PROGRESS
+uint16_t uniffi_lokii_core_checksum_method_duplicatescancallback_on_progress(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_COMPLETED
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_COMPLETED
+uint16_t uniffi_lokii_core_checksum_method_duplicatescancallback_on_completed(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_CANCELLED
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_CANCELLED
+uint16_t uniffi_lokii_core_checksum_method_duplicatescancallback_on_cancelled(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_ERROR
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_DUPLICATESCANCALLBACK_ON_ERROR
+uint16_t uniffi_lokii_core_checksum_method_duplicatescancallback_on_error(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_EVENTHANDLER_ON_INDEX_PROGRESS
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_EVENTHANDLER_ON_INDEX_PROGRESS
 uint16_t uniffi_lokii_core_checksum_method_eventhandler_on_index_progress(void
@@ -891,6 +999,12 @@ uint16_t uniffi_lokii_core_checksum_method_eventhandler_on_config_reloaded(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_EVENTHANDLER_ON_VOLUME_STATUSES_CHANGED
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_EVENTHANDLER_ON_VOLUME_STATUSES_CHANGED
 uint16_t uniffi_lokii_core_checksum_method_eventhandler_on_volume_statuses_changed(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_CANCEL_DUPLICATE_SCAN
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_CANCEL_DUPLICATE_SCAN
+uint16_t uniffi_lokii_core_checksum_method_lokiicore_cancel_duplicate_scan(void
     
 );
 #endif
@@ -1059,6 +1173,12 @@ uint16_t uniffi_lokii_core_checksum_method_lokiicore_set_volume_rescan(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_START_CONFIG_WATCHER
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_START_CONFIG_WATCHER
 uint16_t uniffi_lokii_core_checksum_method_lokiicore_start_config_watcher(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_START_DUPLICATE_SCAN
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_START_DUPLICATE_SCAN
+uint16_t uniffi_lokii_core_checksum_method_lokiicore_start_duplicate_scan(void
     
 );
 #endif

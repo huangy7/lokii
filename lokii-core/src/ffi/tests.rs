@@ -1830,3 +1830,327 @@ fn diagnose_path_evaluates_draft_and_piercing() {
         Some("~/Library")
     );
 }
+
+#[derive(Default)]
+struct RecordingDuplicateCallback {
+    state: Mutex<DuplicateCallbackState>,
+    cv: std::sync::Condvar,
+    pause_on_first_progress: AtomicBool,
+    first_progress_hit: AtomicBool,
+}
+
+#[derive(Default)]
+struct DuplicateCallbackState {
+    progress: Vec<FfiDuplicateScanProgress>,
+    completed: Vec<FfiDuplicateScanReport>,
+    cancelled: Vec<u64>,
+    errors: Vec<(u64, String)>,
+}
+
+impl RecordingDuplicateCallback {
+    fn paused() -> Self {
+        Self {
+            pause_on_first_progress: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+
+    fn wait_first_progress(&self, timeout: std::time::Duration) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.first_progress_hit.load(Ordering::Acquire) {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self.cv.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+            if res.timed_out() && !self.first_progress_hit.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn resume_paused_progress(&self) {
+        let _guard = self.state.lock().unwrap();
+        self.pause_on_first_progress.store(false, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn wait_finished(&self, expected_terminal_count: usize, timeout: std::time::Duration) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let terminal = guard.completed.len() + guard.cancelled.len() + guard.errors.len();
+            if terminal >= expected_terminal_count {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self.cv.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+            if res.timed_out() {
+                let terminal = guard.completed.len() + guard.cancelled.len() + guard.errors.len();
+                return terminal >= expected_terminal_count;
+            }
+        }
+    }
+}
+
+impl DuplicateScanCallback for RecordingDuplicateCallback {
+    fn on_progress(&self, progress: FfiDuplicateScanProgress) {
+        let mut guard = self.state.lock().unwrap();
+        guard.progress.push(progress);
+        self.first_progress_hit.store(true, Ordering::Release);
+        self.cv.notify_all();
+        while self.pause_on_first_progress.load(Ordering::Acquire) {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn on_completed(&self, report: FfiDuplicateScanReport) {
+        let mut guard = self.state.lock().unwrap();
+        guard.completed.push(report);
+        self.cv.notify_all();
+    }
+
+    fn on_cancelled(&self, task_id: u64) {
+        let mut guard = self.state.lock().unwrap();
+        guard.cancelled.push(task_id);
+        self.cv.notify_all();
+    }
+
+    fn on_error(&self, task_id: u64, message: String) {
+        let mut guard = self.state.lock().unwrap();
+        guard.errors.push((task_id, message));
+        self.cv.notify_all();
+    }
+}
+
+fn seed_duplicate_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> crate::indexer::FileEntry {
+    let file_path = dir.join(name);
+    std::fs::write(&file_path, bytes).unwrap();
+    let canonical = file_path.canonicalize().unwrap();
+    crate::indexer::FileEntry {
+        name: name.to_string(),
+        path: canonical.to_string_lossy().to_string(),
+        is_dir: false,
+        size: bytes.len() as u64,
+        modified: 1_700_000_000,
+        created_at: 1_700_000_000,
+        extension: canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+#[test]
+fn ffi_duplicate_scan_completes_and_reports_progress_and_groups() {
+    let core = core();
+    let data_dir = tempfile::tempdir().unwrap();
+    let root = data_dir.path().canonicalize().unwrap();
+    let payload = vec![0x5Au8; 210 * 1024];
+    let entry_a = seed_duplicate_file(&root, "dup_a.bin", &payload);
+    let entry_b = seed_duplicate_file(&root, "dup_b.bin", &payload);
+    let unique = seed_duplicate_file(&root, "unique.bin", &[0x11u8; 4096]);
+    core.store.replace(vec![entry_a.clone(), entry_b.clone(), unique]);
+
+    let callback = Arc::new(RecordingDuplicateCallback::default());
+    let task_id = core.start_duplicate_scan(
+        FfiDuplicateScanRequest {
+            include_primary: true,
+            volume_ids: vec![],
+            scope_path: Some(root.to_string_lossy().to_string()),
+            min_size_bytes: 1,
+            category: None,
+            max_groups: 50,
+        },
+        callback.clone(),
+    );
+    assert!(task_id >= 1);
+    assert!(
+        callback.wait_finished(1, std::time::Duration::from_secs(5)),
+        "duplicate scan should complete within timeout"
+    );
+
+    let state = callback.state.lock().unwrap();
+    assert!(state.cancelled.is_empty());
+    assert!(state.errors.is_empty());
+    assert_eq!(state.completed.len(), 1);
+
+    let report = &state.completed[0];
+    assert_eq!(report.task_id, task_id);
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.stats.verified_groups, 1);
+    assert_eq!(report.stats.total_reclaimable_bytes, payload.len() as u64);
+
+    let group = &report.groups[0];
+    assert!(!group.content_hash.is_empty());
+    assert_eq!(group.file_size, payload.len() as u64);
+    assert_eq!(group.reclaimable_bytes, payload.len() as u64);
+    assert_eq!(group.items.len(), 2);
+    let item_paths: Vec<&str> = group.items.iter().map(|i| i.path.as_str()).collect();
+    assert!(item_paths.contains(&entry_a.path.as_str()));
+    assert!(item_paths.contains(&entry_b.path.as_str()));
+    assert!(group.items.iter().all(|i| i.volume_id.is_none() && i.volume_name.is_none()));
+
+    assert!(!state.progress.is_empty());
+    assert!(state.progress.iter().all(|p| p.task_id == task_id));
+    assert!(state
+        .progress
+        .iter()
+        .any(|p| p.phase == FfiDuplicateScanPhase::Collecting));
+    assert!(state
+        .progress
+        .iter()
+        .any(|p| p.phase == FfiDuplicateScanPhase::Sampling));
+    assert!(state
+        .progress
+        .iter()
+        .any(|p| p.phase == FfiDuplicateScanPhase::Hashing));
+
+    // Invalid category surfaces via on_error with matching task_id.
+    drop(state);
+    let err_cb = Arc::new(RecordingDuplicateCallback::default());
+    let err_task_id = core.start_duplicate_scan(
+        FfiDuplicateScanRequest {
+            include_primary: true,
+            volume_ids: vec![],
+            scope_path: Some(root.to_string_lossy().to_string()),
+            min_size_bytes: 0,
+            category: Some("folder".to_string()),
+            max_groups: 50,
+        },
+        err_cb.clone(),
+    );
+    assert!(err_task_id > task_id);
+    assert!(err_cb.wait_finished(1, std::time::Duration::from_secs(5)));
+    let err_state = err_cb.state.lock().unwrap();
+    assert_eq!(err_state.errors.len(), 1);
+    assert_eq!(err_state.errors[0].0, err_task_id);
+    assert!(!err_state.errors[0].1.is_empty());
+}
+
+#[test]
+fn ffi_duplicate_scan_cancel_and_preemption_mark_previous_task_cancelled() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let root = data_dir.path().canonicalize().unwrap();
+    let payload = vec![0xA5u8; 4096];
+    let entry_a = seed_duplicate_file(&root, "c1.bin", &payload);
+    let entry_b = seed_duplicate_file(&root, "c2.bin", &payload);
+
+    let make_req = || FfiDuplicateScanRequest {
+        include_primary: true,
+        volume_ids: vec![],
+        scope_path: Some(root.to_string_lossy().to_string()),
+        min_size_bytes: 1,
+        category: None,
+        max_groups: 50,
+    };
+
+    // 1. Preemption: starting a second scan cancels the first without clearing the second slot.
+    {
+        let core = core();
+        core.store.replace(vec![entry_a.clone(), entry_b.clone()]);
+        let cb1 = Arc::new(RecordingDuplicateCallback::paused());
+        let task1 = core.start_duplicate_scan(make_req(), cb1.clone());
+        assert!(cb1.wait_first_progress(std::time::Duration::from_secs(5)));
+
+        let cb2 = Arc::new(RecordingDuplicateCallback::default());
+        let task2 = core.start_duplicate_scan(make_req(), cb2.clone());
+        assert!(task2 > task1);
+
+        cb1.resume_paused_progress();
+        assert!(cb1.wait_finished(1, std::time::Duration::from_secs(5)));
+        assert!(cb2.wait_finished(1, std::time::Duration::from_secs(5)));
+
+        let s1 = cb1.state.lock().unwrap();
+        assert_eq!(s1.cancelled, vec![task1]);
+        assert!(s1.completed.is_empty());
+
+        let s2 = cb2.state.lock().unwrap();
+        assert_eq!(s2.completed.len(), 1);
+        assert_eq!(s2.completed[0].task_id, task2);
+        assert!(s2.cancelled.is_empty());
+    }
+
+    // 2. Mismatched task_id does not cancel; task_id == 0 cancels active scan.
+    {
+        let core = core();
+        core.store.replace(vec![entry_a.clone(), entry_b.clone()]);
+        let cb = Arc::new(RecordingDuplicateCallback::paused());
+        let task_id = core.start_duplicate_scan(make_req(), cb.clone());
+        assert!(cb.wait_first_progress(std::time::Duration::from_secs(5)));
+
+        let active_cancel = {
+            let slot = core.active_duplicate_scan.lock().unwrap();
+            let (active_id, cancel) = slot.as_ref().expect("active duplicate scan slot should be occupied");
+            assert_eq!(*active_id, task_id);
+            Arc::clone(cancel)
+        };
+
+        core.cancel_duplicate_scan(task_id + 999);
+        assert!(
+            !active_cancel.load(Ordering::Acquire),
+            "mismatched task_id must not set the active task's cancel flag"
+        );
+        assert_eq!(
+            core.active_duplicate_scan
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(id, _)| *id),
+            Some(task_id),
+            "mismatched cancel must leave the active scan slot intact"
+        );
+
+        core.cancel_duplicate_scan(0);
+        assert!(
+            active_cancel.load(Ordering::Acquire),
+            "task_id == 0 must set the active task's cancel flag"
+        );
+        cb.resume_paused_progress();
+        assert!(cb.wait_finished(1, std::time::Duration::from_secs(5)));
+
+        let s = cb.state.lock().unwrap();
+        assert_eq!(s.cancelled, vec![task_id]);
+        assert!(s.completed.is_empty());
+    }
+
+    // 3. Explicit task_id cancels active scan.
+    {
+        let core = core();
+        core.store.replace(vec![entry_a.clone(), entry_b.clone()]);
+        let cb = Arc::new(RecordingDuplicateCallback::paused());
+        let task_id = core.start_duplicate_scan(make_req(), cb.clone());
+        assert!(cb.wait_first_progress(std::time::Duration::from_secs(5)));
+
+        core.cancel_duplicate_scan(task_id);
+        cb.resume_paused_progress();
+        assert!(cb.wait_finished(1, std::time::Duration::from_secs(5)));
+
+        let s = cb.state.lock().unwrap();
+        assert_eq!(s.cancelled, vec![task_id]);
+        assert!(s.completed.is_empty());
+    }
+
+    // 4. Dropping LokiiCore cancels any active duplicate scan.
+    {
+        let core = core();
+        core.store.replace(vec![entry_a, entry_b]);
+        let cb = Arc::new(RecordingDuplicateCallback::paused());
+        let task_id = core.start_duplicate_scan(make_req(), cb.clone());
+        assert!(cb.wait_first_progress(std::time::Duration::from_secs(5)));
+
+        drop(core);
+        cb.resume_paused_progress();
+        assert!(cb.wait_finished(1, std::time::Duration::from_secs(5)));
+
+        let s = cb.state.lock().unwrap();
+        assert_eq!(s.cancelled, vec![task_id]);
+        assert!(s.completed.is_empty());
+    }
+}

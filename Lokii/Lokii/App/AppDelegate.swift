@@ -167,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private lazy var engine = SearchEngine()
     private var preferencesController: PreferencesWindowController?
+    private var toolkitController: ToolkitWindowController?
     private var dockCoordinator: DockVisibilityCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -212,6 +213,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindow.onRequestSwitchToFloatingBar = { [weak self] state in
             self?.presentation?.switchMode(to: .floatingBar, handoff: state)
         }
+        mainWindow.onFindDuplicatesInDirectory = { [weak self] dirPath in
+            MainActor.assumeIsolated {
+                self?.openToolkit(section: .duplicates, scopePath: dirPath)
+            }
+        }
 
         let floatingSearchWindow = FloatingSearchWindowController(engine: engine)
         self.floatingSearchWindow = floatingSearchWindow
@@ -246,6 +252,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            toolkitController?.cancelActiveOperations()
+        }
+        engine.cancelDuplicateScan(taskId: 0)
         dockCoordinator?.beginTermination()
         // 存下索引与回放检查点，下次启动只需回放此后的变更（数百万条约数百毫秒）。
         engine.persistIndex()
@@ -344,6 +354,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         trayRebuildItem.isEnabled = mainWindow?.canTriggerRebuild ?? false
         menu.addItem(trayRebuildItem)
 
+        menu.addItem(makeItem(key: "tray.toolkit", symbol: "doc.on.doc", action: #selector(openToolkitMenuAction)))
+
         menu.addItem(makeItem(key: "tray.checkUpdates", symbol: "arrow.down.circle", action: #selector(checkForUpdates)))
 
         menu.addItem(NSMenuItem.separator())
@@ -408,6 +420,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildItem.keyEquivalentModifierMask = [.command, .shift]
         rebuildItem.target = self
         appMenu.addItem(rebuildItem)
+
+        let toolkitItem = NSMenuItem(localizedKey: "menu.toolkit", action: #selector(openToolkitMenuAction), keyEquivalent: "")
+        toolkitItem.target = self
+        appMenu.addItem(toolkitItem)
 
         appMenu.addItem(NSMenuItem.separator())
 
@@ -495,6 +511,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openPreferences() {
         showPreferences()
+    }
+
+    @MainActor
+    @objc func openToolkitMenuAction() {
+        openToolkit()
+    }
+
+    @MainActor
+    func openToolkit(section: ToolkitSection = .duplicates, scopePath: String? = nil) {
+        dockCoordinator?.prepareForWindowPresentation()
+        if toolkitController == nil {
+            toolkitController = ToolkitWindowController(engine: engine)
+        }
+        toolkitController?.open(section: section, scopePath: scopePath)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func rebuildIndex() {

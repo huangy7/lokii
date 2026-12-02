@@ -557,3 +557,77 @@
 "floatingBar.filter.sizeOver100MB" = "Over 100 MB";
 "floatingBar.filter.sizeUnder1MB" = "Under 1 MB";
 "floatingBar.ctx.openInStandard" = "View in Standard Window";
+
+/* Toolkit & Duplicate Finder */
+"menu.toolkit" = "Toolkit…";
+"tray.toolkit" = "Toolkit…";
+"search.ctx.findDuplicatesInDirectory" = "Find Duplicates in This Directory";
+"toolkit.windowTitle" = "Lokii Toolkit";
+"toolkit.section.duplicates" = "Duplicate Files";
+
+"toolkit.scope.summary.scopedPath" = "Scope: %@ (Scoped)";
+"toolkit.scope.summary.primaryOnly" = "Mac Only";
+"toolkit.scope.summary.primaryPlusVolumes" = "Mac + %d Vol(s)";
+"toolkit.scope.summary.externalOnly" = "%d External Vol(s)";
+"toolkit.scope.summary.none" = "No Scope Selected";
+"toolkit.scope.pinnedFolder" = "Pinned Folder";
+"toolkit.scope.selectFolder" = "Select Folder Scope…";
+"toolkit.scope.clearFolder" = "Clear Folder Scope";
+"toolkit.scope.includeLocations" = "Include Locations";
+"toolkit.scope.primaryLocation" = "Mac Primary Index";
+"toolkit.scope.networkTag" = "Network";
+"toolkit.scope.offlineTag" = "Offline";
+
+"toolkit.duplicates.minSizeLabel" = "Min Size";
+"toolkit.duplicates.minSize.all" = "All";
+"toolkit.duplicates.minSize.oneMB" = "≥1 MB";
+"toolkit.duplicates.minSize.tenMB" = "≥10 MB";
+"toolkit.duplicates.minSize.hundredMB" = "≥100 MB";
+"toolkit.duplicates.categoryLabel" = "Category";
+"toolkit.duplicates.category.all" = "All";
+"toolkit.duplicates.category.image" = "Images";
+"toolkit.duplicates.category.media" = "Media";
+"toolkit.duplicates.category.document" = "Documents";
+"toolkit.duplicates.category.archive" = "Archives";
+"toolkit.duplicates.category.code" = "Code";
+"toolkit.duplicates.startScan" = "Start Scan";
+"toolkit.duplicates.rescan" = "Rescan";
+"toolkit.duplicates.cancelScan" = "Cancel";
+"toolkit.duplicates.scanNow" = "Scan Now";
+
+"toolkit.duplicates.phase.collecting" = "Bucketing indexed files by size…";
+"toolkit.duplicates.phase.sampling" = "Inspecting files and sampling edges…";
+"toolkit.duplicates.phase.hashing" = "Verifying full-file content hashes…";
+"toolkit.duplicates.progress.items" = "%1$@ / %2$@ items";
+"toolkit.duplicates.progress.itemsCountOnly" = "%@ items processed";
+"toolkit.duplicates.summary.found" = "Found %1$d duplicate group(s), up to %2$@ reclaimable";
+"toolkit.duplicates.summary.empty" = "No duplicate files found matching your criteria";
+"toolkit.duplicates.emptyTitle" = "Find Duplicate Files";
+"toolkit.duplicates.emptyDescription" = "Buckets indexed files by size, samples edges, and verifies full-file hashes to safely reclaim disk space.";
+"toolkit.duplicates.skip.offlineVolumes" = "%d offline vol(s) skipped";
+"toolkit.duplicates.skip.datalessFiles" = "%d cloud-only file(s) skipped";
+"toolkit.duplicates.skip.hardlinkAliases" = "%d hardlink(s) skipped";
+"toolkit.duplicates.skip.symlinks" = "%d symlink(s) skipped";
+"toolkit.duplicates.skip.unreadableFiles" = "%d unreadable file(s) skipped";
+"toolkit.duplicates.skip.missingOrChanged" = "%d missing/changed file(s) skipped";
+"toolkit.duplicates.skip.truncatedGroups" = "%d additional group(s) truncated";
+
+"toolkit.duplicates.retainNewest" = "Keep Newest";
+"toolkit.duplicates.retainOldest" = "Keep Oldest";
+"toolkit.duplicates.retainShortestPath" = "Keep Shortest Path";
+"toolkit.duplicates.clearSelection" = "Clear Selection";
+"toolkit.duplicates.expandAll" = "Expand All";
+"toolkit.duplicates.collapseAll" = "Collapse All";
+"toolkit.duplicates.copyCountBadge" = "%d copies";
+"toolkit.duplicates.reclaimableBadge" = "%@ reclaimable";
+"toolkit.duplicates.selectedInGroupBadge" = "%d selected";
+"toolkit.duplicates.keepAtLeastOneTip" = "At least 1 copy per group must be kept to prevent accidental full deletion";
+"toolkit.duplicates.action.quickLook" = "Quick Look";
+"toolkit.duplicates.action.open" = "Open";
+"toolkit.duplicates.action.revealInFinder" = "Reveal in Finder";
+"toolkit.duplicates.action.copyPath" = "Copy Path";
+
+"toolkit.duplicates.selectedSummary" = "%1$d file(s) selected, %2$@ to reclaim";
+"toolkit.duplicates.noneSelected" = "No files selected for cleanup";
+"toolkit.duplicates.moveToTrash" = "Move to Trash";
+"toolkit.duplicates.trashConfirmMessage" = "Move %1$d selected duplicate file(s) to the Trash to reclaim approximately %2$@. At least 1 copy in each group is preserved.";

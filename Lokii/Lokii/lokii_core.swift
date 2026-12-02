@@ -520,6 +520,287 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 
 /**
+ * Callback interface for asynchronous duplicate scan progress and terminal outcomes.
+ */
+public protocol DuplicateScanCallback: AnyObject, Sendable {
+    
+    func onProgress(progress: FfiDuplicateScanProgress) 
+    
+    func onCompleted(report: FfiDuplicateScanReport) 
+    
+    func onCancelled(taskId: UInt64) 
+    
+    func onError(taskId: UInt64, message: String) 
+    
+}
+/**
+ * Callback interface for asynchronous duplicate scan progress and terminal outcomes.
+ */
+open class DuplicateScanCallbackImpl: DuplicateScanCallback, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_lokii_core_fn_clone_duplicatescancallback(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_lokii_core_fn_free_duplicatescancallback(pointer, $0) }
+    }
+
+    
+
+    
+open func onProgress(progress: FfiDuplicateScanProgress)  {try! rustCall() {
+    uniffi_lokii_core_fn_method_duplicatescancallback_on_progress(self.uniffiClonePointer(),
+        FfiConverterTypeFfiDuplicateScanProgress_lower(progress),$0
+    )
+}
+}
+    
+open func onCompleted(report: FfiDuplicateScanReport)  {try! rustCall() {
+    uniffi_lokii_core_fn_method_duplicatescancallback_on_completed(self.uniffiClonePointer(),
+        FfiConverterTypeFfiDuplicateScanReport_lower(report),$0
+    )
+}
+}
+    
+open func onCancelled(taskId: UInt64)  {try! rustCall() {
+    uniffi_lokii_core_fn_method_duplicatescancallback_on_cancelled(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(taskId),$0
+    )
+}
+}
+    
+open func onError(taskId: UInt64, message: String)  {try! rustCall() {
+    uniffi_lokii_core_fn_method_duplicatescancallback_on_error(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(taskId),
+        FfiConverterString.lower(message),$0
+    )
+}
+}
+    
+
+}
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceDuplicateScanCallback {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // This creates 1-element array, since this seems to be the only way to construct a const
+    // pointer that we can pass to the Rust code.
+    static let vtable: [UniffiVTableCallbackInterfaceDuplicateScanCallback] = [UniffiVTableCallbackInterfaceDuplicateScanCallback(
+        onProgress: { (
+            uniffiHandle: UInt64,
+            progress: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeDuplicateScanCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onProgress(
+                     progress: try FfiConverterTypeFfiDuplicateScanProgress_lift(progress)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onCompleted: { (
+            uniffiHandle: UInt64,
+            report: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeDuplicateScanCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onCompleted(
+                     report: try FfiConverterTypeFfiDuplicateScanReport_lift(report)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onCancelled: { (
+            uniffiHandle: UInt64,
+            taskId: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeDuplicateScanCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onCancelled(
+                     taskId: try FfiConverterUInt64.lift(taskId)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onError: { (
+            uniffiHandle: UInt64,
+            taskId: UInt64,
+            message: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeDuplicateScanCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onError(
+                     taskId: try FfiConverterUInt64.lift(taskId),
+                     message: try FfiConverterString.lift(message)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterTypeDuplicateScanCallback.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface DuplicateScanCallback: handle missing in uniffiFree")
+            }
+        }
+    )]
+}
+
+private func uniffiCallbackInitDuplicateScanCallback() {
+    uniffi_lokii_core_fn_init_callback_vtable_duplicatescancallback(UniffiCallbackInterfaceDuplicateScanCallback.vtable)
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDuplicateScanCallback: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<DuplicateScanCallback>()
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = DuplicateScanCallback
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> DuplicateScanCallback {
+        return DuplicateScanCallbackImpl(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: DuplicateScanCallback) -> UnsafeMutableRawPointer {
+        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
+            fatalError("Cast to UnsafeMutableRawPointer failed")
+        }
+        return ptr
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DuplicateScanCallback {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: DuplicateScanCallback, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDuplicateScanCallback_lift(_ pointer: UnsafeMutableRawPointer) throws -> DuplicateScanCallback {
+    return try FfiConverterTypeDuplicateScanCallback.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDuplicateScanCallback_lower(_ value: DuplicateScanCallback) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeDuplicateScanCallback.lower(value)
+}
+
+
+
+
+
+
+/**
  * Callback interface for Rust -> Swift event notifications.
  */
 public protocol EventHandler: AnyObject, Sendable {
@@ -866,6 +1147,11 @@ public func FfiConverterTypeEventHandler_lower(_ value: EventHandler) -> UnsafeM
 public protocol LokiiCoreProtocol: AnyObject, Sendable {
     
     /**
+     * Cancel an active duplicate scan matching `task_id`, or any active scan when `task_id == 0`.
+     */
+    func cancelDuplicateScan(taskId: UInt64) 
+    
+    /**
      * Cancel an in-flight external/network volume scan without losing any prior cache.
      */
     func cancelVolumeScan(pathOrId: String) throws  -> Bool
@@ -1014,6 +1300,12 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func startConfigWatcher(eventHandler: EventHandler) 
     
     /**
+     * Start an asynchronous duplicate file scan on a background thread.
+     * Any previously active duplicate scan is signalled for cancellation before the new task starts.
+     */
+    func startDuplicateScan(request: FfiDuplicateScanRequest, callback: DuplicateScanCallback)  -> UInt64
+    
+    /**
      * Start the local query socket used by the `lokii` CLI and external scripts.
      */
     func startQueryServer() 
@@ -1094,6 +1386,16 @@ public convenience init() {
 
     
 
+    
+    /**
+     * Cancel an active duplicate scan matching `task_id`, or any active scan when `task_id == 0`.
+     */
+open func cancelDuplicateScan(taskId: UInt64)  {try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_cancel_duplicate_scan(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(taskId),$0
+    )
+}
+}
     
     /**
      * Cancel an in-flight external/network volume scan without losing any prior cache.
@@ -1409,6 +1711,19 @@ open func startConfigWatcher(eventHandler: EventHandler)  {try! rustCall() {
 }
     
     /**
+     * Start an asynchronous duplicate file scan on a background thread.
+     * Any previously active duplicate scan is signalled for cancellation before the new task starts.
+     */
+open func startDuplicateScan(request: FfiDuplicateScanRequest, callback: DuplicateScanCallback) -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_start_duplicate_scan(self.uniffiClonePointer(),
+        FfiConverterTypeFfiDuplicateScanRequest_lower(request),
+        FfiConverterTypeDuplicateScanCallback_lower(callback),$0
+    )
+})
+}
+    
+    /**
      * Start the local query socket used by the `lokii` CLI and external scripts.
      */
 open func startQueryServer()  {try! rustCall() {
@@ -1573,6 +1888,645 @@ public func FfiConverterTypeFfiAppConfig_lift(_ buf: RustBuffer) throws -> FfiAp
 #endif
 public func FfiConverterTypeFfiAppConfig_lower(_ value: FfiAppConfig) -> RustBuffer {
     return FfiConverterTypeFfiAppConfig.lower(value)
+}
+
+
+public struct FfiDuplicateGroup {
+    public var contentHash: String
+    public var fileSize: UInt64
+    public var reclaimableBytes: UInt64
+    public var items: [FfiDuplicateItem]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(contentHash: String, fileSize: UInt64, reclaimableBytes: UInt64, items: [FfiDuplicateItem]) {
+        self.contentHash = contentHash
+        self.fileSize = fileSize
+        self.reclaimableBytes = reclaimableBytes
+        self.items = items
+    }
+}
+
+#if compiler(>=6)
+extension FfiDuplicateGroup: Sendable {}
+#endif
+
+
+extension FfiDuplicateGroup: Equatable, Hashable {
+    public static func ==(lhs: FfiDuplicateGroup, rhs: FfiDuplicateGroup) -> Bool {
+        if lhs.contentHash != rhs.contentHash {
+            return false
+        }
+        if lhs.fileSize != rhs.fileSize {
+            return false
+        }
+        if lhs.reclaimableBytes != rhs.reclaimableBytes {
+            return false
+        }
+        if lhs.items != rhs.items {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(contentHash)
+        hasher.combine(fileSize)
+        hasher.combine(reclaimableBytes)
+        hasher.combine(items)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDuplicateGroup: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDuplicateGroup {
+        return
+            try FfiDuplicateGroup(
+                contentHash: FfiConverterString.read(from: &buf), 
+                fileSize: FfiConverterUInt64.read(from: &buf), 
+                reclaimableBytes: FfiConverterUInt64.read(from: &buf), 
+                items: FfiConverterSequenceTypeFfiDuplicateItem.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDuplicateGroup, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.contentHash, into: &buf)
+        FfiConverterUInt64.write(value.fileSize, into: &buf)
+        FfiConverterUInt64.write(value.reclaimableBytes, into: &buf)
+        FfiConverterSequenceTypeFfiDuplicateItem.write(value.items, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateGroup_lift(_ buf: RustBuffer) throws -> FfiDuplicateGroup {
+    return try FfiConverterTypeFfiDuplicateGroup.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateGroup_lower(_ value: FfiDuplicateGroup) -> RustBuffer {
+    return FfiConverterTypeFfiDuplicateGroup.lower(value)
+}
+
+
+public struct FfiDuplicateItem {
+    public var path: String
+    public var name: String
+    public var parent: String
+    public var size: UInt64
+    public var modified: UInt64
+    public var createdAt: UInt64
+    public var volumeId: String?
+    public var volumeName: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(path: String, name: String, parent: String, size: UInt64, modified: UInt64, createdAt: UInt64, volumeId: String?, volumeName: String?) {
+        self.path = path
+        self.name = name
+        self.parent = parent
+        self.size = size
+        self.modified = modified
+        self.createdAt = createdAt
+        self.volumeId = volumeId
+        self.volumeName = volumeName
+    }
+}
+
+#if compiler(>=6)
+extension FfiDuplicateItem: Sendable {}
+#endif
+
+
+extension FfiDuplicateItem: Equatable, Hashable {
+    public static func ==(lhs: FfiDuplicateItem, rhs: FfiDuplicateItem) -> Bool {
+        if lhs.path != rhs.path {
+            return false
+        }
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.parent != rhs.parent {
+            return false
+        }
+        if lhs.size != rhs.size {
+            return false
+        }
+        if lhs.modified != rhs.modified {
+            return false
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return false
+        }
+        if lhs.volumeId != rhs.volumeId {
+            return false
+        }
+        if lhs.volumeName != rhs.volumeName {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(path)
+        hasher.combine(name)
+        hasher.combine(parent)
+        hasher.combine(size)
+        hasher.combine(modified)
+        hasher.combine(createdAt)
+        hasher.combine(volumeId)
+        hasher.combine(volumeName)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDuplicateItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDuplicateItem {
+        return
+            try FfiDuplicateItem(
+                path: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                parent: FfiConverterString.read(from: &buf), 
+                size: FfiConverterUInt64.read(from: &buf), 
+                modified: FfiConverterUInt64.read(from: &buf), 
+                createdAt: FfiConverterUInt64.read(from: &buf), 
+                volumeId: FfiConverterOptionString.read(from: &buf), 
+                volumeName: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDuplicateItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.parent, into: &buf)
+        FfiConverterUInt64.write(value.size, into: &buf)
+        FfiConverterUInt64.write(value.modified, into: &buf)
+        FfiConverterUInt64.write(value.createdAt, into: &buf)
+        FfiConverterOptionString.write(value.volumeId, into: &buf)
+        FfiConverterOptionString.write(value.volumeName, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateItem_lift(_ buf: RustBuffer) throws -> FfiDuplicateItem {
+    return try FfiConverterTypeFfiDuplicateItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateItem_lower(_ value: FfiDuplicateItem) -> RustBuffer {
+    return FfiConverterTypeFfiDuplicateItem.lower(value)
+}
+
+
+public struct FfiDuplicateScanProgress {
+    public var taskId: UInt64
+    public var phase: FfiDuplicateScanPhase
+    public var processedItems: UInt64
+    public var totalItems: UInt64
+    public var processedBytes: UInt64
+    public var totalBytes: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(taskId: UInt64, phase: FfiDuplicateScanPhase, processedItems: UInt64, totalItems: UInt64, processedBytes: UInt64, totalBytes: UInt64) {
+        self.taskId = taskId
+        self.phase = phase
+        self.processedItems = processedItems
+        self.totalItems = totalItems
+        self.processedBytes = processedBytes
+        self.totalBytes = totalBytes
+    }
+}
+
+#if compiler(>=6)
+extension FfiDuplicateScanProgress: Sendable {}
+#endif
+
+
+extension FfiDuplicateScanProgress: Equatable, Hashable {
+    public static func ==(lhs: FfiDuplicateScanProgress, rhs: FfiDuplicateScanProgress) -> Bool {
+        if lhs.taskId != rhs.taskId {
+            return false
+        }
+        if lhs.phase != rhs.phase {
+            return false
+        }
+        if lhs.processedItems != rhs.processedItems {
+            return false
+        }
+        if lhs.totalItems != rhs.totalItems {
+            return false
+        }
+        if lhs.processedBytes != rhs.processedBytes {
+            return false
+        }
+        if lhs.totalBytes != rhs.totalBytes {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(taskId)
+        hasher.combine(phase)
+        hasher.combine(processedItems)
+        hasher.combine(totalItems)
+        hasher.combine(processedBytes)
+        hasher.combine(totalBytes)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDuplicateScanProgress: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDuplicateScanProgress {
+        return
+            try FfiDuplicateScanProgress(
+                taskId: FfiConverterUInt64.read(from: &buf), 
+                phase: FfiConverterTypeFfiDuplicateScanPhase.read(from: &buf), 
+                processedItems: FfiConverterUInt64.read(from: &buf), 
+                totalItems: FfiConverterUInt64.read(from: &buf), 
+                processedBytes: FfiConverterUInt64.read(from: &buf), 
+                totalBytes: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDuplicateScanProgress, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.taskId, into: &buf)
+        FfiConverterTypeFfiDuplicateScanPhase.write(value.phase, into: &buf)
+        FfiConverterUInt64.write(value.processedItems, into: &buf)
+        FfiConverterUInt64.write(value.totalItems, into: &buf)
+        FfiConverterUInt64.write(value.processedBytes, into: &buf)
+        FfiConverterUInt64.write(value.totalBytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanProgress_lift(_ buf: RustBuffer) throws -> FfiDuplicateScanProgress {
+    return try FfiConverterTypeFfiDuplicateScanProgress.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanProgress_lower(_ value: FfiDuplicateScanProgress) -> RustBuffer {
+    return FfiConverterTypeFfiDuplicateScanProgress.lower(value)
+}
+
+
+public struct FfiDuplicateScanReport {
+    public var taskId: UInt64
+    public var groups: [FfiDuplicateGroup]
+    public var stats: FfiDuplicateScanStats
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(taskId: UInt64, groups: [FfiDuplicateGroup], stats: FfiDuplicateScanStats) {
+        self.taskId = taskId
+        self.groups = groups
+        self.stats = stats
+    }
+}
+
+#if compiler(>=6)
+extension FfiDuplicateScanReport: Sendable {}
+#endif
+
+
+extension FfiDuplicateScanReport: Equatable, Hashable {
+    public static func ==(lhs: FfiDuplicateScanReport, rhs: FfiDuplicateScanReport) -> Bool {
+        if lhs.taskId != rhs.taskId {
+            return false
+        }
+        if lhs.groups != rhs.groups {
+            return false
+        }
+        if lhs.stats != rhs.stats {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(taskId)
+        hasher.combine(groups)
+        hasher.combine(stats)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDuplicateScanReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDuplicateScanReport {
+        return
+            try FfiDuplicateScanReport(
+                taskId: FfiConverterUInt64.read(from: &buf), 
+                groups: FfiConverterSequenceTypeFfiDuplicateGroup.read(from: &buf), 
+                stats: FfiConverterTypeFfiDuplicateScanStats.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDuplicateScanReport, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.taskId, into: &buf)
+        FfiConverterSequenceTypeFfiDuplicateGroup.write(value.groups, into: &buf)
+        FfiConverterTypeFfiDuplicateScanStats.write(value.stats, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanReport_lift(_ buf: RustBuffer) throws -> FfiDuplicateScanReport {
+    return try FfiConverterTypeFfiDuplicateScanReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanReport_lower(_ value: FfiDuplicateScanReport) -> RustBuffer {
+    return FfiConverterTypeFfiDuplicateScanReport.lower(value)
+}
+
+
+/**
+ * Scan scope and threshold parameters passed across UniFFI for duplicate file discovery.
+ */
+public struct FfiDuplicateScanRequest {
+    public var includePrimary: Bool
+    public var volumeIds: [String]
+    public var scopePath: String?
+    public var minSizeBytes: UInt64
+    public var category: String?
+    public var maxGroups: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(includePrimary: Bool, volumeIds: [String], scopePath: String?, minSizeBytes: UInt64, category: String?, maxGroups: UInt32) {
+        self.includePrimary = includePrimary
+        self.volumeIds = volumeIds
+        self.scopePath = scopePath
+        self.minSizeBytes = minSizeBytes
+        self.category = category
+        self.maxGroups = maxGroups
+    }
+}
+
+#if compiler(>=6)
+extension FfiDuplicateScanRequest: Sendable {}
+#endif
+
+
+extension FfiDuplicateScanRequest: Equatable, Hashable {
+    public static func ==(lhs: FfiDuplicateScanRequest, rhs: FfiDuplicateScanRequest) -> Bool {
+        if lhs.includePrimary != rhs.includePrimary {
+            return false
+        }
+        if lhs.volumeIds != rhs.volumeIds {
+            return false
+        }
+        if lhs.scopePath != rhs.scopePath {
+            return false
+        }
+        if lhs.minSizeBytes != rhs.minSizeBytes {
+            return false
+        }
+        if lhs.category != rhs.category {
+            return false
+        }
+        if lhs.maxGroups != rhs.maxGroups {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(includePrimary)
+        hasher.combine(volumeIds)
+        hasher.combine(scopePath)
+        hasher.combine(minSizeBytes)
+        hasher.combine(category)
+        hasher.combine(maxGroups)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDuplicateScanRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDuplicateScanRequest {
+        return
+            try FfiDuplicateScanRequest(
+                includePrimary: FfiConverterBool.read(from: &buf), 
+                volumeIds: FfiConverterSequenceString.read(from: &buf), 
+                scopePath: FfiConverterOptionString.read(from: &buf), 
+                minSizeBytes: FfiConverterUInt64.read(from: &buf), 
+                category: FfiConverterOptionString.read(from: &buf), 
+                maxGroups: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDuplicateScanRequest, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.includePrimary, into: &buf)
+        FfiConverterSequenceString.write(value.volumeIds, into: &buf)
+        FfiConverterOptionString.write(value.scopePath, into: &buf)
+        FfiConverterUInt64.write(value.minSizeBytes, into: &buf)
+        FfiConverterOptionString.write(value.category, into: &buf)
+        FfiConverterUInt32.write(value.maxGroups, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanRequest_lift(_ buf: RustBuffer) throws -> FfiDuplicateScanRequest {
+    return try FfiConverterTypeFfiDuplicateScanRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanRequest_lower(_ value: FfiDuplicateScanRequest) -> RustBuffer {
+    return FfiConverterTypeFfiDuplicateScanRequest.lower(value)
+}
+
+
+public struct FfiDuplicateScanStats {
+    public var bucketedCandidates: UInt64
+    public var samplingEliminated: UInt64
+    public var verifiedGroups: UInt64
+    public var totalReclaimableBytes: UInt64
+    public var truncatedGroupCount: UInt64
+    public var skippedOfflineVolumes: UInt64
+    public var skippedDatalessFiles: UInt64
+    public var skippedHardlinkAliases: UInt64
+    public var skippedSymlinks: UInt64
+    public var skippedUnreadableFiles: UInt64
+    public var skippedMissingOrChanged: UInt64
+    public var durationMs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(bucketedCandidates: UInt64, samplingEliminated: UInt64, verifiedGroups: UInt64, totalReclaimableBytes: UInt64, truncatedGroupCount: UInt64, skippedOfflineVolumes: UInt64, skippedDatalessFiles: UInt64, skippedHardlinkAliases: UInt64, skippedSymlinks: UInt64, skippedUnreadableFiles: UInt64, skippedMissingOrChanged: UInt64, durationMs: UInt64) {
+        self.bucketedCandidates = bucketedCandidates
+        self.samplingEliminated = samplingEliminated
+        self.verifiedGroups = verifiedGroups
+        self.totalReclaimableBytes = totalReclaimableBytes
+        self.truncatedGroupCount = truncatedGroupCount
+        self.skippedOfflineVolumes = skippedOfflineVolumes
+        self.skippedDatalessFiles = skippedDatalessFiles
+        self.skippedHardlinkAliases = skippedHardlinkAliases
+        self.skippedSymlinks = skippedSymlinks
+        self.skippedUnreadableFiles = skippedUnreadableFiles
+        self.skippedMissingOrChanged = skippedMissingOrChanged
+        self.durationMs = durationMs
+    }
+}
+
+#if compiler(>=6)
+extension FfiDuplicateScanStats: Sendable {}
+#endif
+
+
+extension FfiDuplicateScanStats: Equatable, Hashable {
+    public static func ==(lhs: FfiDuplicateScanStats, rhs: FfiDuplicateScanStats) -> Bool {
+        if lhs.bucketedCandidates != rhs.bucketedCandidates {
+            return false
+        }
+        if lhs.samplingEliminated != rhs.samplingEliminated {
+            return false
+        }
+        if lhs.verifiedGroups != rhs.verifiedGroups {
+            return false
+        }
+        if lhs.totalReclaimableBytes != rhs.totalReclaimableBytes {
+            return false
+        }
+        if lhs.truncatedGroupCount != rhs.truncatedGroupCount {
+            return false
+        }
+        if lhs.skippedOfflineVolumes != rhs.skippedOfflineVolumes {
+            return false
+        }
+        if lhs.skippedDatalessFiles != rhs.skippedDatalessFiles {
+            return false
+        }
+        if lhs.skippedHardlinkAliases != rhs.skippedHardlinkAliases {
+            return false
+        }
+        if lhs.skippedSymlinks != rhs.skippedSymlinks {
+            return false
+        }
+        if lhs.skippedUnreadableFiles != rhs.skippedUnreadableFiles {
+            return false
+        }
+        if lhs.skippedMissingOrChanged != rhs.skippedMissingOrChanged {
+            return false
+        }
+        if lhs.durationMs != rhs.durationMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(bucketedCandidates)
+        hasher.combine(samplingEliminated)
+        hasher.combine(verifiedGroups)
+        hasher.combine(totalReclaimableBytes)
+        hasher.combine(truncatedGroupCount)
+        hasher.combine(skippedOfflineVolumes)
+        hasher.combine(skippedDatalessFiles)
+        hasher.combine(skippedHardlinkAliases)
+        hasher.combine(skippedSymlinks)
+        hasher.combine(skippedUnreadableFiles)
+        hasher.combine(skippedMissingOrChanged)
+        hasher.combine(durationMs)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDuplicateScanStats: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDuplicateScanStats {
+        return
+            try FfiDuplicateScanStats(
+                bucketedCandidates: FfiConverterUInt64.read(from: &buf), 
+                samplingEliminated: FfiConverterUInt64.read(from: &buf), 
+                verifiedGroups: FfiConverterUInt64.read(from: &buf), 
+                totalReclaimableBytes: FfiConverterUInt64.read(from: &buf), 
+                truncatedGroupCount: FfiConverterUInt64.read(from: &buf), 
+                skippedOfflineVolumes: FfiConverterUInt64.read(from: &buf), 
+                skippedDatalessFiles: FfiConverterUInt64.read(from: &buf), 
+                skippedHardlinkAliases: FfiConverterUInt64.read(from: &buf), 
+                skippedSymlinks: FfiConverterUInt64.read(from: &buf), 
+                skippedUnreadableFiles: FfiConverterUInt64.read(from: &buf), 
+                skippedMissingOrChanged: FfiConverterUInt64.read(from: &buf), 
+                durationMs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDuplicateScanStats, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.bucketedCandidates, into: &buf)
+        FfiConverterUInt64.write(value.samplingEliminated, into: &buf)
+        FfiConverterUInt64.write(value.verifiedGroups, into: &buf)
+        FfiConverterUInt64.write(value.totalReclaimableBytes, into: &buf)
+        FfiConverterUInt64.write(value.truncatedGroupCount, into: &buf)
+        FfiConverterUInt64.write(value.skippedOfflineVolumes, into: &buf)
+        FfiConverterUInt64.write(value.skippedDatalessFiles, into: &buf)
+        FfiConverterUInt64.write(value.skippedHardlinkAliases, into: &buf)
+        FfiConverterUInt64.write(value.skippedSymlinks, into: &buf)
+        FfiConverterUInt64.write(value.skippedUnreadableFiles, into: &buf)
+        FfiConverterUInt64.write(value.skippedMissingOrChanged, into: &buf)
+        FfiConverterUInt64.write(value.durationMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanStats_lift(_ buf: RustBuffer) throws -> FfiDuplicateScanStats {
+    return try FfiConverterTypeFfiDuplicateScanStats.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanStats_lower(_ value: FfiDuplicateScanStats) -> RustBuffer {
+    return FfiConverterTypeFfiDuplicateScanStats.lower(value)
 }
 
 
@@ -2825,6 +3779,83 @@ extension FfiDockIconMode: Equatable, Hashable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum FfiDuplicateScanPhase {
+    
+    case collecting
+    case sampling
+    case hashing
+}
+
+
+#if compiler(>=6)
+extension FfiDuplicateScanPhase: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDuplicateScanPhase: FfiConverterRustBuffer {
+    typealias SwiftType = FfiDuplicateScanPhase
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDuplicateScanPhase {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .collecting
+        
+        case 2: return .sampling
+        
+        case 3: return .hashing
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiDuplicateScanPhase, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .collecting:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .sampling:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .hashing:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanPhase_lift(_ buf: RustBuffer) throws -> FfiDuplicateScanPhase {
+    return try FfiConverterTypeFfiDuplicateScanPhase.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDuplicateScanPhase_lower(_ value: FfiDuplicateScanPhase) -> RustBuffer {
+    return FfiConverterTypeFfiDuplicateScanPhase.lower(value)
+}
+
+
+extension FfiDuplicateScanPhase: Equatable, Hashable {}
+
+
+
+
+
+
 
 /**
  * Errors surfaced across the UniFFI boundary.
@@ -4071,6 +5102,56 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiDuplicateGroup: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiDuplicateGroup]
+
+    public static func write(_ value: [FfiDuplicateGroup], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiDuplicateGroup.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiDuplicateGroup] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiDuplicateGroup]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiDuplicateGroup.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiDuplicateItem: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiDuplicateItem]
+
+    public static func write(_ value: [FfiDuplicateItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiDuplicateItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiDuplicateItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiDuplicateItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiDuplicateItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiMatchRange: FfiConverterRustBuffer {
     typealias SwiftType = [FfiMatchRange]
 
@@ -4225,6 +5306,18 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_func_preview_query_flags() != 27255) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_lokii_core_checksum_method_duplicatescancallback_on_progress() != 17528) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_duplicatescancallback_on_completed() != 61493) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_duplicatescancallback_on_cancelled() != 9162) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_duplicatescancallback_on_error() != 62099) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_lokii_core_checksum_method_eventhandler_on_index_progress() != 43913) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4241,6 +5334,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_eventhandler_on_volume_statuses_changed() != 1749) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_lokiicore_cancel_duplicate_scan() != 46526) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_cancel_volume_scan() != 64884) {
@@ -4327,6 +5423,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_method_lokiicore_start_config_watcher() != 32031) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_lokii_core_checksum_method_lokiicore_start_duplicate_scan() != 63080) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_lokii_core_checksum_method_lokiicore_start_query_server() != 3760) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4340,6 +5439,7 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitDuplicateScanCallback()
     uniffiCallbackInitEventHandler()
     return InitializationResult.ok
 }()

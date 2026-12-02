@@ -649,6 +649,16 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         core.diagnosePathWith(path: path, draft: draftConfig.ffi)
     }
 
+    /// Start an asynchronous duplicate file scan in Rust core; returns the assigned task ID.
+    func startDuplicateScan(request: FfiDuplicateScanRequest, callback: DuplicateScanCallback) -> UInt64 {
+        core.startDuplicateScan(request: request, callback: callback)
+    }
+
+    /// Request cancellation of an active duplicate scan (`taskId == 0` cancels any active scan).
+    func cancelDuplicateScan(taskId: UInt64) {
+        core.cancelDuplicateScan(taskId: taskId)
+    }
+
     /// Save the index with its replay checkpoint (blocking; call on quit).
     func persistIndex() {
         core.persistIndex()

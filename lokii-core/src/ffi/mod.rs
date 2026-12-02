@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cache;
@@ -74,6 +74,8 @@ impl Drop for ProgressPoller {
 
 // ── LokiiCore Object ───────────────────────────────────────────────────
 
+type ActiveDuplicateScanSlot = Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>;
+
 /// Main entry point for the Lokii Rust core, exposed to Swift via UniFFI.
 #[derive(uniffi::Object)]
 pub struct LokiiCore {
@@ -97,6 +99,23 @@ pub struct LokiiCore {
     initialized: Arc<AtomicBool>,
     /// 启动读取 `config.toml` 时捕获的解析/读取错误，待 `initialize` 拿到 `EventHandler` 后上报。
     startup_config_error: Mutex<Option<String>>,
+    /// Monotonic task id generator for duplicate file scans.
+    next_duplicate_task_id: AtomicU64,
+    /// Tracks the single active duplicate scan task so preemption, cancellation, and Drop
+    /// can signal cancellation without retaining a reference to `LokiiCore`.
+    active_duplicate_scan: ActiveDuplicateScanSlot,
+}
+
+impl Drop for LokiiCore {
+    fn drop(&mut self) {
+        let guard = self
+            .active_duplicate_scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cancel)) = guard.as_ref() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 #[uniffi::export]
@@ -127,6 +146,8 @@ impl LokiiCore {
             metrics: Arc::new(WatcherMetrics::new()),
             initialized: Arc::new(AtomicBool::new(false)),
             startup_config_error: Mutex::new(config_error),
+            next_duplicate_task_id: AtomicU64::new(1),
+            active_duplicate_scan: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -216,6 +237,8 @@ impl LokiiCore {
             metrics: Arc::new(WatcherMetrics::new()),
             initialized: Arc::new(AtomicBool::new(false)),
             startup_config_error: Mutex::new(None),
+            next_duplicate_task_id: AtomicU64::new(1),
+            active_duplicate_scan: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -732,6 +755,112 @@ impl LokiiCore {
     pub fn diagnose_path_with(&self, path: String, draft: FfiAppConfig) -> FfiPathDiagnosis {
         let draft = draft.applied_to(&self.config_store.read());
         self.diagnose_path_for(&path, &draft)
+    }
+
+    /// Start an asynchronous duplicate file scan on a background thread.
+    /// Any previously active duplicate scan is signalled for cancellation before the new task starts.
+    pub fn start_duplicate_scan(
+        &self,
+        request: FfiDuplicateScanRequest,
+        callback: Arc<dyn DuplicateScanCallback>,
+    ) -> u64 {
+        let task_id = self.next_duplicate_task_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = self
+                .active_duplicate_scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((_, prev_cancel)) = slot.replace((task_id, Arc::clone(&cancel))) {
+                prev_cancel.store(true, Ordering::Release);
+            }
+        }
+
+        let store = self.store.clone();
+        let volumes = Arc::clone(&self.volumes);
+        let active_slot = Arc::clone(&self.active_duplicate_scan);
+        let core_request: crate::duplicates::DuplicateScanRequest = request.into();
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_callback = Arc::clone(&callback);
+
+        let spawn_result = std::thread::Builder::new()
+            .name("lokii-dup-scan".into())
+            .spawn(move || {
+                struct ActiveScanGuard {
+                    slot: ActiveDuplicateScanSlot,
+                    task_id: u64,
+                }
+                impl Drop for ActiveScanGuard {
+                    fn drop(&mut self) {
+                        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.as_ref().is_some_and(|(id, _)| *id == self.task_id) {
+                            *slot = None;
+                        }
+                    }
+                }
+
+                let active_guard = ActiveScanGuard {
+                    slot: active_slot,
+                    task_id,
+                };
+
+                let outcome = crate::duplicates::scan_duplicates(
+                    &store,
+                    &volumes,
+                    &core_request,
+                    &thread_cancel,
+                    |progress| {
+                        thread_callback.on_progress((task_id, progress).into());
+                    },
+                );
+
+                // Release the active slot before invoking terminal callbacks so callers can
+                // immediately inspect idle state or start a follow-up scan inside the handler.
+                drop(active_guard);
+
+                match outcome {
+                    Ok(crate::duplicates::DuplicateScanOutcome::Completed(report)) => {
+                        if thread_cancel.load(Ordering::Acquire) {
+                            thread_callback.on_cancelled(task_id);
+                        } else {
+                            thread_callback.on_completed((task_id, report).into());
+                        }
+                    }
+                    Ok(crate::duplicates::DuplicateScanOutcome::Cancelled) => {
+                        thread_callback.on_cancelled(task_id);
+                    }
+                    Err(message) => {
+                        thread_callback.on_error(task_id, message);
+                    }
+                }
+            });
+
+        if let Err(err) = spawn_result {
+            let mut slot = self
+                .active_duplicate_scan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(id, _)| *id == task_id) {
+                *slot = None;
+            }
+            drop(slot);
+            callback.on_error(task_id, format!("Failed to spawn duplicate scan thread: {err}"));
+        }
+
+        task_id
+    }
+
+    /// Cancel an active duplicate scan matching `task_id`, or any active scan when `task_id == 0`.
+    pub fn cancel_duplicate_scan(&self, task_id: u64) {
+        let slot = self
+            .active_duplicate_scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((active_id, cancel)) = slot.as_ref() {
+            if task_id == 0 || *active_id == task_id {
+                cancel.store(true, Ordering::Release);
+            }
+        }
     }
 }
 

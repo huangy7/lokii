@@ -67,6 +67,17 @@ pub(in crate::volume_manager) const SCAN_PROGRESS_NOTIFY_INTERVAL: Duration = Du
 
 pub(in crate::volume_manager) type JournalUuidProvider = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 
+/// 供查重模块按分片安全读取内存索引的只读快照。
+#[derive(Clone)]
+pub struct DuplicateShardSnapshot {
+    pub store: IndexStore,
+    pub volume_id: String,
+    pub display_name: String,
+    pub configured_path: String,
+    pub active_configured_path: String,
+    pub is_offline: bool,
+}
+
 /// Manages mounted external/network volume slots, offline caches, remount rebasing,
 /// and non-blocking search aggregation across primary and volume shards.
 pub struct VolumeCoordinator {
@@ -522,6 +533,24 @@ impl VolumeCoordinator {
         }
 
         search::search_shards(&shards, request, include_offline)
+    }
+
+    /// 短读锁复制各卷分片的 `IndexStore` 引用与元数据后立即释放锁，不阻塞事件流或检索热路径。
+    pub fn duplicate_shard_snapshots(&self) -> Vec<DuplicateShardSnapshot> {
+        let inner = self.inner.read();
+        inner
+            .slots
+            .iter()
+            .map(|slot| DuplicateShardSnapshot {
+                store: slot.store.clone(),
+                volume_id: slot.volume_id.clone(),
+                display_name: slot.display_name.clone(),
+                configured_path: slot.configured_path.clone(),
+                active_configured_path: slot.active_configured_path.clone(),
+                // NeedsConfirmation 保持旧缓存在线可读（is_offline = false），仅离线或缺失卷视为不可达。
+                is_offline: matches!(slot.state, VolumeState::Offline | VolumeState::Missing),
+            })
+            .collect()
     }
 
     /// 挂载表探测与执行副作用由适配层负责，决策统一交给 `transition`

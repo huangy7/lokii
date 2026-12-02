@@ -61,6 +61,40 @@ final class SearchResultsViewControllerTests: XCTestCase {
         super.tearDown()
     }
 
+    private final class LockedList<Element: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [Element] = []
+
+        func append(_ element: Element) {
+            lock.lock()
+            storage.append(element)
+            lock.unlock()
+        }
+
+        var items: [Element] {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+    }
+
+    private final class LockedCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        func increment() {
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+
+        var value: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
+    }
+
     private func waitMainUntil(timeout: TimeInterval = 2.0, _ predicate: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
         while !predicate() && Date() < deadline {
@@ -68,6 +102,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testEmptyStatesHierarchyRenderingSortingSelectionAndClipboard() throws {
         let controller = SearchResultsViewController()
         _ = controller.view
@@ -255,7 +290,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(NSPasteboard.general.string(forType: .string), "alpha.rs")
 
         let menu = try XCTUnwrap(controller.tableView.menu)
-        XCTAssertEqual(menu.items.count, 15)
+        XCTAssertEqual(menu.items.count, 16)
         XCTAssertEqual(menu.items[0].action, #selector(controller.openSelected))
         XCTAssertTrue(menu.items[1].hasSubmenu)
         XCTAssertNotNil(menu.items[1].submenu?.delegate)
@@ -274,15 +309,28 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(menu.items[10].action, #selector(controller.copyName))
         XCTAssertTrue(menu.items[11].isSeparatorItem)
         XCTAssertEqual(menu.items[12].action, #selector(controller.excludeDirectorySelected))
-        XCTAssertTrue(menu.items[13].isSeparatorItem)
-        XCTAssertEqual(menu.items[14].action, #selector(controller.moveToTrashSelected))
-        XCTAssertEqual(menu.items[14].keyEquivalent, String(format: "%c", NSDeleteCharacter))
-        XCTAssertEqual(menu.items[14].keyEquivalentModifierMask, [.command])
+        XCTAssertEqual(menu.items[13].action, #selector(controller.findDuplicatesInDirectorySelected))
+        XCTAssertTrue(menu.items[14].isSeparatorItem)
+        XCTAssertEqual(menu.items[15].action, #selector(controller.moveToTrashSelected))
+        XCTAssertEqual(menu.items[15].keyEquivalent, String(format: "%c", NSDeleteCharacter))
+        XCTAssertEqual(menu.items[15].keyEquivalentModifierMask, [.command])
         XCTAssertTrue(menu.allowsContextMenuPlugIns)
 
         for item in menu.items where !item.isSeparatorItem && !item.hasSubmenu {
             XCTAssertTrue(controller.validateMenuItem(item))
         }
+
+        // 右键菜单“在此目录查找重复文件”：文件解析父目录，目录使用自身路径
+        var interceptedDuplicateDirs: [String] = []
+        controller.onFindDuplicatesInDirectory = { interceptedDuplicateDirs.append($0) }
+        controller.selectFirstRow()
+        controller.findDuplicatesInDirectorySelected()
+        XCTAssertEqual(interceptedDuplicateDirs, ["/tmp/src"])
+
+        let dirRow = try XCTUnwrap(controller.results.firstIndex(where: { $0.name == "gamma_dir" }))
+        controller.tableView.selectRowIndexes(IndexSet(integer: dirRow), byExtendingSelection: false)
+        controller.findDuplicatesInDirectorySelected()
+        XCTAssertEqual(interceptedDuplicateDirs, ["/tmp/src", "/tmp/gamma_dir"])
 
         // Terminal & Reveal 单选/多选 + 路径栏点击
         var interceptedTerminalURLs: [URL] = []
@@ -328,7 +376,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         )!
         XCTAssertTrue(controller.tableView.performKeyEquivalent(with: deleteEvent))
 
-        var interceptedTrashURLs: [URL] = []
+        let interceptedTrashURLs = LockedList<URL>()
         controller.trashItemHandler = { url in
             interceptedTrashURLs.append(url)
             return url
@@ -341,7 +389,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         waitMainUntil { mockDelegate.trashCallCount == 1 }
         XCTAssertEqual(mockDelegate.trashCallCount, 1)
         XCTAssertTrue(mockDelegate.trashedPaths.contains("/tmp/src/alpha.rs"))
-        XCTAssertEqual(interceptedTrashURLs.first?.path, "/tmp/src/alpha.rs")
+        XCTAssertEqual(interceptedTrashURLs.items.first?.path, "/tmp/src/alpha.rs")
         XCTAssertEqual(controller.results.count, initialCount - 1)
         XCTAssertEqual(controller.selectedResult?.name, "beta.md")
 
@@ -603,6 +651,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertFalse(headerMenu.items[0].isEnabled)
     }
 
+    @MainActor
     func testOfflineBlockingDynamicDegradationAndIdleEmpty() throws {
         let controller = SearchResultsViewController()
         _ = controller.view
@@ -619,11 +668,11 @@ final class SearchResultsViewControllerTests: XCTestCase {
         controller.delegate = offlineDelegate
         var offlineRevealCalls = 0
         var offlineTerminalCalls = 0
-        var offlineTrashCalls = 0
+        let offlineTrashCalls = LockedCounter()
         controller.revealFilesHandler = { _ in offlineRevealCalls += 1 }
         controller.openInTerminalHandler = { _ in offlineTerminalCalls += 1 }
         controller.trashItemHandler = { url in
-            offlineTrashCalls += 1
+            offlineTrashCalls.increment()
             return url
         }
 
@@ -679,13 +728,19 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(offlineDelegate.doubleClickCallCount, 0)
         XCTAssertEqual(offlineRevealCalls, 0)
         XCTAssertEqual(offlineTerminalCalls, 0)
-        XCTAssertEqual(offlineTrashCalls, 0)
+        XCTAssertEqual(offlineTrashCalls.value, 0)
         XCTAssertEqual(controller.statusLabel.stringValue, L("search.offline.actionBlocked"))
+
+        var offlineFindDuplicatesCalls = 0
+        controller.onFindDuplicatesInDirectory = { _ in offlineFindDuplicatesCalls += 1 }
+        controller.findDuplicatesInDirectorySelected()
+        XCTAssertEqual(offlineFindDuplicatesCalls, 0)
 
         XCTAssertFalse(controller.validateMenuItem(NSMenuItem(title: "Open", action: #selector(SearchResultsViewController.openSelected(_:)), keyEquivalent: "")))
         XCTAssertFalse(controller.validateMenuItem(NSMenuItem(title: "Reveal", action: #selector(SearchResultsViewController.revealSelected(_:)), keyEquivalent: "")))
         XCTAssertFalse(controller.validateMenuItem(NSMenuItem(title: "Copy File", action: #selector(SearchResultsViewController.copyFile(_:)), keyEquivalent: "")))
         XCTAssertFalse(controller.validateMenuItem(NSMenuItem(title: "Trash", action: #selector(SearchResultsViewController.moveToTrashSelected(_:)), keyEquivalent: "")))
+        XCTAssertFalse(controller.validateMenuItem(NSMenuItem(title: "Find Duplicates", action: #selector(SearchResultsViewController.findDuplicatesInDirectorySelected(_:)), keyEquivalent: "")))
         XCTAssertTrue(controller.validateMenuItem(NSMenuItem(title: "Copy Path", action: #selector(SearchResultsViewController.copyPath(_:)), keyEquivalent: "")))
         XCTAssertTrue(controller.validateMenuItem(NSMenuItem(title: "Copy Name", action: #selector(SearchResultsViewController.copyName(_:)), keyEquivalent: "")))
 
@@ -748,7 +803,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(offlineDelegate.doubleClickCallCount, 0)
         XCTAssertEqual(offlineRevealCalls, 0)
         XCTAssertEqual(offlineTerminalCalls, 0)
-        XCTAssertEqual(offlineTrashCalls, 0)
+        XCTAssertEqual(offlineTrashCalls.value, 0)
         XCTAssertEqual(controller.statusLabel.stringValue, L("search.offline.actionBlocked"))
         XCTAssertFalse(controller.acceptsPreviewPanelControl(QLPreviewPanel.shared()))
         XCTAssertEqual(controller.numberOfPreviewItems(in: QLPreviewPanel.shared()), 0)
@@ -1053,6 +1108,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertFalse(synologyPdfIcon === localPdfIcon, "CloudStorage 路径应叠加云朵角标")
     }
 
+    @MainActor
     func testMultiSelectionBottomBarSummaryAndDatalessTrashWarning() throws {
         let controller = SearchResultsViewController()
         let mockDelegate = MockDelegate()
@@ -1108,7 +1164,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         controller.displayResults([bigA, bigB], preserveSelection: false)
         controller.tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
 
-        var trashedPaths: [String] = []
+        let trashedPaths = LockedList<String>()
         var normalConfirmCalls = 0
         var datalessAlerts: [(Int, Int)] = []
         var shouldConfirmDataless = false
@@ -1134,12 +1190,12 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(datalessAlerts.first?.0, 2)
         XCTAssertEqual(datalessAlerts.first?.1, 1)
         XCTAssertEqual(normalConfirmCalls, 0)
-        XCTAssertTrue(trashedPaths.isEmpty)
+        XCTAssertTrue(trashedPaths.items.isEmpty)
 
         shouldConfirmDataless = true
         controller.moveToTrashSelected()
         waitMainUntil { mockDelegate.trashCallCount == 1 }
-        XCTAssertEqual(trashedPaths.count, 2)
+        XCTAssertEqual(trashedPaths.items.count, 2)
         XCTAssertEqual(normalConfirmCalls, 0)
 
         // 无云端占位文件时走常规确认路径
