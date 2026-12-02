@@ -94,7 +94,7 @@ fn rescanned_directory_drops_children_that_moved_away() {
     let filter = CompiledFilter::from_config(&config);
     let store = IndexStore::new();
     store.replace(scanner::scan_directories(
-        &[root.clone()],
+        std::slice::from_ref(&root),
         Arc::new(filter.clone()),
         true,
         Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -214,6 +214,7 @@ fn service_without_checkpoint_rescans_everything() {
     assert!(!indexed(&store, &ghost));
 }
 
+#[allow(clippy::type_complexity)]
 fn idle_service(
     store: &IndexStore,
     root: &Path,
@@ -1929,7 +1930,7 @@ fn apply_missing_root_grace_expires_after_grace_and_resets_on_recovery() {
     assert!(missing_since.is_empty());
 
     let mut cur_excl = vec![a.clone()];
-    apply_missing_root_grace(&prev, &mut cur_excl, &[b.clone()], &mut missing_since, t0, grace);
+    apply_missing_root_grace(&prev, &mut cur_excl, std::slice::from_ref(&b), &mut missing_since, t0, grace);
     assert_eq!(cur_excl, vec![a.clone()]);
     assert!(missing_since.is_empty());
 }

@@ -416,7 +416,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let _stream = watch(&[root.clone()], fs::kFSEventStreamEventIdSinceNow, tx).expect("stream");
+        let _stream = watch(std::slice::from_ref(&root), fs::kFSEventStreamEventIdSinceNow, tx).expect("stream");
         std::thread::sleep(Duration::from_millis(200));
         let file = root.join("live.txt");
         std::fs::write(&file, "x").unwrap();
@@ -439,7 +439,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let _stream = watch(&[root.clone()], since, tx).expect("stream");
+        let _stream = watch(std::slice::from_ref(&root), since, tx).expect("stream");
         let events = collect_until(&rx, |events| {
             events.iter().any(|e| e.flags & HISTORY_DONE != 0)
         });
@@ -575,7 +575,7 @@ mod tests {
         std::fs::write(fresh.join("fresh.txt"), "new").unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let _stream = watch(&[target.clone()], SINCE_NOW, tx).expect("watch stream");
+        let _stream = watch(std::slice::from_ref(&target), SINCE_NOW, tx).expect("watch stream");
         std::thread::sleep(Duration::from_millis(150));
 
         std::fs::rename(&target, &backup).unwrap();

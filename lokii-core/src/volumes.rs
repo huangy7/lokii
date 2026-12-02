@@ -396,8 +396,7 @@ impl VolumeManifest {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = cache_dir.join(format!("manifest.json.tmp.{}.{seq}", std::process::id()));
         let final_path = cache_dir.join("manifest.json");
-        let data = serde_json::to_vec_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
 
         let write_result = (|| -> Result<(), std::io::Error> {
             let mut file = std::fs::OpenOptions::new()
@@ -549,7 +548,7 @@ fn list_mounted_volumes_impl(fetch_uuid: bool) -> Vec<MountedFsInfo> {
             .to_string();
 
         let is_local = (stat.f_flags & (libc::MNT_LOCAL as u32)) != 0;
-        let total_bytes = (stat.f_blocks as u64).saturating_mul(stat.f_bsize as u64);
+        let total_bytes = stat.f_blocks.saturating_mul(stat.f_bsize as u64);
 
         let volume_name = if mount_point == "/" {
             "Macintosh HD".to_string()
@@ -1030,14 +1029,14 @@ mod tests {
         let offline_target = part
             .mounted_targets
             .iter()
-            .find(|t| t.configured_path == PathBuf::from("/Volumes/OfflineNAS/Projects"))
+            .find(|t| t.configured_path == Path::new("/Volumes/OfflineNAS/Projects"))
             .expect("OfflineNAS target must be preserved");
         assert!(offline_target.mounted.is_none());
 
         let online_target = part
             .mounted_targets
             .iter()
-            .find(|t| t.configured_path == PathBuf::from("/Volumes/WorkDisk/repo"))
+            .find(|t| t.configured_path == Path::new("/Volumes/WorkDisk/repo"))
             .expect("WorkDisk target must be found");
         let mount_match = online_target
             .mounted

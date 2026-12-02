@@ -1446,13 +1446,10 @@ impl CompactIndex {
         }
 
         let res = self.rebase_in_place(old_clean, new_clean);
-        match res {
-            Ok(count) => {
-                if self.validate().is_ok() {
-                    return Ok(count);
-                }
+        if let Ok(count) = res {
+            if self.validate().is_ok() {
+                return Ok(count);
             }
-            Err(_) => {}
         }
 
         self.rebase_fallback(old_clean, new_clean)

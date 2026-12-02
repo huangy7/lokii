@@ -1145,20 +1145,22 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_test_filter(index_paths: Vec<&str>, exclude: Vec<&str>, exclude_paths: Vec<&str>) -> CompiledFilter {
-        let mut config = AppConfig::default();
-        config.index = IndexConfig {
-            index_paths: index_paths.iter().map(|s| s.to_string()).collect(),
-            index_apps: false,
-            exclude: exclude.iter().map(|s| s.to_string()).collect(),
-            exclude_paths: exclude_paths.iter().map(|s| s.to_string()).collect(),
-            include_hidden: true,
-            exclude_sensitive: true,
-            sensitive_names: AppConfig::default().index.sensitive_names,
-            max_results: 500,
-            network_rescan_enabled: false,
-            network_rescan_minutes: 1440,
-            serial_scan_paths: vec![],
-            volume_rescan: Vec::new(),
+        let config = AppConfig {
+            index: IndexConfig {
+                index_paths: index_paths.iter().map(|s| s.to_string()).collect(),
+                index_apps: false,
+                exclude: exclude.iter().map(|s| s.to_string()).collect(),
+                exclude_paths: exclude_paths.iter().map(|s| s.to_string()).collect(),
+                include_hidden: true,
+                exclude_sensitive: true,
+                sensitive_names: AppConfig::default().index.sensitive_names,
+                max_results: 500,
+                network_rescan_enabled: false,
+                network_rescan_minutes: 1440,
+                serial_scan_paths: vec![],
+                volume_rescan: Vec::new(),
+            },
+            ..AppConfig::default()
         };
         CompiledFilter::from_config(&config)
     }
@@ -1313,7 +1315,7 @@ mod tests {
         let filter = make_test_filter(
             vec![&root],
             vec!["node_modules"],
-            vec![&cache_dir.to_string_lossy().to_string()],
+            vec![cache_dir.to_string_lossy().as_ref()],
         );
 
         // Outside include root → excluded

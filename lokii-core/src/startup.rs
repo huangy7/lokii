@@ -406,7 +406,7 @@ mod tests {
             other => panic!("Expected ColdStart, got: {other:?}"),
         }
 
-        assert!(store.len() > 0, "Store should have entries after cold start");
+        assert!(!store.is_empty(), "Store should have entries after cold start");
         let (_, checkpoint, snapshot) = cache::load_compact_with_snapshot(&cache_file)
             .expect("Cache file should be saved after cold start");
         assert!(checkpoint.is_some() && snapshot.is_some(), "冷启动应写出带检查点与快照的 v6 缓存");

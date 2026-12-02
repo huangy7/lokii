@@ -87,13 +87,20 @@ impl Resume {
     }
 }
 
+/// 配置热更新后的回调类型。
+pub type ConfigUpdatedCallback = Arc<dyn Fn(&AppConfig) + Send + Sync>;
+/// 全量对账进度回调类型（阶段标识、已扫描条目数）。
+pub type ReconcileProgressCallback = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+pub(in crate::watcher) struct ReplaceCommand {
+    pub index: crate::compact_index::CompactIndex,
+    pub checkpoint: crate::cache::Checkpoint,
+    pub snapshot: PrimaryScopeSnapshot,
+    pub done: mpsc::Sender<()>,
+}
+
 pub(in crate::watcher) enum Control {
-    Replace {
-        index: crate::compact_index::CompactIndex,
-        checkpoint: crate::cache::Checkpoint,
-        snapshot: PrimaryScopeSnapshot,
-        done: mpsc::Sender<()>,
-    },
+    Replace(Box<ReplaceCommand>),
     /// 非阻塞配置刷新唤醒：消除 500ms 轮询延迟。
     RefreshScope,
 }
@@ -196,19 +203,20 @@ impl WatcherHandle {
         index: crate::compact_index::CompactIndex,
         checkpoint: crate::cache::Checkpoint,
         snapshot: PrimaryScopeSnapshot,
-    ) -> Result<(), crate::compact_index::CompactIndex> {
+    ) -> Result<(), Box<crate::compact_index::CompactIndex>> {
         let (done, replaced) = mpsc::channel();
-        match self.control.send(Control::Replace {
+        let cmd = Box::new(ReplaceCommand {
             index,
             checkpoint,
             snapshot,
             done,
-        }) {
+        });
+        match self.control.send(Control::Replace(cmd)) {
             Ok(()) => {
                 let _ = replaced.recv();
                 Ok(())
             }
-            Err(mpsc::SendError(Control::Replace { index, .. })) => Err(index),
+            Err(mpsc::SendError(Control::Replace(cmd))) => Err(Box::new(cmd.index)),
             Err(_) => unreachable!(),
         }
     }
@@ -245,14 +253,15 @@ where
 /// 主卷监听的隔离与回调选项。
 pub struct WatcherOptions {
     pub cache_dir: PathBuf,
-    pub on_config_updated: Option<Arc<dyn Fn(&AppConfig) + Send + Sync>>,
-    pub on_reconcile_progress: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+    pub on_config_updated: Option<ConfigUpdatedCallback>,
+    pub on_reconcile_progress: Option<ReconcileProgressCallback>,
     pub on_reconcile_ready: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_reconcile_error: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_scope_applied: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// 仅监听并维护本地主索引根；挂载卷目录被隔离交由卷协调器接管，并在配置变更时触发回调。
+#[allow(clippy::too_many_arguments)]
 pub fn start_primary_watcher<F, P>(
     store: IndexStore,
     config_store: ConfigStore,
@@ -279,6 +288,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::watcher) fn start_watcher_with_options<F, P>(
     store: IndexStore,
     config_store: ConfigStore,

@@ -421,7 +421,7 @@ impl LokiiCore {
 
         let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let unswapped = match watcher {
-            Some(watcher) => watcher.replace(fresh, checkpoint, snapshot.clone()).err(),
+            Some(watcher) => watcher.replace(fresh, checkpoint, snapshot.clone()).err().map(|b| *b),
             None => Some(fresh),
         };
         if let Some(fresh) = unswapped {
