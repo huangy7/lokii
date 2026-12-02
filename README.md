@@ -25,11 +25,9 @@
   <img src="https://komarev.com/ghpvc/?username=huangy7-lokii&label=Views&color=0071e3&style=flat-square" alt="Views">
 </p>
 
-<p align="center">
-  <img src="assets/screenshot-main.png" alt="Lokii instant search window" width="880">
-</p>
+https://github.com/user-attachments/assets/5fc63fa8-5f57-492e-861e-dc051cbc4e4f
 
-Lokii is a native macOS instant file search tool engineered for developer-grade speed and desktop ergonomics — bringing the beloved, lightning-fast "Everything" file search experience to macOS. Powered by a high-performance in-memory index engine in Rust (`lokii-core`) bridged to a native Swift/AppKit user interface via UniFFI, Lokii delivers sub-millisecond query latency across hundreds of thousands of files with real-time FSEvents filesystem synchronization.
+Lokii is a native macOS instant file search tool engineered for developer-grade speed and desktop ergonomics — bringing the lightning-fast "Everything" file search experience to macOS. Powered by a high-performance in-memory inverted index in Rust (`lokii-core`) bridged to a native Swift/AppKit dual-mode UI via UniFFI (Standard Window and Liquid Glass Floating Search Bar), Lokii delivers sub-millisecond search across local disks, external drives, and network shares with real-time FSEvents synchronization.
 
 ## Installation
 
@@ -63,36 +61,50 @@ Open the downloaded `.dmg` and drag `Lokii.app` into your `Applications` folder.
 
 | Feature | Description |
 | :--- | :--- |
-| **Instant As-You-Type Search** | Sub-millisecond response latency across 500,000+ files with low memory footprint (under 100MB). |
-| **Multi-Mode Engine & CJK/Pinyin** | Intelligent mode detection: substring, wildcard (`*`, `?`), regex (`^...$`), and fuzzy matching; native Chinese Pinyin (initials/full) and transparent CJK simplified/traditional bidirectional search. |
-| **Path-Aware & Scoped Queries** | Path segment matching (`src/main.rs`), directory-only filtering (trailing `/` like `Desktop/`), and `in:<path>` scope prefix. |
-| **Real-Time FSEvents Stream** | Checkpointed incremental replay (Cache v5) and native file-level FSEvents stream tracking additions, removals, modifications, and inode-based directory renames with near-zero CPU overhead; replays offline deltas on launch without rescanning disks. |
-| **Command-Line CLI & Alfred** | Built-in `lokii` CLI for fast terminal search, structured `--json` output, and `--alfred` format integration over a high-concurrency local Unix domain socket. |
-| **Native AppKit Density** | High-density virtualized table view, native macOS file icons, zebra striping, and spring-damped micro-interactions. |
-| **Keyboard-First Workflow** | Global shortcut toggle (`⌘⇧Space`), arrow navigation, native Quick Look (`Space`), `Enter` to reveal in Finder, `⌘C` to copy path, and `Esc` to hide. |
-| **Native Settings & Card UI** | Card-style preferences window with interactive file type tags, custom search roots and exclusions, theme switching, CLI integration management, and interactive Full Disk Access setup. |
+| **Instant As-You-Type Search** | Sub-millisecond response latency across 500,000+ files using a compact shared string pool and low memory footprint (under 100 MB). |
+| **Dual Window Modes (`⌘⇧M`)** | Hot-switch with preserved query context between the borderless **Liquid Glass Floating Search Bar** (auto-collapses when empty, inline filter pills) and the **Standard Window** (directory distribution tree sidebar, customizable columns, clickable bottom breadcrumb bar). |
+| **Multi-Mode Engine & CJK/Pinyin** | Substring, wildcard (`*`, `?`), inline/locked regex (`/.../`), jump-character fuzzy matching, smart case sensitivity (`Aa` Auto/On/Off), OR (`\|`), exact phrases (`"..."`), exclusion (`!`), mixed Chinese Pinyin (initials/full/polyphonic), and bidirectional Simplified/Traditional CJK matching. |
+| **Size, Modified Time & Disk Cleanup** | Visual filter popover (`⌥F`) and inline syntax (`ext:`, `type:`, `size:`, `mtime:`, `in:`) with global Top-K sorting across all shards; multi-select results to see total file size in the status bar with cloud-only (`SF_DATALESS`) deletion warnings. |
+| **External Drives, NAS & Offline Search** | Per-volume sharded indexing for external drives and SMB/network shares with offline cached search when disconnected, per-volume scheduled rescanning, confirmation banners before large rescans, and `getattrlistbulk` batch scan acceleration. |
+| **FSEvents Replay & Incremental Scope (Cache v6)** | Native file-level FSEvents stream with checkpointed offline delta replay on launch, inode-based directory rename tracking, and incremental index scope diff updates without full disk rescans. |
+| **Cloud Drives & Path Inspector** | Opt-in toggles for iCloud Drive and `~/Library/CloudStorage` with zero-download `SF_DATALESS` protection, shallow `.app` and document/media package indexing, plus a drag-and-drop **Path Inspector** in Settings to diagnose excluded paths with one-click fixes. |
+| **Keyboard-First Workflow & CLI** | Global shortcut (`⌘⇧Space`), Quick Look (`Space`), `Enter` to reveal in Finder, `⌘C` to copy path, custom default terminal, dynamic Dock icon policy (`When Open` / `Always` / `Never`), and the standalone `lokii` CLI. |
 
-The compact index shares filenames, parent paths, and extensions to reduce duplicate storage. Search materializes only the selected results while preserving matching and ordering behavior. Initialization failures display an error instead of reporting an empty index as ready. Whole-app performance validation is still pending; core-process measurements are not whole-app guarantees.
+## Search Syntax
+
+| Query Example | Behavior |
+| :--- | :--- |
+| `cpfa` / `项目方案` | Chinese Pinyin (initials, full, or mixed) and bidirectional Simplified/Traditional CJK matching |
+| `src/main.rs` / `Desktop/` | Path segment matching and directory-only filtering (trailing `/`) |
+| `in:Downloads` | Restrict results to a directory scope |
+| `ext:pdf,png` / `type:code` | Filter by extension(s) or preset category (`doc`, `code`, `image`, `media`, `archive`, `folder`) |
+| `size:>100m` / `size:10m..500m` | File size filter (pure `size:` queries auto-sort largest first) |
+| `mtime:<7d` / `mtime:>90d` / `mtime:2026-01..2026-06` | Modified time filter (`mtime:` or `modified:`) |
+| `foo \| bar` / `"exact phrase"` / `!backup` | OR union, exact phrase, and exclusion |
+| `/^IMG_\d+\.png$/` / `*.swift` | Inline regex sugar and wildcards |
 
 ## Command-Line Tool (CLI)
 
 Lokii includes a standalone native CLI tool `lokii` that communicates directly with the running application over a local Unix domain socket (`~/.config/lokii/query.sock`), sharing the in-memory inverted index for instant terminal searches with zero cold-start overhead.
 
-Install it with one click from **Preferences → Terminal & Integrations** to `/usr/local/bin/lokii`, or invoke it directly from the app bundle:
+Install it with one click from **Settings → General → Terminal & Integration** to `/usr/local/bin/lokii`, or invoke it directly from the app bundle:
 
 ```bash
-# 1. Basic search (supports substring, Pinyin, and CJK traditional/simplified interop)
+# 1. Basic search (supports substring, Pinyin, and CJK simplified/traditional interop)
 lokii search "documentation"
 lokii search "kfgf"
 
-# 2. Path and extension filters
+# 2. Path, extension, size, and modified-time filters
 lokii search "src/main.rs"
-lokii search ".toml"
+lokii search "ext:pdf,md size:>1m mtime:<30d"
 
-# 3. Structured JSON output (includes filename, path, size, modification time, and highlighted match ranges)
-lokii search --json "lokii"
+# 3. Exclude offline external/network volume results and limit output count
+lokii search --online-only --limit 20 "report"
 
-# 4. Alfred Workflow integration
+# 4. Structured JSON output with explicit search mode
+lokii search --json --mode fuzzy "lokii"
+
+# 5. Alfred Workflow integration
 lokii search --alfred "query"
 ```
 
@@ -102,14 +114,14 @@ macOS comes with powerful system search tools, yet developers and power users co
 
 ### Lokii vs. Spotlight
 
-- **Instant Filename Indexing**: Spotlight is designed for comprehensive metadata, email, and deep content indexing. In contrast, Lokii focuses exclusively on blazing-fast file and folder name indexing. It avoids the heavy background disk thrashing and indexing delays typical of Spotlight.
-- **Deep Directory Visibility**: Spotlight frequently excludes, deprioritizes, or delays indexing hidden directories, build artifacts, and nested developer folders (`node_modules`, `target`, `.git`, `.venv`). Lokii scans and tracks the entire filesystem uniformly via direct FSEvents integration.
-- **Developer Query Modes & CJK Search**: Lokii natively supports wildcards (`*.rs`, `test_*.swift`), regular expressions (`^IMG_.*\.png$`), path-scoped filters (`src/main.rs`, `in:Desktop`), and fuzzy typo correction; it deeply integrates Chinese Pinyin initials/full spelling alongside bidirectional CJK simplified/traditional interoperability without needing cumbersome query syntax.
+- **Instant Filename Indexing**: Spotlight is designed for comprehensive metadata, email, and deep content indexing. In contrast, Lokii focuses exclusively on blazing-fast file and folder name indexing, avoiding heavy background disk thrashing and indexing delays.
+- **Deep Directory, External & NAS Visibility**: Spotlight frequently excludes or delays indexing hidden directories, nested developer folders (`node_modules`, `target`, `.git`, `.venv`), external drives, and network shares. Lokii tracks local folders via FSEvents and indexes external/network volumes in dedicated shards with offline search support.
+- **Developer Query Modes, CJK & Disk Cleanup**: Lokii natively supports wildcards, inline `/regex/`, path scopes (`in:`), `size:` and `mtime:` global Top-K sorting for finding large stale files, plus mixed Chinese Pinyin and bidirectional Simplified/Traditional CJK matching.
 
 ### Lokii vs. Raycast & Alfred
 
 - **Dedicated High-Performance Architecture**: While Raycast and Alfred are versatile productivity launchers, their file search commands rely under the hood on macOS's built-in Spotlight metadata service. When Spotlight has not indexed a file or is struggling with load, launcher file search inherits the exact same delay.
-- **Ultra-Lightweight Resource Footprint**: Lokii's in-memory inverted index is written in Rust with compacted bitcode string tables, consuming under 100 MB of RAM while indexing over 500,000 files. It is an instant, keyboard-driven utility that opens in under 10 milliseconds and disappears the moment you press Escape.
+- **Dual-Mode Ergonomics & Ultra-Lightweight Footprint**: Lokii's Rust in-memory inverted index consumes under 100 MB of RAM across 500,000+ files. Use the **Liquid Glass Floating Search Bar** for quick launch-and-dismiss lookups, or press `⌘⇧M` to expand into the **Standard Window** for directory tree filtering and bulk cleanup.
 
 ## Privacy
 
