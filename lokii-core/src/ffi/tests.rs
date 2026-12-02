@@ -1191,15 +1191,13 @@ fn ensure_path_accessible_guards_non_ascii_traversal_and_symlinks() {
         "/Volumes/Macintosh HD{}/spec.md",
         offline_link.to_string_lossy()
     );
-    assert!(matches!(
-        ensure_path_accessible_with(
-            &via_boot_to_offline,
-            &statuses,
-            &mounts,
-            &boot_reader
-        ),
-        Err(_)
-    ));
+    assert!(ensure_path_accessible_with(
+        &via_boot_to_offline,
+        &statuses,
+        &mounts,
+        &boot_reader
+    )
+    .is_err());
 }
 
 #[test]

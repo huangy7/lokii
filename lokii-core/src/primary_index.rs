@@ -128,7 +128,7 @@ mod tests {
             scanned.checkpoint.fingerprint,
             scanned.snapshot.fingerprint_fnv1a()
         );
-        assert!(scanned.index.len() >= 1);
+        assert!(!scanned.index.is_empty());
     }
 
     #[test]

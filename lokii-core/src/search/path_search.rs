@@ -735,11 +735,10 @@ pub(crate) fn search_index_with_sort(
                 find_positions(view.name, &name_folded, &kw_refs)
             };
 
-            let score = if use_custom_sort {
-                1.0
-            } else if query.name_terms.is_empty()
-                && is_dir_self
-                && (targets_hidden || !ranking::is_record_hidden(name, parent))
+            let score = if use_custom_sort
+                || (query.name_terms.is_empty()
+                    && is_dir_self
+                    && (targets_hidden || !ranking::is_record_hidden(name, parent)))
             {
                 1.0
             } else {

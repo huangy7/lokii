@@ -199,7 +199,7 @@ pub(in crate::watcher) struct ReconcileProgressPoller {
 impl ReconcileProgressPoller {
     pub(in crate::watcher) fn start(
         progress: Arc<AtomicUsize>,
-        callback: Arc<dyn Fn(&str, u64) + Send + Sync>,
+        callback: ReconcileProgressCallback,
     ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let poll_done = Arc::clone(&done);
@@ -358,8 +358,8 @@ pub(in crate::watcher) struct Service<F, P> {
     pub(in crate::watcher) unpersisted_events: usize,
     pub(in crate::watcher) primary_volumes_dir: Option<PathBuf>,
     pub(in crate::watcher) last_index_config: IndexConfig,
-    pub(in crate::watcher) on_config_updated: Option<Arc<dyn Fn(&AppConfig) + Send + Sync>>,
-    pub(in crate::watcher) on_reconcile_progress: Option<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+    pub(in crate::watcher) on_config_updated: Option<ConfigUpdatedCallback>,
+    pub(in crate::watcher) on_reconcile_progress: Option<ReconcileProgressCallback>,
     pub(in crate::watcher) on_reconcile_ready: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(in crate::watcher) on_reconcile_error: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub(in crate::watcher) on_scope_applied: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -806,12 +806,13 @@ where
         let mut refresh_requested = false;
         while let Ok(control) = self.control.try_recv() {
             match control {
-                Control::Replace {
-                    index,
-                    checkpoint,
-                    snapshot,
-                    done,
-                } => {
+                Control::Replace(cmd) => {
+                    let ReplaceCommand {
+                        index,
+                        checkpoint,
+                        snapshot,
+                        done,
+                    } = *cmd;
                     let target_seq = self.scope_dirty_seq.load(Ordering::Acquire);
                     self.swap_in(index, checkpoint, snapshot);
                     if self.applied_snapshot.read().fingerprint_fnv1a() == self.scope.fingerprint {

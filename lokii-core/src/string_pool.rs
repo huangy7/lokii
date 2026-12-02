@@ -338,12 +338,11 @@ fn hash_str_64(text: &str) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (text.len() as u64).wrapping_mul(K);
     let bytes = text.as_bytes();
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
         h = (h.rotate_left(5) ^ word).wrapping_mul(K);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -678,10 +677,8 @@ impl StringPool {
     pub(crate) fn cache_strings_dense(&self) -> Vec<&str> {
         debug_assert!(self.is_dense());
         let mut strings = Vec::with_capacity(self.live);
-        for slot in &self.slots {
-            if let Some(slot) = slot {
-                strings.push(&*slot.text);
-            }
+        for slot in self.slots.iter().flatten() {
+            strings.push(&*slot.text);
         }
         strings
     }
@@ -703,6 +700,7 @@ impl StringPool {
     /// 遵循目录边界语义：
     /// - 若 `old_prefix` 以 '/' 结尾，匹配所有以此前缀开头的字符串；
     /// - 若 `old_prefix` 不以 '/' 结尾，匹配全等或后接 '/' 的目录前缀（避免误伤如 ShareExtra）。
+    ///
     /// 重构后重建每个活跃槽位的哈希值与 `next` 链表，若存在重串碰撞则返回错误且保持池状态未修改。
     pub(crate) fn remap_prefix(
         &mut self,
@@ -804,10 +802,9 @@ fn match_and_remap_prefix(
             return None;
         }
         let mut h_chars = haystack.chars();
-        let mut n_chars = needle.chars();
         let mut matched_bytes = 0;
-        while let Some(nc) = n_chars.next() {
-            let Some(hc) = h_chars.next() else { return None; };
+        for nc in needle.chars() {
+            let hc = h_chars.next()?;
             if nc == hc || nc.to_lowercase().eq(hc.to_lowercase()) {
                 matched_bytes += hc.len_utf8();
             } else {

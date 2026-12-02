@@ -432,7 +432,7 @@ fn stream_loop_ignores_mount_and_root_events_replays_user_dropped_and_invalidate
                     scope: VolumeStreamScope {
                         mount_root: mount_loop,
                         active_root: active_loop,
-                        filter: filter,
+                        filter,
                         include_hidden: false,
                     },
                     store: store_loop,
@@ -444,7 +444,7 @@ fn stream_loop_ignores_mount_and_root_events_replays_user_dropped_and_invalidate
                     let (ntx, nrx) = mpsc::channel();
                     reopen_txs_cb.lock().push(ntx);
                     let (sink_tx, _sink_rx) = mpsc::channel();
-                    let s = fsevents::watch(&[dummy_root.clone()], fsevents::SINCE_NOW, sink_tx)?;
+                    let s = fsevents::watch(std::slice::from_ref(&dummy_root), fsevents::SINCE_NOW, sink_tx)?;
                     Some((s, nrx))
                 },
             );
@@ -590,14 +590,14 @@ fn stream_loop_ignores_mount_and_root_events_replays_user_dropped_and_invalidate
                     inner: Arc::downgrade(&coord.inner),
                     queue: Arc::downgrade(&coord.worker_queue),
                     manifest_save_lock: Arc::clone(&coord.manifest_save_lock),
-                    volumes_dir: volumes_dir,
+                    volumes_dir,
                     volume_id: vid,
                     generation: 1,
                 },
                 scope: VolumeStreamScope {
                     mount_root: disk_root.clone(),
                     active_root: disk_root,
-                    filter: filter,
+                    filter,
                     include_hidden: false,
                 },
                 store: store.clone(),
@@ -618,7 +618,15 @@ fn stream_loop_ignores_mount_and_root_events_replays_user_dropped_and_invalidate
 
 #[test]
 fn exfat_ntfs_apfs_journal_split_matrix() {
-    let cases: &[(&str, Option<&str>, Option<&str>, VolumeState, Option<VolumeConfirmReason>, bool)] = &[
+    type JournalCase<'a> = (
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        VolumeState,
+        Option<VolumeConfirmReason>,
+        bool,
+    );
+    let cases: &[JournalCase<'_>] = &[
         // ExFAT 同挂载会话重启应用（UUID 匹配）-> 历史追赶并保持 Online
         ("exfat", Some("EXFAT-UUID-1"), Some("EXFAT-UUID-1"), VolumeState::Online, None, false),
         // ExFAT 跨关机重启 UUID 轮换 -> 静默更新 UUID、复用旧缓存保持 Online

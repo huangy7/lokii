@@ -239,10 +239,9 @@ pub(in crate::volume_manager) fn resolve_mounted_for_target(
     }
     let (identity, subpath, stored_display_name) = if let Some(slot) = existing_slot {
         (&slot.identity, &slot.subpath, &slot.display_name)
-    } else if let Some(rec) = existing_record {
-        (&rec.identity, &rec.subpath, &rec.display_name)
     } else {
-        return None;
+        let rec = existing_record?;
+        (&rec.identity, &rec.subpath, &rec.display_name)
     };
 
     let m = match_mount_for_identity(identity, mounts)?;
@@ -745,7 +744,7 @@ pub(in crate::volume_manager) fn upsert_slot_record(manifest: &mut VolumeManifes
         return false;
     }
     let record = slot.to_record();
-    if manifest.records.iter().any(|existing| *existing == record) {
+    if manifest.records.contains(&record) {
         return false;
     }
     manifest.upsert(record);
@@ -834,7 +833,7 @@ pub(in crate::volume_manager) fn claim_or_create_slot(
                 store,
             )
         }
-    } else if let Some(ref res) = resolved {
+    } else if let Some(res) = resolved {
         let vid = res.identity.volume_id();
         let active_str = join_mount_subpath(&res.mount_root, &res.subpath);
         let store = IndexStore::new();
@@ -1082,7 +1081,7 @@ pub(in crate::volume_manager) fn decide_cached_scope(
     effects: &mut TransitionEffects,
 ) -> bool {
     let mut manifest_changed = false;
-    let diff = diff_volume_scope(&old_snap, &target_snapshot, slot.dirty_upper_bound);
+    let diff = diff_volume_scope(old_snap, &target_snapshot, slot.dirty_upper_bound);
     if same_missing_mount {
         match diff {
             VolumeScopeAction::NoOp => {
@@ -1310,6 +1309,7 @@ pub(in crate::volume_manager) fn decide_unmounted(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::volume_manager) fn reconcile_partition_locked(
     inner: &mut CoordinatorInner,
     targets: &[MountedPathTarget],

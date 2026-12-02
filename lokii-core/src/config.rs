@@ -424,7 +424,7 @@ impl Default for ShortcutConfig {
 ///
 /// Organized into TOML sections: [general], [index], [window], [shortcut].
 /// Supports partial TOML deserialization -- missing sections use defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     #[serde(default)]
@@ -435,17 +435,6 @@ pub struct AppConfig {
     pub window: WindowConfig,
     #[serde(default)]
     pub shortcut: ShortcutConfig,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            index: IndexConfig::default(),
-            window: WindowConfig::default(),
-            shortcut: ShortcutConfig::default(),
-        }
-    }
 }
 
 /// Expands leading `~` or `~/...` to the user's home directory.
@@ -1131,9 +1120,11 @@ toggle_window = "Cmd+Alt+F"
 
     #[test]
     fn volume_rescan_rules_override_global_default_per_volume() {
-        let mut index = IndexConfig::default();
-        index.network_rescan_enabled = true;
-        index.network_rescan_minutes = 720;
+        let mut index = IndexConfig {
+            network_rescan_enabled: true,
+            network_rescan_minutes: 720,
+            ..IndexConfig::default()
+        };
         assert_eq!(index.volume_rescan_setting("/Volumes/NAS"), VolumeRescanSetting::Inherit);
         assert_eq!(index.effective_volume_rescan_minutes("/Volumes/NAS"), Some(720));
 

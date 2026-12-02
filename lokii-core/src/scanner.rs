@@ -670,17 +670,19 @@ impl std::error::Error for VolumeScanError {}
 #[inline]
 pub(crate) fn is_deterministic_disconnect_error(err: &std::io::Error) -> bool {
     #[cfg(unix)]
-    if let Some(code) = err.raw_os_error() {
-        match code {
+    if matches!(
+        err.raw_os_error(),
+        Some(
             libc::ENOTCONN
-            | libc::ETIMEDOUT
-            | libc::ESTALE
-            | libc::EIO
-            | libc::EHOSTDOWN
-            | libc::ENETDOWN
-            | libc::ENXIO => return true,
-            _ => {}
-        }
+                | libc::ETIMEDOUT
+                | libc::ESTALE
+                | libc::EIO
+                | libc::EHOSTDOWN
+                | libc::ENETDOWN
+                | libc::ENXIO
+        )
+    ) {
+        return true;
     }
     matches!(
         err.kind(),
@@ -851,7 +853,7 @@ mod macos_bulk {
             | ATTR_CMN_FLAGS;
         attrlist.fileattr = ATTR_FILE_DATALENGTH;
 
-        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let buf_bytes = std::mem::size_of_val(buf);
         let mut saw_any_batch = false;
 
         loop {
@@ -1015,14 +1017,12 @@ mod macos_bulk {
                 }
 
                 let mut size = 0u64;
-                if (returned.fileattr & ATTR_FILE_DATALENGTH) != 0 {
-                    if cursor + 8 <= entry_end {
-                        let data_len = unsafe {
-                            std::ptr::read_unaligned(raw.as_ptr().add(cursor) as *const i64)
-                        };
-                        if !is_dir {
-                            size = data_len.max(0) as u64;
-                        }
+                if (returned.fileattr & ATTR_FILE_DATALENGTH) != 0 && cursor + 8 <= entry_end {
+                    let data_len = unsafe {
+                        std::ptr::read_unaligned(raw.as_ptr().add(cursor) as *const i64)
+                    };
+                    if !is_dir {
+                        size = data_len.max(0) as u64;
                     }
                 }
 

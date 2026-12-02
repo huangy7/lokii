@@ -60,6 +60,7 @@ pub(super) fn base_mounts() -> Vec<MountedFsInfo> {
     }]
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn make_network_record(
     configured_path: &str,
     active_configured_path: &str,

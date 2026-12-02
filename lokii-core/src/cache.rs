@@ -640,7 +640,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = temp_cache_path(&tmp);
 
-        fs::write(&path, &[0u8; 4]).unwrap();
+        fs::write(&path, [0u8; 4]).unwrap();
 
         let err = load_cache(&path).unwrap_err();
         assert!(matches!(err, CacheError::TooSmall));
