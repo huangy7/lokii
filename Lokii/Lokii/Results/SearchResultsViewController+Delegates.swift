@@ -83,12 +83,7 @@ extension SearchResultsViewController: NSTableViewDataSource {
 
     /// 通过 `lstat(2)` 只读标志位检测云端未下载占位文件（`SF_DATALESS = 0x4000_0000`），避免触发系统按需下载
     static func isCloudDatalessFile(atPath path: String) -> Bool {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return false }
-        let isDirectory = (st.st_mode & S_IFMT) == S_IFDIR
-        guard !isDirectory else { return false }
-        let sfDataless: UInt32 = 0x4000_0000
-        return (st.st_flags & sfDataless) != 0
+        SafeTrashService.isCloudDatalessFile(atPath: path)
     }
 
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
@@ -366,6 +361,13 @@ extension SearchResultsViewController: NSMenuItemValidation {
             return !contextualURLs.isEmpty
         case #selector(filterByDirectorySelected):
             guard selectedResults.count == 1, let item = selectedResults.first else { return false }
+            return scopeFilterDirectory(for: item) != nil
+        case #selector(findLargeFilesInDirectorySelected):
+            guard selectedResults.count == 1,
+                  let item = selectedResults.first,
+                  !isResultOffline(item) else {
+                return false
+            }
             return scopeFilterDirectory(for: item) != nil
         case #selector(breadcrumbRevealInFinder(_:)),
              #selector(breadcrumbOpenItem(_:)),

@@ -1828,3 +1828,80 @@ fn diagnose_path_evaluates_draft_and_piercing() {
         Some("~/Library")
     );
 }
+
+#[test]
+fn ffi_query_large_files_returns_ranked_items_category_counts_and_errors() {
+    let core = core();
+    core.store.replace(vec![
+        crate::indexer::FileEntry {
+            name: "video.mp4".to_string(),
+            path: "/tmp/lf/video.mp4".to_string(),
+            is_dir: false,
+            size: 300_000,
+            modified: 1_700_000_000,
+            created_at: 1_690_000_000,
+            extension: "mp4".to_string(),
+        },
+        crate::indexer::FileEntry {
+            name: "disk.dmg".to_string(),
+            path: "/tmp/lf/disk.dmg".to_string(),
+            is_dir: false,
+            size: 200_000,
+            modified: 1_700_000_000,
+            created_at: 1_690_000_000,
+            extension: "dmg".to_string(),
+        },
+        crate::indexer::FileEntry {
+            name: "dump.hprof".to_string(),
+            path: "/tmp/lf/dump.hprof".to_string(),
+            is_dir: false,
+            size: 100_000,
+            modified: 1_700_000_000,
+            created_at: 1_690_000_000,
+            extension: "hprof".to_string(),
+        },
+        crate::indexer::FileEntry {
+            name: "tiny.txt".to_string(),
+            path: "/tmp/lf/tiny.txt".to_string(),
+            is_dir: false,
+            size: 100,
+            modified: 1_700_000_000,
+            created_at: 1_690_000_000,
+            extension: "txt".to_string(),
+        },
+    ]);
+
+    let resp = core.query_large_files(FfiLargeFilesRequest {
+        include_primary: true,
+        volume_ids: vec![],
+        scope_path: Some("/tmp/lf".to_string()),
+        min_size_bytes: 1_000,
+        category: None,
+        max_results: 1,
+    });
+    assert!(resp.error.is_none());
+    assert_eq!(resp.items.len(), 1);
+    assert_eq!(resp.items[0].name, "video.mp4");
+    assert_eq!(resp.stats.matched_files, 3);
+    assert_eq!(resp.stats.matched_bytes, 600_000);
+    assert_eq!(resp.stats.truncated_count, 2);
+    assert_eq!(resp.stats.categories.all.count, 3);
+    assert_eq!(resp.stats.categories.all.bytes, 600_000);
+    assert_eq!(resp.stats.categories.video.count, 1);
+    assert_eq!(resp.stats.categories.video.bytes, 300_000);
+    assert_eq!(resp.stats.categories.archive.count, 1);
+    assert_eq!(resp.stats.categories.archive.bytes, 200_000);
+    assert_eq!(resp.stats.categories.other.count, 1);
+    assert_eq!(resp.stats.categories.other.bytes, 100_000);
+
+    let err_resp = core.query_large_files(FfiLargeFilesRequest {
+        include_primary: true,
+        volume_ids: vec![],
+        scope_path: Some("/tmp/lf".to_string()),
+        min_size_bytes: 0,
+        category: Some("folder".to_string()),
+        max_results: 10,
+    });
+    assert!(err_resp.error.as_deref().is_some_and(|m| !m.is_empty()));
+    assert!(err_resp.items.is_empty());
+}

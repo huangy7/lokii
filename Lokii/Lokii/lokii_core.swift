@@ -966,6 +966,11 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func previewScopeAction(draft: FfiAppConfig)  -> FfiPrimaryScopeAction
     
     /**
+     * Pure in-memory aggregation of largest indexed files across selected scopes.
+     */
+    func queryLargeFiles(request: FfiLargeFilesRequest)  -> FfiLargeFilesResponse
+    
+    /**
      * Rebuild the primary index from scratch and schedule rescans for online mounted volumes.
      * Blocking — call from a background thread.
      */
@@ -1293,6 +1298,17 @@ open func previewScopeAction(draft: FfiAppConfig) -> FfiPrimaryScopeAction  {
     return try!  FfiConverterTypeFfiPrimaryScopeAction_lift(try! rustCall() {
     uniffi_lokii_core_fn_method_lokiicore_preview_scope_action(self.uniffiClonePointer(),
         FfiConverterTypeFfiAppConfig_lower(draft),$0
+    )
+})
+}
+    
+    /**
+     * Pure in-memory aggregation of largest indexed files across selected scopes.
+     */
+open func queryLargeFiles(request: FfiLargeFilesRequest) -> FfiLargeFilesResponse  {
+    return try!  FfiConverterTypeFfiLargeFilesResponse_lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_query_large_files(self.uniffiClonePointer(),
+        FfiConverterTypeFfiLargeFilesRequest_lower(request),$0
     )
 })
 }
@@ -1880,6 +1896,605 @@ public func FfiConverterTypeFfiIndexStats_lift(_ buf: RustBuffer) throws -> FfiI
 #endif
 public func FfiConverterTypeFfiIndexStats_lower(_ value: FfiIndexStats) -> RustBuffer {
     return FfiConverterTypeFfiIndexStats.lower(value)
+}
+
+
+public struct FfiLargeFileItem {
+    public var path: String
+    public var name: String
+    public var parent: String
+    public var `extension`: String
+    public var size: UInt64
+    public var modified: UInt64
+    public var createdAt: UInt64
+    public var volumeId: String?
+    public var volumeName: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(path: String, name: String, parent: String, `extension`: String, size: UInt64, modified: UInt64, createdAt: UInt64, volumeId: String?, volumeName: String?) {
+        self.path = path
+        self.name = name
+        self.parent = parent
+        self.`extension` = `extension`
+        self.size = size
+        self.modified = modified
+        self.createdAt = createdAt
+        self.volumeId = volumeId
+        self.volumeName = volumeName
+    }
+}
+
+#if compiler(>=6)
+extension FfiLargeFileItem: Sendable {}
+#endif
+
+
+extension FfiLargeFileItem: Equatable, Hashable {
+    public static func ==(lhs: FfiLargeFileItem, rhs: FfiLargeFileItem) -> Bool {
+        if lhs.path != rhs.path {
+            return false
+        }
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.parent != rhs.parent {
+            return false
+        }
+        if lhs.`extension` != rhs.`extension` {
+            return false
+        }
+        if lhs.size != rhs.size {
+            return false
+        }
+        if lhs.modified != rhs.modified {
+            return false
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return false
+        }
+        if lhs.volumeId != rhs.volumeId {
+            return false
+        }
+        if lhs.volumeName != rhs.volumeName {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(path)
+        hasher.combine(name)
+        hasher.combine(parent)
+        hasher.combine(`extension`)
+        hasher.combine(size)
+        hasher.combine(modified)
+        hasher.combine(createdAt)
+        hasher.combine(volumeId)
+        hasher.combine(volumeName)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLargeFileItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLargeFileItem {
+        return
+            try FfiLargeFileItem(
+                path: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                parent: FfiConverterString.read(from: &buf), 
+                extension: FfiConverterString.read(from: &buf), 
+                size: FfiConverterUInt64.read(from: &buf), 
+                modified: FfiConverterUInt64.read(from: &buf), 
+                createdAt: FfiConverterUInt64.read(from: &buf), 
+                volumeId: FfiConverterOptionString.read(from: &buf), 
+                volumeName: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLargeFileItem, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.parent, into: &buf)
+        FfiConverterString.write(value.`extension`, into: &buf)
+        FfiConverterUInt64.write(value.size, into: &buf)
+        FfiConverterUInt64.write(value.modified, into: &buf)
+        FfiConverterUInt64.write(value.createdAt, into: &buf)
+        FfiConverterOptionString.write(value.volumeId, into: &buf)
+        FfiConverterOptionString.write(value.volumeName, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFileItem_lift(_ buf: RustBuffer) throws -> FfiLargeFileItem {
+    return try FfiConverterTypeFfiLargeFileItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFileItem_lower(_ value: FfiLargeFileItem) -> RustBuffer {
+    return FfiConverterTypeFfiLargeFileItem.lower(value)
+}
+
+
+public struct FfiLargeFilesCategoryBreakdown {
+    public var all: FfiLargeFilesCategoryStat
+    public var video: FfiLargeFilesCategoryStat
+    public var audio: FfiLargeFilesCategoryStat
+    public var image: FfiLargeFilesCategoryStat
+    public var document: FfiLargeFilesCategoryStat
+    public var archive: FfiLargeFilesCategoryStat
+    public var code: FfiLargeFilesCategoryStat
+    public var other: FfiLargeFilesCategoryStat
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(all: FfiLargeFilesCategoryStat, video: FfiLargeFilesCategoryStat, audio: FfiLargeFilesCategoryStat, image: FfiLargeFilesCategoryStat, document: FfiLargeFilesCategoryStat, archive: FfiLargeFilesCategoryStat, code: FfiLargeFilesCategoryStat, other: FfiLargeFilesCategoryStat) {
+        self.all = all
+        self.video = video
+        self.audio = audio
+        self.image = image
+        self.document = document
+        self.archive = archive
+        self.code = code
+        self.other = other
+    }
+}
+
+#if compiler(>=6)
+extension FfiLargeFilesCategoryBreakdown: Sendable {}
+#endif
+
+
+extension FfiLargeFilesCategoryBreakdown: Equatable, Hashable {
+    public static func ==(lhs: FfiLargeFilesCategoryBreakdown, rhs: FfiLargeFilesCategoryBreakdown) -> Bool {
+        if lhs.all != rhs.all {
+            return false
+        }
+        if lhs.video != rhs.video {
+            return false
+        }
+        if lhs.audio != rhs.audio {
+            return false
+        }
+        if lhs.image != rhs.image {
+            return false
+        }
+        if lhs.document != rhs.document {
+            return false
+        }
+        if lhs.archive != rhs.archive {
+            return false
+        }
+        if lhs.code != rhs.code {
+            return false
+        }
+        if lhs.other != rhs.other {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(all)
+        hasher.combine(video)
+        hasher.combine(audio)
+        hasher.combine(image)
+        hasher.combine(document)
+        hasher.combine(archive)
+        hasher.combine(code)
+        hasher.combine(other)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLargeFilesCategoryBreakdown: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLargeFilesCategoryBreakdown {
+        return
+            try FfiLargeFilesCategoryBreakdown(
+                all: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf), 
+                video: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf), 
+                audio: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf), 
+                image: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf), 
+                document: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf), 
+                archive: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf), 
+                code: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf), 
+                other: FfiConverterTypeFfiLargeFilesCategoryStat.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLargeFilesCategoryBreakdown, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.all, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.video, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.audio, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.image, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.document, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.archive, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.code, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryStat.write(value.other, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesCategoryBreakdown_lift(_ buf: RustBuffer) throws -> FfiLargeFilesCategoryBreakdown {
+    return try FfiConverterTypeFfiLargeFilesCategoryBreakdown.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesCategoryBreakdown_lower(_ value: FfiLargeFilesCategoryBreakdown) -> RustBuffer {
+    return FfiConverterTypeFfiLargeFilesCategoryBreakdown.lower(value)
+}
+
+
+public struct FfiLargeFilesCategoryStat {
+    public var count: UInt64
+    public var bytes: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(count: UInt64, bytes: UInt64) {
+        self.count = count
+        self.bytes = bytes
+    }
+}
+
+#if compiler(>=6)
+extension FfiLargeFilesCategoryStat: Sendable {}
+#endif
+
+
+extension FfiLargeFilesCategoryStat: Equatable, Hashable {
+    public static func ==(lhs: FfiLargeFilesCategoryStat, rhs: FfiLargeFilesCategoryStat) -> Bool {
+        if lhs.count != rhs.count {
+            return false
+        }
+        if lhs.bytes != rhs.bytes {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(count)
+        hasher.combine(bytes)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLargeFilesCategoryStat: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLargeFilesCategoryStat {
+        return
+            try FfiLargeFilesCategoryStat(
+                count: FfiConverterUInt64.read(from: &buf), 
+                bytes: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLargeFilesCategoryStat, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.count, into: &buf)
+        FfiConverterUInt64.write(value.bytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesCategoryStat_lift(_ buf: RustBuffer) throws -> FfiLargeFilesCategoryStat {
+    return try FfiConverterTypeFfiLargeFilesCategoryStat.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesCategoryStat_lower(_ value: FfiLargeFilesCategoryStat) -> RustBuffer {
+    return FfiConverterTypeFfiLargeFilesCategoryStat.lower(value)
+}
+
+
+/**
+ * Pure in-memory scope and threshold parameters passed across UniFFI for large file discovery.
+ */
+public struct FfiLargeFilesRequest {
+    public var includePrimary: Bool
+    public var volumeIds: [String]
+    public var scopePath: String?
+    public var minSizeBytes: UInt64
+    public var category: String?
+    public var maxResults: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(includePrimary: Bool, volumeIds: [String], scopePath: String?, minSizeBytes: UInt64, category: String?, maxResults: UInt32) {
+        self.includePrimary = includePrimary
+        self.volumeIds = volumeIds
+        self.scopePath = scopePath
+        self.minSizeBytes = minSizeBytes
+        self.category = category
+        self.maxResults = maxResults
+    }
+}
+
+#if compiler(>=6)
+extension FfiLargeFilesRequest: Sendable {}
+#endif
+
+
+extension FfiLargeFilesRequest: Equatable, Hashable {
+    public static func ==(lhs: FfiLargeFilesRequest, rhs: FfiLargeFilesRequest) -> Bool {
+        if lhs.includePrimary != rhs.includePrimary {
+            return false
+        }
+        if lhs.volumeIds != rhs.volumeIds {
+            return false
+        }
+        if lhs.scopePath != rhs.scopePath {
+            return false
+        }
+        if lhs.minSizeBytes != rhs.minSizeBytes {
+            return false
+        }
+        if lhs.category != rhs.category {
+            return false
+        }
+        if lhs.maxResults != rhs.maxResults {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(includePrimary)
+        hasher.combine(volumeIds)
+        hasher.combine(scopePath)
+        hasher.combine(minSizeBytes)
+        hasher.combine(category)
+        hasher.combine(maxResults)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLargeFilesRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLargeFilesRequest {
+        return
+            try FfiLargeFilesRequest(
+                includePrimary: FfiConverterBool.read(from: &buf), 
+                volumeIds: FfiConverterSequenceString.read(from: &buf), 
+                scopePath: FfiConverterOptionString.read(from: &buf), 
+                minSizeBytes: FfiConverterUInt64.read(from: &buf), 
+                category: FfiConverterOptionString.read(from: &buf), 
+                maxResults: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLargeFilesRequest, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.includePrimary, into: &buf)
+        FfiConverterSequenceString.write(value.volumeIds, into: &buf)
+        FfiConverterOptionString.write(value.scopePath, into: &buf)
+        FfiConverterUInt64.write(value.minSizeBytes, into: &buf)
+        FfiConverterOptionString.write(value.category, into: &buf)
+        FfiConverterUInt32.write(value.maxResults, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesRequest_lift(_ buf: RustBuffer) throws -> FfiLargeFilesRequest {
+    return try FfiConverterTypeFfiLargeFilesRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesRequest_lower(_ value: FfiLargeFilesRequest) -> RustBuffer {
+    return FfiConverterTypeFfiLargeFilesRequest.lower(value)
+}
+
+
+public struct FfiLargeFilesResponse {
+    public var items: [FfiLargeFileItem]
+    public var stats: FfiLargeFilesStats
+    public var error: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(items: [FfiLargeFileItem], stats: FfiLargeFilesStats, error: String?) {
+        self.items = items
+        self.stats = stats
+        self.error = error
+    }
+}
+
+#if compiler(>=6)
+extension FfiLargeFilesResponse: Sendable {}
+#endif
+
+
+extension FfiLargeFilesResponse: Equatable, Hashable {
+    public static func ==(lhs: FfiLargeFilesResponse, rhs: FfiLargeFilesResponse) -> Bool {
+        if lhs.items != rhs.items {
+            return false
+        }
+        if lhs.stats != rhs.stats {
+            return false
+        }
+        if lhs.error != rhs.error {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(items)
+        hasher.combine(stats)
+        hasher.combine(error)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLargeFilesResponse: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLargeFilesResponse {
+        return
+            try FfiLargeFilesResponse(
+                items: FfiConverterSequenceTypeFfiLargeFileItem.read(from: &buf), 
+                stats: FfiConverterTypeFfiLargeFilesStats.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLargeFilesResponse, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiLargeFileItem.write(value.items, into: &buf)
+        FfiConverterTypeFfiLargeFilesStats.write(value.stats, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesResponse_lift(_ buf: RustBuffer) throws -> FfiLargeFilesResponse {
+    return try FfiConverterTypeFfiLargeFilesResponse.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesResponse_lower(_ value: FfiLargeFilesResponse) -> RustBuffer {
+    return FfiConverterTypeFfiLargeFilesResponse.lower(value)
+}
+
+
+public struct FfiLargeFilesStats {
+    public var matchedFiles: UInt64
+    public var matchedBytes: UInt64
+    public var truncatedCount: UInt64
+    public var skippedOfflineVolumes: UInt64
+    public var durationMs: UInt64
+    public var categories: FfiLargeFilesCategoryBreakdown
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(matchedFiles: UInt64, matchedBytes: UInt64, truncatedCount: UInt64, skippedOfflineVolumes: UInt64, durationMs: UInt64, categories: FfiLargeFilesCategoryBreakdown) {
+        self.matchedFiles = matchedFiles
+        self.matchedBytes = matchedBytes
+        self.truncatedCount = truncatedCount
+        self.skippedOfflineVolumes = skippedOfflineVolumes
+        self.durationMs = durationMs
+        self.categories = categories
+    }
+}
+
+#if compiler(>=6)
+extension FfiLargeFilesStats: Sendable {}
+#endif
+
+
+extension FfiLargeFilesStats: Equatable, Hashable {
+    public static func ==(lhs: FfiLargeFilesStats, rhs: FfiLargeFilesStats) -> Bool {
+        if lhs.matchedFiles != rhs.matchedFiles {
+            return false
+        }
+        if lhs.matchedBytes != rhs.matchedBytes {
+            return false
+        }
+        if lhs.truncatedCount != rhs.truncatedCount {
+            return false
+        }
+        if lhs.skippedOfflineVolumes != rhs.skippedOfflineVolumes {
+            return false
+        }
+        if lhs.durationMs != rhs.durationMs {
+            return false
+        }
+        if lhs.categories != rhs.categories {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(matchedFiles)
+        hasher.combine(matchedBytes)
+        hasher.combine(truncatedCount)
+        hasher.combine(skippedOfflineVolumes)
+        hasher.combine(durationMs)
+        hasher.combine(categories)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLargeFilesStats: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLargeFilesStats {
+        return
+            try FfiLargeFilesStats(
+                matchedFiles: FfiConverterUInt64.read(from: &buf), 
+                matchedBytes: FfiConverterUInt64.read(from: &buf), 
+                truncatedCount: FfiConverterUInt64.read(from: &buf), 
+                skippedOfflineVolumes: FfiConverterUInt64.read(from: &buf), 
+                durationMs: FfiConverterUInt64.read(from: &buf), 
+                categories: FfiConverterTypeFfiLargeFilesCategoryBreakdown.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLargeFilesStats, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.matchedFiles, into: &buf)
+        FfiConverterUInt64.write(value.matchedBytes, into: &buf)
+        FfiConverterUInt64.write(value.truncatedCount, into: &buf)
+        FfiConverterUInt64.write(value.skippedOfflineVolumes, into: &buf)
+        FfiConverterUInt64.write(value.durationMs, into: &buf)
+        FfiConverterTypeFfiLargeFilesCategoryBreakdown.write(value.categories, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesStats_lift(_ buf: RustBuffer) throws -> FfiLargeFilesStats {
+    return try FfiConverterTypeFfiLargeFilesStats.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFilesStats_lower(_ value: FfiLargeFilesStats) -> RustBuffer {
+    return FfiConverterTypeFfiLargeFilesStats.lower(value)
 }
 
 
@@ -4071,6 +4686,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiLargeFileItem: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiLargeFileItem]
+
+    public static func write(_ value: [FfiLargeFileItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiLargeFileItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiLargeFileItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiLargeFileItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiLargeFileItem.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiMatchRange: FfiConverterRustBuffer {
     typealias SwiftType = [FfiMatchRange]
 
@@ -4298,6 +4938,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_preview_scope_action() != 48579) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_lokiicore_query_large_files() != 14612) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_rebuild_index() != 7923) {

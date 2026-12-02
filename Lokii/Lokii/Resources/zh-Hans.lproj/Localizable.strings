@@ -557,3 +557,89 @@
 "floatingBar.filter.sizeOver100MB" = "大于 100 MB";
 "floatingBar.filter.sizeUnder1MB" = "小于 1 MB";
 "floatingBar.ctx.openInStandard" = "在标准窗口中查看";
+
+/* Toolkit & Large Files */
+"menu.toolkit" = "工具箱…";
+"tray.toolkit" = "工具箱…";
+"search.ctx.findLargeFilesInDirectory" = "在此目录查看大文件";
+"toolkit.windowTitle" = "Lokii 工具箱";
+"toolkit.sidebar.subtitle" = "磁盘清理与空间管理";
+"toolkit.sidebar.sectionCleanup" = "磁盘清理";
+"toolkit.sidebar.scanSettings" = "扫描与排除设置";
+"toolkit.badge.comingSoon" = "即将推出";
+"toolkit.action.backToLargeFiles" = "返回大文件清理";
+"toolkit.section.largeFiles" = "大文件清理";
+"toolkit.section.largeFiles.subtitle" = "零磁盘读取，基于内存索引秒级定位占用空间最大的文件";
+"toolkit.section.uninstaller" = "应用卸载器";
+"toolkit.section.uninstaller.subtitle" = "该功能正在规划中，将识别应用程序及其关联容器、缓存与偏好文件。";
+
+"toolkit.scope.summary.scopedPath" = "范围：%@ (已限定)";
+"toolkit.scope.summary.primaryOnly" = "仅本机";
+"toolkit.scope.summary.primaryPlusVolumes" = "本机 + %d 卷";
+"toolkit.scope.summary.externalOnly" = "%d 个外置卷";
+"toolkit.scope.summary.none" = "未选择范围";
+"toolkit.scope.pinnedFolder" = "已限定目录";
+"toolkit.scope.selectFolder" = "选择文件夹限定…";
+"toolkit.scope.clearFolder" = "清除目录限定";
+"toolkit.scope.includeLocations" = "包含位置";
+"toolkit.scope.primaryLocation" = "本机主索引";
+"toolkit.scope.networkTag" = "网络卷";
+"toolkit.scope.offlineTag" = "离线";
+
+"toolkit.minSize.all" = "全部大小";
+"toolkit.minSize.hundredMB" = "≥ 100 MB";
+"toolkit.minSize.oneGB" = "≥ 1 GB";
+"toolkit.minSize.customTitle" = "自定义最小体积";
+"toolkit.minSize.customPlaceholder" = "数值";
+"toolkit.minSize.apply" = "应用";
+"toolkit.minSize.invalidHint" = "请输入有效的非负数字";
+
+"toolkit.largeFiles.refresh" = "刷新";
+"toolkit.largeFiles.refreshTooltip" = "刷新最新索引结果 (⌘R)";
+"toolkit.largeFiles.searchPlaceholder" = "搜索文件名或路径";
+"toolkit.largeFiles.zeroBytes" = "0 B";
+"toolkit.largeFiles.category.all" = "所有文件";
+"toolkit.largeFiles.category.video" = "视频";
+"toolkit.largeFiles.category.audio" = "音频";
+"toolkit.largeFiles.category.image" = "图片";
+"toolkit.largeFiles.category.document" = "文档";
+"toolkit.largeFiles.category.archive" = "归档与镜像";
+"toolkit.largeFiles.category.code" = "代码";
+"toolkit.largeFiles.category.other" = "其他文件";
+
+"toolkit.largeFiles.filterLocationPrefix" = "位置:";
+"toolkit.largeFiles.filterMinSizePrefix" = "最小大小:";
+"toolkit.largeFiles.column.name" = "文件名";
+"toolkit.largeFiles.column.modified" = "修改时间";
+"toolkit.largeFiles.column.size" = "大小";
+"toolkit.largeFiles.infoDetailsTitle" = "范围与展示说明";
+"toolkit.largeFiles.info.offlineVolumes" = "已跳过 %d 个离线卷";
+"toolkit.largeFiles.info.truncatedCount" = "仅展示体积最大的前段结果，另有 %d 项未展开";
+
+"toolkit.largeFiles.selectAll" = "全选";
+"toolkit.largeFiles.deselectAll" = "取消全选";
+
+"toolkit.largeFiles.noScopeTitle" = "未选择查看范围";
+"toolkit.largeFiles.noScopeDescription" = "请选择本机主索引、在线外置卷，或指定一个文件夹以展示大文件排行。";
+"toolkit.largeFiles.includePrimaryAction" = "启用本机主索引";
+"toolkit.largeFiles.summary.empty" = "当前条件下没有匹配的大文件";
+"toolkit.largeFiles.emptySuggestDescription" = "可尝试调低最小体积阈值、切换所有文件分类或更换目录范围。";
+"toolkit.largeFiles.quickThresholdHundredMB" = "改查 ≥ 100 MB";
+"toolkit.largeFiles.quickThresholdAll" = "查看全部大小";
+"toolkit.largeFiles.quickResetCategory" = "查看所有文件";
+"toolkit.largeFiles.quickChooseFolder" = "更换目录…";
+"toolkit.largeFiles.searchNoMatch" = "当前过滤词下没有匹配的大文件";
+"toolkit.largeFiles.clearSearch" = "清空过滤";
+
+"toolkit.largeFiles.bottomSelectedLabel" = "选中";
+"toolkit.largeFiles.bottomSelectedCountLabel" = "已选 %d 项";
+"toolkit.largeFiles.bottomTotalLabel" = "总计";
+"toolkit.largeFiles.clearSelection" = "取消选择";
+"toolkit.largeFiles.moveToTrash" = "移入废纸篓";
+"toolkit.largeFiles.trashConfirmMessage" = "将把已勾选的 %1$d 个文件移入系统废纸篓，预计可释放 %2$@。";
+
+"toolkit.largeFiles.action.quickLook" = "快速查看";
+"toolkit.largeFiles.action.open" = "打开";
+"toolkit.largeFiles.action.revealInFinder" = "在访达中显示";
+"toolkit.largeFiles.action.copyPath" = "拷贝路径";
+"toolkit.largeFiles.action.more" = "更多操作";

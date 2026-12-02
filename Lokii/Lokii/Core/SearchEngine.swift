@@ -649,6 +649,11 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         core.diagnosePathWith(path: path, draft: draftConfig.ffi)
     }
 
+    /// Pure in-memory aggregation of largest indexed files across selected scopes.
+    func queryLargeFiles(request: FfiLargeFilesRequest) -> FfiLargeFilesResponse {
+        core.queryLargeFiles(request: request)
+    }
+
     /// Save the index with its replay checkpoint (blocking; call on quit).
     func persistIndex() {
         core.persistIndex()

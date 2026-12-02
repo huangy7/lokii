@@ -6,6 +6,7 @@ pub mod config;
 pub(crate) mod event_session;
 pub mod filter;
 pub mod indexer;
+pub mod large_files;
 pub mod metrics;
 pub(crate) mod path_access;
 pub mod path_utils;
