@@ -204,6 +204,7 @@
 "search.history.title" = "最近搜索";
 "search.history.empty" = "暂无搜索历史";
 "search.history.clear" = "清除搜索历史";
+"search.history.clear.short" = "清空历史";
 "search.history.removeItem" = "移除“%@”";
 "prefs.launchAtLogin" = "登录时自动启动";
 "prefs.launchAtLogin.description" = "开机或登录 macOS 时在后台静默启动 Lokii";

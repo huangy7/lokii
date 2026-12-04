@@ -100,6 +100,7 @@ final class SearchWindow: NSWindowController {
     private let regexModeButton = RegexModeButton()
     private let filterButton = FilterTriggerButton()
     private let filterPopoverController = FilterPopoverController()
+    private let recentSearchDropdownController = RecentSearchDropdownController()
     /// 检索意图、防抖与代际淘汰统一由检索会话持有，本视窗只负责渲染
     let session: SearchSession
     private var statusText: LocalizedText = .key("search.indexing") {
@@ -169,6 +170,9 @@ final class SearchWindow: NSWindowController {
         }
         window.onOptionF = { [weak self] in
             guard let self = self else { return }
+            if self.recentSearchDropdownController.isShown {
+                self.recentSearchDropdownController.close()
+            }
             self.filterPopoverController.toggle(relativeTo: self.filterButton)
         }
         window.onCommandP = { [weak self] in
@@ -183,7 +187,8 @@ final class SearchWindow: NSWindowController {
         applyInitialWindowFrame()
         window.delegate = self
         window.contentView?.wantsLayer = true
-        setupRecentSearchesMenu()
+        configureRecentSearchTrigger()
+        syncRecentSearchesUI()
         setupNotifications()
         onLanguageChanged()
         updateEmptyState()
@@ -229,6 +234,9 @@ final class SearchWindow: NSWindowController {
         searchResultsViewController.onSelectRecentSearch = { [weak self] query in
             self?.applySyntaxExample(query)
         }
+        searchResultsViewController.onRemoveRecentSearch = { [weak self] query in
+            self?.removeRecentSearch(query)
+        }
         searchResultsViewController.onClearRecentSearches = { [weak self] in
             self?.clearRecentSearches()
         }
@@ -241,6 +249,9 @@ final class SearchWindow: NSWindowController {
         }
         searchResultsViewController.onOpenFilterPopover = { [weak self] in
             guard let self else { return }
+            if self.recentSearchDropdownController.isShown {
+                self.recentSearchDropdownController.close()
+            }
             self.filterPopoverController.toggle(relativeTo: self.filterButton)
         }
         searchResultsViewController.onOpenFDAGuide = {
@@ -384,6 +395,7 @@ final class SearchWindow: NSWindowController {
         }
         
         super.showWindow(sender)
+        syncRecentSearchesUI()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeFirstResponder(searchField)
@@ -437,6 +449,9 @@ final class SearchWindow: NSWindowController {
     /// 统一窗口收起入口：成对关闭过滤浮层与快速查看面板，避免失焦隐藏或全局快捷键收起残留浮窗
     func hideWindow(animated: Bool = true) {
         cancelPendingScreenOverflowCheck()
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.close()
+        }
         if filterPopoverController.isShown {
             filterPopoverController.close()
         }
@@ -598,6 +613,21 @@ final class SearchWindow: NSWindowController {
         )
         updateFilterButtonState(forQuery: searchField.stringValue)
 
+        recentSearchDropdownController.onSelect = { [weak self] query in
+            self?.selectRecentSearch(query)
+        }
+        recentSearchDropdownController.onRemove = { [weak self] query in
+            self?.removeRecentSearch(query)
+        }
+        recentSearchDropdownController.onClear = { [weak self] in
+            self?.clearRecentSearches()
+        }
+        recentSearchDropdownController.onClose = { [weak self] in
+            guard let self, self.window?.isVisible == true, NSApp.isActive,
+                  self.window?.firstResponder === self.window else { return }
+            self.focusSearchField()
+        }
+
         let toolbar = LokiiToolbar(identifier: "LokiiMainToolbar")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
@@ -608,16 +638,15 @@ final class SearchWindow: NSWindowController {
         window?.toolbar = toolbar
     }
 
-    // MARK: - Recent Searches Menu (on the magnifying glass)
+    // MARK: - Recent Searches Dropdown (attached under the search bar)
 
-    /// 记录当前检索词，队列变化时重建历史下拉菜单
+    /// 记录当前检索词，队列变化时同步历史下拉列表与空态胶囊
     private func recordCurrentSearchQueryIfNeeded() {
         guard session.history.record(searchField.stringValue, hasResults: !splitViewController.rawResults.isEmpty) else { return }
-        setupRecentSearchesMenu()
+        syncRecentSearchesUI()
     }
 
-    @objc private func recentSearchSelected(_ sender: NSMenuItem) {
-        guard let query = sender.representedObject as? String else { return }
+    private func selectRecentSearch(_ query: String) {
         session.adoptQuery(query)
         searchField.stringValue = query
         applyQuerySyntaxHighlighting()
@@ -627,78 +656,50 @@ final class SearchWindow: NSWindowController {
         performSearch(query: query)
     }
 
-    @objc private func removeRecentSearchItem(_ sender: NSMenuItem) {
-        guard let query = sender.representedObject as? String else { return }
+    private func removeRecentSearch(_ query: String) {
         session.history.remove(query)
-        setupRecentSearchesMenu()
+        syncRecentSearchesUI()
     }
 
-    @objc private func clearRecentSearches() {
+    private func clearRecentSearches() {
         session.history.clear()
-        setupRecentSearchesMenu()
+        syncRecentSearchesUI()
     }
 
-    private func setupRecentSearchesMenu() {
-        let historyTitle = L("search.history.title")
-        let menu = NSMenu(title: historyTitle)
-
-        let headerItem = NSMenuItem(title: historyTitle, action: nil, keyEquivalent: "")
-        headerItem.isEnabled = false
-        menu.addItem(headerItem)
-
-        let history = session.history.entries
-        if history.isEmpty {
-            let emptyItem = NSMenuItem(title: L("search.history.empty"), action: nil, keyEquivalent: "")
-            emptyItem.isEnabled = false
-            menu.addItem(emptyItem)
-        } else {
-            let iconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
-            let clockIcon = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)?.withSymbolConfiguration(iconConfig)
-            clockIcon?.isTemplate = true
-            let trashIcon = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)?.withSymbolConfiguration(iconConfig)
-            trashIcon?.isTemplate = true
-
-            for query in history {
-                let displayTitle = RecentSearchHistory.truncatedDisplayTitle(query)
-                let item = NSMenuItem(title: displayTitle, action: #selector(recentSearchSelected(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = query
-                item.toolTip = query
-                item.keyEquivalentModifierMask = []
-                item.image = clockIcon
-                menu.addItem(item)
-
-                // 按住 Option (⌥) 键时动态切换为单条历史移除项
-                let removeTitle = String(format: L("search.history.removeItem"), displayTitle)
-                let alternateItem = NSMenuItem(title: removeTitle, action: #selector(removeRecentSearchItem(_:)), keyEquivalent: "")
-                alternateItem.target = self
-                alternateItem.representedObject = query
-                alternateItem.toolTip = query
-                alternateItem.keyEquivalentModifierMask = [.option]
-                alternateItem.isAlternate = true
-                alternateItem.image = trashIcon
-                menu.addItem(alternateItem)
-            }
-
-            menu.addItem(NSMenuItem.separator())
-            let clearItem = NSMenuItem(title: L("search.history.clear"), action: #selector(clearRecentSearches), keyEquivalent: "")
-            clearItem.target = self
-            menu.addItem(clearItem)
+    @objc private func toggleRecentSearchesDropdown(_ sender: Any?) {
+        if filterPopoverController.isShown {
+            filterPopoverController.close()
         }
+        recentSearchDropdownController.toggle(
+            relativeTo: searchContainer,
+            entries: session.history.entries
+        )
+    }
 
+    private func configureRecentSearchTrigger() {
+        let historyTitle = L("search.history.title")
         if let searchCell = searchField?.cell as? NSSearchFieldCell {
-            searchCell.searchMenuTemplate = menu
+            searchCell.searchMenuTemplate = nil
             if let searchButtonCell = searchCell.searchButtonCell {
                 let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
                 if let image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: historyTitle)?.withSymbolConfiguration(config) {
                     image.isTemplate = true
                     searchButtonCell.image = image
                 }
+                searchButtonCell.target = self
+                searchButtonCell.action = #selector(toggleRecentSearchesDropdown(_:))
             }
         }
         searchField?.toolTip = historyTitle
         searchField?.needsDisplay = true
+    }
+
+    private func syncRecentSearchesUI() {
+        let history = session.history.entries
         searchResultsViewController.updateRecentSearches(history)
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.update(entries: history)
+        }
     }
 
     // MARK: - Notifications
@@ -766,7 +767,9 @@ final class SearchWindow: NSWindowController {
             }
         }
         splitViewController.onLanguageChanged()
-        setupRecentSearchesMenu()
+        recentSearchDropdownController.reloadLocalization()
+        configureRecentSearchTrigger()
+        syncRecentSearchesUI()
         updateStatusLabel()
         updateFilterButtonState(forQuery: searchField.stringValue)
         caseSensitivityButton.updateTooltipAndAccessibility()
@@ -1475,6 +1478,9 @@ final class SearchWindow: NSWindowController {
     // MARK: - Filter Popover Actions & State
 
     @objc private func filterButtonClicked(_ sender: NSButton) {
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.close()
+        }
         filterPopoverController.toggle(relativeTo: filterButton)
     }
 
@@ -1589,6 +1595,10 @@ final class SearchWindow: NSWindowController {
     func handleEscape() {
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
+            return
+        }
+        if self.recentSearchDropdownController.isShown {
+            self.recentSearchDropdownController.close()
             return
         }
         if self.filterPopoverController.isShown {
@@ -1712,6 +1722,13 @@ extension SearchWindow: NSWindowDelegate {
 
 extension SearchWindow: NSSearchFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
+        if recentSearchDropdownController.isShown {
+            if !searchField.stringValue.isEmpty {
+                recentSearchDropdownController.close()
+            } else {
+                recentSearchDropdownController.clearSelection()
+            }
+        }
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
@@ -1719,6 +1736,33 @@ extension SearchWindow: NSSearchFieldDelegate {
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if recentSearchDropdownController.isShown {
+            if commandSelector == #selector(NSResponder.moveDown(_:)) {
+                recentSearchDropdownController.moveSelectionDown()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.moveUp(_:)) {
+                recentSearchDropdownController.moveSelectionUp()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                if textView.hasMarkedText() {
+                    return false
+                }
+                if recentSearchDropdownController.selectedIndex != nil {
+                    recentSearchDropdownController.confirmSelection()
+                    return true
+                }
+            }
+            if commandSelector == #selector(NSResponder.deleteBackward(_:)) ||
+                commandSelector == #selector(NSResponder.deleteForward(_:)) {
+                if !textView.hasMarkedText() && recentSearchDropdownController.selectedIndex != nil {
+                    recentSearchDropdownController.removeSelection()
+                    return true
+                }
+            }
+        }
+
         // 回车确认命令：输入法组字期间放行上屏；其余场景归档有效搜索历史并打开当前选定条目
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             if textView.hasMarkedText() {
@@ -1751,10 +1795,20 @@ extension SearchWindow: NSSearchFieldDelegate {
             }
         }
 
-        // 方向下键语义命令：当光标处于文本末尾或输入为空时，将焦点交接至结果列表；
-        // 若首行已随检索自动预选且结果超过 1 条，直接顺滑推进至第 2 行，避免重复按两次下键
+        // 方向下键语义命令：空输入且当前无结果时优先展开历史列表；否则将焦点交接至结果列表
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
             let length = (textView.string as NSString).length
+            if length == 0 && searchResultsViewController.results.isEmpty && !session.history.entries.isEmpty {
+                if filterPopoverController.isShown {
+                    filterPopoverController.close()
+                }
+                recentSearchDropdownController.show(
+                    relativeTo: searchContainer,
+                    entries: session.history.entries,
+                    selectFirst: true
+                )
+                return true
+            }
             if textView.selectedRange.length == 0 && textView.selectedRange.location == length {
                 let count = searchResultsViewController.results.count
                 if count > 0 {

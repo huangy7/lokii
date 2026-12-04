@@ -224,18 +224,32 @@ final class SyntaxTipCardView: NSView {
     }
 }
 
-/// 最近搜索历史单行胶囊：防止超长查询词换行撑破布局，悬停提示完整内容并支持一键回填检索
+/// 最近搜索历史单行胶囊：悬停时右上角浮现圆形移除按钮，支持一键回填与单条移除
 final class RecentSearchChipView: NSView {
     let query: String
     var onSelect: ((String) -> Void)?
+    var onRemove: ((String) -> Void)?
 
-    private let iconView = NSImageView()
+    private let clockView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let removeButton = RecentSearchRemoveButton(pointSize: 11)
+
     private var isHovered = false {
-        didSet { needsDisplay = true }
+        didSet {
+            guard oldValue != isHovered else { return }
+            removeButton.isHidden = !isHovered
+            needsDisplay = true
+        }
     }
     private var isPressed = false {
-        didSet { needsDisplay = true }
+        didSet {
+            guard oldValue != isPressed else { return }
+            needsDisplay = true
+        }
+    }
+
+    var isRemoveIconActive: Bool {
+        !removeButton.isHidden
     }
 
     init(query: String) {
@@ -299,6 +313,8 @@ final class RecentSearchChipView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        let location = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(location), !hitsRemoveButton(at: location) else { return }
         isPressed = true
     }
 
@@ -307,13 +323,25 @@ final class RecentSearchChipView: NSView {
         isPressed = false
         guard wasPressed else { return }
         let location = convert(event.locationInWindow, from: nil)
-        if bounds.contains(location) {
+        if bounds.contains(location) && !hitsRemoveButton(at: location) {
             onSelect?(query)
         }
     }
 
+    private func hitsRemoveButton(at location: NSPoint) -> Bool {
+        !removeButton.isHidden && removeButton.frame.contains(location)
+    }
+
     func simulateClick() {
         onSelect?(query)
+    }
+
+    func simulateRemove() {
+        onRemove?(query)
+    }
+
+    func setHoveredForTesting(_ hovered: Bool) {
+        isHovered = hovered
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -331,11 +359,18 @@ final class RecentSearchChipView: NSView {
         setAccessibilityLabel(query)
 
         let iconConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)?
+        clockView.translatesAutoresizingMaskIntoConstraints = false
+        clockView.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)?
             .withSymbolConfiguration(iconConfig)
-        iconView.contentTintColor = .tertiaryLabelColor
-        iconView.setAccessibilityElement(false)
+        clockView.contentTintColor = .tertiaryLabelColor
+        clockView.setAccessibilityElement(false)
+
+        let displayTitle = RecentSearchHistory.truncatedDisplayTitle(query)
+        removeButton.isHidden = true
+        removeButton.toolTip = String(format: L("search.history.removeItem"), displayTitle)
+        removeButton.setAccessibilityLabel(String(format: L("search.history.removeItem"), query))
+        removeButton.target = self
+        removeButton.action = #selector(removeButtonClicked)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.stringValue = query
@@ -344,24 +379,35 @@ final class RecentSearchChipView: NSView {
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.maximumNumberOfLines = 1
 
-        addSubview(iconView)
+        addSubview(clockView)
         addSubview(titleLabel)
+        addSubview(removeButton)
 
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 12),
-            iconView.heightAnchor.constraint(equalToConstant: 12),
-            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
-            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            clockView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            clockView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            clockView.widthAnchor.constraint(equalToConstant: 12),
+            clockView.heightAnchor.constraint(equalToConstant: 12),
+
+            titleLabel.leadingAnchor.constraint(equalTo: clockView.trailingAnchor, constant: 6),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -22),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             titleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 170),
+
+            removeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+            removeButton.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            removeButton.widthAnchor.constraint(equalToConstant: 14),
+            removeButton.heightAnchor.constraint(equalToConstant: 14),
         ])
+    }
+
+    @objc private func removeButtonClicked() {
+        onRemove?(query)
     }
 
     override var fittingSize: NSSize {
         let labelWidth = min(ceil(titleLabel.intrinsicContentSize.width), 170)
-        return NSSize(width: 10 + 12 + 6 + labelWidth + 10, height: 28)
+        return NSSize(width: 10 + 12 + 6 + labelWidth + 22, height: 28)
     }
 }
 

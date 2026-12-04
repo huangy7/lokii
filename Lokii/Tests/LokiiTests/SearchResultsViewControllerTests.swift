@@ -898,12 +898,26 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertFalse(controller.emptyRecentSection.isHidden)
         XCTAssertEqual(controller.recentSearchChips.count, 5)
         var selectedRecent: String?
+        var removedRecent: String?
         var clearRecentCount = 0
         controller.onSelectRecentSearch = { selectedRecent = $0 }
+        controller.onRemoveRecentSearch = { removedRecent = $0 }
         controller.onClearRecentSearches = { clearRecentCount += 1 }
-        controller.recentSearchChips[1].simulateClick()
+        let chip = controller.recentSearchChips[1]
+        let sizeBeforeHover = chip.fittingSize
+        XCTAssertFalse(chip.isRemoveIconActive)
+        chip.setHoveredForTesting(true)
+        XCTAssertTrue(chip.isRemoveIconActive)
+        XCTAssertEqual(chip.fittingSize, sizeBeforeHover)
+        chip.setHoveredForTesting(false)
+        XCTAssertFalse(chip.isRemoveIconActive)
+        XCTAssertEqual(chip.fittingSize, sizeBeforeHover)
+        chip.simulateClick()
         XCTAssertEqual(selectedRecent, "设计稿.sketch")
         selectedRecent = nil
+        chip.simulateRemove()
+        XCTAssertEqual(removedRecent, "设计稿.sketch")
+        XCTAssertNil(selectedRecent)
         XCTAssertTrue(controller.recentSearchChips[0].accessibilityPerformPress())
         XCTAssertEqual(selectedRecent, "项目计划.pdf")
         controller.triggerClearRecentSearchesForTesting()

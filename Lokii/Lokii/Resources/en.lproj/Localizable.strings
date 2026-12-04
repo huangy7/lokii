@@ -204,6 +204,7 @@
 "search.history.title" = "Recent Searches";
 "search.history.empty" = "No Recent Searches";
 "search.history.clear" = "Clear Search History";
+"search.history.clear.short" = "Clear";
 "search.history.removeItem" = "Remove “%@”";
 "prefs.launchAtLogin" = "Launch at Login";
 "prefs.launchAtLogin.description" = "Automatically start Lokii silently when logging in to macOS";

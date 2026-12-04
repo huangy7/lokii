@@ -253,11 +253,16 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(swSource.contains("toolbar.displayMode = .iconOnly"))
         XCTAssertTrue(swSource.contains("allowsDisplayModeCustomization = false"))
 
+        let dropdownSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/RecentSearchDropdownController.swift")
+        let floatingSource = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift")
         XCTAssertEqual(RecentSearchHistory.capacity, 8)
         XCTAssertFalse(swSource.contains("searchModeSelected"))
-        XCTAssertTrue(swSource.contains("L(\"search.history.empty\")"))
-        XCTAssertTrue(swSource.contains("alternateItem.isAlternate = true"))
-        XCTAssertTrue(swSource.contains("alternateItem.keyEquivalentModifierMask = [.option]"))
+        XCTAssertTrue(swSource.contains("RecentSearchDropdownController"))
+        XCTAssertTrue(swSource.contains("searchCell.searchMenuTemplate = nil"))
+        XCTAssertFalse(swSource.contains("alternateItem.isAlternate = true"))
+        XCTAssertTrue(floatingSource.contains("RecentSearchDropdownController"))
+        XCTAssertTrue(dropdownSource.contains("L(\"search.history.empty\")"))
+        XCTAssertTrue(dropdownSource.contains("L(\"search.history.removeItem\")"))
         XCTAssertTrue(rvSource.contains("func searchResultsDidConsumeResult()"))
     }
 }
