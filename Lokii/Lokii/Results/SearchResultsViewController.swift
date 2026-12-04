@@ -388,6 +388,7 @@ final class SearchResultsViewController: NSViewController {
     var onManageIndexRules: (() -> Void)?
     var onSelectSyntaxExample: ((String) -> Void)?
     var onSelectRecentSearch: ((String) -> Void)?
+    var onRemoveRecentSearch: ((String) -> Void)?
     var onClearRecentSearches: (() -> Void)?
     var onFocusSearchField: (() -> Void)?
     var onEnableFuzzyMode: (() -> Void)?
@@ -444,13 +445,48 @@ final class SearchResultsViewController: NSViewController {
     /// 首次结果集是否已写入；建库完成到默认列表返回之间结果仍为空，此时不能把空态当成「未找到匹配项」闪出来
     private var hasAppliedResults = false
 
-    /// 同步空态引导页的最近搜索胶囊（最多展示 5 条），并在当前处于 `.idleEmpty` 时即时刷新显隐
+    /// 同步空态引导页的最近搜索胶囊（最多展示 5 条），并在当前处于 `.idleEmpty` 时执行平滑补位与显隐更新
     func updateRecentSearches(_ queries: [String]) {
         let clamped = Array(queries.prefix(Self.maxEmptyStateRecentChips))
         guard clamped != recentSearchQueries else { return }
+
+        var oldFrames: [String: NSRect] = [:]
+        for chip in recentSearchChips {
+            oldFrames[chip.query] = chip.frame
+        }
+
         recentSearchQueries = clamped
         rebuildRecentSearchChips()
         renderEmptyState()
+
+        guard view.window != nil,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              !emptyRecentSection.isHiddenOrHasHiddenAncestor,
+              !oldFrames.isEmpty else {
+            return
+        }
+        emptyRecentChipsContainer.layoutSubtreeIfNeeded()
+        emptyRecentChipsContainer.recalculateLayout()
+        for chip in recentSearchChips {
+            if let oldFrame = oldFrames[chip.query] {
+                let targetOrigin = chip.frame.origin
+                if abs(oldFrame.origin.x - targetOrigin.x) > 0.5 || abs(oldFrame.origin.y - targetOrigin.y) > 0.5 {
+                    chip.frame.origin = oldFrame.origin
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.17
+                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        chip.animator().frame.origin = targetOrigin
+                    }
+                }
+            } else {
+                chip.alphaValue = 0.0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    chip.animator().alphaValue = 1.0
+                }
+            }
+        }
     }
 
     /// 同步无结果态的当前搜索词与模糊匹配激活状态，动态刷新副标题回显与“尝试模糊匹配”卡片可用态
@@ -479,6 +515,9 @@ final class SearchResultsViewController: NSViewController {
             let chip = RecentSearchChipView(query: query)
             chip.onSelect = { [weak self] selected in
                 self?.onSelectRecentSearch?(selected)
+            }
+            chip.onRemove = { [weak self] removed in
+                self?.onRemoveRecentSearch?(removed)
             }
             recentSearchChips.append(chip)
             emptyRecentChipsContainer.addSubview(chip)

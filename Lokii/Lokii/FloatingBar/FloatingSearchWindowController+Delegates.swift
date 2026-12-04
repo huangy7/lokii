@@ -22,6 +22,13 @@ extension FloatingSearchWindowController: NSWindowDelegate {
 
 extension FloatingSearchWindowController: NSSearchFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
+        if recentSearchDropdownController.isShown {
+            if !searchField.stringValue.isEmpty {
+                recentSearchDropdownController.close()
+            } else {
+                recentSearchDropdownController.clearSelection()
+            }
+        }
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
@@ -29,6 +36,33 @@ extension FloatingSearchWindowController: NSSearchFieldDelegate {
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if recentSearchDropdownController.isShown {
+            if commandSelector == #selector(NSResponder.moveDown(_:)) {
+                recentSearchDropdownController.moveSelectionDown()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.moveUp(_:)) {
+                recentSearchDropdownController.moveSelectionUp()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                if textView.hasMarkedText() {
+                    return false
+                }
+                if recentSearchDropdownController.selectedIndex != nil {
+                    recentSearchDropdownController.confirmSelection()
+                    return true
+                }
+            }
+            if commandSelector == #selector(NSResponder.deleteBackward(_:)) ||
+                commandSelector == #selector(NSResponder.deleteForward(_:)) {
+                if !textView.hasMarkedText() && recentSearchDropdownController.selectedIndex != nil {
+                    recentSearchDropdownController.removeSelection()
+                    return true
+                }
+            }
+        }
+
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             if textView.hasMarkedText() {
                 return false
@@ -50,6 +84,15 @@ extension FloatingSearchWindowController: NSSearchFieldDelegate {
         }
 
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
+            if (textView.string as NSString).length == 0 && results.isEmpty && !session.history.entries.isEmpty {
+                recentSearchDropdownController.show(
+                    relativeTo: inputBarContainer,
+                    horizontalInset: 10,
+                    entries: session.history.entries,
+                    selectFirst: true
+                )
+                return true
+            }
             guard !results.isEmpty else { return false }
             let currentRow = tableView.selectedRow
             let nextRow = currentRow < 0 ? 0 : min(currentRow + 1, results.count - 1)

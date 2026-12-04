@@ -43,6 +43,7 @@
 		64E0D865C687B391001BC485 /* LargeFilesPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9BFFD5C733412921B9F9DEB /* LargeFilesPane.swift */; };
 		6B0F60B9ABCA4F91EFADBEE5 /* CaseSensitivityButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = A88977EC00375501D5111D1B /* CaseSensitivityButton.swift */; };
 		6B5B50FC9B03A912526CECD0 /* RecorderCocoa.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76AE17B289006D96A51F7B4B /* RecorderCocoa.swift */; };
+		7281A830275E7A65540D4EDC /* RecentSearchDropdownController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C085024CA3A51C5CFD59B8CD /* RecentSearchDropdownController.swift */; };
 		76F036A0CA671FE174936DA4 /* Recorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A96470450AEE87C889A593F5 /* Recorder.swift */; };
 		7BF74D456A3D34810D265C82 /* L10n.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F23585647A689BF2E2EE2B8 /* L10n.swift */; };
 		857357554A566F644A6F6348 /* CarbonKeyboardShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA6E77FAC6CB6E4540217991 /* CarbonKeyboardShortcuts.swift */; };
@@ -159,6 +160,7 @@
 		B9BFFD5C733412921B9F9DEB /* LargeFilesPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LargeFilesPane.swift; sourceTree = "<group>"; };
 		BA353689F9FDA1695FAD72E6 /* PresentationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresentationController.swift; sourceTree = "<group>"; };
 		BD68D473E80829DB37DAF2A3 /* LocalizedMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalizedMenu.swift; sourceTree = "<group>"; };
+		C085024CA3A51C5CFD59B8CD /* RecentSearchDropdownController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentSearchDropdownController.swift; sourceTree = "<group>"; };
 		C138B5FD2FF0351BF7121448 /* SearchWindowToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchWindowToolbar.swift; sourceTree = "<group>"; };
 		CA6E77FAC6CB6E4540217991 /* CarbonKeyboardShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarbonKeyboardShortcuts.swift; sourceTree = "<group>"; };
 		DB4A6CA03C7BAE6E4BB22891 /* FloatingBarBackingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingBarBackingViews.swift; sourceTree = "<group>"; };
@@ -373,6 +375,7 @@
 				1F2E894436AAB8D20580519E /* FilterPopoverView.swift */,
 				71359BD3D749509C26790295 /* FilterQuerySyncCoordinator.swift */,
 				329E61502CC1327C8EF41855 /* LokiiWindow.swift */,
+				C085024CA3A51C5CFD59B8CD /* RecentSearchDropdownController.swift */,
 				F6DEDC2EC7CCFDAA7E727E25 /* SearchMainSplitViewController.swift */,
 				6FA608469C5DFD9F088613C3 /* SearchWindow.swift */,
 				C138B5FD2FF0351BF7121448 /* SearchWindowToolbar.swift */,
@@ -526,6 +529,7 @@
 				25704E1BE0F18B3997CDAAE6 /* PreferencesViewModel.swift in Sources */,
 				96D8448EB31E28866711D533 /* PreferencesWindowController.swift in Sources */,
 				1C693CB54A5DE955C5929CBB /* PresentationController.swift in Sources */,
+				7281A830275E7A65540D4EDC /* RecentSearchDropdownController.swift in Sources */,
 				76F036A0CA671FE174936DA4 /* Recorder.swift in Sources */,
 				6B5B50FC9B03A912526CECD0 /* RecorderCocoa.swift in Sources */,
 				05FE14F12DA93B2E72FA526A /* RegexModeButton.swift in Sources */,

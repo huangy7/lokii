@@ -39,7 +39,7 @@ final class FloatingSearchWindowController: NSWindowController {
     private var fallbackEffectView: NSVisualEffectView?
     private var fallbackSpecularRimView: FloatingBarSpecularRimView?
 
-    private let inputBarContainer = NSView()
+    let inputBarContainer = NSView()
     private let searchIconButton = NSButton()
     private let indexingSpinner = NSProgressIndicator()
     var searchField: NSSearchField!
@@ -53,6 +53,7 @@ final class FloatingSearchWindowController: NSWindowController {
     private let filterButton = FilterTriggerButton()
     private let expandWindowButton = NSButton()
     private let filterCoordinator = FilterQuerySyncCoordinator()
+    let recentSearchDropdownController = RecentSearchDropdownController()
     private var isFilterBarExpanded = false
 
     private let topDivider = FloatingBarHairlineDividerView()
@@ -206,6 +207,9 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     func hideWindow(animated: Bool = false) {
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.close()
+        }
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
@@ -421,7 +425,7 @@ final class FloatingSearchWindowController: NSWindowController {
             .withSymbolConfiguration(iconConfig)
         searchIconButton.contentTintColor = .secondaryLabelColor
         searchIconButton.target = self
-        searchIconButton.action = #selector(showRecentSearchesMenu(_:))
+        searchIconButton.action = #selector(toggleRecentSearchesDropdown(_:))
 
         indexingSpinner.translatesAutoresizingMaskIntoConstraints = false
         indexingSpinner.style = .spinning
@@ -576,6 +580,21 @@ final class FloatingSearchWindowController: NSWindowController {
             }
         }
         updateFilterButtonState(forQuery: "")
+
+        recentSearchDropdownController.onSelect = { [weak self] query in
+            self?.selectRecentSearch(query)
+        }
+        recentSearchDropdownController.onRemove = { [weak self] query in
+            self?.removeRecentSearch(query)
+        }
+        recentSearchDropdownController.onClear = { [weak self] in
+            self?.clearRecentSearches()
+        }
+        recentSearchDropdownController.onClose = { [weak self] in
+            guard let self, self.window?.isVisible == true, NSApp.isActive,
+                  self.window?.firstResponder === self.window else { return }
+            self.focusSearchField()
+        }
     }
 
     private func setupDividers() {
@@ -912,6 +931,7 @@ final class FloatingSearchWindowController: NSWindowController {
         regexModeButton.updateTooltipAndAccessibility()
         updateFilterButtonState(forQuery: searchField.stringValue)
         inlineFilterBar.refreshLocalization()
+        recentSearchDropdownController.reloadLocalization()
         updateControlVisualOpacity()
         tableView.rowContextMenu?.refreshLocalizedTitles()
         tableView.reloadData()
@@ -1358,47 +1378,17 @@ final class FloatingSearchWindowController: NSWindowController {
         updateControlVisualOpacity()
     }
 
-    // MARK: - Recent Searches Menu
+    // MARK: - Recent Searches Dropdown
 
-    @objc private func showRecentSearchesMenu(_ sender: NSButton) {
-        let menu = NSMenu(title: L("search.history.title"))
-        let header = NSMenuItem(title: L("search.history.title"), action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-
-        let history = session.history.entries
-        if history.isEmpty {
-            let emptyItem = NSMenuItem(title: L("search.history.empty"), action: nil, keyEquivalent: "")
-            emptyItem.isEnabled = false
-            menu.addItem(emptyItem)
-        } else {
-            let iconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
-            let clockIcon = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)?.withSymbolConfiguration(iconConfig)
-            clockIcon?.isTemplate = true
-            for query in history {
-                let item = NSMenuItem(
-                    title: RecentSearchHistory.truncatedDisplayTitle(query),
-                    action: #selector(recentSearchSelected(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = query
-                item.toolTip = query
-                item.image = clockIcon
-                menu.addItem(item)
-            }
-            menu.addItem(NSMenuItem.separator())
-            let clearItem = NSMenuItem(title: L("search.history.clear"), action: #selector(clearRecentSearches), keyEquivalent: "")
-            clearItem.target = self
-            menu.addItem(clearItem)
-        }
-
-        let location = NSPoint(x: 0, y: sender.bounds.height + 6)
-        menu.popUp(positioning: nil, at: location, in: sender)
+    @objc private func toggleRecentSearchesDropdown(_ sender: NSButton) {
+        recentSearchDropdownController.toggle(
+            relativeTo: inputBarContainer,
+            horizontalInset: 10,
+            entries: session.history.entries
+        )
     }
 
-    @objc private func recentSearchSelected(_ sender: NSMenuItem) {
-        guard let query = sender.representedObject as? String else { return }
+    private func selectRecentSearch(_ query: String) {
         searchField.stringValue = query
         session.adoptQuery(query)
         clearButton.isHidden = query.isEmpty
@@ -1409,12 +1399,25 @@ final class FloatingSearchWindowController: NSWindowController {
         evaluateQueryAndSearch(query: query)
     }
 
-    @objc private func clearRecentSearches() {
+    private func removeRecentSearch(_ query: String) {
+        session.history.remove(query)
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.update(entries: session.history.entries)
+        }
+    }
+
+    private func clearRecentSearches() {
         session.history.clear()
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.update(entries: [])
+        }
     }
 
     func recordCurrentSearchQueryIfNeeded() {
-        session.history.record(searchField.stringValue, hasResults: !results.isEmpty)
+        guard session.history.record(searchField.stringValue, hasResults: !results.isEmpty) else { return }
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.update(entries: session.history.entries)
+        }
     }
 
     // MARK: - Syntax Highlighting & Escape / Focus
@@ -1450,6 +1453,10 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     func handleEscape() {
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.close()
+            return
+        }
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
             return
