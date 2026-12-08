@@ -181,6 +181,11 @@ impl NameSignature {
     }
 
     #[inline]
+    pub(crate) fn raw_words(self) -> (u64, u64) {
+        (self.lo, self.hi)
+    }
+
+    #[inline]
     pub fn union(self, other: Self) -> Self {
         Self {
             lo: self.lo | other.lo,
@@ -391,21 +396,58 @@ pub(crate) fn hash_ascii_lower_64(bytes: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
-struct PoolEntry {
-    text: Box<str>,
+#[derive(Clone, Copy)]
+struct PoolSlot {
+    off: u32,
+    len: u32,
     references: u32,
     next: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<PoolSlot>() == 16);
+
+impl PoolSlot {
+    #[inline]
+    fn is_live(self) -> bool {
+        self.references > 0
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StringPool {
-    slots: Vec<Option<PoolEntry>>,
+    data: Vec<u8>,
+    dead_bytes: usize,
+    slots: Vec<PoolSlot>,
     lookup: std::collections::HashMap<u64, u32, IdentityBuildHasher>,
     free: Vec<u32>,
     live: usize,
 }
 
 impl StringPool {
+    #[inline]
+    fn slice(&self, slot: PoolSlot) -> &str {
+        debug_assert!(slot.is_live());
+        let start = slot.off as usize;
+        let end = start + slot.len as usize;
+        debug_assert!(end <= self.data.len());
+        // SAFETY: 所有进入 arena 的切片均来源于有效 `&str` 写入。
+        unsafe { std::str::from_utf8_unchecked(self.data.get_unchecked(start..end)) }
+    }
+
+    fn compact_arena(&mut self) {
+        let mut new_data = Vec::with_capacity(self.data.len().saturating_sub(self.dead_bytes));
+        for slot in &mut self.slots {
+            if slot.references > 0 {
+                let start = slot.off as usize;
+                let end = start + slot.len as usize;
+                slot.off = new_data.len() as u32;
+                new_data.extend_from_slice(&self.data[start..end]);
+            }
+        }
+        self.data = new_data;
+        self.dead_bytes = 0;
+    }
+
     pub(crate) fn from_cache<S>(
         strings: Vec<S>,
         references: Vec<u32>,
@@ -416,7 +458,12 @@ impl StringPool {
         if strings.len() != references.len() {
             return Err(IndexError::InvalidReference);
         }
+        let total_bytes: usize = strings.iter().map(|s| s.as_ref().len()).sum();
+        if total_bytes > u32::MAX as usize {
+            return Err(IndexError::IdOverflow);
+        }
         let mut pool = Self::default();
+        pool.data.reserve_exact(total_bytes);
         pool.slots.reserve(strings.len());
         pool.lookup.reserve(strings.len());
         for (ordinal, (text, references)) in strings.into_iter().zip(references).enumerate() {
@@ -432,19 +479,24 @@ impl StringPool {
             let next = pool.lookup.get(&hash).copied().unwrap_or(u32::MAX);
             let mut current = next;
             while current != u32::MAX {
-                let slot = pool.slots[current as usize]
-                    .as_ref()
-                    .ok_or(IndexError::InvalidReference)?;
-                if slot.text.as_ref() == text_ref {
+                let slot = pool.slots[current as usize];
+                if !slot.is_live() {
+                    return Err(IndexError::InvalidReference);
+                }
+                if pool.slice(slot) == text_ref {
                     return Err(IndexError::InvalidReference);
                 }
                 current = slot.next;
             }
-            pool.slots.push(Some(PoolEntry {
-                text: text.into(),
+            let off = pool.data.len() as u32;
+            let len = u32::try_from(text_ref.len()).map_err(|_| IndexError::IdOverflow)?;
+            pool.data.extend_from_slice(text_ref.as_bytes());
+            pool.slots.push(PoolSlot {
+                off,
+                len,
                 references,
                 next,
-            }));
+            });
             pool.lookup.insert(hash, id);
             pool.live += 1;
         }
@@ -466,12 +518,13 @@ impl StringPool {
         hint: &mut Option<u32>,
     ) -> Result<u32, IndexError> {
         if let Some(id) = *hint {
-            if let Some(Some(slot)) = self.slots.get_mut(id as usize) {
-                if slot.text.as_ref() == text {
-                    slot.references = slot
+            if let Some(&slot) = self.slots.get(id as usize) {
+                if slot.is_live() && self.slice(slot) == text {
+                    let refs = slot
                         .references
                         .checked_add(1)
                         .ok_or(IndexError::ReferenceOverflow)?;
+                    self.slots[id as usize].references = refs;
                     return Ok(id);
                 }
             }
@@ -482,71 +535,68 @@ impl StringPool {
     }
 
     fn intern_hashed(&mut self, text: &str, hash: u64) -> Result<u32, IndexError> {
-        use std::collections::hash_map::Entry;
-        let lookup = self.lookup.entry(hash);
-        let next = match &lookup {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(_) => u32::MAX,
-        };
-        let mut current = next;
+        let head = self.lookup.get(&hash).copied().unwrap_or(u32::MAX);
+        let mut current = head;
         while current != u32::MAX {
-            let slot = self.slots[current as usize]
-                .as_mut()
-                .ok_or(IndexError::InvalidReference)?;
-            if slot.text.as_ref() == text {
-                slot.references = slot
+            let slot = self.slots[current as usize];
+            if !slot.is_live() {
+                return Err(IndexError::InvalidReference);
+            }
+            if self.slice(slot) == text {
+                let refs = slot
                     .references
                     .checked_add(1)
                     .ok_or(IndexError::ReferenceOverflow)?;
+                self.slots[current as usize].references = refs;
                 return Ok(current);
             }
             current = slot.next;
         }
-        let id = match self.free.last() {
-            Some(&id) => id,
-            None => {
-                let id = u32::try_from(self.slots.len()).map_err(|_| IndexError::IdOverflow)?;
-                if id == u32::MAX {
-                    return Err(IndexError::IdOverflow);
-                }
-                id
+        let len = u32::try_from(text.len()).map_err(|_| IndexError::IdOverflow)?;
+        if self.data.len().saturating_add(text.len()) > u32::MAX as usize {
+            self.compact_arena();
+            if self.data.len().saturating_add(text.len()) > u32::MAX as usize {
+                return Err(IndexError::IdOverflow);
             }
-        };
-        let slot = Some(PoolEntry {
-            text: text.into(),
-            references: 1,
-            next,
-        });
-        if self.free.pop().is_some() {
-            self.slots[id as usize] = slot;
+        }
+        let (id, from_free) = if let Some(id) = self.free.pop() {
+            (id, true)
         } else {
-            self.slots.push(slot);
-        }
-        match lookup {
-            Entry::Occupied(mut entry) => {
-                entry.insert(id);
+            let id = u32::try_from(self.slots.len()).map_err(|_| IndexError::IdOverflow)?;
+            if id == u32::MAX {
+                return Err(IndexError::IdOverflow);
             }
-            Entry::Vacant(entry) => {
-                entry.insert(id);
-            }
+            (id, false)
+        };
+        let off = self.data.len() as u32;
+        self.data.extend_from_slice(text.as_bytes());
+        let entry = PoolSlot {
+            off,
+            len,
+            references: 1,
+            next: head,
+        };
+        if from_free {
+            self.slots[id as usize] = entry;
+        } else {
+            self.slots.push(entry);
         }
+        self.lookup.insert(hash, id);
         self.live += 1;
         Ok(id)
     }
 
     #[inline]
     pub(crate) fn get(&self, id: u32) -> Option<&str> {
-        self.slots
-            .get(id as usize)?
-            .as_ref()
-            .map(|slot| slot.text.as_ref())
+        let slot = *self.slots.get(id as usize)?;
+        slot.is_live().then(|| self.slice(slot))
     }
 
     #[inline]
     pub(crate) fn ref_count(&self, id: u32) -> usize {
         self.slots
             .get(id as usize)
-            .and_then(|s| s.as_ref())
+            .filter(|s| s.is_live())
             .map_or(0, |s| s.references as usize)
     }
 
@@ -558,8 +608,11 @@ impl StringPool {
         let hash = self.hash(text);
         let mut current = *self.lookup.get(&hash)?;
         while current != u32::MAX {
-            let slot = self.slots.get(current as usize)?.as_ref()?;
-            if slot.text.as_ref() == text {
+            let slot = *self.slots.get(current as usize)?;
+            if !slot.is_live() {
+                return None;
+            }
+            if self.slice(slot) == text {
                 return Some(current);
             }
             current = slot.next;
@@ -568,21 +621,21 @@ impl StringPool {
     }
 
     pub(crate) fn find_matching(&self, mut predicate: impl FnMut(&str) -> bool) -> Option<u32> {
-        self.slots.iter().enumerate().find_map(|(idx, slot)| {
-            let text = slot.as_ref()?.text.as_ref();
-            predicate(text).then_some(idx as u32)
+        self.slots.iter().enumerate().find_map(|(idx, &slot)| {
+            slot.is_live()
+                .then(|| self.slice(slot))
+                .and_then(|text| predicate(text).then_some(idx as u32))
         })
     }
 
     pub(crate) fn release(&mut self, id: u32) {
-        let slot = self.slots[id as usize]
-            .as_mut()
-            .expect("live pool reference");
+        let slot = self.slots[id as usize];
+        assert!(slot.is_live(), "live pool reference");
         if slot.references > 1 {
-            slot.references -= 1;
+            self.slots[id as usize].references -= 1;
             return;
         }
-        let hash = self.hash(self.get(id).expect("live pool reference"));
+        let hash = self.hash(self.slice(slot));
         self.release_hashed(id, hash);
     }
 
@@ -597,22 +650,25 @@ impl StringPool {
     ) -> Vec<T> {
         self.slots
             .iter()
-            .map(|slot| match slot {
-                Some(slot) => mapper(&slot.text),
-                None => default.clone(),
+            .map(|&slot| {
+                if slot.is_live() {
+                    mapper(self.slice(slot))
+                } else {
+                    default.clone()
+                }
             })
             .collect()
     }
 
     fn release_hashed(&mut self, id: u32, hash: u64) {
-        let slot = self.slots[id as usize]
-            .as_mut()
-            .expect("live pool reference");
-        slot.references -= 1;
-        if slot.references != 0 {
+        let slot = self.slots[id as usize];
+        assert!(slot.is_live(), "live pool reference");
+        if slot.references > 1 {
+            self.slots[id as usize].references -= 1;
             return;
         }
         let next = slot.next;
+        let released_len = slot.len as usize;
         let head = *self
             .lookup
             .get(&hash)
@@ -626,17 +682,27 @@ impl StringPool {
         } else {
             let mut current = head;
             loop {
-                let slot = self.slots[current as usize].as_mut().unwrap();
-                if slot.next == id {
-                    slot.next = next;
+                let curr_next = self.slots[current as usize].next;
+                if curr_next == id {
+                    self.slots[current as usize].next = next;
                     break;
                 }
-                current = slot.next;
+                current = curr_next;
             }
         }
-        self.slots[id as usize] = None;
+        self.slots[id as usize] = PoolSlot {
+            off: 0,
+            len: 0,
+            references: 0,
+            next: u32::MAX,
+        };
+        self.dead_bytes = self.dead_bytes.saturating_add(released_len);
         self.free.push(id);
         self.live -= 1;
+        if self.dead_bytes > 4 * 1024 * 1024 && self.dead_bytes.saturating_mul(2) > self.data.len()
+        {
+            self.compact_arena();
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -653,15 +719,10 @@ impl StringPool {
                 .div_ceil(7)
                 .next_power_of_two()
         };
-        self.slots.capacity() * std::mem::size_of::<Option<PoolEntry>>()
+        self.data.capacity()
+            + self.slots.capacity() * std::mem::size_of::<PoolSlot>()
             + self.free.capacity() * std::mem::size_of::<u32>()
             + buckets * (std::mem::size_of::<(u64, u32)>() + 1)
-            + self
-                .slots
-                .iter()
-                .flatten()
-                .map(|slot| slot.text.len())
-                .sum::<usize>()
     }
 
     pub(crate) fn validate_references(&self, references: &[u32]) -> Result<(), IndexError> {
@@ -669,27 +730,29 @@ impl StringPool {
             return Err(IndexError::InvalidReference);
         }
         let mut live = 0;
-        for (ordinal, slot) in self.slots.iter().enumerate() {
-            match slot {
-                Some(slot) if slot.references == references[ordinal] && references[ordinal] > 0 => {
-                    let mut current = self
-                        .lookup
-                        .get(&self.hash(&slot.text))
-                        .copied()
-                        .unwrap_or(u32::MAX);
-                    while current != u32::MAX && current as usize != ordinal {
-                        current = self.slots[current as usize]
-                            .as_ref()
-                            .ok_or(IndexError::InvalidReference)?
-                            .next;
-                    }
-                    if current == u32::MAX {
+        for (ordinal, &slot) in self.slots.iter().enumerate() {
+            if slot.is_live() {
+                if slot.references != references[ordinal] || references[ordinal] == 0 {
+                    return Err(IndexError::InvalidReference);
+                }
+                let mut current = self
+                    .lookup
+                    .get(&self.hash(self.slice(slot)))
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                while current != u32::MAX && current as usize != ordinal {
+                    let cur = self.slots[current as usize];
+                    if !cur.is_live() {
                         return Err(IndexError::InvalidReference);
                     }
-                    live += 1;
+                    current = cur.next;
                 }
-                None if references[ordinal] == 0 => {}
-                _ => return Err(IndexError::InvalidReference),
+                if current == u32::MAX {
+                    return Err(IndexError::InvalidReference);
+                }
+                live += 1;
+            } else if references[ordinal] != 0 {
+                return Err(IndexError::InvalidReference);
             }
         }
         if live != self.live {
@@ -711,8 +774,10 @@ impl StringPool {
     pub(crate) fn cache_strings_dense(&self) -> Vec<&str> {
         debug_assert!(self.is_dense());
         let mut strings = Vec::with_capacity(self.live);
-        for slot in self.slots.iter().flatten() {
-            strings.push(&*slot.text);
+        for &slot in &self.slots {
+            if slot.is_live() {
+                strings.push(self.slice(slot));
+            }
         }
         strings
     }
@@ -720,10 +785,10 @@ impl StringPool {
     pub(crate) fn cache_strings(&self) -> (Vec<&str>, Vec<u32>) {
         let mut strings = Vec::with_capacity(self.live);
         let mut mapping = vec![u32::MAX; self.slots.len()];
-        for (ordinal, slot) in self.slots.iter().enumerate() {
-            if let Some(slot) = slot {
+        for (ordinal, &slot) in self.slots.iter().enumerate() {
+            if slot.is_live() {
                 mapping[ordinal] = u32::try_from(strings.len()).expect("pool ID fits u32");
-                strings.push(&*slot.text);
+                strings.push(self.slice(slot));
             }
         }
         (strings, mapping)
@@ -746,16 +811,17 @@ impl StringPool {
             return Ok(0);
         }
 
-        let mut staged_replacements: Vec<Option<Box<str>>> = vec![None; self.slots.len()];
+        let mut staged_replacements: Vec<Option<String>> = vec![None; self.slots.len()];
         let mut count = 0;
 
-        for (id, slot) in self.slots.iter().enumerate() {
-            if let Some(entry) = slot {
+        for (id, &slot) in self.slots.iter().enumerate() {
+            if slot.is_live() {
+                let text = self.slice(slot);
                 if let Some(remapped) =
-                    match_and_remap_prefix(&entry.text, old_prefix, new_prefix, case_insensitive)
+                    match_and_remap_prefix(text, old_prefix, new_prefix, case_insensitive)
                 {
-                    if remapped.as_str() != entry.text.as_ref() {
-                        staged_replacements[id] = Some(remapped.into_boxed_str());
+                    if remapped != text {
+                        staged_replacements[id] = Some(remapped);
                         count += 1;
                     }
                 }
@@ -771,14 +837,16 @@ impl StringPool {
             IdentityBuildHasher::default(),
         );
         let mut new_next = vec![u32::MAX; self.slots.len()];
+        let mut new_bytes = 0usize;
 
-        for (id, slot) in self.slots.iter().enumerate() {
-            if slot.is_some() {
+        for (id, &slot) in self.slots.iter().enumerate() {
+            if slot.is_live() {
                 let text: &str = if let Some(ref remapped) = staged_replacements[id] {
-                    remapped.as_ref()
+                    remapped.as_str()
                 } else {
-                    &slot.as_ref().unwrap().text
+                    self.slice(slot)
                 };
+                new_bytes = new_bytes.saturating_add(text.len());
 
                 let hash = self.hash(text);
                 let prev_head = new_lookup.get(&hash).copied().unwrap_or(u32::MAX);
@@ -786,9 +854,9 @@ impl StringPool {
                 while current != u32::MAX {
                     let curr_text: &str =
                         if let Some(ref remapped) = staged_replacements[current as usize] {
-                            remapped.as_ref()
+                            remapped.as_str()
                         } else {
-                            &self.slots[current as usize].as_ref().unwrap().text
+                            self.slice(self.slots[current as usize])
                         };
                     if curr_text == text {
                         return Err(IndexError::InvalidReference);
@@ -801,14 +869,29 @@ impl StringPool {
             }
         }
 
-        for (id, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(entry) = slot {
-                if let Some(remapped) = staged_replacements[id].take() {
-                    entry.text = remapped;
-                }
-                entry.next = new_next[id];
+        if new_bytes > u32::MAX as usize {
+            return Err(IndexError::IdOverflow);
+        }
+
+        let mut new_data = Vec::with_capacity(new_bytes);
+        for id in 0..self.slots.len() {
+            let slot = self.slots[id];
+            if slot.is_live() {
+                let text: &str = if let Some(ref remapped) = staged_replacements[id] {
+                    remapped.as_str()
+                } else {
+                    self.slice(slot)
+                };
+                let off = new_data.len() as u32;
+                let len = text.len() as u32;
+                new_data.extend_from_slice(text.as_bytes());
+                self.slots[id].off = off;
+                self.slots[id].len = len;
+                self.slots[id].next = new_next[id];
             }
         }
+        self.data = new_data;
+        self.dead_bytes = 0;
         self.lookup = new_lookup;
 
         Ok(count)
@@ -907,10 +990,26 @@ pub(crate) fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<u
         return None;
     }
     let first = needle[0].to_ascii_lowercase();
-    (0..=haystack.len() - n_len).find(|&i| {
-        haystack[i].to_ascii_lowercase() == first
-            && haystack[i..i + n_len].eq_ignore_ascii_case(needle)
-    })
+    if n_len == 1 {
+        return haystack
+            .iter()
+            .position(|&b| b.to_ascii_lowercase() == first);
+    }
+    let last_idx = n_len - 1;
+    let last = needle[last_idx].to_ascii_lowercase();
+    let mid_needle = &needle[1..last_idx];
+    let end = haystack.len() - n_len;
+    let mut i = 0;
+    while i <= end {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + last_idx].to_ascii_lowercase() == last
+            && haystack[i + 1..i + last_idx].eq_ignore_ascii_case(mid_needle)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[inline]
@@ -971,15 +1070,12 @@ mod tests {
         assert_eq!(pool.intern_with_hint("rs", &mut hint).unwrap(), first);
         pool.release(first);
         assert_eq!(pool.get(first), Some("rs"));
-        pool.slots[first as usize].as_mut().unwrap().references = u32::MAX;
+        pool.slots[first as usize].references = u32::MAX;
         assert_eq!(
             pool.intern_with_hint("rs", &mut hint),
             Err(IndexError::ReferenceOverflow)
         );
-        assert_eq!(
-            pool.slots[first as usize].as_ref().unwrap().references,
-            u32::MAX
-        );
+        assert_eq!(pool.slots[first as usize].references, u32::MAX);
     }
 
     #[test]
@@ -1012,15 +1108,12 @@ mod tests {
     fn reference_overflow_does_not_modify_pool() {
         let mut pool = StringPool::default();
         let id = pool.intern("rs").unwrap();
-        pool.slots[id as usize].as_mut().unwrap().references = u32::MAX;
+        pool.slots[id as usize].references = u32::MAX;
         assert!(matches!(
             pool.intern("rs"),
             Err(IndexError::ReferenceOverflow)
         ));
-        assert_eq!(
-            pool.slots[id as usize].as_ref().unwrap().references,
-            u32::MAX
-        );
+        assert_eq!(pool.slots[id as usize].references, u32::MAX);
     }
 
     #[test]
@@ -1187,5 +1280,50 @@ mod tests {
                 "hash mismatch at len={len}, raw={raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn arena_release_compact_and_slot_reuse() {
+        let mut pool = StringPool::default();
+        let mut ids = Vec::new();
+        // 插入 >5MB 字符并释放超过一半以触发 compact_arena
+        let payload = "x".repeat(4096);
+        for i in 0..1_600 {
+            let s = format!("item_{i:04}_{payload}");
+            ids.push((s.clone(), pool.intern(&s).unwrap()));
+        }
+        for (i, (_, id)) in ids.iter().enumerate() {
+            if i % 3 != 0 {
+                pool.release(*id);
+            }
+        }
+        assert!(
+            pool.dead_bytes < 4 * 1024 * 1024 && pool.data.len() < 3 * 1024 * 1024,
+            "compact_arena should trigger automatically and shrink arena (data={}, dead={})",
+            pool.data.len(),
+            pool.dead_bytes
+        );
+        for (i, (text, id)) in ids.iter().enumerate() {
+            if i % 3 == 0 {
+                assert_eq!(pool.get(*id), Some(text.as_str()));
+                assert_eq!(pool.find(text), Some(*id));
+            } else {
+                assert_eq!(pool.get(*id), None);
+                assert_eq!(pool.find(text), None);
+            }
+        }
+        let reused = pool.intern("reused_short").unwrap();
+        assert_eq!(pool.get(reused), Some("reused_short"));
+        assert_eq!(pool.find("reused_short"), Some(reused));
+    }
+
+    #[test]
+    fn find_ascii_ignore_case_handles_lengths_and_cases() {
+        assert_eq!(find_ascii_ignore_case(b"AbCdEf", b""), Some(0));
+        assert_eq!(find_ascii_ignore_case(b"a", b"ab"), None);
+        assert_eq!(find_ascii_ignore_case(b"AbCdE", b"d"), Some(3));
+        assert_eq!(find_ascii_ignore_case(b"AbCdE", b"De"), Some(3));
+        assert_eq!(find_ascii_ignore_case(b"/Users/Foo/Bar", b"foo"), Some(7));
+        assert_eq!(find_ascii_ignore_case(b"/Users/Foo/Bar", b"baz"), None);
     }
 }

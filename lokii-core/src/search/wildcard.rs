@@ -327,6 +327,9 @@ pub(crate) fn search_index_tokens_with_sort(
                         let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
                         let base_ord = chunk_idx * chunk_size;
                         for (offset, record) in chunk.iter().enumerate() {
+                            if record.is_tombstone() {
+                                continue;
+                            }
                             let key = super::sort_key_for_record(record, effective_star_sort);
                             if key < floor_cache {
                                 continue;
@@ -362,6 +365,9 @@ pub(crate) fn search_index_tokens_with_sort(
         } else {
             let mut top = super::top_k::TopK::new(max_results);
             for (ordinal, record) in records.iter().enumerate() {
+                if record.is_tombstone() {
+                    continue;
+                }
                 let key = super::sort_key_for_record(record, effective_star_sort);
                 if let Some(worst) = top.worst() {
                     if key < worst.score {
@@ -436,7 +442,7 @@ pub(crate) fn search_index_tokens_with_sort(
     // Case A: 纯 *.ext（末尾非 '.'）直达 ext_names；
     // Case B: 锚定首字符字面通配模式直达最小 head_bucket（case_sensitive 时补扫特例表）；
     // Case C: 回退全量 ranked_names。
-    let (target_ids, head_for_anomalies): (&[u32], Option<u8>) =
+    let (target_ids, head_for_anomalies, is_full_ranked): (&[u32], Option<u8>, bool) =
         if let Some(ext) = simple_suffix.filter(|e| !e.ends_with('.')) {
             let lookup_ext = ext.rsplit_once('.').map_or(ext, |(_, tail)| tail);
             let ext_hash = if case_sensitive {
@@ -444,7 +450,7 @@ pub(crate) fn search_index_tokens_with_sort(
             } else {
                 crate::string_pool::hash_str_64(lookup_ext)
             };
-            (ranked.ext_bucket(ext_hash), None)
+            (ranked.ext_bucket(ext_hash), None, false)
         } else {
             let mut best_head: Option<(u8, usize)> = None;
             for pat in &patterns {
@@ -470,9 +476,9 @@ pub(crate) fn search_index_tokens_with_sort(
                 }
             }
             if let Some((h, _)) = best_head {
-                (ranked.head_bucket(h), Some(h))
+                (ranked.head_bucket(h), Some(h), false)
             } else {
-                (&ranked.ranked_names, None)
+                (&ranked.ranked_names, None, true)
             }
         };
 
@@ -481,14 +487,8 @@ pub(crate) fn search_index_tokens_with_sort(
         && !ranked.case_sensitive_head_anomalies.is_empty();
 
     if sort != super::SearchSort::Relevance {
-        let mut candidates = super::rank_ordered_slice_sorted(
-            read,
-            &ranked,
-            target_ids,
-            max_results,
-            req,
-            sort,
-            |name, folded| {
+        let mut candidates = if is_full_ranked {
+            super::rank_unique_names_sorted(read, filter, max_results, req, sort, |name, folded| {
                 super::pool::with_ascii_buf(|ascii_buf| {
                     matches_wildcard_terms(
                         name,
@@ -500,15 +500,60 @@ pub(crate) fn search_index_tokens_with_sort(
                         ascii_buf,
                     )
                 })
-            },
-            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
-        );
+            })
+        } else {
+            let mut top_init = super::top_k::TopK::new(max_results);
+            super::eval_overlay_sorted(
+                read,
+                &mut top_init,
+                req,
+                sort,
+                |name, folded| {
+                    super::pool::with_ascii_buf(|ascii_buf| {
+                        matches_wildcard_terms(
+                            name,
+                            folded,
+                            &patterns,
+                            multi_and_mode,
+                            simple_suffix,
+                            case_sensitive,
+                            ascii_buf,
+                        )
+                    })
+                },
+                |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+            );
+            super::rank_ordered_slice_sorted(
+                read,
+                &ranked,
+                target_ids,
+                Some(top_init),
+                max_results,
+                req,
+                sort,
+                |name, folded| {
+                    super::pool::with_ascii_buf(|ascii_buf| {
+                        matches_wildcard_terms(
+                            name,
+                            folded,
+                            &patterns,
+                            multi_and_mode,
+                            simple_suffix,
+                            case_sensitive,
+                            ascii_buf,
+                        )
+                    })
+                },
+                |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+            )
+        };
         if needs_anomalies {
             let h = head_for_anomalies.unwrap();
             let extra = super::rank_ordered_slice_sorted(
                 read,
                 &ranked,
                 &ranked.case_sensitive_head_anomalies,
+                None,
                 max_results,
                 req,
                 sort,
@@ -567,18 +612,14 @@ pub(crate) fn search_index_tokens_with_sort(
         };
         super::ranking::RankScore::assemble(MatchTier::Prefix, 0, adj + dyn_bonus, hidden_demoted)
     };
-    let mut top = super::rank_ordered_slice_relevance(
+    let mut init_top = super::top_k::TopK::new(max_results);
+    super::eval_overlay_relevance(
         read,
-        &ranked,
-        target_ids,
-        None,
-        max_results,
+        &mut init_top,
         req,
         allow_dirs,
         targets_hidden,
-        !targets_hidden,
         &rank_ctx,
-        upper_fn,
         |_name_id, name, folded| {
             let matched = super::pool::with_ascii_buf(|ascii_buf| {
                 matches_wildcard_terms(
@@ -595,6 +636,64 @@ pub(crate) fn search_index_tokens_with_sort(
         },
         |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
     );
+    let mut top = if is_full_ranked {
+        super::rank_ranked_names_relevance_columnar(
+            read,
+            &ranked,
+            Some(init_top),
+            max_results,
+            req,
+            allow_dirs,
+            targets_hidden,
+            !targets_hidden,
+            &rank_ctx,
+            upper_fn,
+            |_name_id, name, folded| {
+                let matched = super::pool::with_ascii_buf(|ascii_buf| {
+                    matches_wildcard_terms(
+                        name,
+                        folded,
+                        &patterns,
+                        multi_and_mode,
+                        simple_suffix,
+                        case_sensitive,
+                        ascii_buf,
+                    )
+                });
+                matched.then(|| BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0))
+            },
+            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+        )
+    } else {
+        super::rank_ordered_slice_relevance(
+            read,
+            &ranked,
+            target_ids,
+            Some(init_top),
+            max_results,
+            req,
+            allow_dirs,
+            targets_hidden,
+            !targets_hidden,
+            &rank_ctx,
+            upper_fn,
+            |_name_id, name, folded| {
+                let matched = super::pool::with_ascii_buf(|ascii_buf| {
+                    matches_wildcard_terms(
+                        name,
+                        folded,
+                        &patterns,
+                        multi_and_mode,
+                        simple_suffix,
+                        case_sensitive,
+                        ascii_buf,
+                    )
+                });
+                matched.then(|| BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0))
+            },
+            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+        )
+    };
     if needs_anomalies {
         let h = head_for_anomalies.unwrap();
         top = super::rank_ordered_slice_relevance(

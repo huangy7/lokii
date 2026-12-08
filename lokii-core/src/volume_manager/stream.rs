@@ -556,16 +556,20 @@ pub(in crate::volume_manager) fn run_volume_stream_loop<R>(
         }
 
         if !batch.is_empty() && batch.is_due(quiet) {
-            let (drained, applied_events) = batch.take();
-            let (resolved, renames) = resolve_changes(drained, &store);
-            match apply_batch(resolved, renames, &store, &scope.filter, scope.include_hidden) {
-                Ok((added, removed)) => {
-                    applied_id = seen;
-                    target.record_applied(applied_id, applied_events, added + removed > 0);
-                }
-                Err(_) => {
-                    journal_invalidated = true;
-                    break;
+            let (drained, applied_events) = batch.take_due(quiet);
+            if !drained.is_empty() {
+                let (resolved, renames) = resolve_changes(drained, &store);
+                match apply_batch(resolved, renames, &store, &scope.filter, scope.include_hidden) {
+                    Ok((added, removed)) => {
+                        if batch.is_empty() {
+                            applied_id = seen;
+                        }
+                        target.record_applied(applied_id, applied_events, added + removed > 0);
+                    }
+                    Err(_) => {
+                        journal_invalidated = true;
+                        break;
+                    }
                 }
             }
         }

@@ -489,8 +489,8 @@ where
                     true
                 }
             };
-            if self.batch.is_due(quiet) {
-                self.flush();
+            if self.batch.is_due(quiet) || (quiet && self.reconcile_pending()) {
+                self.flush_inner(quiet, false);
             }
             self.persist_if_due();
         }
@@ -614,6 +614,10 @@ where
     }
 
     pub(in crate::watcher) fn flush(&mut self) {
+        self.flush_inner(true, true);
+    }
+
+    fn flush_inner(&mut self, quiet: bool, force_all: bool) {
         if self.reconcile_pending() {
             self.batch.clear();
             self.rescans.clear();
@@ -625,7 +629,18 @@ where
             }
             return;
         }
-        let (mut changes, _) = self.batch.take();
+        let drain_all = force_all
+            || self.history_done
+            || self.pending_snapshot.is_some()
+            || self.pending_prune
+            || self.root_changed_restart
+            || !self.scope_rescans.is_empty()
+            || !self.rescans.is_empty();
+        let (mut changes, _) = if drain_all {
+            self.batch.take()
+        } else {
+            self.batch.take_due(quiet)
+        };
         // 子树对账即"把该目录当作新建目录回扫"，并入同一批以便与其下的事件去重。
         for dir in self.scope_rescans.drain(..) {
             changes.entry(dir).or_default().flags |= crate::fsevents::ITEM_CREATED;
@@ -678,7 +693,7 @@ where
             self.dirty = true;
             completed_incremental_snapshot = true;
         }
-        if !self.gap.is_frozen() {
+        if !self.gap.is_frozen() && self.batch.is_empty() {
             self.applied.fetch_max(self.seen, Ordering::Release);
         }
         if std::mem::take(&mut self.root_changed_restart) {

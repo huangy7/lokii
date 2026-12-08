@@ -302,11 +302,34 @@ impl IndexStore {
                     &ranked.ranked_names
                 };
                 let dyn_bonus = rank_ctx.max_dynamic_bonus();
+                let mut top = crate::search::top_k::TopK::new(max_results);
+                let match_ext = |name: &str, folded: Option<&str>| {
+                    let matched = if let Some(f) = folded {
+                        f.rsplit('.').next() == Some(extension.as_str())
+                    } else if ext_ascii {
+                        name.rsplit('.')
+                            .next()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(extension))
+                    } else {
+                        name.rsplit('.').next() == Some(extension.as_str())
+                    };
+                    matched.then(|| crate::search::ranking::BaseNameScore::for_exact_fast_path(name))
+                };
+                crate::search::eval_overlay_relevance(
+                    &read,
+                    &mut top,
+                    req,
+                    true,
+                    false,
+                    &rank_ctx,
+                    |_name_id, name, folded| match_ext(name, folded),
+                    |_record, _name| true,
+                );
                 crate::search::rank_ordered_slice_relevance(
                     &read,
                     &ranked,
                     target_ids,
-                    None,
+                    Some(top),
                     max_results,
                     req,
                     true,
@@ -322,18 +345,7 @@ impl IndexStore {
                             hidden_demoted,
                         )
                     },
-                    |_name_id, name, folded| {
-                        let matched = if let Some(f) = folded {
-                            f.rsplit('.').next() == Some(extension.as_str())
-                        } else if ext_ascii {
-                            name.rsplit('.')
-                                .next()
-                                .is_some_and(|v| v.eq_ignore_ascii_case(extension))
-                        } else {
-                            name.rsplit('.').next() == Some(extension.as_str())
-                        };
-                        matched.then(|| crate::search::ranking::BaseNameScore::for_exact_fast_path(name))
-                    },
+                    |_name_id, name, folded| match_ext(name, folded),
                     |_record, _name| true,
                 )
                 .finish()
