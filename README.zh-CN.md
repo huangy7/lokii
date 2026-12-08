@@ -25,9 +25,15 @@
   <img src="https://komarev.com/ghpvc/?username=huangy7-lokii&label=Views&color=0071e3&style=flat-square" alt="Views">
 </p>
 
-https://github.com/user-attachments/assets/5fc63fa8-5f57-492e-861e-dc051cbc4e4f
+<p align="center">
+  <img src="assets/screenshot-main.png" alt="Lokii 即时搜索主界面" width="880">
+</p>
 
 Lokii 是一款专为 Mac 用户与开发者打造的原生即时文件搜索利器，为你带来类似 Windows 下 Everything 般极速、轻巧的文件检索体验。它基于高性能 Rust 内存倒排索引核心（`lokii-core`），通过 UniFFI 桥接至纯原生 Swift/AppKit 双形态界面（标准双栏窗口与液态玻璃悬浮搜索条），在数十万文件的规模下覆盖本地磁盘、外置磁盘与网络卷，提供亚毫秒级的输入即检索响应与 FSEvents 实时增量同步。
+
+## 视频演示
+
+https://github.com/user-attachments/assets/5fc63fa8-5f57-492e-861e-dc051cbc4e4f
 
 ## 安装方式
 

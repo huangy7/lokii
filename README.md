@@ -25,9 +25,15 @@
   <img src="https://komarev.com/ghpvc/?username=huangy7-lokii&label=Views&color=0071e3&style=flat-square" alt="Views">
 </p>
 
-https://github.com/user-attachments/assets/5fc63fa8-5f57-492e-861e-dc051cbc4e4f
+<p align="center">
+  <img src="assets/screenshot-main.png" alt="Lokii instant search window" width="880">
+</p>
 
 Lokii is a native macOS instant file search tool engineered for developer-grade speed and desktop ergonomics — bringing the lightning-fast "Everything" file search experience to macOS. Powered by a high-performance in-memory inverted index in Rust (`lokii-core`) bridged to a native Swift/AppKit dual-mode UI via UniFFI (Standard Window and Liquid Glass Floating Search Bar), Lokii delivers sub-millisecond search across local disks, external drives, and network shares with real-time FSEvents synchronization.
+
+## Demo
+
+https://github.com/user-attachments/assets/5fc63fa8-5f57-492e-861e-dc051cbc4e4f
 
 ## Installation
 
