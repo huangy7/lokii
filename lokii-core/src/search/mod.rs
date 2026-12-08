@@ -33,13 +33,18 @@ mod dispatch;
 mod matching;
 mod multi;
 mod plan;
+pub(crate) mod pool;
 
 #[cfg(test)]
 mod tests;
 
 pub use dispatch::{dispatch, dispatch_with_details, dispatch_with_filter, dispatch_with_filter_and_sort, dispatch_with_options, search_store, SearchOutcome, SearchRequest};
 use dispatch::*;
-pub(crate) use matching::{find_positions, map_norm_span_to_orig, map_norm_span_with_graphemes, rank_unique_names, rank_unique_names_sorted};
+pub(crate) use matching::{
+    find_positions, map_norm_span_to_orig, map_norm_span_with_graphemes, rank_ordered_slice_relevance,
+    rank_ordered_slice_sorted, rank_unique_names, rank_unique_names_sorted,
+    scan_csr_bucket_relevance,
+};
 pub use multi::{dispatch_multi, dispatch_multi_with_sort, search_shards};
 use multi::*;
 pub use plan::{detect_mode, extract_content_terms_for_smart_case, has_effective_uppercase, preview_query_flags, resolve_case_sensitive, AdvancedSearchResult, CaseSensitivity, MultiSearchResult, QueryPreview, SearchMode, SearchShard, SearchSort};

@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::compact_index::CompactIndex;
+use crate::compact_index::{CompactIndex, NameStaticMeta};
 use crate::indexer::IndexStore;
 use crate::string_pool::NameSignature;
 
@@ -8,14 +9,25 @@ use super::disjunction::{extension_matches, extension_signature};
 use super::filter::QueryToken;
 use super::path_query::PathCandidate;
 use super::ranking::{
-    bucket_slices, keywords_target_hidden, score_name_rank, score_record_with_meta, BaseNameScore,
-    MatchTier, RankScore, RecordRankContext,
+    keywords_target_hidden, score_name_rank, score_record_with_meta, BaseNameScore, MatchTier,
+    RankScore, RecordRankContext,
 };
 use super::{
     find_positions, is_dotfile_query, map_norm_span_to_orig, merge_highlight_spans,
     resolve_case_sensitive_tokens, AdvancedSearchResult, CaseSensitivity, CompiledRecordFilter,
     DisjunctionQuery, SearchMode,
 };
+
+#[inline]
+fn first_char_folded_head(s: &str) -> Option<u8> {
+    let first_ch = s.chars().next()?;
+    if first_ch.is_ascii() {
+        return Some((first_ch as u8).to_ascii_lowercase());
+    }
+    let mut ch_buf = [0u8; 4];
+    let first_str = first_ch.encode_utf8(&mut ch_buf);
+    crate::cjk::fold_cow(first_str).as_bytes().first().copied()
+}
 
 /// 子串检索器，接入预编译位掩码记录过滤器以达成零堆分配预筛选。
 /// 保持原有语义：扩展名过滤、多关键词 AND 匹配、Exact > Prefix > Substring 排序。
@@ -231,117 +243,60 @@ fn search_index_tokens_with_ordinals(
         (Some(extension), Some(ext_matcher)) => {
             let req = extension_signature(extension);
             let ext_ascii = extension.is_ascii();
-            if sort != super::SearchSort::Relevance {
-                let mut top: super::top_k::TopK<'_, u64> = super::top_k::TopK::new(max_results);
-                let query_index = read.query_index();
-                let records = read.records();
-                let passthrough = filter.is_passthrough();
-                for name_id in 0..query_index.slot_count() as u32 {
-                    if !extension.is_empty() {
-                        let sig = query_index.signature_at(name_id);
-                        if sig == NameSignature::default() && !query_index.is_ready(name_id) {
-                            continue;
-                        }
-                        if !sig.contains(req) {
-                            continue;
-                        }
-                    }
-                    let entries = query_index.entries(name_id);
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    let Some((name, folded)) = read.name_entry(name_id) else {
-                        continue;
-                    };
-                    if !extension_matches(name, folded, extension, ext_ascii) {
-                        continue;
-                    }
-                    for &ordinal in entries {
-                        let ord_usize = ordinal as usize;
-                        let Some(record) = records.get(ord_usize) else {
-                            continue;
-                        };
-                        if !ext_matcher.matches(record.extension) {
-                            continue;
-                        }
-                        let key = super::sort_key_for_record(record, sort);
-                        if let Some(worst) = top.worst() {
-                            if key < worst.score || (key == worst.score && name > worst.name()) {
-                                continue;
-                            }
-                        }
-                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
-                            continue;
-                        }
-                        if let Some(view) = read.view(crate::compact_index::EntryId(ord_usize)) {
-                            top.offer_path(ord_usize, key, view);
-                        }
-                    }
-                }
-                top.finish()
-                    .into_iter()
-                    .map(|c| (c.ordinal, 1.0))
-                    .collect()
+            let ranked = read.ranked_index();
+            let target_ids: &[u32] = if !extension.is_empty() && !extension.contains('.') {
+                ranked.ext_bucket(crate::string_pool::hash_str_64(extension))
             } else {
-                let mut top = super::top_k::TopK::new(max_results);
-                let query_index = read.query_index();
-                let sorted = read.sorted_names();
-                let records = read.records();
-                let passthrough = filter.is_passthrough();
-                let allow_dirs = filter.allow_dirs();
-                for &name_id in &sorted.ids {
-                    if !extension.is_empty() {
-                        if let Some(sig) = read.name_signature(name_id) {
-                            if !sig.contains(req) {
-                                continue;
-                            }
-                        }
-                    }
-                    let entries = read.entries_for_name(name_id);
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    let Some((name, folded)) = read.name_entry(name_id) else {
-                        continue;
-                    };
-                    if !extension_matches(name, folded, extension, ext_ascii) {
-                        continue;
-                    }
-                    let base = BaseNameScore::for_exact_fast_path(name);
-                    let upper = base.upper_bound(&rank_ctx, allow_dirs, false);
-                    if let Some(worst) = top.worst() {
-                        if upper < worst.score || (upper == worst.score && name > worst.name()) {
-                            continue;
-                        }
-                    }
-                    let (head, tail) = bucket_slices(entries);
-                    for &ordinal in head.iter().chain(tail.iter()) {
-                        let Some(record) = records.get(ordinal as usize) else {
-                            continue;
-                        };
-                        if ext_matcher.matches(record.extension) {
-                            if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
-                                continue;
-                            }
-                            let (parent_depth, parent_hidden) =
-                                read.record_parent_meta(record, query_index);
-                            let score = score_record_with_meta(
-                                base,
-                                record.is_dir,
-                                parent_depth,
-                                parent_hidden,
-                                &rank_ctx,
-                                false,
-                                0,
-                            );
-                            top.offer(ordinal as usize, score, name);
-                        }
-                    }
-                }
-                top.finish()
-                    .into_iter()
-                    .map(|c| (c.ordinal, c.score.to_f64()))
-                    .collect()
+                &ranked.ranked_names
+            };
+            let passthrough = filter.is_passthrough();
+            if sort != super::SearchSort::Relevance {
+                super::rank_ordered_slice_sorted(
+                    read,
+                    &ranked,
+                    target_ids,
+                    max_results,
+                    req,
+                    sort,
+                    |name, folded| extension_matches(name, folded, extension, ext_ascii),
+                    |record, name| {
+                        ext_matcher.matches(record.extension)
+                            && (passthrough || filter.matches_record_in(read, record, Some(name)))
+                    },
+                )
+                .into_iter()
+                .map(|c| (c.ordinal, 1.0))
+                .collect()
+            } else {
+                let dyn_bonus = rank_ctx.max_dynamic_bonus();
+                super::rank_ordered_slice_relevance(
+                    read,
+                    &ranked,
+                    target_ids,
+                    None,
+                    max_results,
+                    req,
+                    filter.allow_dirs(),
+                    false,
+                    true,
+                    &rank_ctx,
+                    |meta| {
+                        let (hidden_demoted, adj) = meta.static_exact_key();
+                        RankScore::assemble(MatchTier::FullExact, 0, adj + dyn_bonus, hidden_demoted)
+                    },
+                    |_name_id, name, folded| {
+                        extension_matches(name, folded, extension, ext_ascii)
+                            .then(|| BaseNameScore::for_exact_fast_path(name))
+                    },
+                    |record, name| {
+                        ext_matcher.matches(record.extension)
+                            && (passthrough || filter.matches_record_in(read, record, Some(name)))
+                    },
+                )
+                .finish()
+                .into_iter()
+                .map(|c| (c.ordinal, c.score.to_f64()))
+                .collect()
             }
         }
         _ => {
@@ -350,56 +305,116 @@ fn search_index_tokens_with_ordinals(
                 if !filter.has_positive_filter() && !filter.has_explicit_type_all() {
                     Vec::new()
                 } else if sort != super::SearchSort::Relevance {
-                    let mut top: super::top_k::TopK<'_, u64> = super::top_k::TopK::new(max_results);
                     let passthrough = filter.is_passthrough();
                     let records = read.records();
-                    for (ordinal, record) in records.iter().enumerate() {
-                        let key = super::sort_key_for_record(record, sort);
-                        if let Some(worst) = top.worst() {
-                            if key < worst.score {
+                    if records.len() >= super::pool::PAR_RECORDS_MIN {
+                        use rayon::prelude::*;
+                        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+                        let global_floor = AtomicU64::new(0);
+                        let chunk_size = super::pool::PAR_RECORDS_CHUNK;
+                        let chunk_tops: Vec<super::top_k::TopK<'_, u64>> =
+                            super::pool::search_pool().install(|| {
+                                records
+                                    .par_chunks(chunk_size)
+                                    .enumerate()
+                                    .map(|(chunk_idx, chunk)| {
+                                        let mut local: super::top_k::TopK<'_, u64> =
+                                            super::top_k::TopK::new(max_results);
+                                        let mut floor_cache =
+                                            global_floor.load(AtomicOrdering::Relaxed);
+                                        let base_ord = chunk_idx * chunk_size;
+                                        for (offset, record) in chunk.iter().enumerate() {
+                                            let key = super::sort_key_for_record(record, sort);
+                                            if key < floor_cache {
+                                                continue;
+                                            }
+                                            if let Some(worst) = local.worst() {
+                                                if key < worst.score {
+                                                    continue;
+                                                }
+                                            }
+                                            if !passthrough
+                                                && !filter.matches_record_in(read, record, None)
+                                            {
+                                                continue;
+                                            }
+                                            let ordinal = base_ord + offset;
+                                            if let Some(view) =
+                                                read.view(crate::compact_index::EntryId(ordinal))
+                                            {
+                                                local.offer_path(ordinal, key, view);
+                                                if let Some(worst) = local.worst() {
+                                                    if worst.score > floor_cache {
+                                                        global_floor.fetch_max(
+                                                            worst.score,
+                                                            AtomicOrdering::Relaxed,
+                                                        );
+                                                    }
+                                                    floor_cache =
+                                                        global_floor.load(AtomicOrdering::Relaxed);
+                                                }
+                                            }
+                                        }
+                                        local
+                                    })
+                                    .collect()
+                            });
+                        let mut top = super::top_k::TopK::new(max_results);
+                        for chunk_top in chunk_tops {
+                            top.merge(chunk_top);
+                        }
+                        top.finish().into_iter().map(|c| (c.ordinal, 1.0)).collect()
+                    } else {
+                        let mut top: super::top_k::TopK<'_, u64> =
+                            super::top_k::TopK::new(max_results);
+                        for (ordinal, record) in records.iter().enumerate() {
+                            let key = super::sort_key_for_record(record, sort);
+                            if let Some(worst) = top.worst() {
+                                if key < worst.score {
+                                    continue;
+                                }
+                            }
+                            if !passthrough && !filter.matches_record_in(read, record, None) {
                                 continue;
                             }
+                            if let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) {
+                                top.offer_path(ordinal, key, view);
+                            }
                         }
-                        if !passthrough && !filter.matches_record_in(read, record, None) {
-                            continue;
-                        }
-                        if let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) {
-                            top.offer_path(ordinal, key, view);
-                        }
+                        top.finish().into_iter().map(|c| (c.ordinal, 1.0)).collect()
                     }
-                    top.finish()
-                        .into_iter()
-                        .map(|c| (c.ordinal, 1.0))
-                        .collect()
                 } else {
-                    let mut top = super::top_k::TopK::new(max_results);
-                    let query_index = read.query_index();
-                    let records = read.records();
-                    for (id, name) in read.names() {
-                        let Some(record) = records.get(id.0) else {
-                            continue;
-                        };
-                        if !filter.matches_record_in(read, record, Some(name)) {
-                            continue;
-                        }
-                        let base = BaseNameScore::for_exact_fast_path(name);
-                        let (parent_depth, parent_hidden) =
-                            read.record_parent_meta(record, query_index);
-                        let score = score_record_with_meta(
-                            base,
-                            record.is_dir,
-                            parent_depth,
-                            parent_hidden,
-                            &rank_ctx,
-                            false,
-                            0,
-                        );
-                        top.offer(id.0, score, name);
-                    }
-                    top.finish()
-                        .into_iter()
-                        .map(|c| (c.ordinal, c.score.to_f64()))
-                        .collect()
+                    let ranked = read.ranked_index();
+                    let passthrough = filter.is_passthrough();
+                    let dyn_bonus = rank_ctx.max_dynamic_bonus();
+                    super::rank_ordered_slice_relevance(
+                        read,
+                        &ranked,
+                        &ranked.ranked_names,
+                        None,
+                        max_results,
+                        NameSignature::default(),
+                        filter.allow_dirs(),
+                        false,
+                        true,
+                        &rank_ctx,
+                        |meta| {
+                            let (hidden_demoted, adj) = meta.static_exact_key();
+                            RankScore::assemble(
+                                MatchTier::FullExact,
+                                0,
+                                adj + dyn_bonus,
+                                hidden_demoted,
+                            )
+                        },
+                        |_name_id, name, _folded| Some(BaseNameScore::for_exact_fast_path(name)),
+                        |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+                    )
+                    .finish()
+                    .into_iter()
+                    .map(|c| (c.ordinal, c.score.to_f64()))
+                    .collect()
                 }
             } else {
                 let mut req = NameSignature::default();
@@ -430,13 +445,13 @@ fn search_index_tokens_with_ordinals(
                     .into_iter()
                     .map(|c| (c.ordinal, 1.0))
                     .collect()
-                } else {
+                } else if targets_hidden {
                     super::rank_unique_names(
                         read,
                         filter,
                         max_results,
                         req,
-                        targets_hidden,
+                        true,
                         &rank_ctx,
                         |name, folded| {
                             score_name_rank(
@@ -453,6 +468,265 @@ fn search_index_tokens_with_ordinals(
                     .into_iter()
                     .map(|c| (c.ordinal, c.score.to_f64()))
                     .collect()
+                } else {
+                    // 三阶段不相交上界分桶与精确早停：
+                    // Stage 1: Exact / StemExact 桶直达；
+                    // Stage 2: 首字节前缀桶（及 case_sensitive 特例表）上界剪枝；
+                    // Stage 3: 剩余词边界/子串/拼音上界剪枝并在阈值满足时立即停扫。
+                    let ranked = read.ranked_index();
+                    let query_index = read.query_index();
+                    let records = read.records();
+                    let passthrough = filter.is_passthrough();
+                    let allow_dirs = filter.allow_dirs();
+                    let has_sig = req != NameSignature::default();
+                    let dyn_bonus = rank_ctx.max_dynamic_bonus();
+                    let k = keywords.len();
+
+                    // Stage 1: Exact / StemExact（已去重按 name_id 升序）
+                    let mut exact_owned: Vec<u32> = Vec::new();
+                    let exact_candidates: &[u32] = if k == 1 {
+                        let kw0 = &keywords[0];
+                        let folded_kw: Cow<'_, str> = if case_sensitive {
+                            crate::cjk::fold_cow(kw0)
+                        } else {
+                            Cow::Borrowed(kw0.as_str())
+                        };
+                        ranked.exact_bucket(crate::string_pool::hash_str_64(folded_kw.as_ref()))
+                    } else {
+                        for kw in &keywords {
+                            let folded_kw: Cow<'_, str> = if case_sensitive {
+                                crate::cjk::fold_cow(kw)
+                            } else {
+                                Cow::Borrowed(kw.as_str())
+                            };
+                            exact_owned.extend_from_slice(
+                                ranked.exact_bucket(crate::string_pool::hash_str_64(folded_kw.as_ref())),
+                            );
+                        }
+                        exact_owned.sort_unstable();
+                        exact_owned.dedup();
+                        &exact_owned
+                    };
+
+                    let mut top = super::top_k::TopK::new(max_results);
+                    for &name_id in exact_candidates {
+                        if has_sig && !query_index.signature_at(name_id).contains(req) {
+                            continue;
+                        }
+                        let bucket = query_index.bucket(name_id);
+                        if bucket.entries.is_empty() {
+                            continue;
+                        }
+                        let Some(name) = read.name_text(name_id) else {
+                            continue;
+                        };
+                        let meta = ranked.name_meta[name_id as usize];
+                        let folded = if meta.is_ascii() {
+                            None
+                        } else {
+                            query_index.folded(name_id)
+                        };
+                        let Some(base) = score_name_rank(
+                            name,
+                            folded,
+                            &keywords,
+                            &raw_keywords,
+                            all_ascii,
+                            case_sensitive,
+                            explicit_lock,
+                        ) else {
+                            continue;
+                        };
+                        let exact_upper = base.upper_bound(&rank_ctx, allow_dirs, false);
+                        if let Some(worst) = top.worst() {
+                            if exact_upper < worst.score
+                                || (exact_upper == worst.score && name > worst.name())
+                            {
+                                continue;
+                            }
+                        }
+                        super::scan_csr_bucket_relevance(
+                            read,
+                            query_index,
+                            records,
+                            bucket,
+                            name,
+                            base,
+                            false,
+                            &rank_ctx,
+                            &mut top,
+                            |record, n| passthrough || filter.matches_record_in(read, record, Some(n)),
+                        );
+                    }
+
+                    // Stage 2: Prefix（按首字节去重扫描不相交 head_buckets，plus case_sensitive 特例名）
+                    let mut stage2_heads: Vec<u8> = Vec::with_capacity(k);
+                    for kw in &keywords {
+                        let head_opt = if !case_sensitive {
+                            kw.as_bytes().first().copied()
+                        } else {
+                            first_char_folded_head(kw)
+                        };
+                        if let Some(h) = head_opt {
+                            stage2_heads.push(h);
+                        }
+                    }
+                    stage2_heads.sort_unstable();
+                    stage2_heads.dedup();
+
+                    let extra_kw_cap = ((k - 1).min(5) as i64) * 100;
+                    let max_prefix_sub = if k == 1 { 1u8 } else { 2u8 };
+                    let max_prefix_bonus = 200 + 512 + extra_kw_cap + dyn_bonus;
+                    let stage2_upper = |meta: NameStaticMeta| {
+                        let (hid, adj) = meta.static_exact_key();
+                        RankScore::assemble(
+                            MatchTier::Prefix,
+                            max_prefix_sub,
+                            adj + max_prefix_bonus,
+                            hid,
+                        )
+                    };
+
+                    for &h in &stage2_heads {
+                        let bucket_ids = ranked.head_bucket(h);
+                        if bucket_ids.is_empty() {
+                            continue;
+                        }
+                        top = super::rank_ordered_slice_relevance(
+                            read,
+                            &ranked,
+                            bucket_ids,
+                            Some(top),
+                            max_results,
+                            req,
+                            allow_dirs,
+                            false,
+                            true,
+                            &rank_ctx,
+                            stage2_upper,
+                            |name_id, name, folded| {
+                                if exact_candidates.binary_search(&name_id).is_ok() {
+                                    return None;
+                                }
+                                score_name_rank(
+                                    name,
+                                    folded,
+                                    &keywords,
+                                    &raw_keywords,
+                                    all_ascii,
+                                    case_sensitive,
+                                    explicit_lock,
+                                )
+                            },
+                            |record, n| {
+                                passthrough || filter.matches_record_in(read, record, Some(n))
+                            },
+                        );
+                    }
+
+                    let mut sorted_anomalies: Vec<u32> = Vec::new();
+                    if case_sensitive && !ranked.case_sensitive_head_anomalies.is_empty() {
+                        top = super::rank_ordered_slice_relevance(
+                            read,
+                            &ranked,
+                            &ranked.case_sensitive_head_anomalies,
+                            Some(top),
+                            max_results,
+                            req,
+                            allow_dirs,
+                            false,
+                            true,
+                            &rank_ctx,
+                            stage2_upper,
+                            |name_id, name, folded| {
+                                let head = ranked.name_meta[name_id as usize].folded_head;
+                                if stage2_heads.contains(&head)
+                                    || exact_candidates.binary_search(&name_id).is_ok()
+                                {
+                                    return None;
+                                }
+                                score_name_rank(
+                                    name,
+                                    folded,
+                                    &keywords,
+                                    &raw_keywords,
+                                    all_ascii,
+                                    case_sensitive,
+                                    explicit_lock,
+                                )
+                            },
+                            |record, n| {
+                                passthrough || filter.matches_record_in(read, record, Some(n))
+                            },
+                        );
+                        if ranked.case_sensitive_head_anomalies.len() > 16 {
+                            sorted_anomalies = ranked.case_sensitive_head_anomalies.clone();
+                            sorted_anomalies.sort_unstable();
+                        }
+                    }
+
+                    // Stage 3: 剩余词边界 / 子串 / 拼音（跳过已评估的 Stage 1 & Stage 2 候选）
+                    let max_wb_sub = if k == 1 { 1u8 } else { 2u8 };
+                    let max_wb_bonus = 200 + 504 + extra_kw_cap + dyn_bonus;
+                    let stage3_upper = |meta: NameStaticMeta| {
+                        let (hid, adj) = meta.static_exact_key();
+                        RankScore::assemble(
+                            MatchTier::WordBoundary,
+                            max_wb_sub,
+                            adj + max_wb_bonus,
+                            hid,
+                        )
+                    };
+                    let check_anomalies =
+                        case_sensitive && !ranked.case_sensitive_head_anomalies.is_empty();
+                    let use_anomaly_bs = !sorted_anomalies.is_empty();
+
+                    top = super::rank_ordered_slice_relevance(
+                        read,
+                        &ranked,
+                        &ranked.ranked_names,
+                        Some(top),
+                        max_results,
+                        req,
+                        allow_dirs,
+                        false,
+                        true,
+                        &rank_ctx,
+                        stage3_upper,
+                        |name_id, name, folded| {
+                            let head = ranked.name_meta[name_id as usize].folded_head;
+                            if stage2_heads.contains(&head)
+                                || exact_candidates.binary_search(&name_id).is_ok()
+                            {
+                                return None;
+                            }
+                            if check_anomalies {
+                                let in_anomalies = if use_anomaly_bs {
+                                    sorted_anomalies.binary_search(&name_id).is_ok()
+                                } else {
+                                    ranked.case_sensitive_head_anomalies.contains(&name_id)
+                                };
+                                if in_anomalies {
+                                    return None;
+                                }
+                            }
+                            score_name_rank(
+                                name,
+                                folded,
+                                &keywords,
+                                &raw_keywords,
+                                all_ascii,
+                                case_sensitive,
+                                explicit_lock,
+                            )
+                        },
+                        |record, n| passthrough || filter.matches_record_in(read, record, Some(n)),
+                    );
+
+                    top.finish()
+                        .into_iter()
+                        .map(|c| (c.ordinal, c.score.to_f64()))
+                        .collect()
                 }
             }
         }
@@ -819,8 +1093,7 @@ fn append_hybrid_parent_name_hits(
                 }
             }
 
-            let (head, tail_slice) = bucket_slices(entries);
-            for &ordinal in head.iter().chain(tail_slice.iter()) {
+            for &ordinal in entries {
                 let ord_usize = ordinal as usize;
                 if pure_seen.contains(&ord_usize) {
                     continue;
@@ -1022,8 +1295,7 @@ fn append_hybrid_parent_name_hits(
                 continue;
             }
 
-            let (head, tail_slice) = bucket_slices(entries);
-            for &ordinal in head.iter().chain(tail_slice.iter()) {
+            for &ordinal in entries {
                 let ord_usize = ordinal as usize;
                 if pure_seen.contains(&ord_usize) {
                     continue;
@@ -1284,200 +1556,261 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
 
     let use_custom_sort = sort != super::SearchSort::Relevance;
     let query_index = read.query_index();
-    let sorted = read.sorted_names();
-    let mut top = super::top_k::TopK::new(max_results);
-    let mut sorted_top: super::top_k::TopK<'_, u64> = super::top_k::TopK::new(max_results);
+    let ranked = read.ranked_index();
     let rank_ctx = RecordRankContext::default();
     let records = read.records();
-    let mut ascii_buf = Vec::with_capacity(128);
-    let mut matched_clauses: Vec<(usize, Option<BaseNameScore>, Option<&ExtMatcher>)> =
-        Vec::with_capacity(prepared_clauses.len());
 
-    for &name_id in &sorted.ids {
-        // 1. 单趟 128 位超集签名位运算预筛
-        if let Some(sig) = read.name_signature(name_id) {
-            let signature_matched = prepared_clauses.iter().any(|c| {
-                if c.keywords.is_empty() && !c.is_extension {
-                    return false;
-                }
-                if c.is_extension && c.ext_matcher.is_none() {
-                    return false;
-                }
-                sig.contains(c.required_sig)
-            });
-            if !signature_matched {
-                continue;
-            }
-        }
+    let process_disjunction_chunk = |ids: &[u32],
+                                     rel_floor: Option<&std::sync::atomic::AtomicI64>,
+                                     sort_floor: Option<&std::sync::atomic::AtomicU64>|
+     -> (super::top_k::TopK<'_, RankScore>, super::top_k::TopK<'_, u64>) {
+        let mut local_top = super::top_k::TopK::new(max_results);
+        let mut local_sorted_top: super::top_k::TopK<'_, u64> = super::top_k::TopK::new(max_results);
+        let mut rel_cache = rel_floor.map_or(i64::MIN, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+        let mut sort_cache = sort_floor.map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+        let mut matched_clauses: Vec<(usize, Option<BaseNameScore>, Option<&ExtMatcher>)> =
+            Vec::with_capacity(prepared_clauses.len());
 
-        let entries = read.entries_for_name(name_id);
-        if entries.is_empty() {
-            continue;
-        }
-        let Some((name, folded)) = read.name_entry(name_id) else {
-            continue;
-        };
-
-        // 2. 收集命中当前名字的子句及其基分
-        matched_clauses.clear();
-        for (prep_idx, clause) in prepared_clauses.iter().enumerate() {
-            if clause.is_extension {
-                if let (Some(ext), Some(ref matcher)) = (clause.extension, &clause.ext_matcher) {
-                    if extension_matches(name, folded, ext, clause.ext_ascii) {
-                        matched_clauses.push((prep_idx, None, Some(matcher)));
+        super::pool::with_ascii_buf(|ascii_buf| {
+            for &name_id in ids {
+                // 1. 单趟 128 位超集签名位运算预筛
+                let sig = query_index.signature_at(name_id);
+                let signature_matched = prepared_clauses.iter().any(|c| {
+                    if c.keywords.is_empty() && !c.is_extension {
+                        return false;
                     }
+                    if c.is_extension && c.ext_matcher.is_none() {
+                        return false;
+                    }
+                    sig.contains(c.required_sig)
+                });
+                if !signature_matched {
+                    continue;
                 }
-            } else if clause.is_wildcard {
-                if super::wildcard::matches_wildcard_terms(
-                    name,
-                    folded,
-                    &clause.keywords,
-                    clause.multi_and_wildcard,
-                    clause.simple_suffix.as_deref(),
-                    clause.case_sensitive,
-                    &mut ascii_buf,
-                ) {
-                    matched_clauses.push((
-                        prep_idx,
-                        Some(BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0)),
-                        None,
-                    ));
+
+                let entries = query_index.entries(name_id);
+                if entries.is_empty() {
+                    continue;
                 }
-            } else if let Some(base) = score_name_rank(
-                name,
-                folded,
-                &clause.keywords,
-                &clause.raw_keywords,
-                clause.all_ascii,
-                clause.case_sensitive,
-                explicit_lock,
-            ) {
-                matched_clauses.push((prep_idx, Some(base), None));
-            }
-        }
-
-        if matched_clauses.is_empty() {
-            continue;
-        }
-
-        if use_custom_sort {
-            for &ordinal in entries {
-                let ord_usize = ordinal as usize;
-                let Some(record) = records.get(ord_usize) else {
+                let Some(name) = read.name_text(name_id) else {
                     continue;
                 };
-                let key = super::sort_key_for_record(record, sort);
-                if let Some(worst) = sorted_top.worst() {
-                    if key < worst.score || (key == worst.score && name > worst.name()) {
-                        continue;
+                let folded = if ranked.name_meta[name_id as usize].is_ascii() {
+                    None
+                } else {
+                    query_index.folded(name_id)
+                };
+
+                // 2. 收集命中当前名字的子句及其基分
+                matched_clauses.clear();
+                for (prep_idx, clause) in prepared_clauses.iter().enumerate() {
+                    if clause.is_extension {
+                        if let (Some(ext), Some(ref matcher)) = (clause.extension, &clause.ext_matcher) {
+                            if extension_matches(name, folded, ext, clause.ext_ascii) {
+                                matched_clauses.push((prep_idx, None, Some(matcher)));
+                            }
+                        }
+                    } else if clause.is_wildcard {
+                        if super::wildcard::matches_wildcard_terms(
+                            name,
+                            folded,
+                            &clause.keywords,
+                            clause.multi_and_wildcard,
+                            clause.simple_suffix.as_deref(),
+                            clause.case_sensitive,
+                            ascii_buf,
+                        ) {
+                            matched_clauses.push((
+                                prep_idx,
+                                Some(BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0)),
+                                None,
+                            ));
+                        }
+                    } else if let Some(base) = score_name_rank(
+                        name,
+                        folded,
+                        &clause.keywords,
+                        &clause.raw_keywords,
+                        clause.all_ascii,
+                        clause.case_sensitive,
+                        explicit_lock,
+                    ) {
+                        matched_clauses.push((prep_idx, Some(base), None));
                     }
                 }
-                let mut any_clause_matched = false;
+
+                if matched_clauses.is_empty() {
+                    continue;
+                }
+
+                if use_custom_sort {
+                    for &ordinal in entries {
+                        let ord_usize = ordinal as usize;
+                        let Some(record) = records.get(ord_usize) else {
+                            continue;
+                        };
+                        let key = super::sort_key_for_record(record, sort);
+                        if key < sort_cache {
+                            continue;
+                        }
+                        if let Some(worst) = local_sorted_top.worst() {
+                            if key < worst.score || (key == worst.score && name > worst.name()) {
+                                continue;
+                            }
+                        }
+                        let mut any_clause_matched = false;
+                        for &(prep_idx, base_opt, ext_opt) in &matched_clauses {
+                            let c = &prepared_clauses[prep_idx];
+                            let cf = clause_filters
+                                .and_then(|fs| fs.get(c.clause_idx))
+                                .unwrap_or(filter);
+                            if !cf.is_passthrough() && !cf.matches_record_in(read, record, Some(name)) {
+                                continue;
+                            }
+                            if ext_opt.is_some_and(|m| !record.is_dir && m.matches(record.extension))
+                                || base_opt.is_some()
+                            {
+                                any_clause_matched = true;
+                                break;
+                            }
+                        }
+                        if any_clause_matched {
+                            if let Some(view) = read.view(crate::compact_index::EntryId(ord_usize)) {
+                                local_sorted_top.offer_path(ord_usize, key, view);
+                                if let (Some(worst), Some(sf)) = (local_sorted_top.worst(), sort_floor) {
+                                    if worst.score > sort_cache {
+                                        sf.fetch_max(worst.score, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    sort_cache = sf.load(std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let ext_base = matched_clauses
+                    .iter()
+                    .any(|(_, _, ext_opt)| ext_opt.is_some())
+                    .then(|| BaseNameScore::for_exact_fast_path(name));
+                let mut bucket_upper: Option<RankScore> = None;
                 for &(prep_idx, base_opt, ext_opt) in &matched_clauses {
                     let c = &prepared_clauses[prep_idx];
                     let cf = clause_filters
                         .and_then(|fs| fs.get(c.clause_idx))
                         .unwrap_or(filter);
-                    if !cf.is_passthrough() && !cf.matches_record_in(read, record, Some(name)) {
+                    if ext_opt.is_some() {
+                        if let Some(base) = ext_base {
+                            let ub = base.upper_bound(&rank_ctx, false, false);
+                            bucket_upper = Some(bucket_upper.map_or(ub, |cur| cur.max(ub)));
+                        }
+                    }
+                    if let Some(base) = base_opt {
+                        let ub = base.upper_bound(&rank_ctx, cf.allow_dirs(), c.targets_hidden);
+                        bucket_upper = Some(bucket_upper.map_or(ub, |cur| cur.max(ub)));
+                    }
+                }
+                if let Some(upper) = bucket_upper {
+                    if upper.0 < rel_cache {
                         continue;
                     }
-                    if ext_opt.is_some_and(|m| !record.is_dir && m.matches(record.extension))
-                        || base_opt.is_some()
-                    {
-                        any_clause_matched = true;
-                        break;
+                    if let Some(worst) = local_top.worst() {
+                        if upper < worst.score || (upper == worst.score && name > worst.name()) {
+                            continue;
+                        }
                     }
                 }
-                if any_clause_matched {
-                    if let Some(view) = read.view(crate::compact_index::EntryId(ord_usize)) {
-                        sorted_top.offer_path(ord_usize, key, view);
-                    }
-                }
-            }
-            continue;
-        }
 
-        let ext_base = matched_clauses
-            .iter()
-            .any(|(_, _, ext_opt)| ext_opt.is_some())
-            .then(|| BaseNameScore::for_exact_fast_path(name));
-        let mut bucket_upper: Option<RankScore> = None;
-        for &(prep_idx, base_opt, ext_opt) in &matched_clauses {
-            let c = &prepared_clauses[prep_idx];
-            let cf = clause_filters
-                .and_then(|fs| fs.get(c.clause_idx))
-                .unwrap_or(filter);
-            if ext_opt.is_some() {
-                if let Some(base) = ext_base {
-                    let ub = base.upper_bound(&rank_ctx, false, false);
-                    bucket_upper = Some(bucket_upper.map_or(ub, |cur| cur.max(ub)));
-                }
-            }
-            if let Some(base) = base_opt {
-                let ub = base.upper_bound(&rank_ctx, cf.allow_dirs(), c.targets_hidden);
-                bucket_upper = Some(bucket_upper.map_or(ub, |cur| cur.max(ub)));
-            }
-        }
-        if let (Some(upper), Some(worst)) = (bucket_upper, top.worst()) {
-            if upper < worst.score || (upper == worst.score && name > worst.name()) {
-                continue;
-            }
-        }
+                // 3. CSR 条目完整展开与分句独立记录级守卫（不可使用桶内 break，以免子句混合分漏判）
+                for &ordinal in entries {
+                    let Some(record) = records.get(ordinal as usize) else {
+                        continue;
+                    };
 
-        // 3. CSR 条目展开与分句独立记录级守卫
-        let (head, tail) = bucket_slices(entries);
-        for &ordinal in head.iter().chain(tail.iter()) {
-            let Some(record) = records.get(ordinal as usize) else {
-                continue;
-            };
+                    let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
+                    let mut best_record_score: Option<RankScore> = None;
 
-            let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
-            let mut best_record_score: Option<RankScore> = None;
+                    for &(prep_idx, base_opt, ext_opt) in &matched_clauses {
+                        let c = &prepared_clauses[prep_idx];
+                        let cf = clause_filters
+                            .and_then(|fs| fs.get(c.clause_idx))
+                            .unwrap_or(filter);
+                        if !cf.is_passthrough() && !cf.matches_record_in(read, record, Some(name)) {
+                            continue;
+                        }
 
-            for &(prep_idx, base_opt, ext_opt) in &matched_clauses {
-                let c = &prepared_clauses[prep_idx];
-                let cf = clause_filters
-                    .and_then(|fs| fs.get(c.clause_idx))
-                    .unwrap_or(filter);
-                if !cf.is_passthrough() && !cf.matches_record_in(read, record, Some(name)) {
-                    continue;
-                }
-
-                if let Some(matcher) = ext_opt {
-                    if !record.is_dir && matcher.matches(record.extension) {
-                        if let Some(base) = ext_base {
+                        if let Some(matcher) = ext_opt {
+                            if !record.is_dir && matcher.matches(record.extension) {
+                                if let Some(base) = ext_base {
+                                    let s = score_record_with_meta(
+                                        base,
+                                        false,
+                                        parent_depth,
+                                        parent_hidden,
+                                        &rank_ctx,
+                                        false,
+                                        0,
+                                    );
+                                    best_record_score =
+                                        Some(best_record_score.map_or(s, |cur| cur.max(s)));
+                                }
+                            }
+                        }
+                        if let Some(base) = base_opt {
                             let s = score_record_with_meta(
                                 base,
-                                false,
+                                record.is_dir,
                                 parent_depth,
                                 parent_hidden,
                                 &rank_ctx,
-                                false,
+                                c.targets_hidden,
                                 0,
                             );
                             best_record_score = Some(best_record_score.map_or(s, |cur| cur.max(s)));
                         }
                     }
-                }
-                if let Some(base) = base_opt {
-                    let s = score_record_with_meta(
-                        base,
-                        record.is_dir,
-                        parent_depth,
-                        parent_hidden,
-                        &rank_ctx,
-                        c.targets_hidden,
-                        0,
-                    );
-                    best_record_score = Some(best_record_score.map_or(s, |cur| cur.max(s)));
-                }
-            }
 
-            if let Some(score) = best_record_score {
-                top.offer(ordinal as usize, score, name);
+                    if let Some(score) = best_record_score {
+                        local_top.offer(ordinal as usize, score, name);
+                    }
+                }
+                if let (Some(worst), Some(rf)) = (local_top.worst(), rel_floor) {
+                    if worst.score.0 > rel_cache {
+                        rf.fetch_max(worst.score.0, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    rel_cache = rf.load(std::sync::atomic::Ordering::Relaxed);
+                }
             }
+        });
+        (local_top, local_sorted_top)
+    };
+
+    let (top, sorted_top) = if ranked.ranked_names.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicI64, AtomicU64};
+
+        let rel_floor = (!use_custom_sort).then(|| AtomicI64::new(i64::MIN));
+        let sort_floor = use_custom_sort.then(|| AtomicU64::new(0));
+        let chunk_tops: Vec<(super::top_k::TopK<'_, RankScore>, super::top_k::TopK<'_, u64>)> =
+            super::pool::search_pool().install(|| {
+                ranked
+                    .ranked_names
+                    .par_chunks(super::pool::PAR_UNIQUE_NAMES_CHUNK)
+                    .map(|chunk| {
+                        process_disjunction_chunk(chunk, rel_floor.as_ref(), sort_floor.as_ref())
+                    })
+                    .collect()
+            });
+        let mut merged_rel = super::top_k::TopK::new(max_results);
+        let mut merged_sorted = super::top_k::TopK::new(max_results);
+        for (lt, ls) in chunk_tops {
+            merged_rel.merge(lt);
+            merged_sorted.merge(ls);
         }
-    }
+        (merged_rel, merged_sorted)
+    } else {
+        process_disjunction_chunk(&ranked.ranked_names, None, None)
+    };
 
     // 4. 高亮隔离与三态合并
     let candidates: Vec<(usize, f64)> = if use_custom_sort {
@@ -1521,15 +1854,17 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
             let matched = if clause.is_extension {
                 clause.ext_matcher.as_ref().is_some_and(|m| !record.is_dir && m.matches(record.extension))
             } else if clause.is_wildcard {
-                super::wildcard::matches_wildcard_terms(
-                    name,
-                    folded,
-                    &clause.keywords,
-                    clause.multi_and_wildcard,
-                    clause.simple_suffix.as_deref(),
-                    clause.case_sensitive,
-                    &mut ascii_buf,
-                )
+                super::pool::with_ascii_buf(|ascii_buf| {
+                    super::wildcard::matches_wildcard_terms(
+                        name,
+                        folded,
+                        &clause.keywords,
+                        clause.multi_and_wildcard,
+                        clause.simple_suffix.as_deref(),
+                        clause.case_sensitive,
+                        ascii_buf,
+                    )
+                })
             } else {
                 score_name_rank(
                     name,
@@ -1833,5 +2168,178 @@ mod tests {
         let (results_type_all_query, _) = crate::search::dispatch(&store, "type:all file1", SearchMode::Auto, 500);
         assert_eq!(results_type_all_query.len(), 1);
         assert_eq!(results_type_all_query[0].entry.name, "file1.txt");
+    }
+
+    #[test]
+    fn test_app_mixed_bucket_csr_promotion_beats_regular_file() {
+        let store = IndexStore::new();
+        let mut entries = vec![
+            make_entry("Demo.app", "/Demo.app", false),
+            make_entry("Demo.app", "/a/b/c/d/Demo.app", true),
+        ];
+        for i in 0..64 {
+            entries.push(make_entry(
+                &format!("Demo_noise_{i}.txt"),
+                &format!("/noise/Demo_noise_{i}.txt"),
+                false,
+            ));
+        }
+        store.replace(entries);
+        store.warm_query_index();
+        let read = store.read();
+        let filter = CompiledRecordFilter::default();
+
+        let res = search_index(&read, "Demo", &filter, 1, false, false);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].entry.path, "/a/b/c/d/Demo.app");
+        assert!(res[0].entry.is_dir);
+    }
+
+    #[test]
+    fn test_hidden_file_two_segment_csr_scan() {
+        let store = IndexStore::new();
+        store.replace(vec![
+            make_entry(".env", "/.hidden_dir/a/.env", false),
+            make_entry(".env", "/visible/a/b/c/.env", false),
+            make_entry(".env", "/visible/.env", false),
+            make_entry("env_readme.txt", "/visible/env_readme.txt", false),
+        ]);
+        store.warm_query_index();
+        let read = store.read();
+        let filter = CompiledRecordFilter::default();
+
+        let res_dot = search_index(&read, ".env", &filter, 1, false, false);
+        assert_eq!(res_dot[0].entry.path, "/visible/.env");
+
+        // targets_hidden == true 时，隐藏文件/隐藏祖先均免予降权，同分层级下仅按父深度排序：
+        // /visible/.env (depth 1) > /.hidden_dir/a/.env (depth 2) > /visible/a/b/c/.env (depth 4)
+        let res_dot_all = search_index(&read, ".env", &filter, 10, false, false);
+        assert_eq!(res_dot_all[0].entry.path, "/visible/.env");
+        assert_eq!(res_dot_all[1].entry.path, "/.hidden_dir/a/.env");
+        assert_eq!(res_dot_all[2].entry.path, "/visible/a/b/c/.env");
+
+        let res_plain = search_index(&read, "env", &filter, 10, false, false);
+        assert_eq!(res_plain[0].entry.path, "/visible/env_readme.txt");
+        let hidden_paths: Vec<&str> = res_plain[1..]
+            .iter()
+            .map(|r| r.entry.path.as_str())
+            .collect();
+        assert_eq!(
+            hidden_paths,
+            vec!["/visible/.env", "/.hidden_dir/a/.env", "/visible/a/b/c/.env"]
+        );
+    }
+
+    #[test]
+    fn test_unicode_combining_and_case_sensitive_head_anomalies() {
+        let store = IndexStore::new();
+        store.replace(vec![
+            make_entry("J\u{030C}est.txt", "/a/J\u{030C}est.txt", false),
+            make_entry("İstanbul.txt", "/a/İstanbul.txt", false),
+            make_entry("Cafe\u{0301}.txt", "/a/Cafe\u{0301}.txt", false),
+            make_entry("檔案.txt", "/a/檔案.txt", false),
+        ]);
+        store.warm_query_index();
+        let read = store.read();
+        let filter = CompiledRecordFilter::default();
+
+        // cs=true 时 "J\u{030C}est.txt" folded_head='ǰ'(0xC7) 而保留原形首字为 'J'，依赖 anomalies 兜底命中；
+        // cs=false 时 fold_str("J\u{030C}")=="ǰ"，与原串折叠一致，均严格命中。
+        let r_j_cs = search_index(&read, "J", &filter, 10, true, false);
+        assert!(
+            r_j_cs.iter().any(|r| r.entry.name == "J\u{030C}est.txt"),
+            "cs=true should find J\\u{{030C}}est.txt for 'J' via head anomalies"
+        );
+        for cs in [false, true] {
+            let r_jc = search_index(&read, "J\u{030C}", &filter, 10, cs, false);
+            assert_eq!(r_jc.len(), 1);
+            assert_eq!(r_jc[0].entry.name, "J\u{030C}est.txt");
+        }
+
+        // 'İ' (U+0130) 小写折叠展开为 "i\u{0307}"，故 folded 首字节同为 'i' 且仅完整组合匹配或后缀 "stanbul" 命中；
+        // cs=true 时以 'İ' 查询亦可命中。
+        let r_ist_cs = search_index(&read, "İ", &filter, 10, true, false);
+        assert!(r_ist_cs.iter().any(|r| r.entry.name == "İstanbul.txt"));
+        let r_ist_ci = search_index(&read, "i\u{0307}stanbul", &filter, 10, false, false);
+        assert!(r_ist_ci.iter().any(|r| r.entry.name == "İstanbul.txt"));
+        let r_cafe = search_index(&read, "café", &filter, 10, false, false);
+        assert!(r_cafe.iter().any(|r| r.entry.name == "Cafe\u{0301}.txt"));
+        let r_cjk = search_index(&read, "档案", &filter, 10, false, false);
+        assert!(r_cjk.iter().any(|r| r.entry.name == "檔案.txt"));
+    }
+
+    #[test]
+    fn test_multi_keyword_stage3_word_boundary_full_stem() {
+        let store = IndexStore::new();
+        store.replace(vec![
+            make_entry("_user_config.json", "/a/_user_config.json", false),
+            make_entry("my_user_config_helper.json", "/a/my_user_config_helper.json", false),
+            make_entry("user_config_extra.json", "/a/user_config_extra.json", false),
+            make_entry("foo_bar_file.rs", "/a/foo_bar_file.rs", false),
+            make_entry("main.rs", "/a/main.rs", false),
+        ]);
+        store.warm_query_index();
+        let read = store.read();
+        let filter = CompiledRecordFilter::default();
+
+        let res = search_index(&read, "user config", &filter, 10, false, false);
+        let names: Vec<&str> = res.iter().map(|r| r.entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "user_config_extra.json",
+                "_user_config.json",
+                "my_user_config_helper.json"
+            ]
+        );
+        let top1 = search_index(&read, "user config", &filter, 1, false, false);
+        assert_eq!(top1[0].entry.name, "user_config_extra.json");
+
+        let res_dup = search_index(&read, "main main", &filter, 5, false, false);
+        assert_eq!(res_dup.len(), 1);
+        assert_eq!(res_dup[0].entry.name, "main.rs");
+
+        let res_foo = search_index(&read, "foo file", &filter, 5, false, false);
+        assert_eq!(res_foo.len(), 1);
+        assert_eq!(res_foo[0].entry.name, "foo_bar_file.rs");
+    }
+
+    #[test]
+    fn test_ext_bucket_and_bare_dot_edge_cases() {
+        let store = IndexStore::new();
+        store.replace(vec![
+            make_entry("lib.rs", "/a/lib.rs", false),
+            make_entry("UPPER.RS", "/b/UPPER.RS", false),
+            make_entry("说明.文档", "/a/说明.文档", false),
+            make_entry("Makefile", "/a/Makefile", false),
+            make_entry("trailing.", "/a/trailing.", false),
+            make_entry(".mysecret", "/a/.mysecret", false),
+        ]);
+        store.warm_query_index();
+        let read = store.read();
+        let filter = CompiledRecordFilter::default();
+
+        let rs: Vec<_> = search_index(&read, ".rs", &filter, 10, false, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(rs, vec!["lib.rs", "UPPER.RS"]);
+
+        let doc: Vec<_> = search_index(&read, ".文档", &filter, 10, false, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(doc, vec!["说明.文档"]);
+
+        let bare: Vec<_> = search_index(&read, ".", &filter, 10, false, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert!(bare.contains(&"Makefile".to_string()));
+        assert!(bare.contains(&"trailing.".to_string()));
+
+        let fallback = search_index(&read, ".myse", &filter, 10, false, false);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].entry.name, ".mysecret");
     }
 }

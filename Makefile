@@ -1,4 +1,4 @@
-.PHONY: all build release test check bindings package bump-version clean help
+.PHONY: all build release test check bench bindings package bump-version clean help
 
 # 默认架构检测（支持 arm64 或 x86_64）
 HOST_ARCH := $(shell uname -m)
@@ -21,6 +21,7 @@ help:
 	@echo "  make bindings [ARCH=...] - 编译 Rust 核心并生成 UniFFI Swift 绑定"
 	@echo "  make test [ARCH=...]     - 运行 Rust 核心与 Swift 单元测试"
 	@echo "  make check [ARCH=...]    - 运行 Rust 核心静态类型与目标检查"
+	@echo "  make bench [BENCH_ARGS=...]- 运行 Release 双轨检索性能基准"
 	@echo "  make package [ARCH=...]  - 打包构建 macOS DMG 安装镜像 (支持 arm64 / x86_64)"
 	@echo "  make bump-version V=...  - 更新项目全量版本号 (如: make bump-version V=0.1.0)"
 	@echo "  make clean               - 清理构建产物与临时文件"
@@ -50,6 +51,9 @@ endif
 
 check:
 	@cargo check --workspace --all-targets --target $(RUST_TARGET)
+
+bench:
+	@cargo run --release --target $(RUST_TARGET) --example search_bench -- $(BENCH_ARGS)
 
 package:
 	@./scripts/build.sh dmg --arch=$(ARCH)

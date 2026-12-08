@@ -138,6 +138,16 @@ mod indexer {
     pub use lokii_core::indexer::FileEntry;
 }
 
+#[allow(dead_code)]
+mod search {
+    pub(crate) mod ranking {
+        pub use lokii_core::search::ranking::{
+            is_app_bundle_name, len_penalty, valid_stem, APP_BUNDLE_BONUS, DEPTH_PENALTY_STEP,
+            DIR_BONUS, MAX_DEPTH,
+        };
+    }
+}
+
 use compact_index::{BorrowedFileEntry, CompactIndex};
 use std::time::Instant;
 

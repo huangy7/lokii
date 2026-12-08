@@ -145,13 +145,13 @@ pub(crate) fn search_index_with_sort(
             &rank_ctx,
             |name, _folded| {
                 let name_nfc = crate::cjk::normalize_nfc_cow(name);
-                if !regex.is_match(&name_nfc) {
-                    return None;
-                }
-                let tier = match regex.find(&name_nfc) {
-                    Some(m) if m.start() == 0 && m.end() == name_nfc.len() => MatchTier::FullExact,
-                    Some(m) if m.start() == 0 => MatchTier::Prefix,
-                    _ => MatchTier::Substring,
+                let m = regex.find(&name_nfc)?;
+                let tier = if m.start() == 0 && m.end() == name_nfc.len() {
+                    MatchTier::FullExact
+                } else if m.start() == 0 {
+                    MatchTier::Prefix
+                } else {
+                    MatchTier::Substring
                 };
                 Some(BaseNameScore::for_tier_only(name, tier, 0))
             },
@@ -456,5 +456,20 @@ mod tests {
         let names: Vec<_> = results.into_iter().map(|r| r.entry.name).collect();
         // 接入双层复合排序后，更凝练的全名精确命中 "ab" 排在 "a.b" 之前
         assert_eq!(names, ["ab", "a.b"]);
+    }
+
+    #[test]
+    fn test_regex_long_s_case_folding_no_head_bucket_false_negative() {
+        let store = IndexStore::new();
+        store.replace(vec![
+            make_entry("ſample.txt", "/a/ſample.txt"),
+            make_entry("other.txt", "/a/other.txt"),
+        ]);
+        store.warm_query_index();
+        let filter = CompiledRecordFilter::default();
+        let (results, error) = search(&store, r"regex:(?i)^s", &filter, 50);
+        assert!(error.is_none());
+        let names: Vec<_> = results.into_iter().map(|r| r.entry.name).collect();
+        assert_eq!(names, ["ſample.txt"]);
     }
 }

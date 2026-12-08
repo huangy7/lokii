@@ -416,7 +416,7 @@ fn is_end_boundary(s: &str, end: usize) -> bool {
 }
 
 #[inline]
-fn valid_stem(s: &str) -> Option<&str> {
+pub fn valid_stem(s: &str) -> Option<&str> {
     let (stem, ext) = s.rsplit_once('.')?;
     if !stem.is_empty() && !ext.is_empty() && !ext.chars().any(char::is_whitespace) {
         Some(stem)

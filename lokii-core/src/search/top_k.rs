@@ -128,7 +128,53 @@ impl<'a, K: Ord> TopK<'a, K> {
         }
     }
 
+    /// 合并另一分片产出的本地 `TopK` 堆，严格保留 `limit` 容量与同分决胜比较顺序。
+    pub fn merge(&mut self, other: Self) {
+        if self.limit == 0 {
+            return;
+        }
+        for candidate in other.candidates {
+            self.offer_candidate(candidate);
+        }
+    }
+
     pub fn finish(self) -> Vec<Candidate<'a, K>> {
         self.candidates.into_sorted_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_matches_sequential_offer_with_tie_breaks() {
+        let names = ["alpha", "beta", "alpha", "gamma", "beta", "delta"];
+        let scores = [100i64, 100, 100, 200, 50, 100];
+
+        let mut seq = TopK::new(4);
+        let mut left = TopK::new(4);
+        let mut right = TopK::new(4);
+        for (ord, (&name, &score)) in names.iter().zip(scores.iter()).enumerate() {
+            seq.offer(ord, score, name);
+            if ord % 2 == 0 {
+                left.offer(ord, score, name);
+            } else {
+                right.offer(ord, score, name);
+            }
+        }
+        left.merge(right);
+
+        let expected: Vec<(usize, i64, &str)> = seq
+            .finish()
+            .into_iter()
+            .map(|c| (c.ordinal, c.score, c.name()))
+            .collect();
+        let merged: Vec<(usize, i64, &str)> = left
+            .finish()
+            .into_iter()
+            .map(|c| (c.ordinal, c.score, c.name()))
+            .collect();
+        assert_eq!(merged, expected);
     }
 }

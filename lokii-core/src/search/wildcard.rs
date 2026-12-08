@@ -8,6 +8,17 @@ use crate::indexer::IndexStore;
 use crate::string_pool::NameSignature;
 
 #[inline]
+fn first_char_folded_head(s: &str) -> Option<u8> {
+    let first_ch = s.chars().next()?;
+    if first_ch.is_ascii() {
+        return Some((first_ch as u8).to_ascii_lowercase());
+    }
+    let mut ch_buf = [0u8; 4];
+    let first_str = first_ch.encode_utf8(&mut ch_buf);
+    crate::cjk::fold_cow(first_str).as_bytes().first().copied()
+}
+
+#[inline]
 pub(crate) fn has_glob_meta(s: &str) -> bool {
     s.contains(['*', '?', '[', '{'])
 }
@@ -52,9 +63,10 @@ pub(crate) fn matches_wildcard_terms(
             let name_norm = crate::cjk::normalize_and_simplify_cow(name);
             return if let Some(ext) = simple_suffix {
                 let suffix_len = ext.len() + 1;
-                name_norm.len() >= suffix_len
-                    && name_norm.as_bytes()[name_norm.len() - suffix_len] == b'.'
-                    && &name_norm[name_norm.len() - ext.len()..] == ext
+                let nb = name_norm.as_bytes();
+                nb.len() >= suffix_len
+                    && nb[nb.len() - suffix_len] == b'.'
+                    && nb.ends_with(ext.as_bytes())
             } else {
                 glob_match(pattern, &name_norm)
             };
@@ -62,9 +74,10 @@ pub(crate) fn matches_wildcard_terms(
         if let Some(ext) = simple_suffix {
             let suffix_len = ext.len() + 1;
             return if let Some(f) = folded {
-                f.len() >= suffix_len
-                    && f.as_bytes()[f.len() - suffix_len] == b'.'
-                    && &f[f.len() - ext.len()..] == ext
+                let fb = f.as_bytes();
+                fb.len() >= suffix_len
+                    && fb[fb.len() - suffix_len] == b'.'
+                    && fb.ends_with(ext.as_bytes())
             } else {
                 let bytes = name.as_bytes();
                 bytes.len() >= suffix_len
@@ -273,46 +286,97 @@ pub(crate) fn search_index_tokens_with_sort(
         return Vec::new();
     }
 
-    // 单个未加引号 "*"：全局遍历所有记录并按目标维度（默认修改时间倒序）保留 Top-K，前置堆顶阈值短路规避百万次视图构造
+    // 单个未加引号 "*"：全局遍历所有记录并按目标维度（默认修改时间倒序）保留 Top-K，大于阈值时并行分块 + AtomicU64 下界剪枝
     if active_tokens.len() == 1 && !active_tokens[0].quoted && active_tokens[0].text.trim() == "*" {
         let effective_star_sort = if sort == super::SearchSort::Relevance {
             super::SearchSort::ModifiedDesc
         } else {
             sort
         };
-        let mut top = super::top_k::TopK::new(max_results);
         let passthrough = filter.is_passthrough();
         let records = read.records();
-        for (ordinal, record) in records.iter().enumerate() {
-            let key = super::sort_key_for_record(record, effective_star_sort);
-            if let Some(worst) = top.worst() {
-                if key < worst.score {
+        let finish_sorted = |top: super::top_k::TopK<'_, u64>| -> Vec<AdvancedSearchResult> {
+            top.finish()
+                .into_iter()
+                .map(|candidate| {
+                    let view = read
+                        .view(crate::compact_index::EntryId(candidate.ordinal))
+                        .unwrap();
+                    AdvancedSearchResult {
+                        entry: view.materialize(),
+                        score: 1.0,
+                        match_positions: Vec::new(),
+                        parent_match_positions: Vec::new(),
+                        search_mode: SearchMode::Wildcard,
+                    }
+                })
+                .collect()
+        };
+        if records.len() >= super::pool::PAR_RECORDS_MIN {
+            use rayon::prelude::*;
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+            let global_floor = AtomicU64::new(0);
+            let chunk_size = super::pool::PAR_RECORDS_CHUNK;
+            let chunk_tops: Vec<super::top_k::TopK<'_, u64>> = super::pool::search_pool().install(|| {
+                records
+                    .par_chunks(chunk_size)
+                    .enumerate()
+                    .map(|(chunk_idx, chunk)| {
+                        let mut local = super::top_k::TopK::new(max_results);
+                        let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
+                        let base_ord = chunk_idx * chunk_size;
+                        for (offset, record) in chunk.iter().enumerate() {
+                            let key = super::sort_key_for_record(record, effective_star_sort);
+                            if key < floor_cache {
+                                continue;
+                            }
+                            if let Some(worst) = local.worst() {
+                                if key < worst.score {
+                                    continue;
+                                }
+                            }
+                            if !passthrough && !filter.matches_record_in(read, record, None) {
+                                continue;
+                            }
+                            let ordinal = base_ord + offset;
+                            if let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) {
+                                local.offer_path(ordinal, key, view);
+                                if let Some(worst) = local.worst() {
+                                    if worst.score > floor_cache {
+                                        global_floor.fetch_max(worst.score, AtomicOrdering::Relaxed);
+                                    }
+                                    floor_cache = global_floor.load(AtomicOrdering::Relaxed);
+                                }
+                            }
+                        }
+                        local
+                    })
+                    .collect()
+            });
+            let mut top = super::top_k::TopK::new(max_results);
+            for chunk_top in chunk_tops {
+                top.merge(chunk_top);
+            }
+            return finish_sorted(top);
+        } else {
+            let mut top = super::top_k::TopK::new(max_results);
+            for (ordinal, record) in records.iter().enumerate() {
+                let key = super::sort_key_for_record(record, effective_star_sort);
+                if let Some(worst) = top.worst() {
+                    if key < worst.score {
+                        continue;
+                    }
+                }
+                if !passthrough && !filter.matches_record_in(read, record, None) {
                     continue;
                 }
-            }
-            if !passthrough && !filter.matches_record_in(read, record, None) {
-                continue;
-            }
-            if let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) {
-                top.offer_path(ordinal, key, view);
-            }
-        }
-        return top
-            .finish()
-            .into_iter()
-            .map(|candidate| {
-                let view = read
-                    .view(crate::compact_index::EntryId(candidate.ordinal))
-                    .unwrap();
-                AdvancedSearchResult {
-                    entry: view.materialize(),
-                    score: 1.0,
-                    match_positions: Vec::new(),
-                    parent_match_positions: Vec::new(),
-                    search_mode: SearchMode::Wildcard,
+                if let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) {
+                    top.offer_path(ordinal, key, view);
                 }
-            })
-            .collect();
+            }
+            return finish_sorted(top);
+        }
     }
 
     let has_any_glob = active_tokens
@@ -353,40 +417,129 @@ pub(crate) fn search_index_tokens_with_sort(
         })
     });
 
-    // 针对单一纯 `*.ext` 模式（无其他通配符），跳过 `glob_match` 字符串自动机直接做后缀字节比对
+    // 针对单一纯 `*.ext` 模式（无其他通配符），跳过 `glob_match` 自动机直接做后缀比对（兼容 *.tar.gz 与非 ASCII）
     let simple_suffix = if !multi_and_mode {
-        patterns[0].strip_prefix("*.").filter(|rest| {
-            !rest.is_empty()
-                && !rest.contains(['*', '?', '[', ']', '{', '}', '\\'])
-                && rest.is_ascii()
-        })
+        patterns[0]
+            .strip_prefix("*.")
+            .filter(|rest| !rest.is_empty() && !rest.contains(['*', '?', '[', ']', '{', '}', '\\']))
     } else {
         None
     };
 
     let targets_hidden = active_tokens.iter().any(|t| t.text.trim().starts_with('.'));
     let rank_ctx = RecordRankContext::default();
-    let mut ascii_buf = Vec::with_capacity(128);
+    let ranked = read.ranked_index();
+    let passthrough = filter.is_passthrough();
+    let allow_dirs = filter.allow_dirs();
+
+    // 选择最窄安全候选切片：
+    // Case A: 纯 *.ext（末尾非 '.'）直达 ext_names；
+    // Case B: 锚定首字符字面通配模式直达最小 head_bucket（case_sensitive 时补扫特例表）；
+    // Case C: 回退全量 ranked_names。
+    let (target_ids, head_for_anomalies): (&[u32], Option<u8>) =
+        if let Some(ext) = simple_suffix.filter(|e| !e.ends_with('.')) {
+            let lookup_ext = ext.rsplit_once('.').map_or(ext, |(_, tail)| tail);
+            let ext_hash = if case_sensitive {
+                crate::string_pool::hash_str_64(&crate::cjk::fold_cow(lookup_ext))
+            } else {
+                crate::string_pool::hash_str_64(lookup_ext)
+            };
+            (ranked.ext_bucket(ext_hash), None)
+        } else {
+            let mut best_head: Option<(u8, usize)> = None;
+            for pat in &patterns {
+                if multi_and_mode && !has_glob_meta(pat) {
+                    continue;
+                }
+                let Some(first_ch) = pat.chars().next() else {
+                    continue;
+                };
+                if matches!(first_ch, '*' | '?' | '[' | ']' | '{' | '}' | '\\' | '!') {
+                    continue;
+                }
+                let head_opt = if case_sensitive {
+                    first_char_folded_head(pat)
+                } else {
+                    pat.as_bytes().first().copied()
+                };
+                if let Some(h) = head_opt {
+                    let len = ranked.head_bucket(h).len();
+                    if best_head.is_none_or(|(_, best_len)| len < best_len) {
+                        best_head = Some((h, len));
+                    }
+                }
+            }
+            if let Some((h, _)) = best_head {
+                (ranked.head_bucket(h), Some(h))
+            } else {
+                (&ranked.ranked_names, None)
+            }
+        };
+
+    let needs_anomalies = case_sensitive
+        && head_for_anomalies.is_some()
+        && !ranked.case_sensitive_head_anomalies.is_empty();
 
     if sort != super::SearchSort::Relevance {
-        let candidates = super::rank_unique_names_sorted(
+        let mut candidates = super::rank_ordered_slice_sorted(
             read,
-            filter,
+            &ranked,
+            target_ids,
             max_results,
             req,
             sort,
             |name, folded| {
-                matches_wildcard_terms(
-                    name,
-                    folded,
-                    &patterns,
-                    multi_and_mode,
-                    simple_suffix,
-                    case_sensitive,
-                    &mut ascii_buf,
-                )
+                super::pool::with_ascii_buf(|ascii_buf| {
+                    matches_wildcard_terms(
+                        name,
+                        folded,
+                        &patterns,
+                        multi_and_mode,
+                        simple_suffix,
+                        case_sensitive,
+                        ascii_buf,
+                    )
+                })
             },
+            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
         );
+        if needs_anomalies {
+            let h = head_for_anomalies.unwrap();
+            let extra = super::rank_ordered_slice_sorted(
+                read,
+                &ranked,
+                &ranked.case_sensitive_head_anomalies,
+                max_results,
+                req,
+                sort,
+                |name, folded| {
+                    super::pool::with_ascii_buf(|ascii_buf| {
+                        matches_wildcard_terms(
+                            name,
+                            folded,
+                            &patterns,
+                            multi_and_mode,
+                            simple_suffix,
+                            case_sensitive,
+                            ascii_buf,
+                        )
+                    })
+                },
+                |record, name| {
+                    if ranked.name_meta[record.name as usize].folded_head == h {
+                        return false;
+                    }
+                    passthrough || filter.matches_record_in(read, record, Some(name))
+                },
+            );
+            let mut merged = super::top_k::TopK::new(max_results);
+            for cand in candidates.into_iter().chain(extra.into_iter()) {
+                if let Some(view) = read.view(crate::compact_index::EntryId(cand.ordinal)) {
+                    merged.offer_path(cand.ordinal, cand.score, view);
+                }
+            }
+            candidates = merged.finish();
+        }
         return candidates
             .into_iter()
             .map(|candidate| {
@@ -405,29 +558,78 @@ pub(crate) fn search_index_tokens_with_sort(
             .collect();
     }
 
-    let candidates = super::rank_unique_names(
+    let dyn_bonus = rank_ctx.max_dynamic_bonus();
+    let upper_fn = |meta: crate::compact_index::NameStaticMeta| {
+        let (hidden_demoted, adj) = if targets_hidden {
+            (false, meta.static_targets_hidden_adj())
+        } else {
+            meta.static_exact_key()
+        };
+        super::ranking::RankScore::assemble(MatchTier::Prefix, 0, adj + dyn_bonus, hidden_demoted)
+    };
+    let mut top = super::rank_ordered_slice_relevance(
         read,
-        filter,
+        &ranked,
+        target_ids,
+        None,
         max_results,
         req,
+        allow_dirs,
         targets_hidden,
+        !targets_hidden,
         &rank_ctx,
-        |name, folded| {
-            if matches_wildcard_terms(
-                name,
-                folded,
-                &patterns,
-                multi_and_mode,
-                simple_suffix,
-                case_sensitive,
-                &mut ascii_buf,
-            ) {
-                Some(BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0))
-            } else {
-                None
-            }
+        upper_fn,
+        |_name_id, name, folded| {
+            let matched = super::pool::with_ascii_buf(|ascii_buf| {
+                matches_wildcard_terms(
+                    name,
+                    folded,
+                    &patterns,
+                    multi_and_mode,
+                    simple_suffix,
+                    case_sensitive,
+                    ascii_buf,
+                )
+            });
+            matched.then(|| BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0))
         },
+        |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
     );
+    if needs_anomalies {
+        let h = head_for_anomalies.unwrap();
+        top = super::rank_ordered_slice_relevance(
+            read,
+            &ranked,
+            &ranked.case_sensitive_head_anomalies,
+            Some(top),
+            max_results,
+            req,
+            allow_dirs,
+            targets_hidden,
+            !targets_hidden,
+            &rank_ctx,
+            upper_fn,
+            |name_id, name, folded| {
+                if ranked.name_meta[name_id as usize].folded_head == h {
+                    return None;
+                }
+                let matched = super::pool::with_ascii_buf(|ascii_buf| {
+                    matches_wildcard_terms(
+                        name,
+                        folded,
+                        &patterns,
+                        multi_and_mode,
+                        simple_suffix,
+                        case_sensitive,
+                        ascii_buf,
+                    )
+                });
+                matched.then(|| BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0))
+            },
+            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+        );
+    }
+    let candidates = top.finish();
 
     candidates
         .into_iter()
@@ -674,5 +876,84 @@ mod tests {
         assert_eq!(results[0].entry.name, "my_report_2026_final.pdf");
         // 高亮精准落于 "report"(3..9), "2026"(10..14), ".pdf"(20..24)
         assert_eq!(results[0].match_positions, vec![(3, 9), (10, 14), (20, 24)]);
+    }
+
+    #[test]
+    fn test_wildcard_ext_bucket_head_bucket_and_unicode_edge_cases() {
+        let store = IndexStore::new();
+        store.replace(vec![
+            make_entry("lib.rs", "/a/lib.rs"),
+            make_entry("UPPER.RS", "/a/UPPER.RS"),
+            make_entry("archive.tar.gz", "/a/archive.tar.gz"),
+            make_entry("not_tar.gz", "/a/not_tar.gz"),
+            make_entry("说明.文档", "/a/说明.文档"),
+            make_entry("sample.foo.", "/a/sample.foo."),
+            make_entry("foobar_test.rs", "/a/foobar_test.rs"),
+            make_entry("test.txt", "/a/test.txt"),
+            make_entry("J\u{030C}est.txt", "/a/J\u{030C}est.txt"),
+        ]);
+        store.warm_query_index();
+        let read = store.read();
+        let filter = CompiledRecordFilter::default();
+
+        let rs: Vec<_> = search_index(&read, "*.rs", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(rs, vec!["lib.rs", "UPPER.RS", "foobar_test.rs"]);
+
+        let tar: Vec<_> = search_index(&read, "*.tar.gz", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(tar, vec!["archive.tar.gz"]);
+
+        let doc: Vec<_> = search_index(&read, "*.文档", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(doc, vec!["说明.文档"]);
+
+        let dot: Vec<_> = search_index(&read, "*.foo.", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(dot, vec!["sample.foo."]);
+
+        let foo: Vec<_> = search_index(&read, "foo*", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(foo, vec!["foobar_test.rs"]);
+
+        let multi: Vec<_> = search_index(&read, "foo* *bar*", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(multi, vec!["foobar_test.rs"]);
+
+        let brackets_cs: Vec<_> = search_index(&read, "[a-z]*.rs", &filter, 10, true)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(brackets_cs, vec!["lib.rs", "foobar_test.rs"]);
+
+        let brackets_ci: Vec<_> = search_index(&read, "[a-z]*.rs", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(brackets_ci, vec!["lib.rs", "UPPER.RS", "foobar_test.rs"]);
+
+        let qm: Vec<_> = search_index(&read, "?est.txt", &filter, 10, false)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(qm, vec!["test.txt"]);
+
+        let j_cs: Vec<_> = search_index(&read, "J*", &filter, 10, true)
+            .into_iter()
+            .map(|r| r.entry.name)
+            .collect();
+        assert_eq!(j_cs, vec!["J\u{030C}est.txt"]);
     }
 }

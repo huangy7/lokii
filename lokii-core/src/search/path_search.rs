@@ -1,12 +1,84 @@
-use crate::compact_index::{split_path, CompactIndex, EntryId};
+use std::cmp::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use crate::compact_index::{split_path, CompactIndex, CompactRecord, EntryId};
 use crate::indexer::IndexStore;
 use crate::search::path_query::{PathCandidate, PathQuery};
 use crate::search::ranking::{
-    self, BaseNameScore, MatchTier, RecordRankContext, PATH_BONUS_ANCESTOR, PATH_BONUS_DIRECT,
+    self, BaseNameScore, MatchTier, RankScore, RecordRankContext, PATH_BONUS_ANCESTOR,
+    PATH_BONUS_DIRECT,
 };
 use crate::search::top_k::TopK;
 use crate::search::{find_positions, AdvancedSearchResult, CompiledRecordFilter, SearchMode};
-use crate::string_pool::NameSignature;
+use crate::string_pool::{find_ascii_ignore_case, NameSignature};
+
+#[inline]
+fn starts_with_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.len() >= needle_lower.len()
+        && haystack[..needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+}
+
+#[inline]
+fn ends_with_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    haystack.len() >= needle_lower.len()
+        && haystack[haystack.len() - needle_lower.len()..].eq_ignore_ascii_case(needle_lower)
+}
+
+#[inline]
+fn cmp_folded_with_folded(parent: &str, pat_folded: &str) -> Ordering {
+    if parent.is_ascii() && pat_folded.is_ascii() {
+        return parent
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(pat_folded.bytes());
+    }
+    let parent_folded = crate::cjk::fold_cow(parent);
+    parent_folded.as_ref().cmp(pat_folded)
+}
+
+#[inline]
+fn folded_starts_with(parent: &str, pat_folded: &str) -> bool {
+    if parent.is_ascii() {
+        return pat_folded.is_ascii()
+            && starts_with_ascii_ci(parent.as_bytes(), pat_folded.as_bytes());
+    }
+    crate::cjk::fold_cow(parent).starts_with(pat_folded)
+}
+
+#[inline]
+fn folded_eq(parent: &str, pat_folded: &str) -> bool {
+    if parent.is_ascii() {
+        return pat_folded.is_ascii() && parent.eq_ignore_ascii_case(pat_folded);
+    }
+    crate::cjk::fold_cow(parent).as_ref() == pat_folded
+}
+
+/// 零分配快速匹配 `in:` 作用域候选：纯 ASCII 父路径直接按大小写无关字节匹配，免除 `fold_cow` 堆分配。
+#[inline]
+pub(crate) fn match_scope_candidates_raw(
+    parent: &str,
+    scope_candidates: &[PathCandidate],
+) -> bool {
+    if parent.is_ascii() {
+        let pb = parent.as_bytes();
+        for cand in scope_candidates {
+            if !cand.pattern.is_ascii() {
+                continue;
+            }
+            let pat = cand.pattern.as_bytes();
+            if cand.is_absolute || starts_with_ascii_ci(pb, pat) {
+                if starts_with_ascii_ci(pb, pat) {
+                    return true;
+                }
+            } else if find_ascii_ignore_case(pb, cand.slashed_pattern.as_bytes()).is_some() {
+                return true;
+            }
+        }
+        return false;
+    }
+    let parent_folded = crate::cjk::fold_cow(parent);
+    match_scope_candidates(&parent_folded, scope_candidates).is_some()
+}
 
 #[inline]
 fn any_segment_starts_with_dot(s: &str) -> bool {
@@ -41,13 +113,6 @@ pub(crate) enum ParentQuality {
     None = 0,
     Ancestor = 1,
     Direct = 2,
-}
-
-/// 父路径匹配结果：质量层级与高亮区间同源产出。
-#[derive(Clone, Copy)]
-struct ParentMatch {
-    quality: ParentQuality,
-    span: (usize, usize),
 }
 
 /// 匹配 `in:` 作用域候选：绝对路径走前缀匹配，相对路径严格要求段边界命中（禁止 `/mydownloads/` 误命中）。
@@ -94,7 +159,7 @@ pub(crate) fn find_scope_highlight_range(
 /// 绝对路径按前缀命中；相对路径优先取结尾命中的直接父级，其次取中段命中的祖先。
 /// 高亮字节区间严格使用最终命中的候选模式字节长度，避免别名长度差异造成 UTF-8 区间越界。
 /// 依据 macOS APFS 特性与 Smart Case 设计，父目录恒定保持大小写无关及 Unicode NFC 等价匹配。
-fn match_parent(parent: &str, query: &PathQuery) -> Option<ParentMatch> {
+fn match_parent(parent: &str, query: &PathQuery) -> Option<(usize, usize)> {
     let parent_folded = crate::cjk::fold_cow(parent);
 
     let scope_norm_span = if !query.scope_candidates.is_empty() {
@@ -108,10 +173,7 @@ fn match_parent(parent: &str, query: &PathQuery) -> Option<ParentMatch> {
         let span = scope_norm_span
             .and_then(|(s, e)| super::map_norm_span_to_orig(parent, &parent_folded, s, e))
             .unwrap_or((0, 0));
-        return Some(ParentMatch {
-            quality: ParentQuality::Direct,
-            span,
-        });
+        return Some(span);
     }
 
     let mut best: Option<(ParentQuality, usize, usize)> = None;
@@ -167,24 +229,119 @@ fn match_parent(parent: &str, query: &PathQuery) -> Option<ParentMatch> {
         }
     }
 
-    let (quality, norm_start, norm_end) = best?;
-    let span = super::map_norm_span_to_orig(parent, &parent_folded, norm_start, norm_end)?;
-    Some(ParentMatch { quality, span })
+    let (_quality, norm_start, norm_end) = best?;
+    super::map_norm_span_to_orig(parent, &parent_folded, norm_start, norm_end)
 }
 
-/// 预判单个父目录的约束质量。
+#[inline]
+fn evaluate_path_candidates_fast(
+    parent: &str,
+    path_candidates: &[PathCandidate],
+) -> ParentQuality {
+    if path_candidates.is_empty() {
+        return ParentQuality::Direct;
+    }
+    let mut best = ParentQuality::None;
+    if parent.is_ascii() {
+        let pb = parent.as_bytes();
+        for cand in path_candidates {
+            if !cand.pattern.is_ascii() || cand.pattern.is_empty() {
+                continue;
+            }
+            let pat = cand.pattern.as_bytes();
+            let quality = if cand.is_absolute {
+                if !starts_with_ascii_ci(pb, pat) {
+                    continue;
+                }
+                if pb.len() == pat.len() {
+                    ParentQuality::Direct
+                } else {
+                    ParentQuality::Ancestor
+                }
+            } else if cand.require_segment_boundary {
+                let sb = cand.slashed_pattern.as_bytes();
+                if pb.eq_ignore_ascii_case(pat) || ends_with_ascii_ci(pb, sb) {
+                    ParentQuality::Direct
+                } else if starts_with_ascii_ci(pb, pat) || find_ascii_ignore_case(pb, sb).is_some()
+                {
+                    ParentQuality::Ancestor
+                } else {
+                    continue;
+                }
+            } else if ends_with_ascii_ci(pb, pat) {
+                ParentQuality::Direct
+            } else if find_ascii_ignore_case(pb, pat).is_some() {
+                ParentQuality::Ancestor
+            } else {
+                continue;
+            };
+            if (quality as u8) > (best as u8) {
+                best = quality;
+                if best == ParentQuality::Direct {
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    let parent_folded = crate::cjk::fold_cow(parent);
+    let pf = parent_folded.as_ref();
+    for cand in path_candidates {
+        let pat = cand.pattern.as_str();
+        if pat.is_empty() {
+            continue;
+        }
+        let quality = if cand.is_absolute {
+            if !pf.starts_with(pat) {
+                continue;
+            }
+            if pf == pat {
+                ParentQuality::Direct
+            } else {
+                ParentQuality::Ancestor
+            }
+        } else if cand.require_segment_boundary {
+            let sb = cand.slashed_pattern.as_str();
+            if pf == pat || pf.ends_with(sb) {
+                ParentQuality::Direct
+            } else if pf.starts_with(pat) || pf.contains(sb) {
+                ParentQuality::Ancestor
+            } else {
+                continue;
+            }
+        } else if pf.ends_with(pat) {
+            ParentQuality::Direct
+        } else if pf.contains(pat) {
+            ParentQuality::Ancestor
+        } else {
+            continue;
+        };
+        if (quality as u8) > (best as u8) {
+            best = quality;
+            if best == ParentQuality::Direct {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// 预判单个父目录的约束质量（零分配 ASCII 快路径且省去高亮区间映射）。
 pub(crate) fn evaluate_parent_quality(
     parent_str: &str,
     query: &PathQuery,
 ) -> ParentQuality {
-    match match_parent(parent_str, query) {
-        Some(matched) => matched.quality,
-        None => ParentQuality::None,
+    if !query.scope_candidates.is_empty()
+        && !match_scope_candidates_raw(parent_str, &query.scope_candidates)
+    {
+        return ParentQuality::None;
     }
+    evaluate_path_candidates_fast(parent_str, &query.path_candidates)
 }
 
 /// 当前目录实体是否正是查询的目标目录（如 "Desktop/" 或 "桌面/"）。
-/// 先比对末级目录名再延迟折叠父路径，过滤 99.9%+ 无关目录并消除绝对路径判断的 `format!` 堆分配。
+/// 先以零分配大小写比对筛选末级目录名再延迟折叠父路径，过滤 99.9%+ 无关目录。
 pub(crate) fn is_target_directory_self(
     parent: &str,
     name: &str,
@@ -193,23 +350,33 @@ pub(crate) fn is_target_directory_self(
     if !query.is_dir_only || query.path_candidates.is_empty() {
         return false;
     }
+    if name.is_ascii() {
+        let any_ascii_leaf = query.path_candidates.iter().any(|cand| {
+            let pat_clean = cand.pattern.trim_end_matches('/');
+            let target = split_path(pat_clean).1;
+            target.is_ascii() && name.eq_ignore_ascii_case(target)
+        });
+        if !any_ascii_leaf {
+            return false;
+        }
+    }
     let name_folded = crate::cjk::fold_cow(name);
-    let any_name_match = query.path_candidates.iter().any(|cand| {
-        let pat_clean = cand.pattern.trim_end_matches('/');
-        split_path(pat_clean).1 == name_folded.as_ref()
-    });
-    if !any_name_match {
-        return false;
+    if !name.is_ascii() {
+        let any_name_match = query.path_candidates.iter().any(|cand| {
+            let pat_clean = cand.pattern.trim_end_matches('/');
+            split_path(pat_clean).1 == name_folded.as_ref()
+        });
+        if !any_name_match {
+            return false;
+        }
     }
 
-    let parent_folded = crate::cjk::fold_cow(parent);
-
-    // in: 作用域校验
     if !query.scope_candidates.is_empty()
-        && match_scope_candidates(&parent_folded, &query.scope_candidates).is_none()
+        && !match_scope_candidates_raw(parent, &query.scope_candidates)
     {
         return false;
     }
+    let parent_folded = crate::cjk::fold_cow(parent);
 
     for cand in &query.path_candidates {
         let pat = cand.pattern.as_str();
@@ -254,7 +421,7 @@ pub(crate) fn find_parent_highlight_range(
     parent: &str,
     query: &PathQuery,
 ) -> Option<(usize, usize)> {
-    let (start, mut end) = match_parent(parent, query)?.span;
+    let (start, mut end) = match_parent(parent, query)?;
 
     // 前端展示串不含末尾 '/'，区间若含之会越界并丢失整段高亮，故剪裁。
     while end > start && parent.as_bytes().get(end - 1) == Some(&b'/') {
@@ -341,6 +508,305 @@ pub fn search_index(
     )
 }
 
+enum ParentMatchPlan {
+    Sparse(Vec<(u32, ParentQuality)>),
+    Dense {
+        status: Vec<ParentQuality>,
+        matched_list: Vec<(u32, ParentQuality)>,
+    },
+}
+
+impl ParentMatchPlan {
+    fn into_status_vec(self, parent_slots: usize) -> Vec<ParentQuality> {
+        match self {
+            Self::Dense { status, .. } => status,
+            Self::Sparse(matched_list) => {
+                let mut status = vec![ParentQuality::None; parent_slots];
+                for (pid, quality) in matched_list {
+                    if let Some(slot) = status.get_mut(pid as usize) {
+                        *slot = quality;
+                    }
+                }
+                status
+            }
+        }
+    }
+}
+
+#[inline]
+fn build_sorted_matched_pids(matched_list: &[(u32, ParentQuality)]) -> Vec<u32> {
+    let mut pids: Vec<u32> = matched_list.iter().map(|&(pid, _)| pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn evaluate_stage0_parents(read: &CompactIndex, query: &PathQuery) -> (ParentMatchPlan, usize) {
+    let all_scope_abs =
+        !query.scope_candidates.is_empty() && query.scope_candidates.iter().all(|c| c.is_absolute);
+    if all_scope_abs {
+        let pcsr = read.parent_csr();
+        let sorted = &pcsr.sorted_parent_ids;
+        let mut pids: Vec<u32> = Vec::new();
+        for cand in &query.scope_candidates {
+            let pat = cand.pattern.as_str();
+            let start = sorted.partition_point(|&pid| {
+                let parent = read.parent_text(pid).unwrap_or("");
+                cmp_folded_with_folded(parent, pat) == Ordering::Less
+            });
+            let end = start
+                + sorted[start..].partition_point(|&pid| {
+                    let parent = read.parent_text(pid).unwrap_or("");
+                    folded_starts_with(parent, pat)
+                });
+            pids.extend_from_slice(&sorted[start..end]);
+        }
+        if query.scope_candidates.len() > 1 {
+            pids.sort_unstable();
+            pids.dedup();
+        }
+        let mut matched_list = Vec::with_capacity(pids.len());
+        let mut matched_entry_count = 0usize;
+        for pid in pids {
+            let quality = if query.path_candidates.is_empty() {
+                ParentQuality::Direct
+            } else {
+                let Some(parent) = read.parent_text(pid) else {
+                    continue;
+                };
+                evaluate_path_candidates_fast(parent, &query.path_candidates)
+            };
+            if quality != ParentQuality::None {
+                matched_list.push((pid, quality));
+                matched_entry_count += read.parent_ref_count(pid);
+            }
+        }
+        return (ParentMatchPlan::Sparse(matched_list), matched_entry_count);
+    }
+
+    let all_path_abs = query.scope_candidates.is_empty()
+        && !query.path_candidates.is_empty()
+        && query.path_candidates.iter().all(|c| c.is_absolute);
+    if all_path_abs {
+        let pcsr = read.parent_csr();
+        let sorted = &pcsr.sorted_parent_ids;
+        let mut pairs: Vec<(u32, ParentQuality)> = Vec::new();
+        for cand in &query.path_candidates {
+            let pat = cand.pattern.as_str();
+            if pat.is_empty() {
+                continue;
+            }
+            let start = sorted.partition_point(|&pid| {
+                let parent = read.parent_text(pid).unwrap_or("");
+                cmp_folded_with_folded(parent, pat) == Ordering::Less
+            });
+            let end = start
+                + sorted[start..].partition_point(|&pid| {
+                    let parent = read.parent_text(pid).unwrap_or("");
+                    folded_starts_with(parent, pat)
+                });
+            for &pid in &sorted[start..end] {
+                let parent = read.parent_text(pid).unwrap_or("");
+                let quality = if folded_eq(parent, pat) {
+                    ParentQuality::Direct
+                } else {
+                    ParentQuality::Ancestor
+                };
+                pairs.push((pid, quality));
+            }
+        }
+        if query.path_candidates.len() > 1 {
+            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1 as u8).cmp(&(a.1 as u8))));
+            pairs.dedup_by(|a, b| a.0 == b.0);
+        }
+        let matched_entry_count: usize = pairs
+            .iter()
+            .map(|&(pid, _)| read.parent_ref_count(pid))
+            .sum();
+        return (ParentMatchPlan::Sparse(pairs), matched_entry_count);
+    }
+
+    let parent_slots = read.parent_slot_len();
+    let status: Vec<ParentQuality> = if parent_slots >= crate::search::pool::PAR_PARENTS_MIN {
+        use rayon::prelude::*;
+        let mut out = vec![ParentQuality::None; parent_slots];
+        crate::search::pool::search_pool().install(|| {
+            out.par_chunks_mut(4_096)
+                .enumerate()
+                .for_each(|(chunk_idx, slice)| {
+                    let base = chunk_idx * 4_096;
+                    for (offset, slot) in slice.iter_mut().enumerate() {
+                        let pid = (base + offset) as u32;
+                        if let Some(parent) = read.parent_text(pid) {
+                            *slot = evaluate_parent_quality(parent, query);
+                        }
+                    }
+                });
+        });
+        out
+    } else {
+        read.evaluate_parents(ParentQuality::None, |parent| {
+            evaluate_parent_quality(parent, query)
+        })
+    };
+
+    let mut matched_list = Vec::new();
+    let mut matched_entry_count = 0usize;
+    for (pid_usize, &quality) in status.iter().enumerate() {
+        if quality != ParentQuality::None {
+            let pid = pid_usize as u32;
+            matched_list.push((pid, quality));
+            matched_entry_count += read.parent_ref_count(pid);
+        }
+    }
+    (
+        ParentMatchPlan::Dense {
+            status,
+            matched_list,
+        },
+        matched_entry_count,
+    )
+}
+
+#[inline]
+fn target_dir_leaves(query: &PathQuery) -> Vec<&str> {
+    let mut leaves: Vec<&str> = query
+        .path_candidates
+        .iter()
+        .filter_map(|cand| {
+            let leaf = split_path(cand.pattern.trim_end_matches('/')).1;
+            (!leaf.is_empty()).then_some(leaf)
+        })
+        .collect();
+    leaves.sort_unstable();
+    leaves.dedup();
+    leaves
+}
+
+#[inline]
+fn name_matches_target_leaves(name: &str, folded_opt: Option<&str>, leaves: &[&str]) -> bool {
+    if name.is_ascii() {
+        leaves
+            .iter()
+            .any(|t| t.is_ascii() && name.eq_ignore_ascii_case(t))
+    } else if let Some(folded) = folded_opt {
+        leaves.binary_search(&folded).is_ok()
+    } else {
+        let folded = crate::cjk::fold_cow(name);
+        leaves.binary_search(&folded.as_ref()).is_ok()
+    }
+}
+
+#[inline]
+fn dir_candidate_name_ids(read: &CompactIndex, query: &PathQuery, leaves: &[&str]) -> Vec<u32> {
+    let ranked = read.ranked_index();
+    let qi = read.query_index();
+    let mut ids = Vec::new();
+    for &leaf in leaves {
+        let h = if leaf.is_ascii() {
+            crate::string_pool::hash_ascii_lower_64(leaf.as_bytes())
+        } else {
+            crate::string_pool::hash_str_64(leaf)
+        };
+        for &name_id in ranked.exact_bucket(h) {
+            if !ranked.name_meta[name_id as usize].has_dir() {
+                continue;
+            }
+            if let Some(name) = read.name_text(name_id) {
+                let folded_opt = if name.is_ascii() { None } else { qi.folded(name_id) };
+                if name_matches_target_leaves(name, folded_opt, leaves) {
+                    ids.push(name_id);
+                }
+            }
+        }
+    }
+    let _ = query;
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_raw_path_stage1a<'a>(
+    read: &'a CompactIndex,
+    ordinal: usize,
+    record: &CompactRecord,
+    query: &PathQuery,
+    filter: &CompiledRecordFilter,
+    passthrough: bool,
+    ext_matcher: Option<&super::substring::ExtMatcher>,
+    has_wildcard: bool,
+    all_terms_ascii: bool,
+    case_sensitive: bool,
+    explicit_lock: bool,
+    targets_hidden: bool,
+    rank_ctx: &RecordRankContext,
+    use_custom_sort: bool,
+    sort: super::SearchSort,
+    top_k: &mut TopK<'a, RankScore>,
+    sorted_top_k: &mut TopK<'a, u64>,
+    ascii_buf: &mut Vec<u8>,
+) {
+    let (parent, name) = read.split_record(record);
+    if use_custom_sort {
+        let key = super::sort_key_for_record(record, sort);
+        if let Some(worst) = sorted_top_k.worst() {
+            if key < worst.score || (key == worst.score && name > worst.name()) {
+                return;
+            }
+        }
+    }
+    let parent_quality = evaluate_parent_quality(parent, query);
+    let is_dir_self =
+        query.is_dir_only && record.is_dir && is_target_directory_self(parent, name, query);
+    if !is_dir_self && parent_quality == ParentQuality::None {
+        return;
+    }
+    if let Some(matcher) = ext_matcher {
+        if !matcher.matches(record.extension) {
+            return;
+        }
+    }
+    if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+        return;
+    }
+    let raw_folded =
+        (!name.is_ascii() && crate::cjk::needs_fold(name)).then(|| crate::cjk::fold_str(name));
+    let Some(base_score) = score_name(
+        name,
+        raw_folded.as_deref(),
+        query,
+        has_wildcard,
+        all_terms_ascii,
+        ascii_buf,
+        case_sensitive,
+        explicit_lock,
+    ) else {
+        return;
+    };
+    if use_custom_sort {
+        let key = super::sort_key_for_record(record, sort);
+        if let Some(view) = read.view(EntryId(ordinal)) {
+            sorted_top_k.offer_path(ordinal, key, view);
+        }
+    } else {
+        let path_bonus = match parent_quality {
+            ParentQuality::Direct => PATH_BONUS_DIRECT,
+            ParentQuality::Ancestor => PATH_BONUS_ANCESTOR,
+            ParentQuality::None => 0,
+        };
+        let final_score = ranking::score_record_with_extra(
+            base_score,
+            record.is_dir,
+            parent,
+            rank_ctx,
+            targets_hidden,
+            path_bonus,
+        );
+        top_k.offer(ordinal, final_score, name);
+    }
+}
+
 pub(crate) fn search_index_with_sort(
     read: &CompactIndex,
     query: &PathQuery,
@@ -363,14 +829,13 @@ pub(crate) fn search_index_with_sort(
         None => None,
     };
 
-    // 阶段 0：父目录池预判
-    // 每个父目录只判定一次，状态表常驻 L1 缓存。
-    let parent_status = read.evaluate_parents(ParentQuality::None, |parent| {
-        evaluate_parent_quality(parent, query)
-    });
-
+    // 阶段 0：全绝对路径走 sorted_parent_ids 二分快路径（零全父表扫描/状态数组分配），相对路径走零分配并行评估
+    let (stage0_plan, matched_entry_count) = evaluate_stage0_parents(read, query);
     let has_raw_paths = read.pool_counts().3 > 0;
-    let any_parent_hit = parent_status.iter().any(|&q| q != ParentQuality::None);
+    let any_parent_hit = match &stage0_plan {
+        ParentMatchPlan::Sparse(list) => !list.is_empty(),
+        ParentMatchPlan::Dense { matched_list, .. } => !matched_list.is_empty(),
+    };
     if !any_parent_hit && !query.is_dir_only && !has_raw_paths {
         return Vec::new();
     }
@@ -394,8 +859,6 @@ pub(crate) fn search_index_with_sort(
     let records = read.records();
 
     if !query.name_terms.is_empty() {
-        // 阶段 1A：带文件名路径检索（如 "src/main.rs"、"in:Desktop report"）走 QueryIndex CSR 倒排 + 128 位签名 + 上界剪枝，
-        // 跳过 95%+ 无关文件名并免除全表百万记录扫描；raw_path 记录随后单独补扫保证语义 100% 完备。
         let required_signature = query.name_terms.iter().fold(NameSignature::default(), |sig, term| {
             sig.union(if term.contains('*') || term.contains('?') {
                 crate::search::wildcard::required_signature_for_glob(term)
@@ -404,40 +867,314 @@ pub(crate) fn search_index_with_sort(
             })
         });
 
-        for name_id in 0..query_index.slot_count() as u32 {
-            let sig = query_index.signature_at(name_id);
-            if sig == NameSignature::default() && !query_index.is_ready(name_id) {
-                continue;
-            }
-            if !sig.contains(required_signature) {
-                continue;
-            }
-            let entries = query_index.entries(name_id);
-            if entries.is_empty() {
-                continue;
-            }
-            let Some(name) = read.name_text(name_id) else {
-                continue;
-            };
-            let folded_opt = if name.is_ascii() {
-                None
-            } else {
-                query_index.folded(name_id)
-            };
-            let Some(base_score) = score_name(
-                name,
-                folded_opt,
-                query,
-                has_wildcard,
-                all_terms_ascii,
-                &mut ascii_buf,
-                case_sensitive,
-                explicit_lock,
-            ) else {
-                continue;
+        let use_dir_driven = matched_entry_count <= 32_768
+            && (matched_entry_count <= 2_048
+                || matched_entry_count <= query_index.slot_count() / 4);
+
+        if use_dir_driven {
+            let pcsr = read.parent_csr();
+            let matched_list = match &stage0_plan {
+                ParentMatchPlan::Sparse(list) => list.as_slice(),
+                ParentMatchPlan::Dense { matched_list, .. } => matched_list.as_slice(),
             };
 
-            if use_custom_sort {
+            let mut cached_name_id = u32::MAX;
+            let mut cached_base: Option<BaseNameScore> = None;
+
+            // 通道 1：命中父目录在 ParentCsr 中的 !raw_path 条目
+            for &(pid, parent_quality) in matched_list {
+                let (base_slice, overflow_slice) = pcsr.parent_slices(pid);
+                for &ordinal in base_slice.iter().chain(overflow_slice.iter()) {
+                    let ord_usize = ordinal as usize;
+                    let Some(record) = records.get(ord_usize) else {
+                        continue;
+                    };
+                    let sig = query_index.signature_at(record.name);
+                    if sig == NameSignature::default() && !query_index.is_ready(record.name) {
+                        continue;
+                    }
+                    if !sig.contains(required_signature) {
+                        continue;
+                    }
+                    if let Some(ref matcher) = ext_matcher {
+                        if !matcher.matches(record.extension) {
+                            continue;
+                        }
+                    }
+                    let Some(name) = read.name_text(record.name) else {
+                        continue;
+                    };
+                    if use_custom_sort {
+                        let key = super::sort_key_for_record(record, sort);
+                        if let Some(worst) = sorted_top_k.worst() {
+                            if key < worst.score || (key == worst.score && name > worst.name()) {
+                                continue;
+                            }
+                        }
+                    }
+                    if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                        continue;
+                    }
+                    let base_score = if record.name == cached_name_id {
+                        cached_base
+                    } else {
+                        let folded_opt = if name.is_ascii() {
+                            None
+                        } else {
+                            query_index.folded(record.name)
+                        };
+                        let scored = score_name(
+                            name,
+                            folded_opt,
+                            query,
+                            has_wildcard,
+                            all_terms_ascii,
+                            &mut ascii_buf,
+                            case_sensitive,
+                            explicit_lock,
+                        );
+                        cached_name_id = record.name;
+                        cached_base = scored;
+                        scored
+                    };
+                    let Some(base_score) = base_score else {
+                        continue;
+                    };
+                    if use_custom_sort {
+                        let key = super::sort_key_for_record(record, sort);
+                        if let Some(view) = read.view(EntryId(ord_usize)) {
+                            sorted_top_k.offer_path(ord_usize, key, view);
+                        }
+                    } else {
+                        let path_bonus = match parent_quality {
+                            ParentQuality::Direct => PATH_BONUS_DIRECT,
+                            ParentQuality::Ancestor => PATH_BONUS_ANCESTOR,
+                            ParentQuality::None => 0,
+                        };
+                        let (parent_depth, parent_hidden) =
+                            read.record_parent_meta(record, query_index);
+                        let final_score = ranking::score_record_with_meta(
+                            base_score,
+                            record.is_dir,
+                            parent_depth,
+                            parent_hidden,
+                            &rank_ctx,
+                            targets_hidden,
+                            path_bonus,
+                        );
+                        top_k.offer(ord_usize, final_score, name);
+                    }
+                }
+            }
+
+            // 通道 2：`is_dir_only` 目标目录本体补扫（经 RankedIndex::exact_bucket O(log U) 定位且排除通道 1 父目录）
+            if query.is_dir_only && !query.path_candidates.is_empty() {
+                let leaves = target_dir_leaves(query);
+                if !leaves.is_empty() {
+                    let matched_pids_sorted = build_sorted_matched_pids(matched_list);
+                    for name_id in dir_candidate_name_ids(read, query, &leaves) {
+                        let sig = query_index.signature_at(name_id);
+                        if sig == NameSignature::default() && !query_index.is_ready(name_id) {
+                            continue;
+                        }
+                        if !sig.contains(required_signature) {
+                            continue;
+                        }
+                        let Some(name) = read.name_text(name_id) else {
+                            continue;
+                        };
+                        let folded_opt = if name.is_ascii() {
+                            None
+                        } else {
+                            query_index.folded(name_id)
+                        };
+                        let entries = query_index.entries(name_id);
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        let Some(base_score) = score_name(
+                            name,
+                            folded_opt,
+                            query,
+                            has_wildcard,
+                            all_terms_ascii,
+                            &mut ascii_buf,
+                            case_sensitive,
+                            explicit_lock,
+                        ) else {
+                            continue;
+                        };
+                        for &ordinal in entries {
+                            let ord_usize = ordinal as usize;
+                            let Some(record) = records.get(ord_usize) else {
+                                continue;
+                            };
+                            if record.raw_path
+                                || !record.is_dir
+                                || matched_pids_sorted.binary_search(&record.path).is_ok()
+                            {
+                                continue;
+                            }
+                            if let Some(ref matcher) = ext_matcher {
+                                if !matcher.matches(record.extension) {
+                                    continue;
+                                }
+                            }
+                            if !is_target_directory_self(read.record_parent(record), name, query) {
+                                continue;
+                            }
+                            if use_custom_sort {
+                                let key = super::sort_key_for_record(record, sort);
+                                if let Some(worst) = sorted_top_k.worst() {
+                                    if key < worst.score
+                                        || (key == worst.score && name > worst.name())
+                                    {
+                                        continue;
+                                    }
+                                }
+                                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                                    continue;
+                                }
+                                if let Some(view) = read.view(EntryId(ord_usize)) {
+                                    sorted_top_k.offer_path(ord_usize, key, view);
+                                }
+                            } else {
+                                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                                    continue;
+                                }
+                                let (parent_depth, parent_hidden) =
+                                    read.record_parent_meta(record, query_index);
+                                let final_score = ranking::score_record_with_meta(
+                                    base_score,
+                                    record.is_dir,
+                                    parent_depth,
+                                    parent_hidden,
+                                    &rank_ctx,
+                                    targets_hidden,
+                                    0,
+                                );
+                                top_k.offer(ord_usize, final_score, name);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 通道 3：`raw_path` 别名记录补扫（严禁用 signature_at(record.name) 预筛）
+            for &ordinal in &pcsr.raw_path_ordinals {
+                let ord_usize = ordinal as usize;
+                if let Some(record) = records.get(ord_usize) {
+                    scan_raw_path_stage1a(
+                        read,
+                        ord_usize,
+                        record,
+                        query,
+                        filter,
+                        passthrough,
+                        ext_matcher.as_ref(),
+                        has_wildcard,
+                        all_terms_ascii,
+                        case_sensitive,
+                        explicit_lock,
+                        targets_hidden,
+                        &rank_ctx,
+                        use_custom_sort,
+                        sort,
+                        &mut top_k,
+                        &mut sorted_top_k,
+                        &mut ascii_buf,
+                    );
+                }
+            }
+        } else {
+            // 阶段 1A 宽路径回退：展开为 status 查表并在唯一名粒度扫描
+            let parent_status = stage0_plan.into_status_vec(read.parent_slot_len());
+            for name_id in 0..query_index.slot_count() as u32 {
+                let sig = query_index.signature_at(name_id);
+                if sig == NameSignature::default() && !query_index.is_ready(name_id) {
+                    continue;
+                }
+                if !sig.contains(required_signature) {
+                    continue;
+                }
+                let entries = query_index.entries(name_id);
+                if entries.is_empty() {
+                    continue;
+                }
+                let Some(name) = read.name_text(name_id) else {
+                    continue;
+                };
+                let folded_opt = if name.is_ascii() {
+                    None
+                } else {
+                    query_index.folded(name_id)
+                };
+                let Some(base_score) = score_name(
+                    name,
+                    folded_opt,
+                    query,
+                    has_wildcard,
+                    all_terms_ascii,
+                    &mut ascii_buf,
+                    case_sensitive,
+                    explicit_lock,
+                ) else {
+                    continue;
+                };
+
+                if use_custom_sort {
+                    for &ordinal in entries {
+                        let ord_usize = ordinal as usize;
+                        let Some(record) = records.get(ord_usize) else {
+                            continue;
+                        };
+                        if record.raw_path {
+                            continue;
+                        }
+                        let key = super::sort_key_for_record(record, sort);
+                        if let Some(worst) = sorted_top_k.worst() {
+                            if key < worst.score || (key == worst.score && name > worst.name()) {
+                                continue;
+                            }
+                        }
+                        let parent_quality = parent_status
+                            .get(record.path as usize)
+                            .copied()
+                            .unwrap_or(ParentQuality::None);
+                        let is_dir_self = parent_quality == ParentQuality::None
+                            && query.is_dir_only
+                            && record.is_dir
+                            && is_target_directory_self(read.record_parent(record), name, query);
+                        if parent_quality == ParentQuality::None && !is_dir_self {
+                            continue;
+                        }
+                        if let Some(ref matcher) = ext_matcher {
+                            if !matcher.matches(record.extension) {
+                                continue;
+                            }
+                        }
+                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                            continue;
+                        }
+                        if let Some(view) = read.view(EntryId(ord_usize)) {
+                            sorted_top_k.offer_path(ord_usize, key, view);
+                        }
+                    }
+                    continue;
+                }
+
+                let upper = base_score.upper_bound_with_extra(
+                    &rank_ctx,
+                    allow_dirs,
+                    targets_hidden,
+                    PATH_BONUS_DIRECT,
+                );
+                if let Some(worst) = top_k.worst() {
+                    if upper < worst.score || (upper == worst.score && name > worst.name()) {
+                        continue;
+                    }
+                }
+
                 for &ordinal in entries {
                     let ord_usize = ordinal as usize;
                     let Some(record) = records.get(ord_usize) else {
@@ -445,12 +1182,6 @@ pub(crate) fn search_index_with_sort(
                     };
                     if record.raw_path {
                         continue;
-                    }
-                    let key = super::sort_key_for_record(record, sort);
-                    if let Some(worst) = sorted_top_k.worst() {
-                        if key < worst.score || (key == worst.score && name > worst.name()) {
-                            continue;
-                        }
                     }
                     let parent_quality = parent_status
                         .get(record.path as usize)
@@ -471,143 +1202,223 @@ pub(crate) fn search_index_with_sort(
                     if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
                         continue;
                     }
-                    if let Some(view) = read.view(EntryId(ord_usize)) {
-                        sorted_top_k.offer_path(ord_usize, key, view);
-                    }
-                }
-                continue;
-            }
 
-            let upper = base_score.upper_bound_with_extra(
-                &rank_ctx,
-                allow_dirs,
-                targets_hidden,
-                PATH_BONUS_DIRECT,
-            );
-            if let Some(worst) = top_k.worst() {
-                if upper < worst.score || (upper == worst.score && name > worst.name()) {
-                    continue;
-                }
-            }
-
-            let (head, tail) = ranking::bucket_slices(entries);
-            for &ordinal in head.iter().chain(tail.iter()) {
-                let ord_usize = ordinal as usize;
-                let Some(record) = records.get(ord_usize) else {
-                    continue;
-                };
-                if record.raw_path {
-                    continue;
-                }
-                let parent_quality = parent_status
-                    .get(record.path as usize)
-                    .copied()
-                    .unwrap_or(ParentQuality::None);
-                let is_dir_self = parent_quality == ParentQuality::None
-                    && query.is_dir_only
-                    && record.is_dir
-                    && is_target_directory_self(read.record_parent(record), name, query);
-                if parent_quality == ParentQuality::None && !is_dir_self {
-                    continue;
-                }
-                if let Some(ref matcher) = ext_matcher {
-                    if !matcher.matches(record.extension) {
-                        continue;
-                    }
-                }
-                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
-                    continue;
-                }
-
-                let path_bonus = match parent_quality {
-                    ParentQuality::Direct => PATH_BONUS_DIRECT,
-                    ParentQuality::Ancestor => PATH_BONUS_ANCESTOR,
-                    ParentQuality::None => 0,
-                };
-                let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
-                let final_score = ranking::score_record_with_meta(
-                    base_score,
-                    record.is_dir,
-                    parent_depth,
-                    parent_hidden,
-                    &rank_ctx,
-                    targets_hidden,
-                    path_bonus,
-                );
-                top_k.offer(ord_usize, final_score, name);
-            }
-        }
-
-        // 仅当索引中存在非池化原始路径记录（如 alias -> /actual）时补扫，按真实路径末段评估
-        if has_raw_paths {
-            for (ordinal, record) in records.iter().enumerate() {
-                if !record.raw_path {
-                    continue;
-                }
-                let (parent, name) = read.split_record(record);
-                if use_custom_sort {
-                    let key = super::sort_key_for_record(record, sort);
-                    if let Some(worst) = sorted_top_k.worst() {
-                        if key < worst.score || (key == worst.score && name > worst.name()) {
-                            continue;
-                        }
-                    }
-                }
-                let parent_quality = evaluate_parent_quality(parent, query);
-                let is_dir_self = query.is_dir_only
-                    && record.is_dir
-                    && is_target_directory_self(parent, name, query);
-                if !is_dir_self && parent_quality == ParentQuality::None {
-                    continue;
-                }
-                if let Some(ref matcher) = ext_matcher {
-                    if !matcher.matches(record.extension) {
-                        continue;
-                    }
-                }
-                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
-                    continue;
-                }
-                let raw_folded = (!name.is_ascii() && crate::cjk::needs_fold(name))
-                    .then(|| crate::cjk::fold_str(name));
-                let Some(base_score) = score_name(
-                    name,
-                    raw_folded.as_deref(),
-                    query,
-                    has_wildcard,
-                    all_terms_ascii,
-                    &mut ascii_buf,
-                    case_sensitive,
-                    explicit_lock,
-                ) else {
-                    continue;
-                };
-                if use_custom_sort {
-                    let key = super::sort_key_for_record(record, sort);
-                    if let Some(view) = read.view(EntryId(ordinal)) {
-                        sorted_top_k.offer_path(ordinal, key, view);
-                    }
-                } else {
                     let path_bonus = match parent_quality {
                         ParentQuality::Direct => PATH_BONUS_DIRECT,
                         ParentQuality::Ancestor => PATH_BONUS_ANCESTOR,
                         ParentQuality::None => 0,
                     };
-                    let final_score = ranking::score_record_with_extra(
+                    let (parent_depth, parent_hidden) =
+                        read.record_parent_meta(record, query_index);
+                    let final_score = ranking::score_record_with_meta(
                         base_score,
                         record.is_dir,
-                        parent,
+                        parent_depth,
+                        parent_hidden,
                         &rank_ctx,
                         targets_hidden,
                         path_bonus,
                     );
-                    top_k.offer(ordinal, final_score, name);
+                    top_k.offer(ord_usize, final_score, name);
+                }
+            }
+
+            if has_raw_paths {
+                if let Some(pcsr) = read.parent_csr_if_ready() {
+                    for &ordinal in &pcsr.raw_path_ordinals {
+                        if let Some(record) = records.get(ordinal as usize) {
+                            scan_raw_path_stage1a(
+                                read,
+                                ordinal as usize,
+                                record,
+                                query,
+                                filter,
+                                passthrough,
+                                ext_matcher.as_ref(),
+                                has_wildcard,
+                                all_terms_ascii,
+                                case_sensitive,
+                                explicit_lock,
+                                targets_hidden,
+                                &rank_ctx,
+                                use_custom_sort,
+                                sort,
+                                &mut top_k,
+                                &mut sorted_top_k,
+                                &mut ascii_buf,
+                            );
+                        }
+                    }
+                } else {
+                    for (ordinal, record) in records.iter().enumerate() {
+                        if record.raw_path {
+                            scan_raw_path_stage1a(
+                                read,
+                                ordinal,
+                                record,
+                                query,
+                                filter,
+                                passthrough,
+                                ext_matcher.as_ref(),
+                                has_wildcard,
+                                all_terms_ascii,
+                                case_sensitive,
+                                explicit_lock,
+                                targets_hidden,
+                                &rank_ctx,
+                                use_custom_sort,
+                                sort,
+                                &mut top_k,
+                                &mut sorted_top_k,
+                                &mut ascii_buf,
+                            );
+                        }
+                    }
                 }
             }
         }
-    } else {
-        // 阶段 1B：纯目录列举模式（如 "Desktop/"、"in:src"）：先用父目录状态表快速淘汰 99%+ 非目标记录，再执行过滤器与单字节元数据评分
-        for (ordinal, record) in records.iter().enumerate() {
+    } else if matched_entry_count <= 65_536
+        && (matched_entry_count <= 4_096 || matched_entry_count <= records.len() / 8)
+    {
+        // 阶段 1B 目录驱动快路径：三通道严格互斥直出小目录及目录本体，免除百万全记录扫描
+        let pcsr = read.parent_csr();
+        let matched_list = match &stage0_plan {
+            ParentMatchPlan::Sparse(list) => list.as_slice(),
+            ParentMatchPlan::Dense { matched_list, .. } => matched_list.as_slice(),
+        };
+
+        // 通道 1：命中父目录在 ParentCsr 中的 !raw_path 记录
+        for &(pid, parent_quality) in matched_list {
+            let (base_slice, overflow_slice) = pcsr.parent_slices(pid);
+            for &ordinal in base_slice.iter().chain(overflow_slice.iter()) {
+                let ord_usize = ordinal as usize;
+                let Some(record) = records.get(ord_usize) else {
+                    continue;
+                };
+                if use_custom_sort {
+                    let key = super::sort_key_for_record(record, sort);
+                    if let Some(worst) = sorted_top_k.worst() {
+                        if key < worst.score {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ref matcher) = ext_matcher {
+                    if !matcher.matches(record.extension) {
+                        continue;
+                    }
+                }
+                let name = read.record_name(record);
+                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                    continue;
+                }
+                if use_custom_sort {
+                    let key = super::sort_key_for_record(record, sort);
+                    if let Some(view) = read.view(EntryId(ord_usize)) {
+                        sorted_top_k.offer_path(ord_usize, key, view);
+                    }
+                } else {
+                    let is_dir_self = query.is_dir_only && record.is_dir && {
+                        let parent = read.parent_text(record.path).unwrap_or("");
+                        is_target_directory_self(parent, name, query)
+                    };
+                    let base = if is_dir_self {
+                        BaseNameScore::for_exact_fast_path(name)
+                    } else if parent_quality == ParentQuality::Direct {
+                        BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0)
+                    } else {
+                        BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
+                    };
+                    let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
+                    let final_score = ranking::score_record_with_meta(
+                        base,
+                        record.is_dir,
+                        parent_depth,
+                        parent_hidden,
+                        &rank_ctx,
+                        targets_hidden,
+                        0,
+                    );
+                    top_k.offer(ord_usize, final_score, name);
+                }
+            }
+        }
+
+        // 通道 2：`is_dir_only` 目标目录本体补扫（经 RankedIndex::exact_bucket O(log U) 定位）
+        if query.is_dir_only && !query.path_candidates.is_empty() {
+            let leaves = target_dir_leaves(query);
+            if !leaves.is_empty() {
+                let matched_pids_sorted = build_sorted_matched_pids(matched_list);
+                for name_id in dir_candidate_name_ids(read, query, &leaves) {
+                    let Some(name) = read.name_text(name_id) else {
+                        continue;
+                    };
+                    let entries = query_index.entries(name_id);
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    for &ordinal in entries {
+                        let ord_usize = ordinal as usize;
+                        let Some(record) = records.get(ord_usize) else {
+                            continue;
+                        };
+                        if record.raw_path
+                            || !record.is_dir
+                            || matched_pids_sorted.binary_search(&record.path).is_ok()
+                        {
+                            continue;
+                        }
+                        if use_custom_sort {
+                            let key = super::sort_key_for_record(record, sort);
+                            if let Some(worst) = sorted_top_k.worst() {
+                                if key < worst.score || (key == worst.score && name > worst.name())
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(ref matcher) = ext_matcher {
+                            if !matcher.matches(record.extension) {
+                                continue;
+                            }
+                        }
+                        if !is_target_directory_self(read.record_parent(record), name, query) {
+                            continue;
+                        }
+                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                            continue;
+                        }
+                        if use_custom_sort {
+                            let key = super::sort_key_for_record(record, sort);
+                            if let Some(view) = read.view(EntryId(ord_usize)) {
+                                sorted_top_k.offer_path(ord_usize, key, view);
+                            }
+                        } else {
+                            let base = BaseNameScore::for_exact_fast_path(name);
+                            let (parent_depth, parent_hidden) =
+                                read.record_parent_meta(record, query_index);
+                            let final_score = ranking::score_record_with_meta(
+                                base,
+                                record.is_dir,
+                                parent_depth,
+                                parent_hidden,
+                                &rank_ctx,
+                                targets_hidden,
+                                0,
+                            );
+                            top_k.offer(ord_usize, final_score, name);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 通道 3：`raw_path` 别名记录补扫
+        for &ordinal in &pcsr.raw_path_ordinals {
+            let ord_usize = ordinal as usize;
+            let Some(record) = records.get(ord_usize) else {
+                continue;
+            };
             if use_custom_sort {
                 let key = super::sort_key_for_record(record, sort);
                 if let Some(worst) = sorted_top_k.worst() {
@@ -616,21 +1427,11 @@ pub(crate) fn search_index_with_sort(
                     }
                 }
             }
-            let parent_quality = if record.raw_path {
-                let (parent, _) = read.split_record(record);
-                evaluate_parent_quality(parent, query)
-            } else {
-                parent_status
-                    .get(record.path as usize)
-                    .copied()
-                    .unwrap_or(ParentQuality::None)
-            };
-
-            let is_dir_self = query.is_dir_only && record.is_dir && {
-                let (parent, name) = read.split_record(record);
-                is_target_directory_self(parent, name, query)
-            };
-
+            let (parent, name) = read.split_record(record);
+            let parent_quality = evaluate_parent_quality(parent, query);
+            let is_dir_self = query.is_dir_only
+                && record.is_dir
+                && is_target_directory_self(parent, name, query);
             if !is_dir_self && parent_quality == ParentQuality::None {
                 continue;
             }
@@ -639,18 +1440,15 @@ pub(crate) fn search_index_with_sort(
                     continue;
                 }
             }
-            let name = read.record_name(record);
             if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
                 continue;
             }
-
             if use_custom_sort {
                 let key = super::sort_key_for_record(record, sort);
-                if let Some(view) = read.view(EntryId(ordinal)) {
-                    sorted_top_k.offer_path(ordinal, key, view);
+                if let Some(view) = read.view(EntryId(ord_usize)) {
+                    sorted_top_k.offer_path(ord_usize, key, view);
                 }
             } else {
-                // 纯目录模式（如 "Desktop/"）：直属子项取 Prefix 而非 StemExact，避免 .app 子包反向越过目录自身
                 let base = if is_dir_self {
                     BaseNameScore::for_exact_fast_path(name)
                 } else if parent_quality == ParentQuality::Direct {
@@ -668,7 +1466,204 @@ pub(crate) fn search_index_with_sort(
                     targets_hidden,
                     0,
                 );
-                top_k.offer(ordinal, final_score, name);
+                top_k.offer(ord_usize, final_score, name);
+            }
+        }
+    } else {
+        // 阶段 1B 宽目录全记录扫描：命中占比 > 50% 时转全表扫，超阈值切入常驻并行池分块归并
+        let parent_status = stage0_plan.into_status_vec(read.parent_slot_len());
+        if records.len() >= crate::search::pool::PAR_RECORDS_MIN {
+            use rayon::prelude::*;
+            let chunk_size = crate::search::pool::PAR_RECORDS_CHUNK;
+            if use_custom_sort {
+                let global_floor = AtomicU64::new(0);
+                let chunk_tops: Vec<TopK<'_, u64>> = crate::search::pool::search_pool().install(|| {
+                    records
+                        .par_chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, slice)| {
+                            let base_ord = chunk_idx * chunk_size;
+                            let mut local = TopK::new(max_results);
+                            let mut floor_cache = 0u64;
+                            for (offset, record) in slice.iter().enumerate() {
+                                let ordinal = base_ord + offset;
+                                let key = super::sort_key_for_record(record, sort);
+                                if key < floor_cache {
+                                    continue;
+                                }
+                                let parent_quality = if record.raw_path {
+                                    let (parent, _) = read.split_record(record);
+                                    evaluate_parent_quality(parent, query)
+                                } else {
+                                    parent_status
+                                        .get(record.path as usize)
+                                        .copied()
+                                        .unwrap_or(ParentQuality::None)
+                                };
+                                let is_dir_self = query.is_dir_only && record.is_dir && {
+                                    let (parent, name) = read.split_record(record);
+                                    is_target_directory_self(parent, name, query)
+                                };
+                                if !is_dir_self && parent_quality == ParentQuality::None {
+                                    continue;
+                                }
+                                if let Some(ref matcher) = ext_matcher {
+                                    if !matcher.matches(record.extension) {
+                                        continue;
+                                    }
+                                }
+                                let name = read.record_name(record);
+                                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                                    continue;
+                                }
+                                if let Some(view) = read.view(EntryId(ordinal)) {
+                                    local.offer_path(ordinal, key, view);
+                                    if let Some(worst) = local.worst() {
+                                        if worst.score > floor_cache {
+                                            global_floor
+                                                .fetch_max(worst.score, AtomicOrdering::Relaxed);
+                                        }
+                                        floor_cache = global_floor.load(AtomicOrdering::Relaxed);
+                                    }
+                                }
+                            }
+                            local
+                        })
+                        .collect()
+                });
+                for chunk_top in chunk_tops {
+                    sorted_top_k.merge(chunk_top);
+                }
+            } else {
+                let chunk_tops: Vec<TopK<'_, RankScore>> =
+                    crate::search::pool::search_pool().install(|| {
+                        records
+                            .par_chunks(chunk_size)
+                            .enumerate()
+                            .map(|(chunk_idx, slice)| {
+                                let base_ord = chunk_idx * chunk_size;
+                                let mut local = TopK::new(max_results);
+                                for (offset, record) in slice.iter().enumerate() {
+                                    let ordinal = base_ord + offset;
+                                    let parent_quality = if record.raw_path {
+                                        let (parent, _) = read.split_record(record);
+                                        evaluate_parent_quality(parent, query)
+                                    } else {
+                                        parent_status
+                                            .get(record.path as usize)
+                                            .copied()
+                                            .unwrap_or(ParentQuality::None)
+                                    };
+                                    let is_dir_self = query.is_dir_only && record.is_dir && {
+                                        let (parent, name) = read.split_record(record);
+                                        is_target_directory_self(parent, name, query)
+                                    };
+                                    if !is_dir_self && parent_quality == ParentQuality::None {
+                                        continue;
+                                    }
+                                    if let Some(ref matcher) = ext_matcher {
+                                        if !matcher.matches(record.extension) {
+                                            continue;
+                                        }
+                                    }
+                                    let name = read.record_name(record);
+                                    if !passthrough
+                                        && !filter.matches_record_in(read, record, Some(name))
+                                    {
+                                        continue;
+                                    }
+                                    let base = if is_dir_self {
+                                        BaseNameScore::for_exact_fast_path(name)
+                                    } else if parent_quality == ParentQuality::Direct {
+                                        BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0)
+                                    } else {
+                                        BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
+                                    };
+                                    let (parent_depth, parent_hidden) =
+                                        read.record_parent_meta(record, query_index);
+                                    let final_score = ranking::score_record_with_meta(
+                                        base,
+                                        record.is_dir,
+                                        parent_depth,
+                                        parent_hidden,
+                                        &rank_ctx,
+                                        targets_hidden,
+                                        0,
+                                    );
+                                    local.offer(ordinal, final_score, name);
+                                }
+                                local
+                            })
+                            .collect()
+                    });
+                for chunk_top in chunk_tops {
+                    top_k.merge(chunk_top);
+                }
+            }
+        } else {
+            for (ordinal, record) in records.iter().enumerate() {
+                if use_custom_sort {
+                    let key = super::sort_key_for_record(record, sort);
+                    if let Some(worst) = sorted_top_k.worst() {
+                        if key < worst.score {
+                            continue;
+                        }
+                    }
+                }
+                let parent_quality = if record.raw_path {
+                    let (parent, _) = read.split_record(record);
+                    evaluate_parent_quality(parent, query)
+                } else {
+                    parent_status
+                        .get(record.path as usize)
+                        .copied()
+                        .unwrap_or(ParentQuality::None)
+                };
+
+                let is_dir_self = query.is_dir_only && record.is_dir && {
+                    let (parent, name) = read.split_record(record);
+                    is_target_directory_self(parent, name, query)
+                };
+
+                if !is_dir_self && parent_quality == ParentQuality::None {
+                    continue;
+                }
+                if let Some(ref matcher) = ext_matcher {
+                    if !matcher.matches(record.extension) {
+                        continue;
+                    }
+                }
+                let name = read.record_name(record);
+                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                    continue;
+                }
+
+                if use_custom_sort {
+                    let key = super::sort_key_for_record(record, sort);
+                    if let Some(view) = read.view(EntryId(ordinal)) {
+                        sorted_top_k.offer_path(ordinal, key, view);
+                    }
+                } else {
+                    let base = if is_dir_self {
+                        BaseNameScore::for_exact_fast_path(name)
+                    } else if parent_quality == ParentQuality::Direct {
+                        BaseNameScore::for_tier_only(name, MatchTier::Prefix, 0)
+                    } else {
+                        BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
+                    };
+                    let (parent_depth, parent_hidden) =
+                        read.record_parent_meta(record, query_index);
+                    let final_score = ranking::score_record_with_meta(
+                        base,
+                        record.is_dir,
+                        parent_depth,
+                        parent_hidden,
+                        &rank_ctx,
+                        targets_hidden,
+                        0,
+                    );
+                    top_k.offer(ordinal, final_score, name);
+                }
             }
         }
     }
@@ -1001,5 +1996,103 @@ mod tests {
         let res_scope = search(&store, &q_scope, &filter, 10);
         let scope_paths: Vec<&str> = res_scope.iter().map(|r| r.entry.path.as_str()).collect();
         assert_eq!(scope_paths, vec!["/Users/u/Downloads/report.pdf"]);
+    }
+
+    #[test]
+    fn test_directory_driven_boundaries_nested_empty_raw_and_custom_sort() {
+        let mut entries = vec![
+            make_entry("Desktop", "/Users/u/Desktop", true),
+            make_entry("Desktop", "/Users/u/Desktop/Desktop", true),
+            make_entry("desktop_note.txt", "/Users/u/Desktop/desktop_note.txt", false),
+            make_entry("EmptyDir", "/Users/u/EmptyDir", true),
+            // raw_path alias (name != basename)
+            FileEntry {
+                name: "alias_only".into(),
+                path: "/Users/u/Desktop/actual_target.rs".into(),
+                is_dir: false,
+                size: 999_999,
+                modified: 1_900_000_000,
+                created_at: 100,
+                extension: "rs".into(),
+            },
+        ];
+        // 填充足够噪声目录保证目录驱动触发
+        for i in 0..4000 {
+            entries.push(FileEntry {
+                name: format!("noise_{i:04}.txt"),
+                path: format!("/synthetic/bucket_{:04}/noise_{i:04}.txt", i / 2),
+                is_dir: false,
+                size: i as u64,
+                modified: 1_700_000_000 + i as u64,
+                created_at: 100,
+                extension: "txt".into(),
+            });
+        }
+        let store = IndexStore::new();
+        store.replace(entries);
+        store.warm_query_index();
+        let read = store.read();
+        let filter = CompiledRecordFilter::default();
+
+        // 1. Desktop/: 含独立本体、嵌套目录只出现一次且不重复
+        let q_desktop = PathQuery::parse("Desktop/").unwrap();
+        let res_desktop = search_index(&read, &q_desktop, &filter, 50, false, false);
+        let desktop_paths: Vec<&str> = res_desktop.iter().map(|r| r.entry.path.as_str()).collect();
+        assert!(desktop_paths.contains(&"/Users/u/Desktop"));
+        assert_eq!(
+            desktop_paths
+                .iter()
+                .filter(|&&p| p == "/Users/u/Desktop/Desktop")
+                .count(),
+            1
+        );
+        assert!(desktop_paths.contains(&"/Users/u/Desktop/actual_target.rs"));
+
+        // 2. EmptyDir/: 空目录本体必须命中
+        let q_empty = PathQuery::parse("EmptyDir/").unwrap();
+        let res_empty = search_index(&read, &q_empty, &filter, 10, false, false);
+        assert_eq!(res_empty.len(), 1);
+        assert_eq!(res_empty[0].entry.path, "/Users/u/EmptyDir");
+
+        // 3. Stage 1A + is_dir_only: "Desktop/ desktop"
+        let q_stage1a_dir = PathQuery::parse("Desktop/ desktop").unwrap();
+        let res_1a = search_index(&read, &q_stage1a_dir, &filter, 50, false, false);
+        let paths_1a: Vec<&str> = res_1a.iter().map(|r| r.entry.path.as_str()).collect();
+        assert!(paths_1a.contains(&"/Users/u/Desktop"));
+        assert!(paths_1a.contains(&"/Users/u/Desktop/Desktop"));
+        assert!(paths_1a.contains(&"/Users/u/Desktop/desktop_note.txt"));
+
+        // 4. raw_path 别名按真实末段匹配
+        let q_raw = PathQuery::parse("in:/Users/u/Desktop actual_target").unwrap();
+        let res_raw = search_index(&read, &q_raw, &filter, 10, false, false);
+        assert_eq!(res_raw.len(), 1);
+        assert_eq!(res_raw[0].entry.path, "/Users/u/Desktop/actual_target.rs");
+
+        // 5. in: + 自定义排序 ModifiedDesc / SizeDesc
+        let q_scope = PathQuery::parse("in:/Users/u/Desktop").unwrap();
+        let res_mod = search_index_with_sort(
+            &read,
+            &q_scope,
+            &filter,
+            10,
+            false,
+            false,
+            super::super::SearchSort::ModifiedDesc,
+        );
+        assert_eq!(res_mod[0].entry.path, "/Users/u/Desktop/actual_target.rs");
+        let res_size = search_index_with_sort(
+            &read,
+            &q_scope,
+            &filter,
+            10,
+            false,
+            false,
+            super::super::SearchSort::SizeDesc,
+        );
+        assert_eq!(res_size[0].entry.path, "/Users/u/Desktop/actual_target.rs");
+
+        // 6. in:个人（混合 $HOME 绝对候选与 个人/ 相对候选，不崩溃且正常评估）
+        let q_home = PathQuery::parse("in:个人 desktop").unwrap();
+        let _ = search_index(&read, &q_home, &filter, 10, false, false);
     }
 }

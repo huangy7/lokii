@@ -487,16 +487,35 @@ impl CompiledRecordFilter {
         // 4. 编译 `in:<scope>` 作用域位掩码（使非 PathQuery 检索模式以 O(1) 查表正交复用作用域过滤）
         let has_scope_filter = !scope_candidates.is_empty();
         let (scope_parent_mask, scope_raw_path_mask) = if has_scope_filter {
-            let parent_mask = index.evaluate_parent_mask(|parent| {
-                let parent_folded = crate::cjk::fold_cow(parent);
-                crate::search::path_search::match_scope_candidates(&parent_folded, scope_candidates)
-                    .is_some()
-            });
+            let parent_mask = if index.parent_slot_len() >= crate::search::pool::PAR_PARENTS_MIN {
+                use rayon::prelude::*;
+                let slots = index.parent_slot_len();
+                let mut mask = vec![false; slots];
+                crate::search::pool::search_pool().install(|| {
+                    mask.par_chunks_mut(4_096)
+                        .enumerate()
+                        .for_each(|(chunk_idx, out)| {
+                            let base = chunk_idx * 4_096;
+                            for (offset, slot) in out.iter_mut().enumerate() {
+                                let pid = (base + offset) as u32;
+                                if let Some(parent) = index.parent_text(pid) {
+                                    *slot = crate::search::path_search::match_scope_candidates_raw(
+                                        parent,
+                                        scope_candidates,
+                                    );
+                                }
+                            }
+                        });
+                });
+                mask
+            } else {
+                index.evaluate_parent_mask(|parent| {
+                    crate::search::path_search::match_scope_candidates_raw(parent, scope_candidates)
+                })
+            };
             let raw_mask = index.evaluate_raw_path_mask(|raw| {
                 let (parent, _) = crate::compact_index::split_path(raw);
-                let parent_folded = crate::cjk::fold_cow(parent);
-                crate::search::path_search::match_scope_candidates(&parent_folded, scope_candidates)
-                    .is_some()
+                crate::search::path_search::match_scope_candidates_raw(parent, scope_candidates)
             });
             (parent_mask, raw_mask)
         } else {
