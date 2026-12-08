@@ -186,6 +186,11 @@ impl NameSignature {
     }
 
     #[inline]
+    pub(crate) fn from_raw_words(lo: u64, hi: u64) -> Self {
+        Self { lo, hi }
+    }
+
+    #[inline]
     pub fn union(self, other: Self) -> Self {
         Self {
             lo: self.lo | other.lo,
@@ -705,6 +710,17 @@ impl StringPool {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn shrink_slots(&mut self) {
+        self.data.shrink_to_fit();
+        self.slots.shrink_to_fit();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reserve_lookup(&mut self, count: usize) {
+        self.lookup.reserve(count);
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.live
     }
@@ -766,11 +782,13 @@ impl StringPool {
     }
 
     /// 池内槽位是否完全紧凑无空洞（每个槽位 ID 即其序列化序号，存盘时可免重映射直接借用 records）。
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn is_dense(&self) -> bool {
         self.free.is_empty() && self.live == self.slots.len()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn cache_strings_dense(&self) -> Vec<&str> {
         debug_assert!(self.is_dense());
         let mut strings = Vec::with_capacity(self.live);

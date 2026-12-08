@@ -29,7 +29,7 @@ pub(in crate::volume_manager) fn save_caches(inner: &Arc<RwLock<CoordinatorInner
         .into_iter()
         .map(|save| {
             let path_lock = cache::path_write_lock(&save.cache_path);
-            let _path_guard = path_lock.lock();
+            let path_guard = path_lock.lock();
             let snapshot_meta = {
                 let guard = inner.read();
                 guard
@@ -38,30 +38,32 @@ pub(in crate::volume_manager) fn save_caches(inner: &Arc<RwLock<CoordinatorInner
                     .find(|s| s.volume_id == save.volume_id && s.generation == save.generation)
                     .map(|s| (s.cache_seq, s.saved_cache_seq, s.dirty_cache, s.checkpoint()))
             };
-            let outcome = match snapshot_meta {
-                None => SaveOutcome::Skipped,
+            let (outcome, remmap_ready) = match snapshot_meta {
+                None => (SaveOutcome::Skipped, None),
                 Some((current_seq, saved_seq, dirty_cache, _))
                     if !dirty_cache && saved_seq >= save.cache_seq && saved_seq >= current_seq =>
                 {
-                    SaveOutcome::AlreadySaved
+                    (SaveOutcome::AlreadySaved, None)
                 }
                 Some((current_seq, _, _, current_cp)) => {
                     let target_seq = current_seq.max(save.cache_seq);
-                    // 仅在短读锁内完成内存字节编码，立即释放读锁后再落盘与 sync_data()，避免阻塞增量写入与并发搜索
-                    let encoded = {
-                        let guard = save.store.read();
-                        cache::encode_compact(&guard)
-                    };
-                    match cache::save_encoded_compact_unlocked(
-                        &encoded,
+                    // 在已持有的路径锁内流式落盘并提交 v7 文件，释放路径锁后再尝试 remmap，防止锁序反转
+                    match save.store.persist_v7_stage_and_commit_unlocked(
                         current_cp.or(save.checkpoint),
+                        None,
                         &save.cache_path,
+                        crate::indexer::REMMAP_MIN_ENTRIES,
+                        || true,
                     ) {
-                        Ok(()) => SaveOutcome::Saved { cache_seq: target_seq },
-                        Err(_) => SaveOutcome::Failed,
+                        Ok(remmap) => (SaveOutcome::Saved { cache_seq: target_seq }, remmap),
+                        Err(_) => (SaveOutcome::Failed, None),
                     }
                 }
             };
+            drop(path_guard);
+            if let Some((epoch, base)) = remmap_ready {
+                save.store.try_remmap_if_epoch_matches(epoch, base);
+            }
             CacheSaveFinished {
                 volume_id: save.volume_id,
                 generation: save.generation,

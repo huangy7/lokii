@@ -15,14 +15,18 @@ pub enum SearchSort {
 }
 
 #[inline]
-pub(crate) fn sort_key_for_record(record: &crate::compact_index::CompactRecord, sort: SearchSort) -> u64 {
+pub(crate) fn sort_key_for_store(
+    store: crate::compact_index::RecordStore<'_>,
+    ordinal: usize,
+    sort: SearchSort,
+) -> u64 {
     match sort {
-        SearchSort::SizeDesc => record.size,
-        SearchSort::SizeAsc => u64::MAX - record.size,
-        SearchSort::ModifiedDesc => record.modified,
-        SearchSort::ModifiedAsc => u64::MAX - record.modified,
-        SearchSort::CreatedDesc => record.created_at,
-        SearchSort::CreatedAsc => u64::MAX - record.created_at,
+        SearchSort::SizeDesc => store.size(ordinal),
+        SearchSort::SizeAsc => u64::MAX - store.size(ordinal),
+        SearchSort::ModifiedDesc => store.modified(ordinal),
+        SearchSort::ModifiedAsc => u64::MAX - store.modified(ordinal),
+        SearchSort::CreatedDesc => store.created_at(ordinal),
+        SearchSort::CreatedAsc => u64::MAX - store.created_at(ordinal),
         SearchSort::Relevance => 0,
     }
 }

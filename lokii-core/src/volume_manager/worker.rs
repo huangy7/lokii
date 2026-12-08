@@ -336,6 +336,9 @@ pub(in crate::volume_manager) fn execute_scan_job(
             }
             // Pre-build search query structures off-lock before touching the slot.
             compact.warm_query_index();
+            if compact.len() >= 65_536 {
+                crate::memory::release_allocator_memory();
+            }
             WorkerEvent::ScanSucceeded(Box::new(ScanSuccess {
                 job,
                 compact,

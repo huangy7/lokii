@@ -271,8 +271,10 @@ fn idle_service_persisting<P: Fn(&[u8], crate::cache::Checkpoint, &PrimaryScopeS
         history_paths: 0,
         dirty: false,
         last_persist: Instant::now(),
+        last_mutation_at: Instant::now(),
         unpersisted_events: 0,
         primary_volumes_dir: None,
+        persist_v7_path: None,
         last_index_config: config.index,
         on_config_updated: None,
         on_reconcile_progress: None,
@@ -1369,6 +1371,7 @@ fn primary_watcher_isolates_volumes_and_forwards_config_updates() {
         scan_lock,
         WatcherOptions {
             cache_dir,
+            persist_v7_path: None,
             on_config_updated: Some(Arc::new(move |_| {
                 callback_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })),
@@ -1573,8 +1576,10 @@ fn incremental_oracle_matches_fresh_scan_across_mutations_and_guards_halfway_per
         history_paths: 0,
         dirty: false,
         last_persist: Instant::now(),
+        last_mutation_at: Instant::now(),
         unpersisted_events: 0,
         primary_volumes_dir: None,
+        persist_v7_path: None,
         last_index_config: cfg.index.clone(),
         on_config_updated: None,
         on_reconcile_progress: None,
@@ -1713,8 +1718,10 @@ fn poll_scope_aba_revert_and_redirect_before_flush_preserves_pruned_root() {
         history_paths: 0,
         dirty: false,
         last_persist: Instant::now(),
+        last_mutation_at: Instant::now(),
         unpersisted_events: 0,
         primary_volumes_dir: None,
+        persist_v7_path: None,
         last_index_config: cfg.index.clone(),
         on_config_updated: None,
         on_reconcile_progress: None,
@@ -1837,8 +1844,10 @@ fn root_move_and_in_place_replace_events_clean_or_rescan_root() {
         history_paths: 0,
         dirty: false,
         last_persist: Instant::now(),
+        last_mutation_at: Instant::now(),
         unpersisted_events: 0,
         primary_volumes_dir: None,
+        persist_v7_path: None,
         last_index_config: cfg.index.clone(),
         on_config_updated: None,
         on_reconcile_progress: None,
@@ -2017,8 +2026,10 @@ fn poll_scope_preserves_upgrade_and_event_rescans_across_noop_prune_and_incremen
         history_paths: 0,
         dirty: false,
         last_persist: Instant::now(),
+        last_mutation_at: Instant::now(),
         unpersisted_events: 0,
         primary_volumes_dir: None,
+        persist_v7_path: None,
         last_index_config: cfg.index.clone(),
         on_config_updated: None,
         on_reconcile_progress: None,
@@ -2052,4 +2063,46 @@ fn poll_scope_preserves_upgrade_and_event_rescans_across_noop_prune_and_incremen
     service.flush();
     assert!(indexed(&store, &wrapper_file));
     assert!(!service.pending_snapshot_active.load(Ordering::Acquire));
+}
+
+#[test]
+fn persist_if_due_auto_remmaps_heap_back_to_mmap_v7_after_quiet() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let v7_path = root.join("auto_remmap.cache");
+
+    let store = IndexStore::new();
+    let items: Vec<FileEntry> = (0..32)
+        .map(|i| {
+            make_entry(
+                &format!("item_{i:02}.rs"),
+                &root.join(format!("item_{i:02}.rs")).to_string_lossy(),
+                false,
+            )
+        })
+        .collect();
+    store.replace(items);
+    assert!(!store.read().is_mmap_v7());
+
+    let mut service = idle_service_persisting(&store, &root, |_, _, _| {});
+    service.persist_v7_path = Some(v7_path.clone());
+    service.dirty = false;
+
+    // 1. 尚在静默/冷却窗口内：不触发自动重落盘
+    service.last_mutation_at = Instant::now();
+    service.last_persist = Instant::now();
+    service.persist_if_due_with_min(16);
+    assert!(!store.read().is_mmap_v7());
+    assert!(!v7_path.exists());
+
+    // 2. 静默窗口与冷却均已满足：自动流式写盘并原地切回 MmapV7，无需等待 12 小时 PERSIST_EVERY
+    service.last_mutation_at = Instant::now() - HEAP_REMMAP_QUIET - Duration::from_secs(1);
+    service.last_persist = Instant::now() - HEAP_REMMAP_COOLDOWN - Duration::from_secs(1);
+    service.persist_if_due_with_min(16);
+    assert!(v7_path.exists());
+    assert!(
+        store.read().is_mmap_v7(),
+        "large heap index must automatically remmap back to MmapV7 after quiet window"
+    );
+    assert_eq!(store.len(), 32);
 }

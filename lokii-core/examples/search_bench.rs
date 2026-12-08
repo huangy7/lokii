@@ -90,8 +90,48 @@ struct BenchReport {
     warm_ms: f64,
     warmup_iters: usize,
     bench_iters: usize,
+    #[serde(default)]
+    v7_file_bytes: Option<u64>,
+    #[serde(default)]
+    hot_open_ms: Option<f64>,
+    #[serde(default)]
+    first_query_ms: Option<f64>,
+    #[serde(default)]
+    idle_rss_mb: Option<f64>,
+    #[serde(default)]
+    post_bench_rss_mb: Option<f64>,
+    #[serde(default)]
+    v7_sections: Option<Vec<(String, usize)>>,
     memory: MemoryReport,
     cases: Vec<CaseReport>,
+}
+
+#[cfg(target_os = "macos")]
+fn current_rss_bytes() -> Option<u64> {
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<libc::mach_task_basic_info>()
+            / std::mem::size_of::<libc::natural_t>())
+            as libc::mach_msg_type_number_t;
+        #[allow(deprecated)]
+        let task = libc::mach_task_self();
+        let kr = libc::task_info(
+            task,
+            libc::MACH_TASK_BASIC_INFO,
+            (&mut info as *mut libc::mach_task_basic_info) as libc::task_info_t,
+            &mut count,
+        );
+        if kr == libc::KERN_SUCCESS {
+            Some(info.resident_size as u64)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_rss_bytes() -> Option<u64> {
+    None
 }
 
 struct SplitMix64(u64);
@@ -541,13 +581,14 @@ fn sample_real_cache_specs(store: &IndexStore) -> Vec<BenchCaseSpec> {
                 *ext_counts.entry(ext).or_insert(0) += 1;
             }
         }
-        if view.parent.len() > 2 && view.parent.starts_with('/') && !view.parent.contains(' ') {
-            let trimmed = view.parent.trim_end_matches('/');
+        let parent = view.parent_cow();
+        if parent.len() > 2 && parent.starts_with('/') && !parent.contains(' ') {
+            let trimmed = parent.trim_end_matches('/');
             if !trimmed.is_empty() {
                 *parent_counts.entry(trimmed.to_string()).or_insert(0) += 1;
             }
         }
-        for seg in view.parent.split('/').filter(|s| s.len() >= 3 && s.is_ascii() && !s.contains(' ')) {
+        for seg in parent.split('/').filter(|s| s.len() >= 3 && s.is_ascii() && !s.contains(' ')) {
             *rel_seg_counts.entry(seg.to_string()).or_insert(0) += 1;
         }
         for tok in view
@@ -966,6 +1007,27 @@ fn print_summary(report: &BenchReport) {
         report.memory.total_estimated_bytes as f64 / (1024.0 * 1024.0),
         report.memory.query_index_bytes as f64 / (1024.0 * 1024.0),
     );
+    if report.v7_file_bytes.is_some()
+        || report.hot_open_ms.is_some()
+        || report.idle_rss_mb.is_some()
+    {
+        println!(
+            "V7 metrics: file={:.2}MB hot_open={:.3}ms first_query={:.3}ms idle_rss={:.2}MB post_rss={:.2}MB",
+            report.v7_file_bytes.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+            report.hot_open_ms.unwrap_or(0.0),
+            report.first_query_ms.unwrap_or(0.0),
+            report.idle_rss_mb.unwrap_or(0.0),
+            report.post_bench_rss_mb.unwrap_or(0.0),
+        );
+    }
+    if let Some(secs) = &report.v7_sections {
+        let total: usize = secs.iter().map(|(_, b)| *b).sum();
+        print!("V7 sections ({:.2} MB payload):", total as f64 / (1024.0 * 1024.0));
+        for (name, bytes) in secs {
+            print!(" {}={:.2}MB", name, *bytes as f64 / (1024.0 * 1024.0));
+        }
+        println!();
+    }
     println!(
         "{:<28} {:>5} | {:>9} | {:>9} | {:>9} | {:>6} | {:<16} | Query",
         "Case", "Lim", "p50", "p95", "max", "Hits", "Fingerprint"
@@ -994,64 +1056,162 @@ fn main() {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(15)
         .max(1);
+    let use_mmap_v7 = args.iter().any(|a| a == "--mmap-v7");
+    let v7_cache_arg = flag_val("--v7-cache");
+    let v7_out_arg = flag_val("--v7-out");
 
     let store = IndexStore::new();
-    let (track, shape_str, cache_path_used, build_ms, specs) = if let Some(cache_arg) =
-        flag_val("--cache")
-    {
-        let resolved: PathBuf = if cache_arg == "default" {
-            lokii_core::cache::cache_path()
+    let mut v7_file_bytes: Option<u64> = None;
+    let mut hot_open_ms: Option<f64> = None;
+    let mut idle_rss_mb: Option<f64> = None;
+
+    let (track, shape_str, cache_path_used, build_ms, specs, need_sample_real_after_open) =
+        if let Some(ref v7_arg) = v7_cache_arg {
+            let resolved: PathBuf = PathBuf::from(v7_arg);
+            let file_bytes = std::fs::metadata(&resolved).map(|m| m.len()).ok();
+            let t0 = Instant::now();
+            let (compact, _ckpt) = lokii_core::cache::load_compact(&resolved).unwrap_or_else(|e| {
+                eprintln!("failed to load v7 cache `{}`: {e}", resolved.display());
+                std::process::exit(2);
+            });
+            let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            store.replace_compact(compact);
+            hot_open_ms = Some(open_ms);
+            v7_file_bytes = file_bytes;
+            idle_rss_mb = current_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
+            if let Some(raw_shape) = flag_val("--shape") {
+                let shape = BenchShape::parse(&raw_shape);
+                (
+                    "v7_cache".to_string(),
+                    shape.as_str().to_string(),
+                    Some(resolved.display().to_string()),
+                    open_ms,
+                    synthetic_case_specs(shape),
+                    false,
+                )
+            } else {
+                (
+                    "v7_cache".to_string(),
+                    "cache".to_string(),
+                    Some(resolved.display().to_string()),
+                    open_ms,
+                    Vec::new(),
+                    true,
+                )
+            }
+        } else if let Some(cache_arg) = flag_val("--cache") {
+            let resolved: PathBuf = if cache_arg == "default" {
+                lokii_core::cache::cache_path()
+            } else {
+                PathBuf::from(&cache_arg)
+            };
+            let t0 = Instant::now();
+            let (compact, _ckpt) = lokii_core::cache::load_compact(&resolved).unwrap_or_else(|e| {
+                eprintln!("failed to load cache `{}`: {e}", resolved.display());
+                std::process::exit(2);
+            });
+            store.replace_compact(compact);
+            let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let specs = sample_real_cache_specs(&store);
+            (
+                "real_cache".to_string(),
+                "cache".to_string(),
+                Some(resolved.display().to_string()),
+                build_ms,
+                specs,
+                false,
+            )
         } else {
-            PathBuf::from(&cache_arg)
+            let count = flag_val("--entries")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(500_000);
+            let shape = BenchShape::parse(
+                flag_val("--shape")
+                    .as_deref()
+                    .unwrap_or("realistic"),
+            );
+            let entries = generate_synthetic_entries(count, shape);
+            let t0 = Instant::now();
+            store.replace(entries);
+            let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let specs = synthetic_case_specs(shape);
+            (
+                "synthetic".to_string(),
+                shape.as_str().to_string(),
+                None,
+                build_ms,
+                specs,
+                false,
+            )
         };
-        let t0 = Instant::now();
-        let (compact, _ckpt) = lokii_core::cache::load_compact(&resolved).unwrap_or_else(|e| {
-            eprintln!("failed to load cache `{}`: {e}", resolved.display());
+
+    let _temp_v7_dir;
+    if use_mmap_v7 && v7_cache_arg.is_none() {
+        let out_path = if let Some(ref custom) = v7_out_arg {
+            _temp_v7_dir = None;
+            PathBuf::from(custom)
+        } else {
+            let td = tempfile::tempdir().expect("create temp v7 dir");
+            let p = td.path().join("bench_v7.cache");
+            _temp_v7_dir = Some(td);
+            p
+        };
+        {
+            let guard = store.read();
+            lokii_core::cache::save_compact(&guard, None, &out_path).unwrap_or_else(|e| {
+                eprintln!("failed to save v7 cache `{}`: {e}", out_path.display());
+                std::process::exit(2);
+            });
+        }
+        v7_file_bytes = std::fs::metadata(&out_path).map(|m| m.len()).ok();
+        store.replace(Vec::new());
+        let open_t0 = Instant::now();
+        let (v7_compact, _) = lokii_core::cache::load_compact(&out_path).unwrap_or_else(|e| {
+            eprintln!("failed to reopen v7 cache `{}`: {e}", out_path.display());
             std::process::exit(2);
         });
-        store.replace_compact(compact);
-        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let specs = sample_real_cache_specs(&store);
-        (
-            "real_cache".to_string(),
-            "cache".to_string(),
-            Some(resolved.display().to_string()),
-            build_ms,
-            specs,
-        )
+        hot_open_ms = Some(open_t0.elapsed().as_secs_f64() * 1000.0);
+        store.replace_compact(v7_compact);
+        idle_rss_mb = current_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
     } else {
-        let count = flag_val("--entries")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(500_000);
-        let shape = BenchShape::parse(
-            flag_val("--shape")
-                .as_deref()
-                .unwrap_or("realistic"),
-        );
-        let entries = generate_synthetic_entries(count, shape);
-        let t0 = Instant::now();
-        store.replace(entries);
-        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let specs = synthetic_case_specs(shape);
-        (
-            "synthetic".to_string(),
-            shape.as_str().to_string(),
-            None,
-            build_ms,
-            specs,
-        )
+        _temp_v7_dir = None;
+    }
+
+    let specs = if need_sample_real_after_open {
+        sample_real_cache_specs(&store)
+    } else {
+        specs
     };
 
     let warm_t0 = Instant::now();
     store.warm_query_index();
     let warm_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
 
+    let first_query_ms = specs.first().map(|spec0| {
+        let req0 = SearchRequest {
+            query: &spec0.query,
+            mode: spec0.mode,
+            filter: QueryFilter::default(),
+            case_sensitivity: spec0.case_sensitivity,
+            max_results: 50,
+            sort: spec0.sort,
+        };
+        let fq_t0 = Instant::now();
+        let out0 = search_store(&store, &req0);
+        std::hint::black_box(&out0.results);
+        fq_t0.elapsed().as_secs_f64() * 1000.0
+    });
+
     let cases = run_bench_cases(&store, &specs, warmup_iters, bench_iters);
+    let post_bench_rss_mb = current_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
 
     let read = store.read();
     let entries = read.len();
     let (unique_names, unique_parents, _, _) = read.pool_counts();
     let memory = MemoryReport::from(read.memory_stats());
+    let v7_sections = read
+        .v7_section_sizes()
+        .map(|secs| secs.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
     drop(read);
 
     let report = BenchReport {
@@ -1065,6 +1225,12 @@ fn main() {
         warm_ms,
         warmup_iters,
         bench_iters,
+        v7_file_bytes,
+        hot_open_ms,
+        first_query_ms,
+        idle_rss_mb,
+        post_bench_rss_mb,
+        v7_sections,
         memory,
         cases,
     };

@@ -292,11 +292,11 @@ fn search_index_tokens_inner(
             pattern.score(haystack, matcher)
         })
     };
-    let ranked = read.ranked_index();
+    let ranked = read.ranked_handle();
     let passthrough = filter.is_passthrough();
     let allow_dirs = filter.allow_dirs();
-    let query_index = read.query_index();
-    let records = read.records();
+    let query_view = read.query_view();
+    let store = read.record_store();
     let matches: Vec<_> = if sort != super::SearchSort::Relevance {
         if raw_order_excluding.is_none() {
             super::rank_unique_names_sorted(
@@ -312,8 +312,11 @@ fn search_index_tokens_inner(
             .collect()
         } else {
             let seen = raw_order_excluding.unwrap();
-            let has_overlay = query_index.has_overlay();
-            let eval_custom_chunk = |ids: &[u32],
+            let has_overlay = query_view.has_overlay();
+            let has_sig = req != crate::string_pool::NameSignature::default();
+            let col_plan = has_sig
+                .then(|| crate::compact_index::ColumnarQueryPlan::compile(ranked.col_sigs(), req));
+            let eval_custom_chunk = |ids: crate::compact_index::OrderedNameIds<'_>,
                                      skip_overlay: bool,
                                      floor: Option<&std::sync::atomic::AtomicU64>|
              -> super::top_k::TopK<'_, u64> {
@@ -321,18 +324,18 @@ fn search_index_tokens_inner(
                 let mut path = String::new();
                 let mut floor_cache =
                     floor.map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
-                for &name_id in ids {
+                for name_id in ids.iter() {
                     if skip_overlay {
-                        if has_overlay && query_index.is_overlay_name(name_id) {
+                        if has_overlay && query_view.is_overlay_name(name_id) {
                             continue;
                         }
-                    } else if !query_index.is_ready(name_id) {
+                    } else if !query_view.is_ready(name_id) {
                         continue;
                     }
-                    if !query_index.signature_at(name_id).contains(req) {
+                    if has_sig && !query_view.matches_sig(name_id, req, col_plan.as_ref()) {
                         continue;
                     }
-                    let entries = query_index.entries(name_id);
+                    let entries = query_view.entries(name_id);
                     if entries.is_empty() {
                         continue;
                     }
@@ -342,20 +345,17 @@ fn search_index_tokens_inner(
                     let folded = if name.is_ascii() {
                         None
                     } else {
-                        query_index.folded(name_id)
+                        query_view.folded(name_id)
                     };
                     if score_name(name, folded).is_none() {
                         continue;
                     }
                     for &ordinal in entries {
                         let ord_usize = ordinal as usize;
-                        let Some(record) = records.get(ord_usize) else {
+                        let Some(hot) = store.get_hot(ord_usize) else {
                             continue;
                         };
-                        if record.is_tombstone() {
-                            continue;
-                        }
-                        let key = super::sort_key_for_record(record, sort);
+                        let key = super::sort_key_for_store(store, ord_usize, sort);
                         if key < floor_cache {
                             continue;
                         }
@@ -364,7 +364,7 @@ fn search_index_tokens_inner(
                                 continue;
                             }
                         }
-                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                        if !passthrough && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name)) {
                             continue;
                         }
                         let Some(view) = read.view(crate::compact_index::EntryId(ord_usize)) else {
@@ -388,17 +388,25 @@ fn search_index_tokens_inner(
                 local
             };
 
-            let mut top = if ranked.ranked_names.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
+            let all_ids = ranked.ordered_all();
+            let mut top = if all_ids.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
                 use rayon::prelude::*;
                 use std::sync::atomic::AtomicU64;
 
                 let global_floor = AtomicU64::new(0);
+                let chunk_size = super::pool::PAR_UNIQUE_NAMES_CHUNK;
+                let num_chunks = all_ids.len().div_ceil(chunk_size);
                 let chunk_tops: Vec<super::top_k::TopK<'_, u64>> =
                     super::pool::search_pool().install(|| {
-                        ranked
-                            .ranked_names
-                            .par_chunks(super::pool::PAR_UNIQUE_NAMES_CHUNK)
-                            .map(|chunk| eval_custom_chunk(chunk, true, Some(&global_floor)))
+                        (0..num_chunks)
+                            .into_par_iter()
+                            .map(|ci| {
+                                let chunk = all_ids.slice(
+                                    ci * chunk_size,
+                                    ((ci + 1) * chunk_size).min(all_ids.len()),
+                                );
+                                eval_custom_chunk(chunk, true, Some(&global_floor))
+                            })
                             .collect()
                     });
                 let mut merged = super::top_k::TopK::new(max_results);
@@ -407,10 +415,14 @@ fn search_index_tokens_inner(
                 }
                 merged
             } else {
-                eval_custom_chunk(&ranked.ranked_names, true, None)
+                eval_custom_chunk(all_ids, true, None)
             };
             if has_overlay {
-                top.merge(eval_custom_chunk(query_index.overlay_names(), false, None));
+                top.merge(eval_custom_chunk(
+                    crate::compact_index::OrderedNameIds::Slice(query_view.overlay_names()),
+                    false,
+                    None,
+                ));
             }
             top.finish()
                 .into_iter()
@@ -418,11 +430,12 @@ fn search_index_tokens_inner(
                 .collect()
         }
     } else if let Some(seen) = raw_order_excluding {
-        let plan = crate::compact_index::ColumnarQueryPlan::compile(&ranked.col_sigs, req);
+        let col_sigs = ranked.col_sigs();
+        let plan = crate::compact_index::ColumnarQueryPlan::compile(col_sigs, req);
         let unconstrained = plan.is_unconstrained();
-        let has_overlay = query_index.has_overlay();
-        let total_names = ranked.ranked_names.len();
-        let words = ranked.col_sigs.words;
+        let has_overlay = query_view.has_overlay();
+        let total_names = ranked.len();
+        let words = col_sigs.words;
 
         let eval_raw_words = |w_start: usize,
                               w_end: usize,
@@ -443,22 +456,22 @@ fn search_index_tokens_inner(
                 let mut mask = if unconstrained {
                     valid
                 } else {
-                    plan.match_word(&ranked.col_sigs, w, valid)
+                    plan.match_word(col_sigs, w, valid)
                 };
                 while mask != 0 {
                     let bit = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let name_id = ranked.ranked_names[w * 64 + bit];
-                    if has_overlay && query_index.is_overlay_name(name_id) {
+                    let name_id = ranked.rank_name_id(w * 64 + bit);
+                    if has_overlay && query_view.is_overlay_name(name_id) {
                         continue;
                     }
                     let Some(name) = read.name_text(name_id) else {
                         continue;
                     };
-                    let folded = if ranked.name_meta[name_id as usize].is_ascii() {
+                    let folded = if ranked.name_meta(name_id).is_ascii() {
                         None
                     } else {
-                        query_index.folded(name_id)
+                        query_view.folded(name_id)
                     };
                     let Some(raw_score) = score_name(name, folded) else {
                         continue;
@@ -471,13 +484,12 @@ fn search_index_tokens_inner(
                             continue;
                         }
                     }
-                    for &ordinal in query_index.entries(name_id) {
+                    for &ordinal in query_view.entries(name_id) {
                         let ordinal = ordinal as usize;
-                        let record = &records[ordinal];
-                        if record.is_tombstone() {
+                        let Some(hot) = store.get_hot(ordinal) else {
                             continue;
-                        }
-                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                        };
+                        if !passthrough && !filter.matches_hot_in(read, store, ordinal, hot, Some(name)) {
                             continue;
                         }
                         let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) else {
@@ -532,14 +544,14 @@ fn search_index_tokens_inner(
             let mut ov_local = super::top_k::TopK::new(max_results);
             let mut path = String::new();
             let has_sig = req != crate::string_pool::NameSignature::default();
-            for &name_id in query_index.overlay_names() {
-                if !query_index.is_ready(name_id) {
+            for &name_id in query_view.overlay_names() {
+                if !query_view.is_ready(name_id) {
                     continue;
                 }
-                if has_sig && !query_index.signature_at(name_id).contains(req) {
+                if has_sig && !query_view.matches_sig(name_id, req, None) {
                     continue;
                 }
-                let entries = query_index.entries(name_id);
+                let entries = query_view.entries(name_id);
                 if entries.is_empty() {
                     continue;
                 }
@@ -549,7 +561,7 @@ fn search_index_tokens_inner(
                 let folded = if name.is_ascii() {
                     None
                 } else {
-                    query_index.folded(name_id)
+                    query_view.folded(name_id)
                 };
                 let Some(raw_score) = score_name(name, folded) else {
                     continue;
@@ -561,11 +573,10 @@ fn search_index_tokens_inner(
                 }
                 for &ordinal in entries {
                     let ordinal = ordinal as usize;
-                    let record = &records[ordinal];
-                    if record.is_tombstone() {
+                    let Some(hot) = store.get_hot(ordinal) else {
                         continue;
-                    }
-                    if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                    };
+                    if !passthrough && !filter.matches_hot_in(read, store, ordinal, hot, Some(name)) {
                         continue;
                     }
                     let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) else {
@@ -585,13 +596,13 @@ fn search_index_tokens_inner(
         top.finish()
             .into_iter()
             .map(|candidate| {
-                let record = &records[candidate.ordinal];
-                let name = read.record_name(record);
+                let hot = store.get_hot(candidate.ordinal).unwrap();
+                let name = read.record_name_hot(hot);
                 let base = super::ranking::BaseNameScore::for_fuzzy(name, candidate.score);
-                let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
+                let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                 let display_score = super::ranking::score_record_with_meta(
                     base,
-                    record.is_dir,
+                    hot.is_dir,
                     parent_depth,
                     parent_hidden,
                     &rank_ctx,
@@ -614,7 +625,7 @@ fn search_index_tokens_inner(
             |_name_id, name, folded| {
                 score_name(name, folded).map(|raw| super::ranking::BaseNameScore::for_fuzzy(name, raw))
             },
-            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+            |ord, hot, name| passthrough || filter.matches_hot_in(read, store, ord, hot, Some(name)),
         );
         super::rank_ranked_names_relevance_columnar(
             read,
@@ -642,7 +653,7 @@ fn search_index_tokens_inner(
             |_name_id, name, folded| {
                 score_name(name, folded).map(|raw| super::ranking::BaseNameScore::for_fuzzy(name, raw))
             },
-            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+            |ord, hot, name| passthrough || filter.matches_hot_in(read, store, ord, hot, Some(name)),
         )
         .finish()
         .into_iter()

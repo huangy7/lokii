@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::indexer::FileEntry;
@@ -114,10 +114,104 @@ impl CompactRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HotRecord {
+    pub(crate) name: u32,
+    pub(crate) path: u32,
+    pub(crate) extension: u32,
+    pub(crate) raw_path: bool,
+    pub(crate) is_dir: bool,
+}
+
+impl HotRecord {
+    #[inline]
+    pub(crate) fn from_compact(record: &CompactRecord) -> Self {
+        Self {
+            name: record.name,
+            path: record.path,
+            extension: record.extension,
+            raw_path: record.raw_path,
+            is_dir: record.is_dir,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RecordStore<'a> {
+    Heap(&'a [CompactRecord]),
+    MmapV7(&'a MmapV7State),
+}
+
+#[allow(dead_code)]
+impl<'a> RecordStore<'a> {
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Heap(records) => records.len(),
+            Self::MmapV7(state) => state.total_record_slots(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn is_tombstone(self, ordinal: usize) -> bool {
+        match self {
+            Self::Heap(records) => records
+                .get(ordinal)
+                .map_or(true, CompactRecord::is_tombstone),
+            Self::MmapV7(state) => state.is_tombstone(ordinal),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_hot(self, ordinal: usize) -> Option<HotRecord> {
+        match self {
+            Self::Heap(records) => {
+                let rec = records.get(ordinal)?;
+                if rec.is_tombstone() {
+                    return None;
+                }
+                Some(HotRecord::from_compact(rec))
+            }
+            Self::MmapV7(state) => state.get_hot(ordinal),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn size(self, ordinal: usize) -> u64 {
+        match self {
+            Self::Heap(records) => records.get(ordinal).map_or(0, |r| r.size),
+            Self::MmapV7(state) => state.size(ordinal),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn modified(self, ordinal: usize) -> u64 {
+        match self {
+            Self::Heap(records) => records.get(ordinal).map_or(0, |r| r.modified),
+            Self::MmapV7(state) => state.modified(ordinal),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn created_at(self, ordinal: usize) -> u64 {
+        match self {
+            Self::Heap(records) => records.get(ordinal).map_or(0, |r| r.created_at),
+            Self::MmapV7(state) => state.created_at(ordinal),
+        }
+    }
+}
+
+pub use crate::dir_tree::{DirTree, ParentRef};
+
 #[derive(Clone, Copy)]
 pub struct EntryView<'a> {
     pub name: &'a str,
-    pub parent: &'a str,
+    pub parent: ParentRef<'a>,
     pub extension: &'a str,
     pub is_dir: bool,
     pub size: u64,
@@ -140,7 +234,7 @@ impl<'a> EntryView<'a> {
     ) -> Self {
         Self {
             name,
-            parent,
+            parent: ParentRef::Slice(parent),
             extension,
             is_dir,
             size,
@@ -154,12 +248,24 @@ impl<'a> EntryView<'a> {
     pub(crate) fn raw_path(&self) -> Option<&'a str> {
         self.raw_path
     }
+
+    #[inline]
+    pub fn parent_into(&self, output: &mut String) {
+        output.clear();
+        self.parent.format_into(output);
+    }
+
+    #[inline]
+    pub fn parent_cow(&self) -> std::borrow::Cow<'a, str> {
+        self.parent.to_cow()
+    }
+
     pub fn path_into(&self, output: &mut String) {
         output.clear();
         if let Some(path) = self.raw_path {
             output.push_str(path);
         } else {
-            output.push_str(self.parent);
+            self.parent.format_into(output);
             output.push_str(self.name);
         }
     }
@@ -167,17 +273,28 @@ impl<'a> EntryView<'a> {
     pub fn path_equals(&self, path: &str) -> bool {
         match self.raw_path {
             Some(raw) => raw == path,
-            None => path.strip_prefix(self.parent) == Some(self.name),
+            None => path
+                .strip_suffix(self.name)
+                .is_some_and(|prefix| self.parent.equals_bytes(prefix.as_bytes())),
         }
     }
 
     pub fn path_starts_with(&self, prefix: &str) -> bool {
         match self.raw_path {
             Some(raw) => raw.starts_with(prefix),
-            None if prefix.len() <= self.parent.len() => self.parent.starts_with(prefix),
-            None => prefix
-                .strip_prefix(self.parent)
-                .is_some_and(|suffix| self.name.starts_with(suffix)),
+            None => {
+                if self.parent.starts_with_bytes(prefix.as_bytes()) {
+                    return true;
+                }
+                let mut parent_buf = String::new();
+                self.parent.format_into(&mut parent_buf);
+                if prefix.len() <= parent_buf.len() {
+                    return false;
+                }
+                prefix
+                    .strip_prefix(parent_buf.as_str())
+                    .is_some_and(|suffix| self.name.starts_with(suffix))
+            }
         }
     }
 
@@ -196,6 +313,7 @@ impl<'a> EntryView<'a> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct CsrBucket<'a> {
     pub(crate) entries: &'a [u32],
     pub(crate) non_hidden_len: usize,
@@ -206,6 +324,7 @@ const FLAG_IS_NAME_HIDDEN: u8 = 1 << 0;
 const FLAG_HAS_DIR: u8 = 1 << 1;
 const FLAG_IS_APP_BUNDLE: u8 = 1 << 2;
 const FLAG_IS_ASCII: u8 = 1 << 3;
+pub(crate) const FLAG_CSR_MIXED_HIDDEN: u8 = 1 << 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -268,7 +387,25 @@ pub(crate) struct ColumnarSignatures {
     pub(crate) popcounts: [u32; 128],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnarRef<'a> {
+    pub(crate) words: usize,
+    pub(crate) planes: &'a [u64],
+    pub(crate) popcounts: &'a [u32; 128],
+    pub(crate) plane_slots: Option<&'a [u16; 128]>,
+}
+
 impl ColumnarSignatures {
+    #[inline]
+    pub(crate) fn as_ref(&self) -> ColumnarRef<'_> {
+        ColumnarRef {
+            words: self.words,
+            planes: &self.planes,
+            popcounts: &self.popcounts,
+            plane_slots: None,
+        }
+    }
+
     fn build(ranked_names: &[u32], qi: &QueryIndex) -> Self {
         let words = ranked_names.len().div_ceil(64);
         let mut planes = vec![0u64; 128 * words];
@@ -305,20 +442,34 @@ impl ColumnarSignatures {
 }
 
 pub(crate) struct ColumnarQueryPlan {
-    base_bits: [u8; 55],
+    base_offs: [usize; 55],
     base_len: u8,
-    extra_bits: [u8; 73],
+    extra_offs: [usize; 73],
     extra_len: u8,
+    cjk_off: Option<usize>,
     relax_cjk: bool,
+    impossible: bool,
+    force_cjk_only: bool,
 }
 
 impl ColumnarQueryPlan {
     pub(crate) fn compile(
-        col: &ColumnarSignatures,
+        col: ColumnarRef<'_>,
         req: crate::string_pool::NameSignature,
     ) -> Self {
         const CHARS_MASK: u64 = (1u64 << 55) - 1;
         const LETTERS_MASK: u64 = 0x3FF_FFFFu64;
+
+        let slot_off = |b: u8| -> Option<usize> {
+            if let Some(slots) = col.plane_slots {
+                let slot = slots[b as usize];
+                (slot != u16::MAX).then_some((slot as usize) * col.words)
+            } else if col.popcounts[b as usize] > 0 {
+                Some((b as usize) * col.words)
+            } else {
+                None
+            }
+        };
 
         let (lo, hi) = req.raw_words();
         let mut base_bits = [0u8; 55];
@@ -334,6 +485,18 @@ impl ColumnarQueryPlan {
             base_len += 1;
         }
         base_bits[..base_len].sort_unstable_by_key(|&b| col.popcounts[b as usize]);
+
+        let mut base_offs = [0usize; 55];
+        let mut impossible = false;
+        for (idx, &b) in base_bits[..base_len].iter().enumerate() {
+            match slot_off(b) {
+                Some(off) => base_offs[idx] = off,
+                None => {
+                    impossible = true;
+                    break;
+                }
+            }
+        }
 
         let mut extra_lo = lo >> 55;
         while extra_lo != 0 {
@@ -351,12 +514,40 @@ impl ColumnarQueryPlan {
         }
         extra_bits[..extra_len].sort_unstable_by_key(|&b| col.popcounts[b as usize]);
 
+        let relax_cjk = (lo & LETTERS_MASK) != 0 && extra_len > 0;
+        let cjk_off = if relax_cjk { slot_off(52) } else { None };
+        let mut extra_offs = [0usize; 73];
+        let mut force_cjk_only = false;
+
+        if !impossible && extra_len > 0 {
+            for (idx, &b) in extra_bits[..extra_len].iter().enumerate() {
+                match slot_off(b) {
+                    Some(off) => extra_offs[idx] = off,
+                    None => {
+                        if relax_cjk {
+                            if cjk_off.is_some() {
+                                force_cjk_only = true;
+                            } else {
+                                impossible = true;
+                            }
+                        } else {
+                            impossible = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         Self {
-            base_bits,
+            base_offs,
             base_len: base_len as u8,
-            extra_bits,
+            extra_offs,
             extra_len: extra_len as u8,
-            relax_cjk: (lo & LETTERS_MASK) != 0 && extra_len > 0,
+            cjk_off,
+            relax_cjk,
+            impossible,
+            force_cjk_only,
         }
     }
 
@@ -366,38 +557,355 @@ impl ColumnarQueryPlan {
     }
 
     #[inline]
-    pub(crate) fn match_word(&self, col: &ColumnarSignatures, word_idx: usize, valid_mask: u64) -> u64 {
-        let words = col.words;
+    pub(crate) fn match_word(&self, col: ColumnarRef<'_>, word_idx: usize, valid_mask: u64) -> u64 {
+        if self.impossible {
+            return 0;
+        }
         let mut base = valid_mask;
-        for &b in &self.base_bits[..self.base_len as usize] {
-            base &= col.planes[(b as usize) * words + word_idx];
+        for &off in &self.base_offs[..self.base_len as usize] {
+            base &= col.planes[off + word_idx];
             if base == 0 {
                 return 0;
             }
+        }
+        if self.force_cjk_only {
+            return match self.cjk_off {
+                Some(cjk_off) => base & col.planes[cjk_off + word_idx],
+                None => 0,
+            };
         }
         if self.extra_len == 0 {
             return base;
         }
         if !self.relax_cjk {
-            for &b in &self.extra_bits[..self.extra_len as usize] {
-                base &= col.planes[(b as usize) * words + word_idx];
+            for &off in &self.extra_offs[..self.extra_len as usize] {
+                base &= col.planes[off + word_idx];
                 if base == 0 {
                     return 0;
                 }
             }
             return base;
         }
-        let cjk = base & col.planes[52 * words + word_idx];
+        let cjk = match self.cjk_off {
+            Some(cjk_off) => base & col.planes[cjk_off + word_idx],
+            None => 0,
+        };
         let mut non_cjk = base & !cjk;
         if non_cjk != 0 {
-            for &b in &self.extra_bits[..self.extra_len as usize] {
-                non_cjk &= col.planes[(b as usize) * words + word_idx];
+            for &off in &self.extra_offs[..self.extra_len as usize] {
+                non_cjk &= col.planes[off + word_idx];
                 if non_cjk == 0 {
                     break;
                 }
             }
         }
         cjk | non_cjk
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn matches_pos(&self, col: ColumnarRef<'_>, rank_pos: usize) -> bool {
+        let word_idx = rank_pos >> 6;
+        if word_idx >= col.words {
+            return false;
+        }
+        let bit_mask = 1u64 << (rank_pos & 63);
+        self.match_word(col, word_idx, bit_mask) != 0
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) enum OrderedNameIds<'a> {
+    Slice(&'a [u32]),
+    IdentityRange { start: u32, end: u32 },
+}
+
+#[allow(dead_code)]
+impl<'a> OrderedNameIds<'a> {
+    #[inline]
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::IdentityRange { start, end } => end.saturating_sub(start) as usize,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn first(self) -> Option<u32> {
+        match self {
+            Self::Slice(s) => s.first().copied(),
+            Self::IdentityRange { start, end } => (start < end).then_some(start),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(self, idx: usize) -> Option<u32> {
+        match self {
+            Self::Slice(s) => s.get(idx).copied(),
+            Self::IdentityRange { start, end } => {
+                let cand = (start as usize).checked_add(idx)?;
+                (cand < end as usize).then_some(cand as u32)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slice(self, start: usize, end: usize) -> Self {
+        match self {
+            Self::Slice(s) => {
+                let s_clamped = start.min(s.len());
+                let e_clamped = end.min(s.len()).max(s_clamped);
+                Self::Slice(&s[s_clamped..e_clamped])
+            }
+            Self::IdentityRange { start: base, end: cap } => {
+                let avail = cap.saturating_sub(base) as usize;
+                let s_clamped = start.min(avail) as u32;
+                let e_clamped = end.min(avail).max(start.min(avail)) as u32;
+                Self::IdentityRange {
+                    start: base + s_clamped,
+                    end: base + e_clamped,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(self) -> OrderedNameIdsIter<'a> {
+        OrderedNameIdsIter {
+            source: self,
+            pos: 0,
+            len: self.len(),
+        }
+    }
+}
+
+pub(crate) struct OrderedNameIdsIter<'a> {
+    source: OrderedNameIds<'a>,
+    pos: usize,
+    len: usize,
+}
+
+impl Iterator for OrderedNameIdsIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.pos >= self.len {
+            return None;
+        }
+        let val = match self.source {
+            OrderedNameIds::Slice(s) => s[self.pos],
+            OrderedNameIds::IdentityRange { start, .. } => start + self.pos as u32,
+        };
+        self.pos += 1;
+        Some(val)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len - self.pos;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for OrderedNameIdsIter<'_> {}
+
+#[derive(Clone)]
+pub(crate) enum RankedHandle {
+    Heap(std::sync::Arc<RankedIndex>),
+    MmapV7(std::sync::Arc<crate::v7_format::MmapV7Base>),
+}
+
+#[allow(dead_code)]
+impl RankedHandle {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Heap(r) => r.ranked_names.len(),
+            Self::MmapV7(base) => base.name_count(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rank_name_id(&self, rank_pos: usize) -> u32 {
+        match self {
+            Self::Heap(r) => r.ranked_names[rank_pos],
+            Self::MmapV7(_) => rank_pos as u32,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ordered_all(&self) -> OrderedNameIds<'_> {
+        match self {
+            Self::Heap(r) => OrderedNameIds::Slice(&r.ranked_names),
+            Self::MmapV7(base) => OrderedNameIds::IdentityRange {
+                start: 0,
+                end: base.name_count() as u32,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn name_meta(&self, name_id: u32) -> NameStaticMeta {
+        match self {
+            Self::Heap(r) => r.name_meta[name_id as usize],
+            Self::MmapV7(base) => base.name_meta(name_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn col_sigs(&self) -> ColumnarRef<'_> {
+        match self {
+            Self::Heap(r) => r.col_sigs.as_ref(),
+            Self::MmapV7(base) => ColumnarRef {
+                words: base.col_words(),
+                planes: base.col_planes(),
+                popcounts: base.col_popcounts(),
+                plane_slots: Some(base.col_plane_slots()),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn head_bucket(&self, head: u8) -> &[u32] {
+        match self {
+            Self::Heap(r) => r.head_bucket(head),
+            Self::MmapV7(base) => base.head_bucket(head),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn empty_ext_names(&self) -> &[u32] {
+        match self {
+            Self::Heap(r) => &r.empty_ext_names,
+            Self::MmapV7(base) => base.empty_ext_names(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ext_bucket(&self, ext_hash: u64) -> &[u32] {
+        match self {
+            Self::Heap(r) => r.ext_bucket(ext_hash),
+            Self::MmapV7(base) => base.ext_bucket(ext_hash),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn exact_bucket(&self, hash64: u64) -> &[u32] {
+        match self {
+            Self::Heap(r) => r.exact_bucket(hash64),
+            Self::MmapV7(base) => base.exact_bucket(hash64),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn case_sensitive_head_anomalies(&self) -> &[u32] {
+        match self {
+            Self::Heap(r) => &r.case_sensitive_head_anomalies,
+            Self::MmapV7(base) => base.case_sensitive_head_anomalies(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum QueryView<'a> {
+    Heap(&'a QueryIndex),
+    MmapV7(&'a MmapV7State),
+}
+
+#[allow(dead_code)]
+impl<'a> QueryView<'a> {
+    #[inline]
+    pub(crate) fn slot_count(self) -> usize {
+        match self {
+            Self::Heap(q) => q.slot_count(),
+            Self::MmapV7(state) => state.name_slot_count(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn entries(self, name_id: u32) -> &'a [u32] {
+        match self {
+            Self::Heap(q) => q.entries(name_id),
+            Self::MmapV7(state) => state.entries_for_name(name_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bucket(self, name_id: u32) -> CsrBucket<'a> {
+        match self {
+            Self::Heap(q) => q.bucket(name_id),
+            Self::MmapV7(state) => state.bucket_for_name(name_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn folded(self, name_id: u32) -> Option<&'a str> {
+        match self {
+            Self::Heap(q) => q.folded(name_id),
+            Self::MmapV7(state) => state.folded_for_name(name_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_overlay(self) -> bool {
+        match self {
+            Self::Heap(q) => q.has_overlay(),
+            Self::MmapV7(state) => !state.overlay_names.is_empty(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_overlay_name(self, name_id: u32) -> bool {
+        match self {
+            Self::Heap(q) => q.is_overlay_name(name_id),
+            Self::MmapV7(state) => {
+                !state.overlay_name_set.is_empty() && state.overlay_name_set.contains(&name_id)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn overlay_names(self) -> &'a [u32] {
+        match self {
+            Self::Heap(q) => q.overlay_names(),
+            Self::MmapV7(state) => &state.overlay_names,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_ready(self, name_id: u32) -> bool {
+        match self {
+            Self::Heap(q) => q.is_ready(name_id),
+            Self::MmapV7(state) => state.is_name_ready(name_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn signature_at(self, name_id: u32) -> crate::string_pool::NameSignature {
+        match self {
+            Self::Heap(q) => q.signature_at(name_id),
+            Self::MmapV7(state) => state.signature_at(name_id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches_sig(
+        self,
+        name_id: u32,
+        req: crate::string_pool::NameSignature,
+        col_plan: Option<&ColumnarQueryPlan>,
+    ) -> bool {
+        match self {
+            Self::Heap(q) => q.signature_at(name_id).contains(req),
+            Self::MmapV7(state) => state.matches_sig(name_id, req, col_plan),
+        }
     }
 }
 
@@ -459,7 +967,7 @@ impl RankedIndex {
             + self.case_sensitive_head_anomalies.capacity() * 4
     }
 
-    fn build(index: &CompactIndex, qi: &QueryIndex) -> Self {
+    fn build(index: &HeapIndex, qi: &QueryIndex) -> Self {
         let slots = qi.slot_count();
         let records = &index.records;
         let csr = qi.ensure_csr(
@@ -516,12 +1024,8 @@ impl RankedIndex {
                     != 0;
                 if bucket.non_hidden_len > 0 {
                     if let Some(rec) = records.get(bucket.entries[0] as usize) {
-                        let (depth, _) = record_parent_meta_fast(
-                            rec,
-                            &index.parents,
-                            &index.raw_paths,
-                            &qi.parent_meta,
-                        );
+                        let (depth, _) =
+                            record_parent_meta_fast(rec, &index.parents, &index.raw_paths);
                         let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle) as i16;
                         max_non_hidden = adj;
                         max_any = adj;
@@ -529,12 +1033,8 @@ impl RankedIndex {
                 }
                 if bucket.non_hidden_len < bucket.entries.len() {
                     if let Some(rec) = records.get(bucket.entries[bucket.non_hidden_len] as usize) {
-                        let (depth, _) = record_parent_meta_fast(
-                            rec,
-                            &index.parents,
-                            &index.raw_paths,
-                            &qi.parent_meta,
-                        );
+                        let (depth, _) =
+                            record_parent_meta_fast(rec, &index.parents, &index.raw_paths);
                         let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle) as i16;
                         max_any = max_any.max(adj);
                     }
@@ -550,12 +1050,8 @@ impl RankedIndex {
                     if rec.is_dir {
                         has_dir = true;
                     }
-                    let (depth, parent_hidden) = record_parent_meta_fast(
-                        rec,
-                        &index.parents,
-                        &index.raw_paths,
-                        &qi.parent_meta,
-                    );
+                    let (depth, parent_hidden) =
+                        record_parent_meta_fast(rec, &index.parents, &index.raw_paths);
                     let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle) as i16;
                     if !parent_hidden {
                         max_non_hidden = max_non_hidden.max(adj);
@@ -625,8 +1121,16 @@ impl RankedIndex {
         let mut head_names = vec![0u32; ranked_names.len()];
 
         let mut empty_ext_names = Vec::new();
-        let mut ext_pairs: Vec<(u64, u32)> = Vec::with_capacity(ranked_names.len());
-        let mut exact_pairs: Vec<(u64, u32)> = Vec::with_capacity(ranked_names.len() * 2);
+        #[repr(C)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct HashIdPair {
+            hash: u64,
+            id: u32,
+            _pad: u32,
+        }
+        let mut ext_pairs = crate::memory::TempPodBuf::<HashIdPair>::with_capacity(ranked_names.len());
+        let mut exact_pairs =
+            crate::memory::TempPodBuf::<HashIdPair>::with_capacity(ranked_names.len() * 2);
         let mut case_sensitive_head_anomalies = Vec::new();
 
         for (rank_pos, &name_id) in ranked_names.iter().enumerate() {
@@ -645,30 +1149,48 @@ impl RankedIndex {
                 if let Some((_stem, ext)) = orig.rsplit_once('.') {
                     if !ext.is_empty() {
                         let eh = crate::string_pool::hash_ascii_lower_64(ext.as_bytes());
-                        ext_pairs.push((eh, rank_pos as u32));
+                        ext_pairs.push(HashIdPair {
+                            hash: eh,
+                            id: rank_pos as u32,
+                            _pad: 0,
+                        });
                     }
                 }
-                exact_pairs.push((
-                    crate::string_pool::hash_ascii_lower_64(orig.as_bytes()),
-                    name_id,
-                ));
+                exact_pairs.push(HashIdPair {
+                    hash: crate::string_pool::hash_ascii_lower_64(orig.as_bytes()),
+                    id: name_id,
+                    _pad: 0,
+                });
                 if let Some(stem) = crate::search::ranking::valid_stem(orig) {
-                    exact_pairs.push((
-                        crate::string_pool::hash_ascii_lower_64(stem.as_bytes()),
-                        name_id,
-                    ));
+                    exact_pairs.push(HashIdPair {
+                        hash: crate::string_pool::hash_ascii_lower_64(stem.as_bytes()),
+                        id: name_id,
+                        _pad: 0,
+                    });
                 }
             } else {
                 let folded = qi.folded(name_id).unwrap_or(orig);
                 if let Some((_stem, ext)) = folded.rsplit_once('.') {
                     if !ext.is_empty() {
                         let eh = crate::string_pool::hash_str_64(ext);
-                        ext_pairs.push((eh, rank_pos as u32));
+                        ext_pairs.push(HashIdPair {
+                            hash: eh,
+                            id: rank_pos as u32,
+                            _pad: 0,
+                        });
                     }
                 }
-                exact_pairs.push((crate::string_pool::hash_str_64(folded), name_id));
+                exact_pairs.push(HashIdPair {
+                    hash: crate::string_pool::hash_str_64(folded),
+                    id: name_id,
+                    _pad: 0,
+                });
                 if let Some(stem) = crate::search::ranking::valid_stem(folded) {
-                    exact_pairs.push((crate::string_pool::hash_str_64(stem), name_id));
+                    exact_pairs.push(HashIdPair {
+                        hash: crate::string_pool::hash_str_64(stem),
+                        id: name_id,
+                        _pad: 0,
+                    });
                 }
 
                 let nfc_simp = crate::cjk::normalize_and_simplify_cow(orig);
@@ -693,7 +1215,9 @@ impl RankedIndex {
         let mut ext_off = Vec::with_capacity(1);
         let mut ext_ids = Vec::with_capacity(ext_pairs.len());
         ext_off.push(0);
-        for (idx, &(hash, rank_pos)) in ext_pairs.iter().enumerate() {
+        for (idx, pair) in ext_pairs.as_slice().iter().enumerate() {
+            let hash = pair.hash;
+            let rank_pos = pair.id;
             if idx == 0 || ext_keys.last().copied() != Some(hash) {
                 if idx > 0 {
                     ext_off.push(ext_ids.len() as u32);
@@ -702,6 +1226,7 @@ impl RankedIndex {
             }
             ext_ids.push(ranked_names[rank_pos as usize]);
         }
+        drop(ext_pairs);
         if !ext_keys.is_empty() {
             ext_off.push(ext_ids.len() as u32);
         }
@@ -710,10 +1235,11 @@ impl RankedIndex {
         exact_pairs.dedup();
         let mut exact_hashes = Vec::with_capacity(exact_pairs.len());
         let mut exact_name_ids = Vec::with_capacity(exact_pairs.len());
-        for (h, id) in exact_pairs {
-            exact_hashes.push(h);
-            exact_name_ids.push(id);
+        for pair in exact_pairs.as_slice() {
+            exact_hashes.push(pair.hash);
+            exact_name_ids.push(pair.id);
         }
+        drop(exact_pairs);
 
         Self {
             name_meta,
@@ -752,21 +1278,11 @@ fn compute_record_adj(depth: usize, is_dir: bool, is_app_bundle: bool) -> i64 {
 #[inline]
 fn record_parent_meta_fast(
     record: &CompactRecord,
-    parents: &StringPool,
+    parents: &DirTree,
     raw_paths: &StringPool,
-    parent_meta: &[u8],
 ) -> (usize, bool) {
     if !record.raw_path {
-        if let Some(&meta) = parent_meta.get(record.path as usize) {
-            if (meta & PARENT_META_VALID) != 0 {
-                return (
-                    (meta & PARENT_META_DEPTH_MASK) as usize,
-                    (meta & PARENT_META_HIDDEN) != 0,
-                );
-            }
-        }
-        let parent = parents.get(record.path).unwrap_or("");
-        (parent_depth(parent), is_parent_hidden(parent.as_bytes()))
+        parents.meta(record.path).unwrap_or((0, false))
     } else {
         let parent = raw_paths
             .get(record.path)
@@ -870,10 +1386,9 @@ impl CsrTable {
         records: &[CompactRecord],
         slots: usize,
         names: &StringPool,
-        parents: &StringPool,
+        parents: &DirTree,
         extensions: &StringPool,
         raw_paths: &StringPool,
-        parent_meta: &[u8],
     ) {
         let empty_ext_id = extensions.find("");
         self.overflow_entries.clear();
@@ -931,8 +1446,7 @@ impl CsrTable {
             if len == 1 {
                 let ord = self.name_entries[start] as usize;
                 let rec = &records[ord];
-                let (_, parent_hidden) =
-                    record_parent_meta_fast(rec, parents, raw_paths, parent_meta);
+                let (_, parent_hidden) = record_parent_meta_fast(rec, parents, raw_paths);
                 self.non_hidden_len[name_id] = u32::from(!parent_hidden);
                 let mut flags = 0u8;
                 if rec.is_dir {
@@ -959,8 +1473,7 @@ impl CsrTable {
                 if empty_ext_id == Some(rec.extension) {
                     has_empty_ext = true;
                 }
-                let (depth, parent_hidden) =
-                    record_parent_meta_fast(rec, parents, raw_paths, parent_meta);
+                let (depth, parent_hidden) = record_parent_meta_fast(rec, parents, raw_paths);
                 let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle);
                 let inv_adj = (3_800i64 - adj) as u64;
                 let packed =
@@ -1084,15 +1597,6 @@ impl CsrTable {
     }
 }
 
-/// `QueryIndex::parent_meta` 单字节位布局：
-/// - bits 0..=5 (`0x3F`): 父目录路径深度（截断至 32，与排序深度上限 `ranking::MAX_DEPTH` 保持一致）
-/// - bit  6     (`0x40`): 槽位有效位（`0` 表示尚未计算或槽位已被释放）
-/// - bit  7     (`0x80`): 父目录是否存在任意以 `.` 开头的隐藏段
-const PARENT_META_DEPTH_MASK: u8 = 0x3F;
-const PARENT_META_MAX_DEPTH: usize = 32;
-const PARENT_META_VALID: u8 = 0x40;
-const PARENT_META_HIDDEN: u8 = 0x80;
-
 /// 零分配统计父路径中的非空目录层级数。
 #[inline]
 pub(crate) fn parent_depth(parent: &str) -> usize {
@@ -1115,37 +1619,12 @@ pub(crate) fn is_parent_hidden(parent_bytes: &[u8]) -> bool {
     parent_bytes.first() == Some(&b'.') || parent_bytes.windows(2).any(|w| w == b"/.")
 }
 
-#[inline]
-fn encode_parent_meta(parent: &str) -> u8 {
-    let depth = parent_depth(parent).min(PARENT_META_MAX_DEPTH) as u8;
-    let hidden = if is_parent_hidden(parent.as_bytes()) {
-        PARENT_META_HIDDEN
-    } else {
-        0
-    };
-    PARENT_META_VALID | hidden | (depth & PARENT_META_DEPTH_MASK)
-}
-
-#[inline]
-pub(crate) fn cmp_folded_str(left: &str, right: &str) -> std::cmp::Ordering {
-    if left.is_ascii() && right.is_ascii() {
-        return left
-            .bytes()
-            .map(|b| b.to_ascii_lowercase())
-            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()));
-    }
-    let l = crate::cjk::fold_cow(left);
-    let r = crate::cjk::fold_cow(right);
-    l.as_ref().cmp(r.as_ref())
-}
-
 #[derive(Default)]
 pub(crate) struct ParentCsr {
     pub(crate) parent_entries_off: Vec<u32>,
     pub(crate) parent_entries: Vec<u32>,
     pub(crate) overflow_entries: std::collections::HashMap<u32, Vec<u32>>,
     pub(crate) raw_path_ordinals: Vec<u32>,
-    pub(crate) sorted_parent_ids: Vec<u32>,
 }
 
 impl ParentCsr {
@@ -1174,7 +1653,7 @@ impl ParentCsr {
         (base, overflow)
     }
 
-    fn rebuild(&mut self, records: &[CompactRecord], parents: &StringPool) {
+    fn rebuild(&mut self, records: &[CompactRecord], parents: &DirTree) {
         self.overflow_entries.clear();
         self.raw_path_ordinals.clear();
         let parent_slots = parents.slot_len();
@@ -1218,16 +1697,6 @@ impl ParentCsr {
             }
         }
         self.parent_entries_off.truncate(parent_slots + 1);
-
-        self.sorted_parent_ids.clear();
-        self.sorted_parent_ids.extend(
-            (0..parent_slots as u32).filter(|&pid| parents.ref_count(pid) > 0),
-        );
-        self.sorted_parent_ids.sort_unstable_by(|&left, &right| {
-            let left_str = parents.get(left).unwrap_or("");
-            let right_str = parents.get(right).unwrap_or("");
-            cmp_folded_str(left_str, right_str).then_with(|| left.cmp(&right))
-        });
     }
 
     fn remove_record(&mut self, parent_id: u32, ordinal: u32, raw_path: bool) {
@@ -1251,7 +1720,6 @@ impl ParentCsr {
         self.parent_entries_off.capacity() * 4
             + self.parent_entries.capacity() * 4
             + self.raw_path_ordinals.capacity() * 4
-            + self.sorted_parent_ids.capacity() * 4
             + overflow_bytes
     }
 }
@@ -1269,9 +1737,6 @@ pub(crate) struct QueryIndex {
     signatures: Vec<crate::string_pool::NameSignature>,
     /// `signatures` 的有效位；签名本身可能全零，不能拿零值当“未计算”。
     signature_ready: Vec<u64>,
-    /// 按父目录池槽位缓存的单字节元数据（深度 + 隐藏标记 + 有效位），
-    /// 让重名桶展开时的 `score_record` 退化为 O(1) 字节查表，免除父路径字符串解引用与双遍扫描。
-    parent_meta: Vec<u8>,
     /// 静态上界有序多级索引表（按 `static_exact_key` 排序 + 首字节/扩展名/精确名加速结构）。
     ranked: std::sync::Mutex<Option<std::sync::Arc<RankedIndex>>>,
     /// 增量变更名字覆盖集：延迟失效期间仅在此记录增删改涉及的 `name_id`，与基线 `RankedIndex` 隔离求值。
@@ -1291,7 +1756,6 @@ impl Default for QueryIndex {
             parent_csr_scratch: std::sync::Mutex::new(None),
             signatures: Vec::new(),
             signature_ready: Vec::new(),
-            parent_meta: Vec::new(),
             ranked: std::sync::Mutex::new(None),
             overlay_names: Vec::new(),
             overlay_bitset: Vec::new(),
@@ -1304,7 +1768,7 @@ impl QueryIndex {
     fn build(
         records: &[CompactRecord],
         names: &crate::string_pool::StringPool,
-        parents: &crate::string_pool::StringPool,
+        parents: &DirTree,
         extensions: &crate::string_pool::StringPool,
         raw_paths: &crate::string_pool::StringPool,
     ) -> Self {
@@ -1321,14 +1785,6 @@ impl QueryIndex {
             }
         }
 
-        let parent_slots = parents.slot_len();
-        index.parent_meta.resize(parent_slots, 0);
-        for parent_id in 0..parent_slots as u32 {
-            if let Some(parent) = parents.get(parent_id) {
-                index.parent_meta[parent_id as usize] = encode_parent_meta(parent);
-            }
-        }
-
         let mut table = CsrTable::default();
         table.rebuild(
             records,
@@ -1337,7 +1793,6 @@ impl QueryIndex {
             parents,
             extensions,
             raw_paths,
-            &index.parent_meta,
         );
         let _ = index.csr.set(table);
         index
@@ -1349,7 +1804,7 @@ impl QueryIndex {
         records: &[CompactRecord],
         slots: usize,
         names: &StringPool,
-        parents: &StringPool,
+        parents: &DirTree,
         extensions: &StringPool,
         raw_paths: &StringPool,
     ) -> &CsrTable {
@@ -1367,7 +1822,6 @@ impl QueryIndex {
                 parents,
                 extensions,
                 raw_paths,
-                &self.parent_meta,
             );
             table
         })
@@ -1385,7 +1839,7 @@ impl QueryIndex {
     }
 
     #[inline]
-    fn ensure_parent_csr(&self, records: &[CompactRecord], parents: &StringPool) -> &ParentCsr {
+    fn ensure_parent_csr(&self, records: &[CompactRecord], parents: &DirTree) -> &ParentCsr {
         self.parent_csr.get_or_init(|| {
             let mut table = self
                 .parent_csr_scratch
@@ -1457,58 +1911,6 @@ impl QueryIndex {
             },
             |table| table.bucket(name_id),
         )
-    }
-
-    #[inline]
-    pub(crate) fn parent_meta(&self, parent_id: u32) -> Option<(usize, bool)> {
-        let meta = *self.parent_meta.get(parent_id as usize)?;
-        if (meta & PARENT_META_VALID) == 0 {
-            return None;
-        }
-        Some((
-            (meta & PARENT_META_DEPTH_MASK) as usize,
-            (meta & PARENT_META_HIDDEN) != 0,
-        ))
-    }
-
-    fn set_parent(&mut self, parent_id: u32, parent: &str) {
-        let slot = parent_id as usize;
-        if slot >= self.parent_meta.len() {
-            self.parent_meta.resize(slot + 1, 0);
-        }
-        self.parent_meta[slot] = encode_parent_meta(parent);
-    }
-
-    fn clear_parent(&mut self, parent_id: u32) {
-        if let Some(meta) = self.parent_meta.get_mut(parent_id as usize) {
-            *meta = 0;
-        }
-    }
-
-    fn register_parent(&mut self, parent_id: u32, parents: &crate::string_pool::StringPool) {
-        let slot = parent_id as usize;
-        if self
-            .parent_meta
-            .get(slot)
-            .is_some_and(|&meta| (meta & PARENT_META_VALID) != 0)
-        {
-            return;
-        }
-        if let Some(parent) = parents.get(parent_id) {
-            self.set_parent(parent_id, parent);
-        }
-    }
-
-    /// 挂载点前缀原地重映射后按父目录池重算 `parent_meta`，保留签名、CSR 与折叠表免全量重建。
-    fn refresh_all_parents(&mut self, parents: &crate::string_pool::StringPool) {
-        let parent_slots = parents.slot_len();
-        self.parent_meta.clear();
-        self.parent_meta.resize(parent_slots, 0);
-        for parent_id in 0..parent_slots as u32 {
-            if let Some(parent) = parents.get(parent_id) {
-                self.parent_meta[parent_id as usize] = encode_parent_meta(parent);
-            }
-        }
     }
 
     fn set_name(&mut self, name_id: u32, name: &str) {
@@ -1611,12 +2013,11 @@ impl QueryIndex {
         self.overlay_bitset.clear();
     }
 
-    /// 仅为本批次新注册的记录补算签名与父目录元数据；`RankedIndex` 随变更按需惰性失效，避免独占写锁耗时。
+    /// 仅为本批次新注册的记录补算文件名签名与非 ASCII 折叠缓存；`RankedIndex` 随变更按需惰性失效，避免独占写锁耗时。
     fn register_records(
         &mut self,
         records: &[CompactRecord],
         names: &crate::string_pool::StringPool,
-        parents: &crate::string_pool::StringPool,
     ) {
         let slots = names.slot_len();
         if self.signatures.len() < slots {
@@ -1627,10 +2028,6 @@ impl QueryIndex {
         if self.signature_ready.len() < words {
             self.signature_ready.resize(words, 0);
         }
-        let parent_slots = parents.slot_len();
-        if self.parent_meta.len() < parent_slots {
-            self.parent_meta.resize(parent_slots, 0);
-        }
 
         for record in records {
             let name_id = record.name;
@@ -1638,9 +2035,6 @@ impl QueryIndex {
                 if let Some(name) = names.get(name_id) {
                     self.set_name(name_id, name);
                 }
-            }
-            if !record.raw_path {
-                self.register_parent(record.path, parents);
             }
         }
     }
@@ -1681,7 +2075,6 @@ impl QueryIndex {
             + parent_csr_bytes
             + self.signatures.capacity() * std::mem::size_of::<crate::string_pool::NameSignature>()
             + self.signature_ready.capacity() * 8
-            + self.parent_meta.capacity()
             + self.overlay_names.capacity() * 4
             + self.overlay_bitset.capacity() * 8
             + folded_bytes
@@ -1689,23 +2082,23 @@ impl QueryIndex {
     }
 }
 
-pub struct CompactIndex {
-    records: Vec<CompactRecord>,
-    tombstone_count: usize,
-    names: StringPool,
-    parents: StringPool,
-    extensions: StringPool,
-    raw_paths: StringPool,
-    query_index: std::sync::OnceLock<QueryIndex>,
+pub(crate) struct HeapIndex {
+    pub(crate) records: Vec<CompactRecord>,
+    pub(crate) tombstone_count: usize,
+    pub(crate) names: StringPool,
+    pub(crate) parents: DirTree,
+    pub(crate) extensions: StringPool,
+    pub(crate) raw_paths: StringPool,
+    pub(crate) query_index: std::sync::OnceLock<QueryIndex>,
 }
 
-impl Default for CompactIndex {
+impl Default for HeapIndex {
     fn default() -> Self {
         Self {
             records: Vec::new(),
             tombstone_count: 0,
             names: StringPool::default(),
-            parents: StringPool::default(),
+            parents: DirTree::default(),
             extensions: StringPool::default(),
             raw_paths: StringPool::default(),
             query_index: std::sync::OnceLock::new(),
@@ -1744,15 +2137,7 @@ struct CacheIndexRef<'a> {
     records: Vec<CompactRecord>,
 }
 
-/// 紧凑池无空洞时的四表借用视图：配合 `bitcode::encode(&self.records)` 拼接，
-/// 与 [`CacheIndex`] 保持逐字节相同的线格式，同时避免克隆整个 `Vec<CompactRecord>`。
-#[derive(bitcode::Encode)]
-struct CacheStringsRef<'a> {
-    names: Vec<&'a str>,
-    parents: Vec<&'a str>,
-    extensions: Vec<&'a str>,
-    raw_paths: Vec<&'a str>,
-}
+/// 紧凑池无空洞时的四表借用视图：保留 `CacheIndexRef` 复用。
 
 /// 与 [`CacheIndex`] 线格式完全一致的零拷贝解码视图：直接借用原始文件缓冲中的字符串切片，
 /// 交由 [`StringPool::from_cache`] 一步转入 `Box<str>`，消除热启动期数十万次临时 `String` 堆分配。
@@ -1850,7 +2235,7 @@ pub(crate) struct InternHints {
     raw_path: Option<u32>,
 }
 
-impl CompactIndex {
+impl HeapIndex {
     pub fn new() -> Self {
         Self::default()
     }
@@ -1954,7 +2339,6 @@ impl CompactIndex {
             self.parents.release(record.path);
             if self.parents.ref_count(record.path) == 0 {
                 if let Some(index) = self.query_index.get_mut() {
-                    index.clear_parent(record.path);
                     index.invalidate_parent_csr();
                 }
             }
@@ -2019,12 +2403,16 @@ impl CompactIndex {
         if self.tombstone_count == 0 {
             return;
         }
+        let orig_len = self.records.len();
         self.records.retain(|record| !record.is_tombstone());
         self.tombstone_count = 0;
         if let Some(qi) = self.query_index.get_mut() {
             qi.invalidate_csr();
             qi.invalidate_parent_csr();
             qi.invalidate_ranked();
+        }
+        if orig_len >= 65_536 {
+            crate::memory::release_allocator_memory();
         }
     }
 
@@ -2044,11 +2432,10 @@ impl CompactIndex {
         let Self {
             query_index,
             names,
-            parents,
             ..
         } = self;
         if let Some(index) = query_index.get_mut() {
-            index.register_records(added, names, parents);
+            index.register_records(added, names);
             if defer_ranked && index.has_ranked() {
                 for record in added {
                     index.mark_overlay_name(record.name);
@@ -2159,6 +2546,45 @@ impl CompactIndex {
     }
 
     #[inline]
+    pub(crate) fn record_name_hot(&self, hot: HotRecord) -> &str {
+        if hot.raw_path {
+            self.raw_paths
+                .get(hot.path)
+                .map_or("", |p| split_path(p).1)
+        } else {
+            self.names.get(hot.name).unwrap_or("")
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_parent_cow_hot(&self, hot: HotRecord) -> std::borrow::Cow<'_, str> {
+        if hot.raw_path {
+            std::borrow::Cow::Borrowed(
+                self.raw_paths
+                    .get(hot.path)
+                    .map_or("", |p| split_path(p).0),
+            )
+        } else {
+            self.parents
+                .parent_ref(hot.path)
+                .map_or(std::borrow::Cow::Borrowed(""), |p| p.to_cow())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_parent_meta_hot(&self, hot: HotRecord) -> (usize, bool) {
+        if !hot.raw_path {
+            self.parents.meta(hot.path).unwrap_or((0, false))
+        } else {
+            let parent = self
+                .raw_paths
+                .get(hot.path)
+                .map_or("", |p| split_path(p).0);
+            (parent_depth(parent), is_parent_hidden(parent.as_bytes()))
+        }
+    }
+
+    #[inline]
     pub(crate) fn query_index(&self) -> &QueryIndex {
         self.ensure_query_index()
     }
@@ -2193,18 +2619,6 @@ impl CompactIndex {
         Some((name, folded))
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn entries_for_name(&self, name_id: u32) -> &[u32] {
-        self.ensure_query_index().entries(name_id)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn bucket_for_name(&self, name_id: u32) -> CsrBucket<'_> {
-        self.ensure_query_index().bucket(name_id)
-    }
-
     #[inline]
     pub(crate) fn parent_csr(&self) -> &ParentCsr {
         self.ensure_query_index()
@@ -2219,8 +2633,8 @@ impl CompactIndex {
     }
 
     #[inline]
-    pub(crate) fn parent_text(&self, parent_id: u32) -> Option<&str> {
-        self.parents.get(parent_id)
+    pub(crate) fn parent_into(&self, parent_id: u32, output: &mut String) -> bool {
+        self.parents.format_into(parent_id, output)
     }
 
     #[inline]
@@ -2273,23 +2687,21 @@ impl CompactIndex {
     pub fn len(&self) -> usize {
         self.records.len().saturating_sub(self.tombstone_count)
     }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 
     fn record_view(&self, record: &CompactRecord) -> Option<EntryView<'_>> {
         if record.is_tombstone() {
             return None;
         }
-        let path = if record.raw_path {
-            self.raw_paths.get(record.path)?
+        let (parent, raw_path) = if record.raw_path {
+            let raw = self.raw_paths.get(record.path)?;
+            (ParentRef::Slice(""), Some(raw))
         } else {
-            self.parents.get(record.path)?
+            (self.parents.parent_ref(record.path)?, None)
         };
         Some(EntryView {
             name: self.names.get(record.name)?,
-            parent: if record.raw_path { "" } else { path },
-            raw_path: record.raw_path.then_some(path),
+            parent,
+            raw_path,
             extension: self.extensions.get(record.extension)?,
             is_dir: record.is_dir,
             size: record.size,
@@ -2312,75 +2724,21 @@ impl CompactIndex {
             })
     }
 
-    pub fn names(&self) -> impl Iterator<Item = (EntryId, &str)> {
-        self.records
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, record)| {
-                if record.is_tombstone() {
-                    return None;
-                }
-                self.names
-                    .get(record.name)
-                    .map(|name| (EntryId(ordinal), name))
-            })
-    }
-
+    #[cfg(test)]
     pub fn records(&self) -> &[CompactRecord] {
         &self.records
     }
 
-    /// 解析记录的父目录与文件名：原始路径记录现场按 '/' 切分，池化记录直接取池内字符串。
-    /// 与 `EntryView::path_key` 同规则，但按记录惰性求值，避免流式扫描时构建整条视图。
-    pub(crate) fn split_record(&self, record: &CompactRecord) -> (&str, &str) {
-        if record.raw_path {
-            self.raw_paths.get(record.path).map_or(("", ""), split_path)
-        } else {
-            (
-                self.parents.get(record.path).unwrap_or(""),
-                self.names.get(record.name).unwrap_or(""),
-            )
-        }
-    }
-
-    /// 仅解析文件名，省去不需要时的父目录池查表。
-    pub fn record_name(&self, record: &CompactRecord) -> &str {
-        if record.raw_path {
-            self.raw_paths
-                .get(record.path)
-                .map_or("", |p| split_path(p).1)
-        } else {
-            self.names.get(record.name).unwrap_or("")
-        }
-    }
-
-    /// 仅解析父目录字符串，池化记录直接查父目录池，避免冗余路径拼接或二次文件名查找。
-    #[inline]
-    pub fn record_parent(&self, record: &CompactRecord) -> &str {
-        if record.raw_path {
-            self.raw_paths
-                .get(record.path)
-                .map_or("", |p| split_path(p).0)
-        } else {
-            self.parents.get(record.path).unwrap_or("")
-        }
-    }
-
     /// O(1) 获取记录父目录的 `(depth, is_hidden)` 排序元数据：
-    /// 池化记录直接读取 `QueryIndex::parent_meta` 单字节表，原始路径或未命中槽位安全回退现场计算。
+    /// 池化记录直接读取目录树节点内置字节标记，原始路径或未命中槽位安全回退现场计算。
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_parent_meta(
         &self,
         record: &CompactRecord,
-        query_index: &QueryIndex,
+        _query_index: &QueryIndex,
     ) -> (usize, bool) {
-        if !record.raw_path {
-            if let Some(meta) = query_index.parent_meta(record.path) {
-                return meta;
-            }
-        }
-        let parent = self.record_parent(record);
-        (parent_depth(parent), is_parent_hidden(parent.as_bytes()))
+        record_parent_meta_fast(record, &self.parents, &self.raw_paths)
     }
 
     /// 查找扩展名在池中的槽位编号。
@@ -2402,12 +2760,59 @@ impl CompactIndex {
         self.extensions.matching_ids(predicate)
     }
 
-    pub(crate) fn evaluate_parents<T: Clone>(
+    pub(crate) fn evaluate_parents_dfs<T: Copy>(
         &self,
         default: T,
-        mapper: impl FnMut(&str) -> T,
+        eval: impl FnMut(&str) -> (T, bool),
     ) -> Vec<T> {
-        self.parents.evaluate_ids(default, mapper)
+        self.parents.eval_dfs(default, eval)
+    }
+
+    pub(crate) fn collect_subtree_parent_mask(&self, patterns: &[&str]) -> Vec<bool> {
+        let tree = &self.parents;
+        let dfs = tree.dfs_index();
+        let mut mask = vec![false; tree.slot_len()];
+        for &pat in patterns {
+            for range in tree.find_subtree_ranges_folded(pat) {
+                for &dir_id in &dfs.dfs_order[range.dfs_start as usize..range.dfs_end as usize] {
+                    mask[dir_id as usize] = true;
+                }
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn for_each_subtree_parent_folded(
+        &self,
+        folded_pattern: &str,
+        mut visit: impl FnMut(u32, bool),
+    ) {
+        let tree = &self.parents;
+        let dfs = tree.dfs_index();
+        for range in tree.find_subtree_ranges_folded(folded_pattern) {
+            for idx in range.dfs_start..range.dfs_end {
+                let pid = dfs.dfs_order[idx as usize];
+                let is_direct = idx == range.dfs_start && range.root_is_direct;
+                visit(pid, is_direct);
+            }
+        }
+    }
+
+    pub(crate) fn dfs_subtree_chunks(&self, max_chunk: usize) -> Vec<(usize, usize)> {
+        self.parents.dfs_subtree_chunks(max_chunk)
+    }
+
+    pub(crate) fn eval_dfs_collect_chunk<T: Copy>(
+        &self,
+        start_dfs: usize,
+        end_dfs: usize,
+        keep: impl Fn(T) -> bool,
+        eval: &mut impl FnMut(&str) -> (T, bool),
+        hits: &mut Vec<(u32, T)>,
+    ) {
+        let dfs = self.parents.dfs_index();
+        self.parents
+            .eval_dfs_collect(dfs, start_dfs, end_dfs, keep, eval, hits);
     }
 
     /// 评估名字池中的每个槽位是否满足谓词条件，产出与名字池等长的布尔位图。
@@ -2415,28 +2820,9 @@ impl CompactIndex {
         self.names.matching_ids(predicate)
     }
 
-    /// 评估父目录池中的每个槽位是否满足谓词条件，产出与父目录池等长的布尔位图。
-    pub(crate) fn evaluate_parent_mask(&self, predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
-        self.parents.matching_ids(predicate)
-    }
-
     /// 评估原始路径池中的每个槽位是否满足谓词条件，产出与原始路径池等长的布尔位图。
     pub(crate) fn evaluate_raw_path_mask(&self, predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
         self.raw_paths.matching_ids(predicate)
-    }
-
-    pub fn materialize(&self, id: EntryId) -> Result<FileEntry, IndexError> {
-        Ok(self
-            .view(id)
-            .ok_or(IndexError::InvalidReference)?
-            .materialize())
-    }
-
-    pub fn path_into(&self, id: EntryId, output: &mut String) -> Result<(), IndexError> {
-        self.view(id)
-            .ok_or(IndexError::InvalidReference)?
-            .path_into(output);
-        Ok(())
     }
 
     pub fn remove_matching(&mut self, predicate: impl FnMut(EntryView<'_>) -> bool) -> usize {
@@ -2625,8 +3011,11 @@ impl CompactIndex {
                 if !affected[record.path as usize] {
                     continue;
                 }
-                let parent = self.parents.get(record.path).unwrap();
-                if parent == old_parent && self.names.get(record.name) != Some(old_name) {
+                let parent_is_old = self
+                    .parents
+                    .parent_ref(record.path)
+                    .is_some_and(|p| p.equals_bytes(old_parent.as_bytes()));
+                if parent_is_old && self.names.get(record.name) != Some(old_name) {
                     continue;
                 }
             }
@@ -2682,14 +3071,11 @@ impl CompactIndex {
                 let Self {
                     query_index,
                     names,
-                    parents,
                     ..
                 } = self;
                 if let Some(index) = query_index.get_mut() {
                     if previous.name != record.name {
-                        index.register_records(std::slice::from_ref(&record), names, parents);
-                    } else if parent_changed {
-                        index.register_parent(record.path, parents);
+                        index.register_records(std::slice::from_ref(&record), names);
                     }
                     if parent_or_raw_changed {
                         index.invalidate_parent_csr();
@@ -2738,17 +3124,9 @@ impl CompactIndex {
             .parents
             .remap_prefix(&old_prefix, &new_prefix, case_insensitive)?;
 
-        // 保留已预热的 QueryIndex（签名/CSR/折叠表），仅按重映射后的父目录池刷新 parent_meta 单字节表
+        // 保留已预热的 QueryIndex（签名/CSR/折叠表）；深度与隐藏标记已内置于 DirNode 并随 rebase_prefix 原地重算
         if parents_remapped > 0 || raw_remapped > 0 {
-            let Self {
-                query_index,
-                parents,
-                ..
-            } = self;
-            if let Some(index) = query_index.get_mut() {
-                if parents_remapped > 0 {
-                    index.refresh_all_parents(parents);
-                }
+            if let Some(index) = self.query_index.get_mut() {
                 index.invalidate_csr();
                 index.invalidate_ranked();
                 index.invalidate_parent_csr();
@@ -2823,24 +3201,16 @@ impl CompactIndex {
                     record.path = new_p;
                     self.records[ord].path = new_p;
                     self.parents.release(prev_parent);
-                    if self.parents.ref_count(prev_parent) == 0 {
-                        if let Some(index) = self.query_index.get_mut() {
-                            index.clear_parent(prev_parent);
-                        }
-                    }
                 }
                 if name_changed || parent_changed {
                     let Self {
                         query_index,
                         names,
-                        parents,
                         ..
                     } = self;
                     if let Some(index) = query_index.get_mut() {
                         if name_changed {
-                            index.register_records(std::slice::from_ref(&record), names, parents);
-                        } else if parent_changed {
-                            index.register_parent(record.path, parents);
+                            index.register_records(std::slice::from_ref(&record), names);
                         }
                         if parent_changed {
                             index.invalidate_csr();
@@ -2849,7 +3219,10 @@ impl CompactIndex {
                         index.invalidate_ranked();
                     }
                 }
-                if self.parents.get(record.path) == Some(new_parent)
+                if self
+                    .parents
+                    .parent_ref(record.path)
+                    .is_some_and(|p| p.equals_bytes(new_parent.as_bytes()))
                     && self.names.get(record.name) == Some(new_leaf)
                 {
                     count += 1;
@@ -2983,41 +3356,17 @@ impl CompactIndex {
         if !any_trailing_slash
             && self.raw_paths.len() == 0
             && paths.len() <= 64
-            && paths.iter().all(|p| p.is_ascii())
+            && paths.iter().all(|p| !p.is_empty() && p.starts_with('/') && !p.contains("//"))
         {
-            if let Some(pcsr) = self.query_index.get().and_then(|qi| qi.parent_csr.get()) {
-                let mut pids = Vec::new();
-                for prefix in &prefixes {
-                    let prefix_lower = prefix.to_ascii_lowercase();
-                    let start = pcsr.sorted_parent_ids.partition_point(|&pid| {
-                        let p = self.parents.get(pid).unwrap_or("");
-                        cmp_folded_str(p, &prefix_lower) == std::cmp::Ordering::Less
-                    });
-                    for &pid in &pcsr.sorted_parent_ids[start..] {
-                        let Some(p) = self.parents.get(pid) else {
-                            break;
-                        };
-                        let in_range = if p.is_ascii() {
-                            p.len() >= prefix_lower.len()
-                                && p.as_bytes()[..prefix_lower.len()]
-                                    .eq_ignore_ascii_case(prefix_lower.as_bytes())
-                        } else {
-                            crate::cjk::fold_cow(p).starts_with(&prefix_lower)
-                        };
-                        if !in_range {
-                            break;
-                        }
-                        if p.starts_with(prefix.as_str()) {
-                            pids.push(pid);
-                        }
-                    }
-                }
-                if pids.len() > 1 {
-                    pids.sort_unstable();
-                    pids.dedup();
-                }
-                fast_subtree_pids = Some(pids);
+            let mut pids = Vec::new();
+            for prefix in &prefixes {
+                pids.extend(self.parents.find_exact_subtree_pids(prefix));
             }
+            if pids.len() > 1 {
+                pids.sort_unstable();
+                pids.dedup();
+            }
+            fast_subtree_pids = Some(pids);
         }
         if fast_subtree_pids.is_none() {
             let prefix_set: HashSet<&str> = prefixes.iter().map(String::as_str).collect();
@@ -3101,38 +3450,15 @@ impl CompactIndex {
                 && self.raw_paths.len() == 0
                 && renames.len() <= 16
                 && csr_ready
-                && pcsr_ready
-                && rename_prefixes.iter().all(|p| p.is_ascii())
+                && rename_prefixes
+                    .iter()
+                    .all(|p| !p.is_empty() && p.starts_with('/') && !p.contains("//"))
                 && renames.iter().all(|(o, _)| !o.ends_with('/'))
             {
-                let has_any_subtree = {
-                    let pcsr = self
-                        .query_index
-                        .get()
-                        .and_then(|qi| qi.parent_csr.get())
-                        .expect("checked pcsr_ready");
-                    rename_prefixes.iter().any(|prefix| {
-                        let prefix_lower = prefix.to_ascii_lowercase();
-                        let start = pcsr.sorted_parent_ids.partition_point(|&pid| {
-                            let p = self.parents.get(pid).unwrap_or("");
-                            cmp_folded_str(p, &prefix_lower) == std::cmp::Ordering::Less
-                        });
-                        pcsr.sorted_parent_ids[start..]
-                            .iter()
-                            .map_while(|&pid| {
-                                let p = self.parents.get(pid)?;
-                                let in_range = if p.is_ascii() {
-                                    p.len() >= prefix_lower.len()
-                                        && p.as_bytes()[..prefix_lower.len()]
-                                            .eq_ignore_ascii_case(prefix_lower.as_bytes())
-                                } else {
-                                    crate::cjk::fold_cow(p).starts_with(&prefix_lower)
-                                };
-                                in_range.then_some(p)
-                            })
-                            .any(|p| p.starts_with(prefix.as_str()))
-                    })
-                };
+                let _ = pcsr_ready;
+                let has_any_subtree = rename_prefixes
+                    .iter()
+                    .any(|prefix| self.parents.find_live_node(prefix).is_some());
                 if !has_any_subtree {
                     let csr = self
                         .query_index
@@ -3287,14 +3613,11 @@ impl CompactIndex {
                 let Self {
                     query_index,
                     names,
-                    parents,
                     ..
                 } = self;
                 if let Some(index) = query_index.get_mut() {
                     if previous.name != replacement.name {
-                        index.register_records(std::slice::from_ref(&replacement), names, parents);
-                    } else if parent_changed {
-                        index.register_parent(replacement.path, parents);
+                        index.register_records(std::slice::from_ref(&replacement), names);
                     }
                     if parent_or_raw_changed {
                         index.invalidate_parent_csr();
@@ -3350,27 +3673,29 @@ impl CompactIndex {
 
         let raw_upsert_mask = if self.raw_paths.len() > 0 && !additions.is_empty() {
             let mut raw_exact: HashSet<u32> = HashSet::new();
-            let mut addition_keys: HashSet<(&str, &str)> = HashSet::with_capacity(additions.len());
+            let mut addition_keys: HashSet<(std::borrow::Cow<'_, str>, &str)> =
+                HashSet::with_capacity(additions.len());
             for record in &additions {
                 if record.raw_path {
                     raw_exact.insert(record.path);
                     if let Some(raw) = self.raw_paths.get(record.path) {
-                        addition_keys.insert(split_path(raw));
+                        let (p, n) = split_path(raw);
+                        addition_keys.insert((std::borrow::Cow::Borrowed(p), n));
                     }
                 } else if let (Some(parent), Some(name)) =
-                    (self.parents.get(record.path), self.names.get(record.name))
+                    (self.parents.parent_ref(record.path), self.names.get(record.name))
                 {
-                    addition_keys.insert((parent, name));
+                    addition_keys.insert((parent.to_cow(), name));
                 }
             }
             let mask: Vec<bool> = (0..self.raw_paths.slot_len())
                 .map(|slot| {
                     let id = slot as u32;
                     raw_exact.contains(&id)
-                        || self
-                            .raw_paths
-                            .get(id)
-                            .is_some_and(|raw| addition_keys.contains(&split_path(raw)))
+                        || self.raw_paths.get(id).is_some_and(|raw| {
+                            let (p, n) = split_path(raw);
+                            addition_keys.contains(&(std::borrow::Cow::Borrowed(p), n))
+                        })
                 })
                 .collect();
             if mask.iter().any(|&matched| matched) {
@@ -3585,11 +3910,9 @@ impl CompactIndex {
                 let raw = self.raw_paths.get(record.path).unwrap_or("");
                 keep(raw, record.is_dir)
             } else {
-                let parent = self.parents.get(record.path).unwrap_or("");
                 let name = self.names.get(record.name).unwrap_or("");
                 path_buf.clear();
-                path_buf.reserve(parent.len() + name.len());
-                path_buf.push_str(parent);
+                self.parents.format_into(record.path, &mut path_buf);
                 path_buf.push_str(name);
                 keep(&path_buf, record.is_dir)
             };
@@ -3620,7 +3943,7 @@ impl CompactIndex {
     pub fn pool_counts(&self) -> (usize, usize, usize, usize) {
         (
             self.names.len(),
-            self.parents.len(),
+            self.parents.active_len(),
             self.extensions.len(),
             self.raw_paths.len(),
         )
@@ -3646,7 +3969,7 @@ impl CompactIndex {
 
     pub fn validate(&self) -> Result<(), IndexError> {
         let mut names = self.names.reference_counts();
-        let mut parents = self.parents.reference_counts();
+        let mut parents = vec![0u32; self.parents.slot_len()];
         let mut extensions = self.extensions.reference_counts();
         let mut raw_paths = self.raw_paths.reference_counts();
         let mut actual_tombstones = 0usize;
@@ -3675,26 +3998,10 @@ impl CompactIndex {
     }
 
     /// 编码为缓存负载，读取侧用 [`BorrowedCacheIndex`] 或 [`CacheIndex`] 解码。
-    ///
-    /// 当四个字符串池均无空洞且无墓碑记录时直接借用 `&self.records` 序列化，免去 36MB 级记录数组克隆与 ID 重映射表分配。
     pub(crate) fn encode_cache(&self) -> Vec<u8> {
-        if self.tombstone_count == 0
-            && self.names.is_dense()
-            && self.parents.is_dense()
-            && self.extensions.is_dense()
-            && self.raw_paths.is_dense()
-        {
-            let mut encoded = bitcode::encode(&CacheStringsRef {
-                names: self.names.cache_strings_dense(),
-                parents: self.parents.cache_strings_dense(),
-                extensions: self.extensions.cache_strings_dense(),
-                raw_paths: self.raw_paths.cache_strings_dense(),
-            });
-            encoded.extend_from_slice(&bitcode::encode(&self.records));
-            return encoded;
-        }
         let (names, name_ids) = self.names.cache_strings();
-        let (parents, parent_ids) = self.parents.cache_strings();
+        let (parents_owned, parent_ids) = self.parents.cache_strings();
+        let parents: Vec<&str> = parents_owned.iter().map(String::as_str).collect();
         let (extensions, extension_ids) = self.extensions.cache_strings();
         let (raw_paths, raw_ids) = self.raw_paths.cache_strings();
         let records: Vec<CompactRecord> = self
@@ -3747,7 +4054,7 @@ impl CompactIndex {
         cache_parents: Vec<S>,
         cache_extensions: Vec<S>,
         cache_raw_paths: Vec<S>,
-        records: Vec<CompactRecord>,
+        mut records: Vec<CompactRecord>,
     ) -> Result<Self, IndexError>
     where
         S: AsRef<str> + Into<Box<str>>,
@@ -3771,7 +4078,7 @@ impl CompactIndex {
             }
         }
         let mut names = vec![0u32; cache_names.len()];
-        let mut parents = vec![0u32; cache_parents.len()];
+        let mut parents_refs = vec![0u32; cache_parents.len()];
         let mut extensions = vec![0u32; cache_extensions.len()];
         let mut raw_paths = vec![0u32; cache_raw_paths.len()];
         for record in &records {
@@ -3786,22 +4093,2612 @@ impl CompactIndex {
             let paths = if record.raw_path {
                 &mut raw_paths
             } else {
-                &mut parents
+                &mut parents_refs
             };
             let p = paths
                 .get_mut(record.path as usize)
                 .ok_or(IndexError::InvalidReference)?;
             *p = p.checked_add(1).ok_or(IndexError::ReferenceOverflow)?;
         }
+        let mut dir_tree = DirTree::default();
+        dir_tree.reserve_lookup(cache_parents.len());
+        let mut parent_id_map = Vec::with_capacity(cache_parents.len());
+        for (parent, &refs) in cache_parents.iter().zip(&parents_refs) {
+            parent_id_map.push(dir_tree.intern_with_refs(parent.as_ref(), refs)?);
+        }
+        for record in &mut records {
+            if !record.raw_path {
+                record.path = parent_id_map[record.path as usize];
+            }
+        }
         Ok(Self {
             records,
             tombstone_count: 0,
             names: StringPool::from_cache(cache_names, names)?,
-            parents: StringPool::from_cache(cache_parents, parents)?,
+            parents: dir_tree,
             extensions: StringPool::from_cache(cache_extensions, extensions)?,
             raw_paths: StringPool::from_cache(cache_raw_paths, raw_paths)?,
             query_index: std::sync::OnceLock::new(),
         })
+    }
+
+    fn clone_live_compacted(&self) -> Result<Self, IndexError> {
+        let mut out = Self::default();
+        let live = self.len();
+        out.records.reserve(live);
+        out.names.reserve_lookup(self.names.len());
+        out.parents.reserve_lookup(self.parents.active_len());
+        out.extensions.reserve_lookup(self.extensions.len());
+        out.raw_paths.reserve_lookup(self.raw_paths.len());
+        let mut hints = InternHints::default();
+        for record in &self.records {
+            if record.is_tombstone() {
+                continue;
+            }
+            let Some(view) = self.record_view(record) else {
+                continue;
+            };
+            let mut full_path = String::new();
+            view.path_into(&mut full_path);
+            let entry = BorrowedFileEntry {
+                name: view.name,
+                path: &full_path,
+                is_dir: view.is_dir,
+                size: view.size,
+                modified: view.modified,
+                created_at: view.created_at,
+                extension: view.extension,
+            };
+            let rec = out.acquire_borrowed_with_hints(&entry, &mut hints)?;
+            out.records.push(rec);
+        }
+        Ok(out)
+    }
+
+    fn write_v7<W: std::io::Write>(
+        &self,
+        writer: &mut W,
+        checkpoint: Option<(u64, u64)>,
+        scope_snapshot_json: Option<&[u8]>,
+    ) -> Result<(), crate::v7_format::V7Error> {
+        let qi = self.ensure_query_index();
+        let csr = qi.ensure_csr(
+            &self.records,
+            self.names.slot_len(),
+            &self.names,
+            &self.parents,
+            &self.extensions,
+            &self.raw_paths,
+        );
+        if self.tombstone_count > 0
+            || csr.has_base_mutations
+            || !csr.overflow_entries.is_empty()
+            || csr.base_records_len != self.records.len()
+        {
+            let compacted = self.clone_live_compacted()?;
+            return compacted.write_v7_clean(writer, checkpoint, scope_snapshot_json);
+        }
+        self.write_v7_clean(writer, checkpoint, scope_snapshot_json)
+    }
+
+    fn write_v7_clean<W: std::io::Write>(
+        &self,
+        writer: &mut W,
+        checkpoint: Option<(u64, u64)>,
+        scope_snapshot_json: Option<&[u8]>,
+    ) -> Result<(), crate::v7_format::V7Error> {
+        let qi = self.ensure_query_index();
+        let ranked = self.ranked_index();
+        let csr = qi.ensure_csr(
+            &self.records,
+            self.names.slot_len(),
+            &self.names,
+            &self.parents,
+            &self.extensions,
+            &self.raw_paths,
+        );
+
+        let rec_count = u32::try_from(self.records.len())
+            .map_err(|_| crate::v7_format::V7Error::InvalidIndex(IndexError::IdOverflow))?;
+        let name_count = u32::try_from(ranked.ranked_names.len())
+            .map_err(|_| crate::v7_format::V7Error::InvalidIndex(IndexError::IdOverflow))?;
+
+        // 1. Remap active extensions in strict lexicographical order for O(log E) mmap lookup
+        let ext_slots = self.extensions.slot_len();
+        let mut ext_pairs: Vec<(u32, &str)> = Vec::with_capacity(self.extensions.len());
+        for old_ext in 0..ext_slots as u32 {
+            if self.extensions.ref_count(old_ext) > 0 {
+                if let Some(s) = self.extensions.get(old_ext) {
+                    ext_pairs.push((old_ext, s));
+                }
+            }
+        }
+        ext_pairs.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        if ext_pairs.len() >= (1 << 30) {
+            return Err(crate::v7_format::V7Error::InvalidIndex(
+                IndexError::IdOverflow,
+            ));
+        }
+        let mut old_to_new_ext = vec![u32::MAX; ext_slots];
+        let mut exts_strs: Vec<&str> = Vec::with_capacity(ext_pairs.len());
+        for (new_id, (old_id, s)) in ext_pairs.into_iter().enumerate() {
+            old_to_new_ext[old_id as usize] = new_id as u32;
+            exts_strs.push(s);
+        }
+        let ext_count = exts_strs.len() as u32;
+
+        // 2. Remap active raw_paths
+        let raw_slots = self.raw_paths.slot_len();
+        let mut old_to_new_raw = vec![u32::MAX; raw_slots];
+        let mut raw_strs: Vec<&str> = Vec::with_capacity(self.raw_paths.len());
+        for old_raw in 0..raw_slots as u32 {
+            if self.raw_paths.ref_count(old_raw) > 0 {
+                if let Some(s) = self.raw_paths.get(old_raw) {
+                    old_to_new_raw[old_raw as usize] = raw_strs.len() as u32;
+                    raw_strs.push(s);
+                }
+            }
+        }
+        let raw_path_count = u32::try_from(raw_strs.len())
+            .map_err(|_| crate::v7_format::V7Error::InvalidIndex(IndexError::IdOverflow))?;
+
+        // 3. Remap names in ranked_names order (`new_name_id == rank_pos`) + compact SEC_NAME_CSR
+        let name_slots = self.names.slot_len();
+        let mut old_to_new_name = vec![u32::MAX; name_slots];
+        let mut names_strs: Vec<&str> = Vec::with_capacity(ranked.ranked_names.len());
+        let mut name_meta: Vec<NameStaticMeta> = Vec::with_capacity(ranked.ranked_names.len());
+        let mut folded_ids: Vec<u32> = Vec::new();
+        let mut folded_strs: Vec<&str> = Vec::new();
+        let mut csr_slots: Vec<u32> = Vec::with_capacity(ranked.ranked_names.len());
+        let mut csr_multi_pool: Vec<u32> = Vec::new();
+        let mut csr_mixed_ids: Vec<u32> = Vec::new();
+        let mut csr_mixed_lens: Vec<u32> = Vec::new();
+
+        for (new_id_usize, &old_id) in ranked.ranked_names.iter().enumerate() {
+            let new_id = new_id_usize as u32;
+            old_to_new_name[old_id as usize] = new_id;
+            let name_str = self.names.get(old_id).unwrap_or("");
+            names_strs.push(name_str);
+            let mut meta = ranked.name_meta[old_id as usize];
+            if !meta.is_ascii() {
+                if let Some(f) = qi.folded(old_id) {
+                    folded_ids.push(new_id);
+                    folded_strs.push(f);
+                }
+            }
+            let bucket = csr.bucket(old_id);
+            if bucket.non_hidden_len > 0 && bucket.non_hidden_len < bucket.entries.len() {
+                meta.flags |= FLAG_CSR_MIXED_HIDDEN;
+                csr_mixed_ids.push(new_id);
+                csr_mixed_lens.push(bucket.non_hidden_len as u32);
+            }
+            name_meta.push(meta);
+
+            if bucket.entries.len() == 1 && bucket.entries[0] < 0x8000_0000 {
+                csr_slots.push(bucket.entries[0]);
+            } else {
+                if csr_multi_pool.len() >= 0x8000_0000 {
+                    return Err(crate::v7_format::V7Error::InvalidIndex(
+                        IndexError::IdOverflow,
+                    ));
+                }
+                csr_slots.push(0x8000_0000 | (csr_multi_pool.len() as u32));
+                csr_multi_pool.push(bucket.entries.len() as u32);
+                csr_multi_pool.extend_from_slice(bucket.entries);
+            }
+        }
+
+        // 4. DirTree in DFS preorder (`new_dir_id == dfs_pos`)
+        let dfs = self.parents.dfs_index();
+        let dir_count = u32::try_from(dfs.len())
+            .map_err(|_| crate::v7_format::V7Error::InvalidIndex(IndexError::IdOverflow))?;
+        let mut dir_parent = Vec::with_capacity(dfs.len());
+        let mut dir_seg_id = Vec::with_capacity(dfs.len());
+        let mut dir_direct_refs = Vec::with_capacity(dfs.len());
+        let mut dir_depth = Vec::with_capacity(dfs.len());
+        let mut dir_flags = Vec::with_capacity(dfs.len());
+        let mut old_to_new_seg: HashMap<u32, u32> = HashMap::new();
+        let mut dir_segs: Vec<&str> = Vec::new();
+        for &old_dir in &dfs.dfs_order {
+            let (old_parent, old_seg, direct_refs, depth, flags) = self
+                .parents
+                .node_raw(old_dir)
+                .ok_or(crate::v7_format::V7Error::BadFormat("missing dir node"))?;
+            let new_parent = if old_parent == crate::dir_tree::DIR_NONE {
+                crate::dir_tree::DIR_NONE
+            } else {
+                dfs.dfs_pos[old_parent as usize]
+            };
+            let new_seg = if old_seg == crate::dir_tree::DIR_NONE {
+                crate::dir_tree::DIR_NONE
+            } else if let Some(&mapped) = old_to_new_seg.get(&old_seg) {
+                mapped
+            } else {
+                let sid = dir_segs.len() as u32;
+                let s = self
+                    .parents
+                    .seg_text(old_seg)
+                    .ok_or(crate::v7_format::V7Error::BadFormat("missing dir segment"))?;
+                dir_segs.push(s);
+                old_to_new_seg.insert(old_seg, sid);
+                sid
+            };
+            dir_parent.push(new_parent);
+            dir_seg_id.push(new_seg);
+            dir_direct_refs.push(direct_refs);
+            dir_depth.push(depth);
+            dir_flags.push(flags);
+        }
+        let dir_root_empty = self
+            .parents
+            .root_empty_id()
+            .map(|id| dfs.dfs_pos[id as usize])
+            .filter(|&p| p != crate::dir_tree::DIR_NONE);
+        let dir_root_slash = self
+            .parents
+            .root_slash_id()
+            .map(|id| dfs.dfs_pos[id as usize])
+            .filter(|&p| p != crate::dir_tree::DIR_NONE);
+
+        // 5. Split hot & cold record columns
+        let r_len = self.records.len();
+        let use_packed_hot = name_count < (1 << 24)
+            && dir_count < (1 << 24)
+            && raw_path_count < (1 << 24)
+            && ext_count < (1 << 14);
+        let mut hot_packed = if use_packed_hot {
+            Vec::with_capacity(r_len)
+        } else {
+            Vec::new()
+        };
+        let mut hot_name = if use_packed_hot {
+            Vec::new()
+        } else {
+            Vec::with_capacity(r_len)
+        };
+        let mut hot_path = if use_packed_hot {
+            Vec::new()
+        } else {
+            Vec::with_capacity(r_len)
+        };
+        let mut hot_ext_flags = if use_packed_hot {
+            Vec::new()
+        } else {
+            Vec::with_capacity(r_len)
+        };
+        let mut size_lo = Vec::with_capacity(r_len);
+        let mut size_ov_ords = Vec::new();
+        let mut size_ov_vals = Vec::new();
+        let mut modified_lo = Vec::with_capacity(r_len);
+        let mut modified_ov_ords = Vec::new();
+        let mut modified_ov_vals = Vec::new();
+        let mut created_lo = Vec::with_capacity(r_len);
+        let mut created_ov_ords = Vec::new();
+        let mut created_ov_vals = Vec::new();
+
+        for (ord, rec) in self.records.iter().enumerate() {
+            let new_name = old_to_new_name[rec.name as usize];
+            debug_assert_ne!(new_name, u32::MAX);
+
+            let new_path = if rec.raw_path {
+                old_to_new_raw[rec.path as usize]
+            } else {
+                dfs.dfs_pos[rec.path as usize]
+            };
+            debug_assert_ne!(new_path, u32::MAX);
+
+            let new_ext = old_to_new_ext[rec.extension as usize];
+            debug_assert_ne!(new_ext, u32::MAX);
+
+            if use_packed_hot {
+                let w = (new_name as u64)
+                    | ((new_path as u64) << 24)
+                    | ((new_ext as u64) << 48)
+                    | ((rec.is_dir as u64) << 62)
+                    | ((rec.raw_path as u64) << 63);
+                hot_packed.push(w);
+            } else {
+                hot_name.push(new_name);
+                hot_path.push(new_path);
+                let mut ef = new_ext;
+                if rec.is_dir {
+                    ef |= crate::v7_format::EXT_FLAGS_IS_DIR;
+                }
+                if rec.raw_path {
+                    ef |= crate::v7_format::EXT_FLAGS_RAW_PATH;
+                }
+                hot_ext_flags.push(ef);
+            }
+
+            let ord_u32 = ord as u32;
+            if rec.size >= u32::MAX as u64 {
+                size_lo.push(u32::MAX);
+                size_ov_ords.push(ord_u32);
+                size_ov_vals.push(rec.size);
+            } else {
+                size_lo.push(rec.size as u32);
+            }
+            if rec.modified >= u32::MAX as u64 {
+                modified_lo.push(u32::MAX);
+                modified_ov_ords.push(ord_u32);
+                modified_ov_vals.push(rec.modified);
+            } else {
+                modified_lo.push(rec.modified as u32);
+            }
+            if rec.created_at >= u32::MAX as u64 {
+                created_lo.push(u32::MAX);
+                created_ov_ords.push(ord_u32);
+                created_ov_vals.push(rec.created_at);
+            } else {
+                created_lo.push(rec.created_at as u32);
+            }
+        }
+
+        // 6. Remap RankedAux
+        let head_names: Vec<u32> = ranked
+            .head_names
+            .iter()
+            .map(|&id| old_to_new_name[id as usize])
+            .collect();
+        let empty_ext_names: Vec<u32> = ranked
+            .empty_ext_names
+            .iter()
+            .map(|&id| old_to_new_name[id as usize])
+            .collect();
+        let ext_ids: Vec<u32> = ranked
+            .ext_ids
+            .iter()
+            .map(|&id| old_to_new_name[id as usize])
+            .collect();
+        let anomalies: Vec<u32> = ranked
+            .case_sensitive_head_anomalies
+            .iter()
+            .map(|&id| old_to_new_name[id as usize])
+            .collect();
+        #[repr(C)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct Hash32IdPair {
+            hash: u32,
+            id: u32,
+        }
+        let mut exact_pairs =
+            crate::memory::TempPodBuf::<Hash32IdPair>::with_capacity(ranked.exact_hashes.len());
+        for (&h, &id) in ranked.exact_hashes.iter().zip(&ranked.exact_name_ids) {
+            exact_pairs.push(Hash32IdPair {
+                hash: crate::v7_format::fold_hash_32(h),
+                id: old_to_new_name[id as usize],
+            });
+        }
+        exact_pairs.sort_unstable();
+        exact_pairs.dedup();
+        let mut exact_hashes = Vec::with_capacity(exact_pairs.len());
+        let mut exact_name_ids = Vec::with_capacity(exact_pairs.len());
+        for pair in exact_pairs.as_slice() {
+            exact_hashes.push(pair.hash);
+            exact_name_ids.push(pair.id);
+        }
+        drop(exact_pairs);
+
+        let mut col_plane_slots = [u16::MAX; 128];
+        let mut active_planes = 0usize;
+        for (b, &pop) in ranked.col_sigs.popcounts.iter().enumerate() {
+            if pop > 0 {
+                col_plane_slots[b] = active_planes as u16;
+                active_planes += 1;
+            }
+        }
+        let col_words = ranked.col_sigs.words;
+        let mut col_planes_packed = Vec::with_capacity(active_planes * col_words);
+        if col_words > 0 {
+            for (b, &slot) in col_plane_slots.iter().enumerate() {
+                if slot != u16::MAX {
+                    let start = b * col_words;
+                    col_planes_packed
+                        .extend_from_slice(&ranked.col_sigs.planes[start..start + col_words]);
+                }
+            }
+        }
+
+        let dir_children_off: &[u32] = if dfs.children_off.is_empty() {
+            &[0]
+        } else {
+            &dfs.children_off
+        };
+        debug_assert_eq!(dir_children_off.len(), dir_count as usize + 1);
+
+        let payload = crate::v7_format::V7WritePayload {
+            checkpoint,
+            scope_snapshot_json,
+            record_count: rec_count,
+            name_count,
+            dir_count,
+            ext_count,
+            raw_path_count,
+            col_words: col_words as u32,
+            hot_packed: use_packed_hot.then_some(hot_packed.as_slice()),
+            hot_name: &hot_name,
+            hot_path: &hot_path,
+            hot_ext_flags: &hot_ext_flags,
+            size_lo: &size_lo,
+            size_ov_ords: &size_ov_ords,
+            size_ov_vals: &size_ov_vals,
+            modified_lo: &modified_lo,
+            modified_ov_ords: &modified_ov_ords,
+            modified_ov_vals: &modified_ov_vals,
+            created_lo: &created_lo,
+            created_ov_ords: &created_ov_ords,
+            created_ov_vals: &created_ov_vals,
+            names: &names_strs,
+            folded_ids: &folded_ids,
+            folded_strs: &folded_strs,
+            dir_root_empty,
+            dir_root_slash,
+            dir_parent: &dir_parent,
+            dir_seg_id: &dir_seg_id,
+            dir_subtree_end: &dfs.subtree_end,
+            dir_direct_refs: &dir_direct_refs,
+            dir_depth: &dir_depth,
+            dir_flags: &dir_flags,
+            dir_children_off,
+            dir_children_ids: &dfs.children_dfs,
+            dir_segs: &dir_segs,
+            exts: &exts_strs,
+            raw_paths: &raw_strs,
+            csr_slots: &csr_slots,
+            csr_multi_pool: &csr_multi_pool,
+            csr_mixed_ids: &csr_mixed_ids,
+            csr_mixed_lens: &csr_mixed_lens,
+            name_meta: &name_meta,
+            col_popcounts: &ranked.col_sigs.popcounts,
+            col_plane_slots: &col_plane_slots,
+            col_planes: &col_planes_packed,
+            head_off: &ranked.head_off,
+            head_names: &head_names,
+            empty_ext_names: &empty_ext_names,
+            ext_keys: &ranked.ext_keys,
+            ext_off: &ranked.ext_off,
+            ext_ids: &ext_ids,
+            exact_hashes: &exact_hashes,
+            exact_name_ids: &exact_name_ids,
+            anomalies: &anomalies,
+        };
+        crate::v7_format::stream_v7_payload(writer, &payload)
+    }
+}
+
+const MMAP_DELTA_MAX_RECORDS: usize = 16_384;
+const MMAP_DELTA_MAX_OVERLAY_NAMES: usize = 4_096;
+
+/// 只读 mmap 基线之上的运行期增量变更层（墓碑位图、小批增删改写及叠加 CSR/签名表）。
+pub(crate) struct MmapV7State {
+    pub(crate) base: std::sync::Arc<crate::v7_format::MmapV7Base>,
+    tombstone_bits: Vec<u64>,
+    tombstone_count: usize,
+    delta_records: Vec<CompactRecord>,
+    delta_tombstone_count: usize,
+    delta_names: StringPool,
+    delta_parents: DirTree,
+    delta_extensions: StringPool,
+    delta_raw_paths: StringPool,
+    delta_dir_ref_adj: HashMap<u32, i32>,
+    pub(crate) overlay_names: Vec<u32>,
+    pub(crate) overlay_name_set: HashSet<u32>,
+    overlay_entries: HashMap<u32, Vec<u32>>,
+    pub(crate) delta_sigs: HashMap<u32, crate::string_pool::NameSignature>,
+    delta_folded: HashMap<u32, Box<str>>,
+    parent_csr: std::sync::OnceLock<ParentCsr>,
+}
+
+impl MmapV7State {
+    fn from_base(base: std::sync::Arc<crate::v7_format::MmapV7Base>) -> Self {
+        Self {
+            base,
+            tombstone_bits: Vec::new(),
+            tombstone_count: 0,
+            delta_records: Vec::new(),
+            delta_tombstone_count: 0,
+            delta_names: StringPool::default(),
+            delta_parents: DirTree::default(),
+            delta_extensions: StringPool::default(),
+            delta_raw_paths: StringPool::default(),
+            delta_dir_ref_adj: HashMap::new(),
+            overlay_names: Vec::new(),
+            overlay_name_set: HashSet::new(),
+            overlay_entries: HashMap::new(),
+            delta_sigs: HashMap::new(),
+            delta_folded: HashMap::new(),
+            parent_csr: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn has_delta(&self) -> bool {
+        self.tombstone_count > 0 || !self.delta_records.is_empty()
+    }
+
+    #[inline]
+    fn should_materialize_delta(&self) -> bool {
+        self.delta_records.len() + self.tombstone_count >= MMAP_DELTA_MAX_RECORDS
+            || self.overlay_names.len() > MMAP_DELTA_MAX_OVERLAY_NAMES
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.base
+            .record_count()
+            .saturating_sub(self.tombstone_count)
+            + self
+                .delta_records
+                .len()
+                .saturating_sub(self.delta_tombstone_count)
+    }
+
+    #[inline]
+    pub(crate) fn total_record_slots(&self) -> usize {
+        self.base.record_count() + self.delta_records.len()
+    }
+
+    #[inline]
+    pub(crate) fn name_slot_count(&self) -> usize {
+        self.base.name_count() + self.delta_names.slot_len()
+    }
+
+    #[inline]
+    fn base_is_tombstoned(&self, ord: usize) -> bool {
+        !self.tombstone_bits.is_empty()
+            && ((self.tombstone_bits[ord >> 6] >> (ord & 63)) & 1) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_tombstone(&self, ordinal: usize) -> bool {
+        let r0 = self.base.record_count();
+        if ordinal < r0 {
+            self.base_is_tombstoned(ordinal)
+        } else {
+            self.delta_records
+                .get(ordinal - r0)
+                .map_or(true, CompactRecord::is_tombstone)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_hot(&self, ordinal: usize) -> Option<HotRecord> {
+        let r0 = self.base.record_count();
+        if ordinal < r0 {
+            if self.tombstone_count != 0 && self.base_is_tombstoned(ordinal) {
+                return None;
+            }
+            return self.base.hot_record(ordinal);
+        }
+        let rec = self.delta_records.get(ordinal - r0)?;
+        if rec.is_tombstone() {
+            return None;
+        }
+        Some(HotRecord::from_compact(rec))
+    }
+
+    #[inline]
+    pub(crate) fn size(&self, ordinal: usize) -> u64 {
+        let r0 = self.base.record_count();
+        if ordinal < r0 {
+            self.base.size(ordinal)
+        } else {
+            self.delta_records.get(ordinal - r0).map_or(0, |r| r.size)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn modified(&self, ordinal: usize) -> u64 {
+        let r0 = self.base.record_count();
+        if ordinal < r0 {
+            self.base.modified(ordinal)
+        } else {
+            self.delta_records
+                .get(ordinal - r0)
+                .map_or(0, |r| r.modified)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn created_at(&self, ordinal: usize) -> u64 {
+        let r0 = self.base.record_count();
+        if ordinal < r0 {
+            self.base.created_at(ordinal)
+        } else {
+            self.delta_records
+                .get(ordinal - r0)
+                .map_or(0, |r| r.created_at)
+        }
+    }
+
+    #[inline]
+    fn name_text(&self, name_id: u32) -> Option<&str> {
+        let n0 = self.base.name_count() as u32;
+        if name_id < n0 {
+            self.base.name_text(name_id)
+        } else {
+            self.delta_names.get(name_id - n0)
+        }
+    }
+
+    #[inline]
+    fn ext_text(&self, ext_id: u32) -> Option<&str> {
+        let e0 = self.base.ext_count() as u32;
+        if ext_id < e0 {
+            self.base.ext_text(ext_id)
+        } else {
+            self.delta_extensions.get(ext_id - e0)
+        }
+    }
+
+    #[inline]
+    fn raw_path_text(&self, raw_id: u32) -> Option<&str> {
+        let w0 = self.base.raw_path_count() as u32;
+        if raw_id < w0 {
+            self.base.raw_path_text(raw_id)
+        } else {
+            self.delta_raw_paths.get(raw_id - w0)
+        }
+    }
+
+    #[inline]
+    fn dir_ref_only(&self, path_id: u32) -> Option<ParentRef<'_>> {
+        let d0 = self.base.dir_count() as u32;
+        if path_id < d0 {
+            Some(ParentRef::MmapDirNode {
+                base: &self.base,
+                dir_id: path_id,
+            })
+        } else {
+            self.delta_parents.parent_ref(path_id - d0)
+        }
+    }
+
+    #[inline]
+    fn record_name_hot(&self, hot: HotRecord) -> &str {
+        if hot.raw_path {
+            self.raw_path_text(hot.path)
+                .map_or("", |p| split_path(p).1)
+        } else {
+            self.name_text(hot.name).unwrap_or("")
+        }
+    }
+
+    #[inline]
+    fn record_parent_cow_hot(&self, hot: HotRecord) -> std::borrow::Cow<'_, str> {
+        if hot.raw_path {
+            std::borrow::Cow::Borrowed(
+                self.raw_path_text(hot.path)
+                    .map_or("", |p| split_path(p).0),
+            )
+        } else {
+            self.dir_ref_only(hot.path)
+                .map_or(std::borrow::Cow::Borrowed(""), |p| p.to_cow())
+        }
+    }
+
+    #[inline]
+    fn record_parent_meta_hot(&self, hot: HotRecord) -> (usize, bool) {
+        if !hot.raw_path {
+            let d0 = self.base.dir_count() as u32;
+            if hot.path < d0 {
+                self.base.dir_meta(hot.path).unwrap_or((0, false))
+            } else {
+                self.delta_parents
+                    .meta(hot.path - d0)
+                    .unwrap_or((0, false))
+            }
+        } else {
+            let parent = self
+                .raw_path_text(hot.path)
+                .map_or("", |p| split_path(p).0);
+            (parent_depth(parent), is_parent_hidden(parent.as_bytes()))
+        }
+    }
+
+    fn view(&self, ordinal: usize) -> Option<EntryView<'_>> {
+        let hot = self.get_hot(ordinal)?;
+        let (parent, raw_path) = if hot.raw_path {
+            let raw = self.raw_path_text(hot.path)?;
+            (ParentRef::Slice(""), Some(raw))
+        } else {
+            (self.dir_ref_only(hot.path)?, None)
+        };
+        Some(EntryView {
+            name: self.name_text(hot.name)?,
+            parent,
+            raw_path,
+            extension: self.ext_text(hot.extension)?,
+            is_dir: hot.is_dir,
+            size: self.size(ordinal),
+            modified: self.modified(ordinal),
+            created_at: self.created_at(ordinal),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn entries_for_name(&self, name_id: u32) -> &[u32] {
+        if !self.overlay_name_set.is_empty() && self.overlay_name_set.contains(&name_id) {
+            self.overlay_entries
+                .get(&name_id)
+                .map_or(&[][..], Vec::as_slice)
+        } else if (name_id as usize) < self.base.name_count() {
+            self.base.csr_bucket_parts(name_id).0
+        } else {
+            &[]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bucket_for_name(&self, name_id: u32) -> CsrBucket<'_> {
+        if !self.overlay_name_set.is_empty() && self.overlay_name_set.contains(&name_id) {
+            CsrBucket {
+                entries: self
+                    .overlay_entries
+                    .get(&name_id)
+                    .map_or(&[][..], Vec::as_slice),
+                non_hidden_len: 0,
+                is_sorted_base: false,
+            }
+        } else if (name_id as usize) < self.base.name_count() {
+            let (entries, non_hidden_len) = self.base.csr_bucket_parts(name_id);
+            CsrBucket {
+                entries,
+                non_hidden_len,
+                is_sorted_base: true,
+            }
+        } else {
+            CsrBucket::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn folded_for_name(&self, name_id: u32) -> Option<&str> {
+        let n0 = self.base.name_count() as u32;
+        if name_id < n0 {
+            self.base.folded_name(name_id)
+        } else {
+            self.delta_folded.get(&name_id).map(|b| b.as_ref())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_name_ready(&self, name_id: u32) -> bool {
+        let n0 = self.base.name_count() as u32;
+        if name_id < n0 {
+            if !self.overlay_name_set.is_empty() && self.overlay_name_set.contains(&name_id) {
+                !self
+                    .overlay_entries
+                    .get(&name_id)
+                    .is_none_or(Vec::is_empty)
+            } else {
+                true
+            }
+        } else {
+            self.delta_sigs.contains_key(&name_id)
+                && !self
+                    .overlay_entries
+                    .get(&name_id)
+                    .is_none_or(Vec::is_empty)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn signature_at(&self, name_id: u32) -> crate::string_pool::NameSignature {
+        if !self.delta_sigs.is_empty() {
+            if let Some(&sig) = self.delta_sigs.get(&name_id) {
+                return sig;
+            }
+        }
+        if (name_id as usize) < self.base.name_count() {
+            self.base.reconstruct_sig_at(name_id)
+        } else {
+            crate::string_pool::NameSignature::default()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn matches_sig(
+        &self,
+        name_id: u32,
+        req: crate::string_pool::NameSignature,
+        col_plan: Option<&ColumnarQueryPlan>,
+    ) -> bool {
+        if req == crate::string_pool::NameSignature::default() {
+            return true;
+        }
+        if !self.delta_sigs.is_empty() {
+            if let Some(&sig) = self.delta_sigs.get(&name_id) {
+                return sig.contains(req);
+            }
+        }
+        if (name_id as usize) < self.base.name_count() {
+            if let Some(plan) = col_plan {
+                let col = ColumnarRef {
+                    words: self.base.col_words(),
+                    planes: self.base.col_planes(),
+                    popcounts: self.base.col_popcounts(),
+                    plane_slots: Some(self.base.col_plane_slots()),
+                };
+                return plan.matches_pos(col, name_id as usize);
+            }
+            return self.base.reconstruct_sig_at(name_id).contains(req);
+        }
+        false
+    }
+
+    #[inline]
+    fn name_entry(&self, name_id: u32) -> Option<(&str, Option<&str>)> {
+        let name = self.name_text(name_id)?;
+        let folded = if name.is_ascii() {
+            None
+        } else {
+            self.folded_for_name(name_id)
+        };
+        Some((name, folded))
+    }
+
+    #[inline]
+    fn parent_slot_len(&self) -> usize {
+        self.base.dir_count() + self.delta_parents.slot_len()
+    }
+
+    #[inline]
+    fn parent_ref_count(&self, pid: u32) -> usize {
+        let d0 = self.base.dir_count() as u32;
+        if pid < d0 {
+            let base_refs = self.base.dir_direct_refs(pid) as i64;
+            let adj = self.delta_dir_ref_adj.get(&pid).copied().unwrap_or(0) as i64;
+            (base_refs + adj).max(0) as usize
+        } else {
+            self.delta_parents.ref_count(pid - d0)
+        }
+    }
+
+    #[inline]
+    fn parent_into(&self, pid: u32, out: &mut String) -> bool {
+        if self.parent_ref_count(pid) == 0 {
+            out.clear();
+            return false;
+        }
+        let d0 = self.base.dir_count() as u32;
+        if pid < d0 {
+            out.clear();
+            self.base.dir_format_node_into(pid, out);
+            true
+        } else {
+            self.delta_parents.format_into(pid - d0, out)
+        }
+    }
+
+    fn parent_csr(&self) -> &ParentCsr {
+        self.parent_csr.get_or_init(|| {
+            let mut table = ParentCsr::default();
+            let p_slots = self.parent_slot_len();
+            table.parent_entries_off.resize(p_slots + 2, 0);
+            let total = self.total_record_slots();
+            let mut pooled = 0usize;
+            for ord in 0..total {
+                let Some(hot) = self.get_hot(ord) else {
+                    continue;
+                };
+                if hot.raw_path {
+                    table.raw_path_ordinals.push(ord as u32);
+                } else if let Some(slot) = table.parent_entries_off.get_mut(hot.path as usize + 2) {
+                    *slot += 1;
+                    pooled += 1;
+                }
+            }
+            let mut acc = 0u32;
+            for slot in &mut table.parent_entries_off[1..=p_slots + 1] {
+                acc += *slot;
+                *slot = acc;
+            }
+            table.parent_entries.resize(pooled, 0);
+            for ord in 0..total {
+                let Some(hot) = self.get_hot(ord) else {
+                    continue;
+                };
+                if !hot.raw_path {
+                    if let Some(cursor) = table.parent_entries_off.get_mut(hot.path as usize + 1) {
+                        table.parent_entries[*cursor as usize] = ord as u32;
+                        *cursor += 1;
+                    }
+                }
+            }
+            table.parent_entries_off.truncate(p_slots + 1);
+            table
+        })
+    }
+
+    fn extension_id(&self, ext: &str) -> Option<u32> {
+        if let Some(id) = self.base.lookup_extension(ext) {
+            return Some(id);
+        }
+        let e0 = self.base.ext_count() as u32;
+        if let Some(local) = self.delta_extensions.find(ext) {
+            return Some(e0 + local);
+        }
+        if ext.is_ascii() {
+            return None;
+        }
+        let target = crate::cjk::fold_cow(ext);
+        for id in 0..self.base.ext_count() as u32 {
+            if let Some(slot) = self.base.ext_text(id) {
+                if !slot.is_ascii() && crate::cjk::fold_cow(slot) == target {
+                    return Some(id);
+                }
+            }
+        }
+        self.delta_extensions
+            .find_matching(|slot| !slot.is_ascii() && crate::cjk::fold_cow(slot) == target)
+            .map(|local| e0 + local)
+    }
+
+    fn evaluate_extensions(&self, mut predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
+        let e0 = self.base.ext_count();
+        let e_delta = self.delta_extensions.slot_len();
+        let mut out = vec![false; e0 + e_delta];
+        for id in 0..e0 {
+            if let Some(s) = self.base.ext_text(id as u32) {
+                out[id] = predicate(s);
+            }
+        }
+        if e_delta > 0 {
+            let delta_mask = self.delta_extensions.matching_ids(predicate);
+            out[e0..].copy_from_slice(&delta_mask);
+        }
+        out
+    }
+
+    fn evaluate_name_mask(&self, mut predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
+        let n0 = self.base.name_count();
+        let n_delta = self.delta_names.slot_len();
+        let mut out = vec![false; n0 + n_delta];
+        for id in 0..n0 {
+            if let Some(s) = self.base.name_text(id as u32) {
+                out[id] = predicate(s);
+            }
+        }
+        if n_delta > 0 {
+            let delta_mask = self.delta_names.matching_ids(predicate);
+            out[n0..].copy_from_slice(&delta_mask);
+        }
+        out
+    }
+
+    fn evaluate_raw_path_mask(&self, mut predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
+        let w0 = self.base.raw_path_count();
+        let w_delta = self.delta_raw_paths.slot_len();
+        let mut out = vec![false; w0 + w_delta];
+        for id in 0..w0 {
+            if let Some(s) = self.base.raw_path_text(id as u32) {
+                out[id] = predicate(s);
+            }
+        }
+        if w_delta > 0 {
+            let delta_mask = self.delta_raw_paths.matching_ids(predicate);
+            out[w0..].copy_from_slice(&delta_mask);
+        }
+        out
+    }
+
+    fn evaluate_parents_dfs<T: Copy>(
+        &self,
+        default: T,
+        mut eval: impl FnMut(&str) -> (T, bool),
+    ) -> Vec<T> {
+        let d0 = self.base.dir_count();
+        let d_delta = self.delta_parents.slot_len();
+        let mut out = self.base.dir_eval_dfs(default, &mut eval);
+        if d_delta > 0 {
+            let delta_out = self.delta_parents.eval_dfs(default, eval);
+            out.extend_from_slice(&delta_out);
+        }
+        debug_assert_eq!(out.len(), d0 + d_delta);
+        out
+    }
+
+    fn collect_subtree_parent_mask(&self, patterns: &[&str]) -> Vec<bool> {
+        let d0 = self.base.dir_count();
+        let d_delta = self.delta_parents.slot_len();
+        let mut mask = vec![false; d0 + d_delta];
+        for &pat in patterns {
+            for range in self.base.dir_find_subtree_ranges_folded(pat) {
+                for dir_id in range.dfs_start..range.dfs_end {
+                    mask[dir_id as usize] = true;
+                }
+            }
+            if d_delta > 0 {
+                let dfs = self.delta_parents.dfs_index();
+                for range in self.delta_parents.find_subtree_ranges_folded(pat) {
+                    for &local_id in &dfs.dfs_order[range.dfs_start as usize..range.dfs_end as usize] {
+                        mask[d0 + local_id as usize] = true;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    fn for_each_subtree_parent_folded(&self, folded_pattern: &str, mut visit: impl FnMut(u32, bool)) {
+        for range in self.base.dir_find_subtree_ranges_folded(folded_pattern) {
+            for idx in range.dfs_start..range.dfs_end {
+                visit(idx, idx == range.dfs_start && range.root_is_direct);
+            }
+        }
+        if self.delta_parents.slot_len() > 0 {
+            let d0 = self.base.dir_count() as u32;
+            let dfs = self.delta_parents.dfs_index();
+            for range in self.delta_parents.find_subtree_ranges_folded(folded_pattern) {
+                for idx in range.dfs_start..range.dfs_end {
+                    let local_id = dfs.dfs_order[idx as usize];
+                    visit(d0 + local_id, idx == range.dfs_start && range.root_is_direct);
+                }
+            }
+        }
+    }
+
+    fn dfs_subtree_chunks(&self, max_chunk: usize) -> Vec<(usize, usize)> {
+        let mut chunks = self.base.dir_dfs_subtree_chunks(max_chunk);
+        if self.delta_parents.slot_len() > 0 {
+            let d0 = self.base.dir_count();
+            for (s, e) in self.delta_parents.dfs_subtree_chunks(max_chunk) {
+                chunks.push((d0 + s, d0 + e));
+            }
+        }
+        chunks
+    }
+
+    fn eval_dfs_collect_chunk<T: Copy>(
+        &self,
+        start_dfs: usize,
+        end_dfs: usize,
+        keep: impl Fn(T) -> bool,
+        eval: &mut impl FnMut(&str) -> (T, bool),
+        hits: &mut Vec<(u32, T)>,
+    ) {
+        let d0 = self.base.dir_count();
+        if start_dfs < d0 {
+            self.base
+                .dir_eval_dfs_collect(start_dfs, end_dfs.min(d0), keep, eval, hits);
+        } else if self.delta_parents.slot_len() > 0 {
+            let d0_u32 = d0 as u32;
+            let dfs = self.delta_parents.dfs_index();
+            let mut local_hits = Vec::new();
+            self.delta_parents.eval_dfs_collect(
+                dfs,
+                start_dfs - d0,
+                end_dfs - d0,
+                keep,
+                eval,
+                &mut local_hits,
+            );
+            for (local_id, val) in local_hits {
+                hits.push((d0_u32 + local_id, val));
+            }
+        }
+    }
+
+    fn has_children(&self, dir: &str) -> bool {
+        let clean = format!("{dir}/");
+        if let Some(pid) = self.base.dir_find_live(&clean) {
+            if self.parent_ref_count(pid) > 0 {
+                return true;
+            }
+        }
+        self.delta_parents.find(&clean).is_some()
+    }
+
+    fn pool_counts(&self) -> (usize, usize, usize, usize) {
+        let active_base_dirs = if self.delta_dir_ref_adj.is_empty() {
+            self.base.dir_count()
+        } else {
+            (0..self.base.dir_count() as u32)
+                .filter(|&d| self.parent_ref_count(d) > 0)
+                .count()
+        };
+        (
+            self.base.name_count() + self.delta_names.len(),
+            active_base_dirs + self.delta_parents.active_len(),
+            self.base.ext_count() + self.delta_extensions.len(),
+            self.base.raw_path_count() + self.delta_raw_paths.len(),
+        )
+    }
+
+    fn memory_stats(&self) -> IndexMemoryStats {
+        let records_bytes = self.delta_records.capacity() * std::mem::size_of::<CompactRecord>()
+            + self.tombstone_bits.capacity() * 8;
+        let pools_estimated_bytes = self.delta_names.estimated_bytes()
+            + self.delta_parents.estimated_bytes()
+            + self.delta_extensions.estimated_bytes()
+            + self.delta_raw_paths.estimated_bytes();
+        let pcsr_bytes = self
+            .parent_csr
+            .get()
+            .map_or(0, ParentCsr::estimated_bytes);
+        let folded_bytes: usize = self
+            .delta_folded
+            .values()
+            .map(|b| b.len() + 24)
+            .sum();
+        let overlay_bytes = self.overlay_names.capacity() * 4
+            + self.overlay_entries.capacity() * 32
+            + self.overlay_entries.values().map(|v| v.capacity() * 4).sum::<usize>()
+            + self.delta_sigs.capacity() * 24
+            + folded_bytes
+            + pcsr_bytes;
+        IndexMemoryStats {
+            records_bytes,
+            pools_estimated_bytes,
+            query_index_bytes: overlay_bytes,
+            total_estimated_bytes: records_bytes + pools_estimated_bytes + overlay_bytes,
+        }
+    }
+
+    fn validate(&self) -> Result<(), IndexError> {
+        let total = self.total_record_slots();
+        let mut live_tombstones = 0usize;
+        for ord in 0..total {
+            if self.is_tombstone(ord) {
+                if ord < self.base.record_count() {
+                    live_tombstones += 1;
+                }
+                continue;
+            }
+            self.view(ord).ok_or(IndexError::InvalidReference)?;
+        }
+        if live_tombstones != self.tombstone_count {
+            return Err(IndexError::InvalidReference);
+        }
+        Ok(())
+    }
+
+    fn ensure_overlay_for_base_name(&mut self, name_id: u32) {
+        if self.overlay_name_set.insert(name_id) {
+            self.overlay_names.push(name_id);
+            let mut filtered = Vec::new();
+            let base_entries = self.base.csr_bucket_parts(name_id).0;
+            for &ord in base_entries {
+                if !self.base_is_tombstoned(ord as usize) {
+                    filtered.push(ord);
+                }
+            }
+            self.overlay_entries.insert(name_id, filtered);
+            self.delta_sigs
+                .entry(name_id)
+                .or_insert_with(|| self.base.reconstruct_sig_at(name_id));
+        }
+    }
+
+    fn tombstone_ordinal(&mut self, ordinal: usize) {
+        let r0 = self.base.record_count();
+        let _ = self.parent_csr.take();
+        if ordinal < r0 {
+            if self.tombstone_bits.is_empty() {
+                self.tombstone_bits.resize(r0.div_ceil(64), 0);
+            }
+            let word = ordinal >> 6;
+            let bit = 1u64 << (ordinal & 63);
+            if (self.tombstone_bits[word] & bit) != 0 {
+                return;
+            }
+            self.tombstone_bits[word] |= bit;
+            self.tombstone_count += 1;
+            if let Some(hot) = self.base.hot_record(ordinal) {
+                if !hot.raw_path {
+                    *self.delta_dir_ref_adj.entry(hot.path).or_insert(0) -= 1;
+                }
+                self.ensure_overlay_for_base_name(hot.name);
+                if let Some(list) = self.overlay_entries.get_mut(&hot.name) {
+                    if let Some(pos) = list.iter().position(|&o| o == ordinal as u32) {
+                        list.swap_remove(pos);
+                    }
+                }
+            }
+            return;
+        }
+
+        let d_idx = ordinal - r0;
+        let Some(&old) = self.delta_records.get(d_idx) else {
+            return;
+        };
+        if old.is_tombstone() {
+            return;
+        }
+        self.delta_records[d_idx].name = TOMBSTONE_NAME_ID;
+        self.delta_tombstone_count += 1;
+        if let Some(list) = self.overlay_entries.get_mut(&old.name) {
+            if let Some(pos) = list.iter().position(|&o| o == ordinal as u32) {
+                list.swap_remove(pos);
+            }
+        }
+        let n0 = self.base.name_count() as u32;
+        if old.name >= n0 {
+            self.delta_names.release(old.name - n0);
+            if self.delta_names.ref_count(old.name - n0) == 0 {
+                self.delta_sigs.remove(&old.name);
+                self.delta_folded.remove(&old.name);
+            }
+        }
+        let e0 = self.base.ext_count() as u32;
+        if old.extension >= e0 {
+            self.delta_extensions.release(old.extension - e0);
+        }
+        if old.raw_path {
+            let w0 = self.base.raw_path_count() as u32;
+            if old.path >= w0 {
+                self.delta_raw_paths.release(old.path - w0);
+            }
+        } else {
+            let d0 = self.base.dir_count() as u32;
+            if old.path < d0 {
+                *self.delta_dir_ref_adj.entry(old.path).or_insert(0) -= 1;
+            } else {
+                self.delta_parents.release(old.path - d0);
+            }
+        }
+    }
+
+    fn release_staged_delta_record(&mut self, rec: CompactRecord) {
+        if rec.is_tombstone() {
+            return;
+        }
+        let n0 = self.base.name_count() as u32;
+        if rec.name >= n0 {
+            self.delta_names.release(rec.name - n0);
+        }
+        let e0 = self.base.ext_count() as u32;
+        if rec.extension >= e0 {
+            self.delta_extensions.release(rec.extension - e0);
+        }
+        if rec.raw_path {
+            let w0 = self.base.raw_path_count() as u32;
+            if rec.path >= w0 {
+                self.delta_raw_paths.release(rec.path - w0);
+            }
+        } else {
+            let d0 = self.base.dir_count() as u32;
+            if rec.path >= d0 {
+                self.delta_parents.release(rec.path - d0);
+            }
+        }
+    }
+
+    fn acquire_delta_borrowed(
+        &mut self,
+        entry: &BorrowedFileEntry<'_>,
+        hints: &mut InternHints,
+    ) -> Result<CompactRecord, IndexError> {
+        let n0 = self.base.name_count() as u32;
+        let name = if let Some(base_id) = self.base.lookup_name_exact(entry.name) {
+            base_id
+        } else {
+            let mut local_hint = hints.name.and_then(|id| id.checked_sub(n0));
+            let local_id = self
+                .delta_names
+                .intern_with_hint(entry.name, &mut local_hint)?;
+            let global = n0 + local_id;
+            hints.name = Some(global);
+            global
+        };
+
+        let e0 = self.base.ext_count() as u32;
+        let extension = if let Some(base_id) = self.base.lookup_extension(entry.extension) {
+            base_id
+        } else {
+            let mut local_hint = hints.extension.and_then(|id| id.checked_sub(e0));
+            match self
+                .delta_extensions
+                .intern_with_hint(entry.extension, &mut local_hint)
+            {
+                Ok(local_id) => {
+                    let global = e0 + local_id;
+                    hints.extension = Some(global);
+                    global
+                }
+                Err(err) => {
+                    if name >= n0 {
+                        self.delta_names.release(name - n0);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        let parent = entry.path.strip_suffix(entry.name).filter(|parent| {
+            !entry.name.is_empty()
+                && !entry.name.contains('/')
+                && (parent.is_empty() || parent.ends_with('/'))
+        });
+        let raw_path = parent.is_none();
+        let path_res = match parent {
+            Some(parent_str) => {
+                if let Some(base_dir) = self.base.dir_find_live(parent_str) {
+                    Ok(base_dir)
+                } else {
+                    let d0 = self.base.dir_count() as u32;
+                    let mut local_hint = hints.parent.and_then(|id| id.checked_sub(d0));
+                    self.delta_parents
+                        .intern_with_hint(parent_str, &mut local_hint)
+                        .map(|local_id| {
+                            let global = d0 + local_id;
+                            hints.parent = Some(global);
+                            global
+                        })
+                }
+            }
+            None => {
+                let w0 = self.base.raw_path_count() as u32;
+                let mut local_hint = hints.raw_path.and_then(|id| id.checked_sub(w0));
+                self.delta_raw_paths
+                    .intern_with_hint(entry.path, &mut local_hint)
+                    .map(|local_id| {
+                        let global = w0 + local_id;
+                        hints.raw_path = Some(global);
+                        global
+                    })
+            }
+        };
+
+        let path = match path_res {
+            Ok(id) => id,
+            Err(err) => {
+                if name >= n0 {
+                    self.delta_names.release(name - n0);
+                }
+                if extension >= e0 {
+                    self.delta_extensions.release(extension - e0);
+                }
+                return Err(err);
+            }
+        };
+
+        Ok(CompactRecord {
+            name,
+            path,
+            extension,
+            raw_path,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified: entry.modified,
+            created_at: entry.created_at,
+        })
+    }
+
+    fn append_delta_records(&mut self, staged: Vec<CompactRecord>) {
+        if staged.is_empty() {
+            return;
+        }
+        let _ = self.parent_csr.take();
+        let n0 = self.base.name_count() as u32;
+        let d0 = self.base.dir_count() as u32;
+        let base_ord = self.total_record_slots();
+        self.delta_records.reserve(staged.len());
+        for (i, rec) in staged.into_iter().enumerate() {
+            let ord = (base_ord + i) as u32;
+            if !rec.raw_path && rec.path < d0 {
+                *self.delta_dir_ref_adj.entry(rec.path).or_insert(0) += 1;
+            }
+            if rec.name < n0 {
+                self.ensure_overlay_for_base_name(rec.name);
+            } else if self.overlay_name_set.insert(rec.name) {
+                self.overlay_names.push(rec.name);
+                if let Some(name_str) = self.delta_names.get(rec.name - n0) {
+                    let folded = (!name_str.is_ascii() && crate::cjk::needs_fold(name_str))
+                        .then(|| crate::cjk::fold_str(name_str).into_boxed_str());
+                    let sig = crate::string_pool::NameSignature::from_name(
+                        name_str,
+                        folded.as_deref(),
+                    );
+                    self.delta_sigs.insert(rec.name, sig);
+                    if let Some(f) = folded {
+                        self.delta_folded.insert(rec.name, f);
+                    }
+                }
+            }
+            self.overlay_entries.entry(rec.name).or_default().push(ord);
+            self.delta_records.push(rec);
+        }
+    }
+
+    fn push(&mut self, entry: FileEntry) -> Result<(), IndexError> {
+        let mut hints = InternHints::default();
+        let rec = self.acquire_delta_borrowed(&BorrowedFileEntry::from(&entry), &mut hints)?;
+        self.append_delta_records(vec![rec]);
+        Ok(())
+    }
+
+    fn add_entries(&mut self, entries: Vec<FileEntry>) -> Result<(), IndexError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut staged = Vec::with_capacity(entries.len());
+        let mut hints = InternHints::default();
+        for entry in &entries {
+            match self.acquire_delta_borrowed(&BorrowedFileEntry::from(entry), &mut hints) {
+                Ok(rec) => staged.push(rec),
+                Err(err) => {
+                    for r in staged {
+                        self.release_staged_delta_record(r);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.append_delta_records(staged);
+        Ok(())
+    }
+
+    fn find_exact_name_id(&self, name: &str) -> Option<u32> {
+        if let Some(id) = self.base.lookup_name_exact(name) {
+            return Some(id);
+        }
+        self.delta_names
+            .find(name)
+            .map(|local| self.base.name_count() as u32 + local)
+    }
+
+    fn find_exact_parent_id(&self, parent: &str) -> Option<u32> {
+        if let Some(id) = self.base.dir_find_live(parent) {
+            if self.parent_ref_count(id) > 0 {
+                return Some(id);
+            }
+        }
+        self.delta_parents
+            .find(parent)
+            .map(|local| self.base.dir_count() as u32 + local)
+    }
+
+    fn remove_exact_paths(&mut self, paths: &HashSet<String>) -> usize {
+        if paths.is_empty() {
+            return 0;
+        }
+        let mut exact_ids: HashSet<(u32, u32)> = HashSet::with_capacity(paths.len());
+        for path in paths {
+            let (parent, name) = split_path(path);
+            if !name.is_empty() {
+                if let (Some(pid), Some(nid)) =
+                    (self.find_exact_parent_id(parent), self.find_exact_name_id(name))
+                {
+                    exact_ids.insert((pid, nid));
+                }
+            }
+        }
+
+        let mut matched_ordinals = Vec::new();
+        for &(_pid, nid) in &exact_ids {
+            let entries = self.entries_for_name(nid);
+            for &ord in entries {
+                if let Some(hot) = self.get_hot(ord as usize) {
+                    if !hot.raw_path && exact_ids.contains(&(hot.path, hot.name)) {
+                        matched_ordinals.push(ord as usize);
+                    }
+                }
+            }
+        }
+
+        let has_raw = self.base.raw_path_count() > 0 || self.delta_raw_paths.len() > 0;
+        if has_raw {
+            let pcsr = self.parent_csr();
+            for &ord in &pcsr.raw_path_ordinals {
+                if let Some(hot) = self.get_hot(ord as usize) {
+                    if hot.raw_path {
+                        if let Some(raw) = self.raw_path_text(hot.path) {
+                            if paths.contains(raw) {
+                                matched_ordinals.push(ord as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        matched_ordinals.sort_unstable();
+        matched_ordinals.dedup();
+        let removed = matched_ordinals.len();
+        for ord in matched_ordinals {
+            self.tombstone_ordinal(ord);
+        }
+        removed
+    }
+
+    fn rename_prefix(&mut self, old: &str, new: &str) -> Result<Option<usize>, IndexError> {
+        let prefix = format!("{old}/");
+        let (old_parent, old_name) = split_path(old);
+        let fold_prefix = crate::cjk::fold_cow(&prefix);
+        let mut candidates = Vec::new();
+
+        // Collect all ordinals under `old/` subtree or exact `old` parent+name
+        let mut subtree_pids: Vec<u32> = Vec::new();
+        self.for_each_subtree_parent_folded(fold_prefix.as_ref(), |pid, _| {
+            if self.parent_ref_count(pid) > 0 {
+                subtree_pids.push(pid);
+            }
+        });
+        let parent_exact_pid = self.find_exact_parent_id(old_parent);
+        let exact_nid = (!old_name.is_empty()).then(|| self.find_exact_name_id(old_name)).flatten();
+
+        if !subtree_pids.is_empty() {
+            let pcsr = self.parent_csr();
+            for &pid in &subtree_pids {
+                let (base_s, ov_s) = pcsr.parent_slices(pid);
+                for &ord in base_s.iter().chain(ov_s.iter()) {
+                    candidates.push(ord as usize);
+                }
+            }
+        }
+        if let (Some(pid), Some(nid)) = (parent_exact_pid, exact_nid) {
+            for &ord in self.entries_for_name(nid) {
+                if let Some(hot) = self.get_hot(ord as usize) {
+                    if !hot.raw_path && hot.path == pid {
+                        candidates.push(ord as usize);
+                    }
+                }
+            }
+        }
+        if self.base.raw_path_count() > 0 || self.delta_raw_paths.len() > 0 {
+            let pcsr = self.parent_csr();
+            for &ord in &pcsr.raw_path_ordinals {
+                candidates.push(ord as usize);
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        if candidates.len() > 1_024 {
+            return Ok(None);
+        }
+
+        let mut matched_entries = Vec::new();
+        for ord in candidates {
+            let Some(view) = self.view(ord) else {
+                continue;
+            };
+            if view.path_equals(old) || view.path_starts_with(&prefix) {
+                let mut entry = view.materialize();
+                rewrite_rename(&mut entry, old, new, &prefix);
+                matched_entries.push((ord, entry));
+            }
+        }
+        if matched_entries.len() > 1_024
+            || self.delta_records.len() + self.tombstone_count + matched_entries.len() * 2
+                >= MMAP_DELTA_MAX_RECORDS
+        {
+            return Ok(None);
+        }
+
+        let mut staged = Vec::with_capacity(matched_entries.len());
+        let mut hints = InternHints::default();
+        for (_, entry) in &matched_entries {
+            match self.acquire_delta_borrowed(&BorrowedFileEntry::from(entry), &mut hints) {
+                Ok(rec) => staged.push(rec),
+                Err(err) => {
+                    for r in staged {
+                        self.release_staged_delta_record(r);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let count = matched_entries.len();
+        for (ord, _) in matched_entries {
+            self.tombstone_ordinal(ord);
+        }
+        self.append_delta_records(staged);
+        Ok(Some(count))
+    }
+
+    fn collect_exact_subtree_pids(&self, prefix: &str, out: &mut Vec<u32>) {
+        if let Some((start, end)) = self.base.dir_find_exact_subtree_range(prefix) {
+            for pid in start..end {
+                if self.parent_ref_count(pid) > 0 {
+                    out.push(pid);
+                }
+            }
+        }
+        if self.delta_parents.slot_len() > 0 {
+            let d0 = self.base.dir_count() as u32;
+            for local_id in self.delta_parents.find_exact_subtree_pids(prefix) {
+                let pid = d0 + local_id;
+                if self.parent_ref_count(pid) > 0 {
+                    out.push(pid);
+                }
+            }
+        }
+    }
+
+    /// 检查当前批次是否可能命中任意 `raw_path`（如根目录 `"/"`）。
+    /// 当索引仅含极少数 `raw_path`（如 `/` 扫描带来的 1 条根条目）且本次事件未触及时，直接留在 `MmapV7` 增量层，
+    /// 避免每次 FSEvents 都因 `raw_path_count > 0` 回退物化为完整堆索引。
+    #[allow(clippy::too_many_arguments)]
+    fn any_raw_path_touched(
+        &self,
+        renames: &[(String, String)],
+        rename_prefixes: &[String],
+        excluded: &[String],
+        excluded_prefixes: &[String],
+        removes: &[String],
+        remove_prefixes: &[String],
+        creates: &[FileEntry],
+    ) -> bool {
+        let base_raws = self.base.raw_path_count();
+        let delta_raws = self.delta_raw_paths.len();
+        if base_raws == 0 && delta_raws == 0 {
+            return false;
+        }
+        if base_raws + delta_raws > 64 {
+            return true;
+        }
+        let touches = |raw: &str| {
+            renames.iter().any(|(old, _)| raw == old)
+                || rename_prefixes.iter().any(|pref| raw.starts_with(pref))
+                || excluded.iter().any(|p| raw == p)
+                || excluded_prefixes.iter().any(|pref| raw.starts_with(pref))
+                || removes.iter().any(|p| raw == p)
+                || remove_prefixes.iter().any(|pref| raw.starts_with(pref))
+                || creates.iter().any(|e| raw == e.path)
+        };
+        for id in 0..base_raws {
+            if let Some(raw) = self.base.raw_path_text(id as u32) {
+                if touches(raw) {
+                    return true;
+                }
+            }
+        }
+        for local in 0..self.delta_raw_paths.slot_len() {
+            if let Some(raw) = self.delta_raw_paths.get(local as u32) {
+                if touches(raw) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn apply_event_batch(
+        &mut self,
+        renames: &[(String, String)],
+        excluded: &[String],
+        removes: &[String],
+        creates: Vec<FileEntry>,
+    ) -> Result<Option<(usize, usize)>, IndexError> {
+        if creates.len() + self.delta_records.len() + self.tombstone_count >= MMAP_DELTA_MAX_RECORDS
+        {
+            return Ok(None);
+        }
+        // 非规范路径时安全交回 Heap 完整路径逻辑处理。
+        let is_canonical_path =
+            |p: &str| !p.is_empty() && p.starts_with('/') && !p.ends_with('/') && !p.contains("//");
+        if creates
+            .iter()
+            .any(|e| e.name.is_empty() || e.path.ends_with('/') || split_path(&e.path).1 != e.name)
+            || renames.iter().any(|(old, _)| !is_canonical_path(old))
+            || excluded.iter().any(|p| !is_canonical_path(p))
+            || removes.iter().any(|p| !is_canonical_path(p))
+        {
+            return Ok(None);
+        }
+
+        let rename_prefixes: Vec<String> = renames.iter().map(|(old, _)| format!("{old}/")).collect();
+        let excluded_prefixes: Vec<String> = excluded.iter().map(|p| format!("{p}/")).collect();
+        let remove_prefixes: Vec<String> = removes.iter().map(|p| format!("{p}/")).collect();
+        if self.any_raw_path_touched(
+            renames,
+            &rename_prefixes,
+            excluded,
+            &excluded_prefixes,
+            removes,
+            &remove_prefixes,
+            &creates,
+        ) {
+            return Ok(None);
+        }
+
+        // 1. 收集所有受 renames 影响的候选记录（单文件走精确名桶，非空目录才借 DFS 区间 + parent_csr）。
+        let mut rename_cands: Vec<usize> = Vec::new();
+        let mut rename_subtree_pids: Vec<u32> = Vec::new();
+        for ((old, _), prefix) in renames.iter().zip(&rename_prefixes) {
+            let (op, on) = split_path(old);
+            if !on.is_empty() {
+                if let (Some(pid), Some(nid)) =
+                    (self.find_exact_parent_id(op), self.find_exact_name_id(on))
+                {
+                    for &ord in self.entries_for_name(nid) {
+                        if let Some(hot) = self.get_hot(ord as usize) {
+                            if !hot.raw_path && hot.path == pid {
+                                rename_cands.push(ord as usize);
+                            }
+                        }
+                    }
+                }
+            }
+            self.collect_exact_subtree_pids(prefix, &mut rename_subtree_pids);
+        }
+        if !rename_subtree_pids.is_empty() {
+            rename_subtree_pids.sort_unstable();
+            rename_subtree_pids.dedup();
+            let pcsr = self.parent_csr();
+            for &pid in &rename_subtree_pids {
+                let (base_s, ov_s) = pcsr.parent_slices(pid);
+                for &ord in base_s.iter().chain(ov_s.iter()) {
+                    if self.get_hot(ord as usize).is_some() {
+                        rename_cands.push(ord as usize);
+                    }
+                }
+            }
+        }
+        rename_cands.sort_unstable();
+        rename_cands.dedup();
+        if self.delta_records.len() + self.tombstone_count + creates.len() + rename_cands.len() * 2
+            >= MMAP_DELTA_MAX_RECORDS
+        {
+            return Ok(None);
+        }
+
+        let mut rename_entries: Vec<(usize, FileEntry)> = Vec::with_capacity(rename_cands.len());
+        for ord in rename_cands {
+            let Some(view) = self.view(ord) else {
+                continue;
+            };
+            let mut changed: Option<FileEntry> = None;
+            for ((old, new), prefix) in renames.iter().zip(&rename_prefixes) {
+                let mut entry = match changed.take() {
+                    Some(entry) => entry,
+                    None if view.path_equals(old) || view.path_starts_with(prefix) => {
+                        view.materialize()
+                    }
+                    None => continue,
+                };
+                rewrite_rename(&mut entry, old, new, prefix);
+                changed = Some(entry);
+            }
+            if let Some(entry) = changed {
+                if entry.name.is_empty()
+                    || entry.path.ends_with('/')
+                    || split_path(&entry.path).1 != entry.name
+                {
+                    return Ok(None);
+                }
+                rename_entries.push((ord, entry));
+            }
+        }
+
+        // 2. 校验改名后目标路径是否与本批 excluded/removes/creates 冲突；极少数交叉情况直接回退 Heap 保全语义。
+        if !rename_entries.is_empty() {
+            let mut collision_exact: HashSet<&str> =
+                HashSet::with_capacity(excluded.len() + removes.len() + creates.len());
+            for p in excluded {
+                collision_exact.insert(p.as_str());
+            }
+            for p in removes {
+                collision_exact.insert(p.as_str());
+            }
+            for entry in &creates {
+                collision_exact.insert(entry.path.as_str());
+            }
+            if rename_entries.iter().any(|(_, renamed)| {
+                collision_exact.contains(renamed.path.as_str())
+                    || excluded_prefixes
+                        .iter()
+                        .any(|pref| renamed.path.starts_with(pref))
+                    || remove_prefixes
+                        .iter()
+                        .any(|pref| renamed.path.starts_with(pref))
+            }) {
+                return Ok(None);
+            }
+        }
+
+        let rename_ordinals: HashSet<usize> =
+            rename_entries.iter().map(|&(ord, _)| ord).collect();
+
+        // 3. 收集 excluded 与 removes/upserts 待打墓碑的记录（严格区分 excluded 不计入 removed 返回值）。
+        let mut excluded_subtree_pids: Vec<u32> = Vec::new();
+        for pref in &excluded_prefixes {
+            self.collect_exact_subtree_pids(pref, &mut excluded_subtree_pids);
+        }
+        let mut remove_subtree_pids: Vec<u32> = Vec::new();
+        for pref in &remove_prefixes {
+            self.collect_exact_subtree_pids(pref, &mut remove_subtree_pids);
+        }
+
+        let mut excluded_ordinals: HashSet<usize> = HashSet::new();
+        for path in excluded {
+            let (rp, rn) = split_path(path);
+            if rn.is_empty() {
+                continue;
+            }
+            if let (Some(pid), Some(nid)) =
+                (self.find_exact_parent_id(rp), self.find_exact_name_id(rn))
+            {
+                for &ord in self.entries_for_name(nid) {
+                    let ord_usize = ord as usize;
+                    if rename_ordinals.contains(&ord_usize) {
+                        continue;
+                    }
+                    if let Some(hot) = self.get_hot(ord_usize) {
+                        if !hot.raw_path && hot.path == pid {
+                            excluded_ordinals.insert(ord_usize);
+                        }
+                    }
+                }
+            }
+        }
+        if !excluded_subtree_pids.is_empty() {
+            excluded_subtree_pids.sort_unstable();
+            excluded_subtree_pids.dedup();
+            let pcsr = self.parent_csr();
+            for &pid in &excluded_subtree_pids {
+                let (base_s, ov_s) = pcsr.parent_slices(pid);
+                for &ord in base_s.iter().chain(ov_s.iter()) {
+                    let ord_usize = ord as usize;
+                    if !rename_ordinals.contains(&ord_usize) && self.get_hot(ord_usize).is_some() {
+                        excluded_ordinals.insert(ord_usize);
+                    }
+                }
+            }
+        }
+
+        let mut removed_ordinals: HashSet<usize> = HashSet::new();
+        for path in removes
+            .iter()
+            .map(String::as_str)
+            .chain(creates.iter().map(|e| e.path.as_str()))
+        {
+            let (rp, rn) = split_path(path);
+            if rn.is_empty() {
+                continue;
+            }
+            if let (Some(pid), Some(nid)) =
+                (self.find_exact_parent_id(rp), self.find_exact_name_id(rn))
+            {
+                for &ord in self.entries_for_name(nid) {
+                    let ord_usize = ord as usize;
+                    if rename_ordinals.contains(&ord_usize)
+                        || excluded_ordinals.contains(&ord_usize)
+                    {
+                        continue;
+                    }
+                    if let Some(hot) = self.get_hot(ord_usize) {
+                        if !hot.raw_path && hot.path == pid {
+                            removed_ordinals.insert(ord_usize);
+                        }
+                    }
+                }
+            }
+        }
+        if !remove_subtree_pids.is_empty() {
+            remove_subtree_pids.sort_unstable();
+            remove_subtree_pids.dedup();
+            let pcsr = self.parent_csr();
+            for &pid in &remove_subtree_pids {
+                let (base_s, ov_s) = pcsr.parent_slices(pid);
+                for &ord in base_s.iter().chain(ov_s.iter()) {
+                    let ord_usize = ord as usize;
+                    if !rename_ordinals.contains(&ord_usize)
+                        && !excluded_ordinals.contains(&ord_usize)
+                        && self.get_hot(ord_usize).is_some()
+                    {
+                        removed_ordinals.insert(ord_usize);
+                    }
+                }
+            }
+        }
+
+        let total_new_tombstones =
+            rename_entries.len() + excluded_ordinals.len() + removed_ordinals.len();
+        let total_new_delta = rename_entries.len() + creates.len();
+        if self.delta_records.len() + self.tombstone_count + total_new_tombstones + total_new_delta
+            >= MMAP_DELTA_MAX_RECORDS
+        {
+            return Ok(None);
+        }
+
+        // 检查 creates 原子性：全部提前校验获取后再提交删除，保持失败零副作用
+        let mut staged_creates = Vec::with_capacity(creates.len() + rename_entries.len());
+        let mut hints = InternHints::default();
+        for (_, entry) in &rename_entries {
+            match self.acquire_delta_borrowed(&BorrowedFileEntry::from(entry), &mut hints) {
+                Ok(rec) => staged_creates.push(rec),
+                Err(err) => {
+                    for r in staged_creates {
+                        self.release_staged_delta_record(r);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        for entry in &creates {
+            match self.acquire_delta_borrowed(&BorrowedFileEntry::from(entry), &mut hints) {
+                Ok(rec) => staged_creates.push(rec),
+                Err(err) => {
+                    for r in staged_creates {
+                        self.release_staged_delta_record(r);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let removed_only_count = removed_ordinals.len();
+        for (ord, _) in &rename_entries {
+            self.tombstone_ordinal(*ord);
+        }
+        for ord in excluded_ordinals {
+            self.tombstone_ordinal(ord);
+        }
+        for ord in removed_ordinals {
+            self.tombstone_ordinal(ord);
+        }
+        let added = creates.len();
+        self.append_delta_records(staged_creates);
+        Ok(Some((added, removed_only_count)))
+    }
+
+    fn materialize_to_heap(&self) -> Result<HeapIndex, IndexError> {
+        let mut out = HeapIndex::default();
+        let live = self.len();
+        out.records.reserve(live);
+        out.names.reserve_lookup(self.base.name_count() + self.delta_names.len());
+        out.parents
+            .reserve_lookup(self.base.dir_count() + self.delta_parents.active_len());
+        out.extensions
+            .reserve_lookup(self.base.ext_count() + self.delta_extensions.len());
+        out.raw_paths
+            .reserve_lookup(self.base.raw_path_count() + self.delta_raw_paths.len());
+        let mut hints = InternHints::default();
+        let mut full_path = String::with_capacity(256);
+        let total = self.total_record_slots();
+        for ord in 0..total {
+            let Some(view) = self.view(ord) else {
+                continue;
+            };
+            view.path_into(&mut full_path);
+            let entry = BorrowedFileEntry {
+                name: view.name,
+                path: &full_path,
+                is_dir: view.is_dir,
+                size: view.size,
+                modified: view.modified,
+                created_at: view.created_at,
+                extension: view.extension,
+            };
+            let rec = out.acquire_borrowed_with_hints(&entry, &mut hints)?;
+            out.records.push(rec);
+        }
+        Ok(out)
+    }
+
+    fn encode_cache(&self) -> Vec<u8> {
+        let heap = self
+            .materialize_to_heap()
+            .expect("materialize mmap v7 index for legacy cache encoding");
+        heap.encode_cache()
+    }
+}
+
+enum IndexBacking {
+    Heap(Box<HeapIndex>),
+    MmapV7(Box<MmapV7State>),
+}
+
+pub struct CompactIndex {
+    backing: IndexBacking,
+}
+
+impl Default for CompactIndex {
+    fn default() -> Self {
+        Self {
+            backing: IndexBacking::Heap(Box::default()),
+        }
+    }
+}
+
+impl CompactIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn from_v7(base: std::sync::Arc<crate::v7_format::MmapV7Base>) -> Self {
+        Self {
+            backing: IndexBacking::MmapV7(Box::new(MmapV7State::from_base(base))),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_mmap_v7(&self) -> bool {
+        matches!(self.backing, IndexBacking::MmapV7(_))
+    }
+
+    #[inline]
+    pub(crate) fn should_remmap_after_persist(&self) -> bool {
+        match &self.backing {
+            IndexBacking::Heap(_) => true,
+            IndexBacking::MmapV7(state) => state.has_delta(),
+        }
+    }
+
+    #[inline]
+    pub fn v7_section_sizes(&self) -> Option<Vec<(&'static str, usize)>> {
+        match &self.backing {
+            IndexBacking::Heap(_) => None,
+            IndexBacking::MmapV7(state) => Some(state.base.section_sizes()),
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn mmap_file_bytes(&self) -> usize {
+        match &self.backing {
+            IndexBacking::Heap(_) => 0,
+            IndexBacking::MmapV7(state) => state.base.mmap_bytes_len(),
+        }
+    }
+
+    pub fn from_entries(entries: impl IntoIterator<Item = FileEntry>) -> Result<Self, IndexError> {
+        HeapIndex::from_entries(entries).map(|heap| Self {
+            backing: IndexBacking::Heap(Box::new(heap)),
+        })
+    }
+
+    pub(crate) fn from_borrowed_entries<'a>(
+        entries: impl IntoIterator<Item = BorrowedFileEntry<'a>>,
+    ) -> Result<Self, IndexError> {
+        HeapIndex::from_borrowed_entries(entries).map(|heap| Self {
+            backing: IndexBacking::Heap(Box::new(heap)),
+        })
+    }
+
+    fn as_heap_mut(&mut self) -> &mut HeapIndex {
+        if let IndexBacking::MmapV7(state) = &self.backing {
+            let heap = state
+                .materialize_to_heap()
+                .expect("valid v7 index materialization");
+            self.backing = IndexBacking::Heap(Box::new(heap));
+        }
+        match &mut self.backing {
+            IndexBacking::Heap(h) => h,
+            IndexBacking::MmapV7(_) => unreachable!(),
+        }
+    }
+
+    fn maybe_materialize_delta(&mut self) {
+        let should = match &self.backing {
+            IndexBacking::MmapV7(state) => state.should_materialize_delta(),
+            IndexBacking::Heap(_) => false,
+        };
+        if should {
+            let _ = self.as_heap_mut();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ranked_handle(&self) -> RankedHandle {
+        match &self.backing {
+            IndexBacking::Heap(h) => RankedHandle::Heap(h.ranked_index()),
+            IndexBacking::MmapV7(s) => RankedHandle::MmapV7(std::sync::Arc::clone(&s.base)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn query_view(&self) -> QueryView<'_> {
+        match &self.backing {
+            IndexBacking::Heap(h) => QueryView::Heap(h.query_index()),
+            IndexBacking::MmapV7(s) => QueryView::MmapV7(s),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_store(&self) -> RecordStore<'_> {
+        match &self.backing {
+            IndexBacking::Heap(h) => RecordStore::Heap(&h.records),
+            IndexBacking::MmapV7(s) => RecordStore::MmapV7(s),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_name_hot(&self, hot: HotRecord) -> &str {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.record_name_hot(hot),
+            IndexBacking::MmapV7(s) => s.record_name_hot(hot),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_parent_cow_hot(&self, hot: HotRecord) -> std::borrow::Cow<'_, str> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.record_parent_cow_hot(hot),
+            IndexBacking::MmapV7(s) => s.record_parent_cow_hot(hot),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_parent_meta_hot(&self, hot: HotRecord) -> (usize, bool) {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.record_parent_meta_hot(hot),
+            IndexBacking::MmapV7(s) => s.record_parent_meta_hot(hot),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn query_index(&self) -> &QueryIndex {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.query_index(),
+            IndexBacking::MmapV7(_) => panic!("query_index() is unavailable on MmapV7"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn name_text(&self, name_id: u32) -> Option<&str> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.name_text(name_id),
+            IndexBacking::MmapV7(s) => s.name_text(name_id),
+        }
+    }
+
+    pub fn warm_query_index(&self) {
+        if let IndexBacking::Heap(h) = &self.backing {
+            h.warm_query_index();
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn debug_ranked_identity(&self) -> usize {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.debug_ranked_identity(),
+            IndexBacking::MmapV7(s) => std::sync::Arc::as_ptr(&s.base) as usize,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn name_entry(&self, name_id: u32) -> Option<(&str, Option<&str>)> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.name_entry(name_id),
+            IndexBacking::MmapV7(s) => s.name_entry(name_id),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn entries_for_name(&self, name_id: u32) -> &[u32] {
+        self.query_view().entries(name_id)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bucket_for_name(&self, name_id: u32) -> CsrBucket<'_> {
+        self.query_view().bucket(name_id)
+    }
+
+    #[inline]
+    pub(crate) fn parent_csr(&self) -> &ParentCsr {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.parent_csr(),
+            IndexBacking::MmapV7(s) => s.parent_csr(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn parent_csr_if_ready(&self) -> Option<&ParentCsr> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.parent_csr_if_ready(),
+            IndexBacking::MmapV7(s) => s.parent_csr.get(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn parents_tree(&self) -> &DirTree {
+        match &self.backing {
+            IndexBacking::Heap(h) => &h.parents,
+            IndexBacking::MmapV7(_) => panic!("parents_tree() is unavailable on MmapV7"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn parent_into(&self, parent_id: u32, output: &mut String) -> bool {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.parent_into(parent_id, output),
+            IndexBacking::MmapV7(s) => s.parent_into(parent_id, output),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn parent_slot_len(&self) -> usize {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.parent_slot_len(),
+            IndexBacking::MmapV7(s) => s.parent_slot_len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn parent_ref_count(&self, parent_id: u32) -> usize {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.parent_ref_count(parent_id),
+            IndexBacking::MmapV7(s) => s.parent_ref_count(parent_id),
+        }
+    }
+
+    pub fn push(&mut self, entry: FileEntry) -> Result<(), IndexError> {
+        match &mut self.backing {
+            IndexBacking::Heap(h) => h.push(entry),
+            IndexBacking::MmapV7(s) => {
+                s.push(entry)?;
+                self.maybe_materialize_delta();
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_borrowed_with_hints(
+        &mut self,
+        name: &str,
+        path: &str,
+        is_dir: bool,
+        size: u64,
+        modified: u64,
+        created_at: u64,
+        extension: &str,
+        hints: &mut InternHints,
+    ) -> Result<(), IndexError> {
+        self.as_heap_mut().push_borrowed_with_hints(
+            name, path, is_dir, size, modified, created_at, extension, hints,
+        )
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.len(),
+            IndexBacking::MmapV7(s) => s.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn view(&self, id: EntryId) -> Option<EntryView<'_>> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.view(id),
+            IndexBacking::MmapV7(s) => s.view(id.0),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (EntryId, EntryView<'_>)> {
+        let total = self.record_store().len();
+        (0..total).filter_map(move |ordinal| {
+            self.view(EntryId(ordinal))
+                .map(|view| (EntryId(ordinal), view))
+        })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = (EntryId, &str)> {
+        let total = self.record_store().len();
+        (0..total).filter_map(move |ordinal| {
+            let store = self.record_store();
+            let hot = store.get_hot(ordinal)?;
+            self.name_text(hot.name)
+                .map(|name| (EntryId(ordinal), name))
+        })
+    }
+
+    #[cfg(test)]
+    pub fn records(&self) -> &[CompactRecord] {
+        match &self.backing {
+            IndexBacking::Heap(h) => &h.records,
+            IndexBacking::MmapV7(_) => panic!("records() slice is unavailable on MmapV7"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn record_name(&self, record: &CompactRecord) -> &str {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.record_name_hot(HotRecord::from_compact(record)),
+            IndexBacking::MmapV7(_) => panic!("record_name() is unavailable on MmapV7"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn record_parent_cow(&self, record: &CompactRecord) -> std::borrow::Cow<'_, str> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.record_parent_cow_hot(HotRecord::from_compact(record)),
+            IndexBacking::MmapV7(_) => panic!("record_parent_cow() is unavailable on MmapV7"),
+        }
+    }
+
+    pub fn extension_id(&self, ext: &str) -> Option<u32> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.extension_id(ext),
+            IndexBacking::MmapV7(s) => s.extension_id(ext),
+        }
+    }
+
+    pub fn evaluate_extensions(&self, predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.evaluate_extensions(predicate),
+            IndexBacking::MmapV7(s) => s.evaluate_extensions(predicate),
+        }
+    }
+
+    pub(crate) fn evaluate_parents_dfs<T: Copy>(
+        &self,
+        default: T,
+        eval: impl FnMut(&str) -> (T, bool),
+    ) -> Vec<T> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.evaluate_parents_dfs(default, eval),
+            IndexBacking::MmapV7(s) => s.evaluate_parents_dfs(default, eval),
+        }
+    }
+
+    pub(crate) fn collect_subtree_parent_mask(&self, patterns: &[&str]) -> Vec<bool> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.collect_subtree_parent_mask(patterns),
+            IndexBacking::MmapV7(s) => s.collect_subtree_parent_mask(patterns),
+        }
+    }
+
+    pub(crate) fn for_each_subtree_parent_folded(
+        &self,
+        folded_pattern: &str,
+        visit: impl FnMut(u32, bool),
+    ) {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.for_each_subtree_parent_folded(folded_pattern, visit),
+            IndexBacking::MmapV7(s) => s.for_each_subtree_parent_folded(folded_pattern, visit),
+        }
+    }
+
+    pub(crate) fn dfs_subtree_chunks(&self, max_chunk: usize) -> Vec<(usize, usize)> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.dfs_subtree_chunks(max_chunk),
+            IndexBacking::MmapV7(s) => s.dfs_subtree_chunks(max_chunk),
+        }
+    }
+
+    pub(crate) fn eval_dfs_collect_chunk<T: Copy>(
+        &self,
+        start_dfs: usize,
+        end_dfs: usize,
+        keep: impl Fn(T) -> bool,
+        eval: &mut impl FnMut(&str) -> (T, bool),
+        hits: &mut Vec<(u32, T)>,
+    ) {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.eval_dfs_collect_chunk(start_dfs, end_dfs, keep, eval, hits),
+            IndexBacking::MmapV7(s) => {
+                s.eval_dfs_collect_chunk(start_dfs, end_dfs, keep, eval, hits);
+            }
+        }
+    }
+
+    pub(crate) fn evaluate_name_mask(&self, predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.evaluate_name_mask(predicate),
+            IndexBacking::MmapV7(s) => s.evaluate_name_mask(predicate),
+        }
+    }
+
+    pub(crate) fn evaluate_raw_path_mask(&self, predicate: impl FnMut(&str) -> bool) -> Vec<bool> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.evaluate_raw_path_mask(predicate),
+            IndexBacking::MmapV7(s) => s.evaluate_raw_path_mask(predicate),
+        }
+    }
+
+    pub fn materialize(&self, id: EntryId) -> Result<FileEntry, IndexError> {
+        Ok(self
+            .view(id)
+            .ok_or(IndexError::InvalidReference)?
+            .materialize())
+    }
+
+    pub fn path_into(&self, id: EntryId, output: &mut String) -> Result<(), IndexError> {
+        self.view(id)
+            .ok_or(IndexError::InvalidReference)?
+            .path_into(output);
+        Ok(())
+    }
+
+    pub fn remove_matching(&mut self, predicate: impl FnMut(EntryView<'_>) -> bool) -> usize {
+        self.as_heap_mut().remove_matching(predicate)
+    }
+
+    pub fn remove_exact_paths(&mut self, paths: &HashSet<String>) -> usize {
+        match &mut self.backing {
+            IndexBacking::Heap(h) => h.remove_exact_paths(paths),
+            IndexBacking::MmapV7(s) => {
+                let removed = s.remove_exact_paths(paths);
+                self.maybe_materialize_delta();
+                removed
+            }
+        }
+    }
+
+    pub fn add_entries(&mut self, entries: Vec<FileEntry>) -> Result<(), IndexError> {
+        match &mut self.backing {
+            IndexBacking::Heap(h) => h.add_entries(entries),
+            IndexBacking::MmapV7(s) => {
+                if entries.len() + s.delta_records.len() + s.tombstone_count >= MMAP_DELTA_MAX_RECORDS {
+                    return self.as_heap_mut().add_entries(entries);
+                }
+                s.add_entries(entries)?;
+                self.maybe_materialize_delta();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn upsert_batch(
+        &mut self,
+        entries: Vec<FileEntry>,
+        predicate: impl FnMut(EntryView<'_>) -> bool,
+    ) -> Result<usize, IndexError> {
+        self.as_heap_mut().upsert_batch(entries, predicate)
+    }
+
+    pub fn rename_prefix(&mut self, old: &str, new: &str) -> Result<usize, IndexError> {
+        match &mut self.backing {
+            IndexBacking::Heap(h) => h.rename_prefix(old, new),
+            IndexBacking::MmapV7(s) => {
+                if let Some(count) = s.rename_prefix(old, new)? {
+                    self.maybe_materialize_delta();
+                    return Ok(count);
+                }
+                self.as_heap_mut().rename_prefix(old, new)
+            }
+        }
+    }
+
+    pub fn rebase_mount_root(&mut self, old_root: &str, new_root: &str) -> Result<usize, IndexError> {
+        self.as_heap_mut().rebase_mount_root(old_root, new_root)
+    }
+
+    pub fn apply_event_batch(
+        &mut self,
+        renames: &[(String, String)],
+        excluded: &[String],
+        removes: &[String],
+        creates: Vec<FileEntry>,
+    ) -> Result<(usize, usize), IndexError> {
+        let res = match &mut self.backing {
+            IndexBacking::Heap(h) => return h.apply_event_batch(renames, excluded, removes, creates),
+            IndexBacking::MmapV7(s) => s.apply_event_batch(renames, excluded, removes, creates.clone())?,
+        };
+        if let Some(counts) = res {
+            self.maybe_materialize_delta();
+            return Ok(counts);
+        }
+        self.as_heap_mut()
+            .apply_event_batch(renames, excluded, removes, creates)
+    }
+
+    pub fn retain_paths(&mut self, keep: impl FnMut(&str, bool) -> bool) -> usize {
+        self.as_heap_mut().retain_paths(keep)
+    }
+
+    pub fn has_children(&self, dir: &str) -> bool {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.has_children(dir),
+            IndexBacking::MmapV7(s) => s.has_children(dir),
+        }
+    }
+
+    pub fn pool_counts(&self) -> (usize, usize, usize, usize) {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.pool_counts(),
+            IndexBacking::MmapV7(s) => s.pool_counts(),
+        }
+    }
+
+    pub fn memory_stats(&self) -> IndexMemoryStats {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.memory_stats(),
+            IndexBacking::MmapV7(s) => s.memory_stats(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), IndexError> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.validate(),
+            IndexBacking::MmapV7(s) => s.validate(),
+        }
+    }
+
+    pub(crate) fn encode_cache(&self) -> Vec<u8> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.encode_cache(),
+            IndexBacking::MmapV7(s) => s.encode_cache(),
+        }
+    }
+
+    pub(crate) fn write_v7<W: std::io::Write>(
+        &self,
+        writer: &mut W,
+        checkpoint: Option<(u64, u64)>,
+        scope_snapshot_json: Option<&[u8]>,
+    ) -> Result<(), crate::v7_format::V7Error> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.write_v7(writer, checkpoint, scope_snapshot_json),
+            IndexBacking::MmapV7(s) => {
+                if !s.has_delta() {
+                    return s
+                        .base
+                        .write_clean_copy(writer, checkpoint, scope_snapshot_json);
+                }
+                let heap = s.materialize_to_heap()?;
+                let large = heap.len() >= 65_536;
+                let res = heap.write_v7(writer, checkpoint, scope_snapshot_json);
+                drop(heap);
+                if large {
+                    crate::memory::release_allocator_memory();
+                }
+                res
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_cache(cache: CacheIndex) -> Result<Self, IndexError> {
+        HeapIndex::from_cache(cache).map(|heap| Self {
+            backing: IndexBacking::Heap(Box::new(heap)),
+        })
+    }
+
+    pub(crate) fn from_borrowed_cache(cache: BorrowedCacheIndex<'_>) -> Result<Self, IndexError> {
+        HeapIndex::from_borrowed_cache(cache).map(|heap| Self {
+            backing: IndexBacking::Heap(Box::new(heap)),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn shrink_slots_for_profile(&mut self) {
+        let h = self.as_heap_mut();
+        h.names.shrink_slots();
+        h.parents.shrink_slots();
+        h.extensions.shrink_slots();
+        h.raw_paths.shrink_slots();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_reserved_entries_for_profile<'a>(
+        entries: Vec<BorrowedFileEntry<'a>>,
+        capacities: [usize; 4],
+    ) -> Result<Self, IndexError> {
+        let mut h = HeapIndex::default();
+        h.names.reserve_lookup(capacities[0]);
+        h.parents.reserve_lookup(capacities[1]);
+        h.extensions.reserve_lookup(capacities[2]);
+        h.raw_paths.reserve_lookup(capacities[3]);
+        h.records.reserve(entries.len());
+        let mut hints = InternHints::default();
+        for entry in entries {
+            let record = h.acquire_borrowed_with_hints(&entry, &mut hints)?;
+            h.records.push(record);
+        }
+        Ok(Self {
+            backing: IndexBacking::Heap(Box::new(h)),
+        })
+    }
+
+    #[cfg(test)]
+    fn heap(&self) -> &HeapIndex {
+        match &self.backing {
+            IndexBacking::Heap(h) => h,
+            IndexBacking::MmapV7(_) => panic!("expected Heap backing in test"),
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_mut(&mut self) -> &mut HeapIndex {
+        self.as_heap_mut()
+    }
+
+    #[cfg(test)]
+    fn rebase_fallback(&mut self, old_clean: &str, new_clean: &str) -> Result<usize, IndexError> {
+        self.heap_mut().rebase_fallback(old_clean, new_clean)
     }
 }
 
@@ -4230,7 +7127,7 @@ mod tests {
 
         // 2. 删除中间条目产生池空洞后，稀疏重映射路径编码同样与 CacheIndex 线格式一致
         index.remove_matching(|view| view.name == "temp.log");
-        assert!(!index.names.is_dense());
+        assert!(!index.heap().names.is_dense());
         let sparse_encoded = index.encode_cache();
         let owned: CacheIndex = bitcode::decode(&sparse_encoded).unwrap();
         assert_eq!(bitcode::encode(&owned), sparse_encoded);
@@ -4266,7 +7163,7 @@ mod tests {
         ];
         let mut index = CompactIndex::from_entries(entries).unwrap();
         index.warm_query_index();
-        assert!(index.query_index.get().is_some());
+        assert!(index.heap().query_index.get().is_some());
 
         // 从隐藏 3 层路径重映射到非隐藏 4 层路径，同时改变深度、隐藏标记与挂载根名称
         let count = index
@@ -4274,21 +7171,21 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2);
         assert!(
-            index.query_index.get().is_some(),
+            index.heap().query_index.get().is_some(),
             "in-place rebase must preserve warmed QueryIndex instead of resetting OnceLock"
         );
         index.validate().unwrap();
 
-        let qi = index.query_index();
-        let report_record = index.records()[1];
-        let (depth, is_hidden) = index.record_parent_meta(&report_record, qi);
+        let qi = index.heap().query_index();
+        let report_record = index.heap().records()[1];
+        let (depth, is_hidden) = index.heap().record_parent_meta(&report_record, qi);
         assert_eq!(depth, 4, "parent /Volumes/Share-1/Nested/docs/ has depth 4");
         assert!(!is_hidden, "rebased parent is no longer hidden");
 
         // 挂载根记录的新名称应可经 CSR 与签名命中，旧名称已被清理
-        let new_root_id = index.names.find("Nested").expect("new root name interned");
+        let new_root_id = index.heap().names.find("Nested").expect("new root name interned");
         assert_eq!(qi.entries(new_root_id), &[0]);
-        assert_eq!(index.names.find(".HiddenShare"), None);
+        assert_eq!(index.heap().names.find(".HiddenShare"), None);
     }
 
     #[test]
@@ -4370,14 +7267,14 @@ mod tests {
 
         // 新增唯一名触发 RankedIndex 惰性失效（不阻塞写锁），待下次 ranked_index() 按需重建
         {
-            let qi = index.query_index.get().unwrap();
+            let qi = index.heap().query_index.get().unwrap();
             assert!(
                 qi.ranked.lock().unwrap().is_none(),
                 "new unique name should lazily invalidate RankedIndex under write lock"
             );
         }
-        let rebuilt = index.ranked_index();
-        let new_id = index.names.find("brand_new.rs").unwrap();
+        let rebuilt = index.heap().ranked_index();
+        let new_id = index.heap().names.find("brand_new.rs").unwrap();
         assert!(rebuilt.ranked_names.contains(&new_id));
     }
 
@@ -4435,18 +7332,18 @@ mod tests {
         assert_eq!(index.records().iter().filter(|r| r.raw_path).count(), 1);
         index.validate().unwrap();
 
-        assert_eq!(index.names.find("drop.txt"), None);
-        assert_eq!(index.names.find("raw_drop_alias"), None);
+        assert_eq!(index.heap().names.find("drop.txt"), None);
+        assert_eq!(index.heap().names.find("raw_drop_alias"), None);
         let kept_paths: Vec<String> = index.iter().map(|(_, v)| v.materialize().path).collect();
         assert!(kept_paths.contains(&"/vol/docs/keep.txt".to_string()));
         assert!(kept_paths.contains(&"/vol/docs/raw_keep_target".to_string()));
 
         // Verify warmed query index returns the remaining entries and never hits dropped ones.
-        let qi = index.query_index();
-        assert_eq!(qi.entries(index.names.find("keep.txt").unwrap()).len(), 1);
-        let raw_keep_id = index.names.find("raw_keep_alias").unwrap();
+        let qi = index.heap().query_index();
+        assert_eq!(qi.entries(index.heap().names.find("keep.txt").unwrap()).len(), 1);
+        let raw_keep_id = index.heap().names.find("raw_keep_alias").unwrap();
         assert_eq!(qi.entries(raw_keep_id).len(), 1);
-        assert!(index.ranked_index().ranked_names.contains(&raw_keep_id));
+        assert!(index.heap().ranked_index().ranked_names.contains(&raw_keep_id));
     }
 
     #[test]
@@ -4470,17 +7367,12 @@ mod tests {
 
         let assert_csr_consistent = |idx: &CompactIndex| {
             let pcsr = idx.parent_csr();
-            let sorted_strings: Vec<String> = pcsr
-                .sorted_parent_ids
-                .iter()
-                .map(|&pid| crate::cjk::fold_str(idx.parent_text(pid).unwrap()))
+            let active_pids: Vec<u32> = (0..idx.parent_slot_len() as u32)
+                .filter(|&pid| idx.parent_ref_count(pid) > 0)
                 .collect();
-            let mut expected_sorted = sorted_strings.clone();
-            expected_sorted.sort();
-            assert_eq!(sorted_strings, expected_sorted);
 
             let mut seen_ordinals: Vec<u32> = Vec::new();
-            for &pid in &pcsr.sorted_parent_ids {
+            for &pid in &active_pids {
                 let (base, overflow) = pcsr.parent_slices(pid);
                 for &ord in base.iter().chain(overflow.iter()) {
                     let rec = &idx.records()[ord as usize];
@@ -4496,6 +7388,12 @@ mod tests {
             seen_ordinals.sort();
             let all_ordinals: Vec<u32> = (0..idx.len() as u32).collect();
             assert_eq!(seen_ordinals, all_ordinals);
+
+            // 验证目录树 DFS 前序涵盖所有活跃父目录且严格子孙可见
+            let dfs = idx.parents_tree().dfs_index();
+            for &pid in &active_pids {
+                assert_ne!(dfs.dfs_pos[pid as usize], u32::MAX);
+            }
         };
 
         assert_csr_consistent(&index);
@@ -4504,7 +7402,7 @@ mod tests {
         index.push(make("b2.txt", "/Users/alpha/b2.txt", false)).unwrap();
         assert_csr_consistent(&index);
 
-        // 2. Append into brand new parent (must invalidate & rebuild sorted_parent_ids)
+        // 2. Append into brand new parent (must invalidate & rebuild DirTree DFS)
         index.push(make("z.txt", "/Users/zeta/z.txt", false)).unwrap();
         assert_csr_consistent(&index);
 
@@ -4546,7 +7444,7 @@ mod tests {
         ])
         .unwrap();
 
-        let dup_id = index.names.find("dup.txt").unwrap();
+        let dup_id = index.heap().names.find("dup.txt").unwrap();
         let bucket = index.bucket_for_name(dup_id);
         assert!(bucket.is_sorted_base);
         assert_eq!(bucket.non_hidden_len, 3);
@@ -4558,7 +7456,7 @@ mod tests {
         let dup_after = index.entries_for_name(dup_id);
         assert_eq!(dup_after.len(), 3);
         assert!(!dup_after.contains(&1));
-        let renamed_id = index.names.find("renamed.txt").unwrap();
+        let renamed_id = index.heap().names.find("renamed.txt").unwrap();
         assert_eq!(index.entries_for_name(renamed_id), &[1]);
 
         // rename_prefix 仅改父目录（文件名保持 dup.txt）：必须将桶移至 overflow（is_sorted_base == false）
@@ -4590,48 +7488,48 @@ mod tests {
 
         // 1. 向已有 name_id (target.rs) 追加更浅记录：必须失效 RankedIndex 并抬高其 static_exact_key
         index.add_entries(vec![make("target.rs", "/target.rs", false)]).unwrap();
-        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
-        let r1 = index.ranked_index();
-        let tid = index.names.find("target.rs").unwrap();
+        assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let r1 = index.heap().ranked_index();
+        let tid = index.heap().names.find("target.rs").unwrap();
         assert!(r1.ranked_names.contains(&tid));
         let target_pos = r1.ranked_names.iter().position(|&id| id == tid).unwrap();
         let alpha_pos = r1
             .ranked_names
             .iter()
-            .position(|&id| id == index.names.find("alpha.rs").unwrap())
+            .position(|&id| id == index.heap().names.find("alpha.rs").unwrap())
             .unwrap();
         assert!(target_pos < alpha_pos, "shallower target.rs must outrank /x/alpha.rs");
 
         // 2. push / remove_exact_paths / rename_prefix / apply_event_batch / retain_paths / rebase_mount_root
         index.push(make("added.txt", "/z/added.txt", false)).unwrap();
-        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
-        let _ = index.ranked_index();
+        assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.heap().ranked_index();
 
         let drop_set: HashSet<String> = ["/deep/a/b/c/target.rs".to_string()].into_iter().collect();
         index.remove_exact_paths(&drop_set);
-        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
-        let _ = index.ranked_index();
+        assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.heap().ranked_index();
 
         index.rename_prefix("/y/beta.rs", "/beta.rs").unwrap();
-        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
-        let _ = index.ranked_index();
+        assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.heap().ranked_index();
 
         index
             .apply_event_batch(&[], &[], &["/z/added.txt".into()], vec![make("new.md", "/new.md", false)])
             .unwrap();
-        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
-        let _ = index.ranked_index();
+        assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.heap().ranked_index();
 
         index.retain_paths(|p, _| p != "/x/alpha.rs");
-        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
-        let r2 = index.ranked_index();
-        assert_eq!(index.names.find("alpha.rs"), None);
+        assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let r2 = index.heap().ranked_index();
+        assert_eq!(index.heap().names.find("alpha.rs"), None);
         assert!(!r2.exact_bucket(crate::string_pool::hash_ascii_lower_64(b"alpha")).is_empty() == false);
 
         index.rebase_mount_root("/beta.rs", "/Volumes/Disk/beta.rs").unwrap();
-        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
-        let r3 = index.ranked_index();
-        assert!(r3.ranked_names.contains(&index.names.find("beta.rs").unwrap()));
+        assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let r3 = index.heap().ranked_index();
+        assert!(r3.ranked_names.contains(&index.heap().names.find("beta.rs").unwrap()));
     }
 
     #[test]
@@ -4665,8 +7563,8 @@ mod tests {
             entries.push(make(&format!("file_{i:04}.rs"), &format!("/d{i}/file_{i:04}.rs"), false));
         }
         let index = CompactIndex::from_entries(entries).unwrap();
-        let qi = index.query_index();
-        let ranked = index.ranked_index();
+        let qi = index.heap().query_index();
+        let ranked = index.heap().ranked_index();
 
         // 验证空扩展名桶精确包含无点号/仅前置点/空扩展条目
         let empty_names: HashSet<&str> = ranked
@@ -4689,7 +7587,8 @@ mod tests {
             let sub_req = crate::string_pool::NameSignature::from_substring_query(q);
             let fuzzy_req = crate::string_pool::NameSignature::from_fuzzy_query(q);
             for req in [sub_req, fuzzy_req] {
-                let plan = ColumnarQueryPlan::compile(&ranked.col_sigs, req);
+                let col_ref = ranked.col_sigs.as_ref();
+                let plan = ColumnarQueryPlan::compile(col_ref, req);
                 for w in 0..words {
                     let valid = if (w + 1) * 64 <= ranked.ranked_names.len() {
                         u64::MAX
@@ -4697,7 +7596,7 @@ mod tests {
                         let rem = ranked.ranked_names.len() - w * 64;
                         (1u64 << rem) - 1
                     };
-                    let mask = plan.match_word(&ranked.col_sigs, w, valid);
+                    let mask = plan.match_word(col_ref, w, valid);
                     for bit in 0..64 {
                         if (valid & (1u64 << bit)) == 0 {
                             continue;
@@ -4748,7 +7647,7 @@ mod tests {
 
         let mut index = CompactIndex::from_entries(entries).unwrap();
         index.warm_query_index();
-        let ranked_ptr = std::sync::Arc::as_ptr(&index.ranked_index());
+        let ranked_ptr = std::sync::Arc::as_ptr(&index.heap().ranked_index());
 
         // 1. Single-file create
         index
@@ -4760,8 +7659,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index.len(), 10_001);
-        assert_eq!(index.tombstone_count, 0);
-        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+        assert_eq!(index.heap().tombstone_count, 0);
+        assert_eq!(std::sync::Arc::as_ptr(&index.heap().ranked_index()), ranked_ptr);
 
         // 2. Single-file edit (upsert)
         index
@@ -4773,8 +7672,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index.len(), 10_001);
-        assert!(index.tombstone_count >= 1);
-        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+        assert!(index.heap().tombstone_count >= 1);
+        assert_eq!(std::sync::Arc::as_ptr(&index.heap().ranked_index()), ranked_ptr);
 
         // 3. Single-file rename
         index
@@ -4786,7 +7685,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index.len(), 10_001);
-        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+        assert_eq!(std::sync::Arc::as_ptr(&index.heap().ranked_index()), ranked_ptr);
 
         // 4. Single-file delete -> tombstone deferred, RankedIndex Arc preserved
         let (_, removed) = index
@@ -4794,10 +7693,10 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 1);
         assert_eq!(index.len(), 10_000);
-        assert!(index.tombstone_count >= 2);
-        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+        assert!(index.heap().tombstone_count >= 2);
+        assert_eq!(std::sync::Arc::as_ptr(&index.heap().ranked_index()), ranked_ptr);
         index.validate().unwrap();
-        assert!(index.query_index().has_overlay());
+        assert!(index.heap().query_index().has_overlay());
 
         // Verify cache round-trip strips tombstones cleanly
         let encoded = index.encode_cache();
@@ -4805,11 +7704,11 @@ mod tests {
         let roundtrip = CompactIndex::from_borrowed_cache(decoded).unwrap();
         roundtrip.validate().unwrap();
         assert_eq!(roundtrip.len(), index.len());
-        assert_eq!(roundtrip.tombstone_count, 0);
+        assert_eq!(roundtrip.heap().tombstone_count, 0);
 
         // Verify explicit compaction drops tombstones to zero
-        index.compact_tombstones();
-        assert_eq!(index.tombstone_count, 0);
+        index.heap_mut().compact_tombstones();
+        assert_eq!(index.heap().tombstone_count, 0);
         assert_eq!(index.len(), 10_000);
         assert_eq!(index.records().len(), 10_000);
         index.validate().unwrap();

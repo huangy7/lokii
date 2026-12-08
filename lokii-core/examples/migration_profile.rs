@@ -5,10 +5,7 @@ mod compact_index {
     include!("../src/compact_index.rs");
 
     pub(crate) fn shrink_slots(index: &mut CompactIndex) {
-        index.names.shrink_slots();
-        index.parents.shrink_slots();
-        index.extensions.shrink_slots();
-        index.raw_paths.shrink_slots();
+        index.shrink_slots_for_profile();
     }
 
     fn table_id<'a>(
@@ -105,34 +102,24 @@ mod compact_index {
         entries: Vec<BorrowedFileEntry<'_>>,
         capacities: [usize; 4],
     ) -> Result<CompactIndex, IndexError> {
-        let mut index = CompactIndex::new();
-        index.names.reserve_lookup(capacities[0]);
-        index.parents.reserve_lookup(capacities[1]);
-        index.extensions.reserve_lookup(capacities[2]);
-        index.raw_paths.reserve_lookup(capacities[3]);
-        index.records.reserve(entries.len());
-        let mut hints = InternHints::default();
-        for entry in entries {
-            let record = index.acquire_borrowed_with_hints(&entry, &mut hints)?;
-            index.records.push(record);
-        }
-        Ok(index)
+        CompactIndex::from_reserved_entries_for_profile(entries, capacities)
     }
+}
+#[allow(dead_code)]
+mod v7_format {
+    include!("../src/v7_format.rs");
+}
+#[allow(dead_code)]
+mod memory {
+    include!("../src/memory.rs");
+}
+#[allow(dead_code)]
+mod dir_tree {
+    include!("../src/dir_tree.rs");
 }
 #[allow(dead_code)]
 mod string_pool {
     include!("../src/string_pool.rs");
-
-    impl StringPool {
-        pub(crate) fn reserve_lookup(&mut self, count: usize) {
-            self.lookup.reserve(count);
-        }
-
-        pub(crate) fn shrink_slots(&mut self) {
-            self.data.shrink_to_fit();
-            self.slots.shrink_to_fit();
-        }
-    }
 }
 
 mod indexer {

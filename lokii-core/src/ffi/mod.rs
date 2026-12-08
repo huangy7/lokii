@@ -284,9 +284,13 @@ impl LokiiCore {
         let warm_store = self.store.clone();
         let warm_volume_stores = self.volumes.loaded_stores();
         std::thread::spawn(move || {
+            let need_release = warm_store.len() >= 65_536;
             warm_store.warm_query_index();
             for volume_store in warm_volume_stores {
                 volume_store.warm_query_index();
+            }
+            if need_release {
+                crate::memory::release_allocator_memory();
             }
         });
 
@@ -318,16 +322,13 @@ impl LokiiCore {
         // 冷启动已在上面发布索引并派发 on_index_ready 解锁 UI，此刻在短读锁内编码并无锁原子落盘 v6 缓存，
         // 既不阻塞首屏搜索交互，又保证 initialize() 返回时缓存文件已原子就绪。
         if let Some((checkpoint, snapshot)) = cold_persist {
-            let encoded = {
-                let guard = self.store.read();
-                cache::encode_compact(&guard)
-            };
-            primary_index::persist(
-                &encoded,
-                checkpoint,
-                &snapshot,
+            if let Err(error) = self.store.persist_v7_and_maybe_remmap(
+                Some(checkpoint),
+                Some(&snapshot),
                 &primary_index::cache_file(&self.cache_dir),
-            );
+            ) {
+                eprintln!("[Lokii] index cache save failed: {error}");
+            }
         }
 
         match mode {
@@ -417,28 +418,63 @@ impl LokiiCore {
         // 先在锁外对新索引完成内存编码，随后立即发布新索引并通知 UI 就绪，最后在完全无锁状态下写盘与 sync_data()。
         // 写出的是「扫描结果 + 扫描前检查点 + 扫描所依据的快照」这一自洽三元组，
         // 即使随后服务线程已因配置变更裁剪了内存索引，下次启动也会按快照差异与事件重放收敛。
-        let encoded = cache::encode_compact(&fresh);
+        let cache_path = primary_index::cache_file(&self.cache_dir);
+        let entry_count = fresh.len();
+        let open_mmap = fresh.should_remmap_after_persist()
+            && entry_count >= crate::indexer::REMMAP_MIN_ENTRIES;
+        let staged = match cache::write_v7_temp_unsynced(
+            &fresh,
+            Some(checkpoint),
+            Some(&snapshot),
+            &cache_path,
+        ) {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                eprintln!("[Lokii] index cache stage failed: {error}");
+                None
+            }
+        };
 
         let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let unswapped = match watcher {
-            Some(watcher) => watcher.replace(fresh, checkpoint, snapshot.clone()).err().map(|b| *b),
-            None => Some(fresh),
+        let (post_epoch, unswapped) = match watcher {
+            Some(watcher) => match watcher.replace_with_epoch(fresh, checkpoint, snapshot.clone()) {
+                Ok(epoch) => (Some(epoch), None),
+                Err(boxed) => (None, Some(*boxed)),
+            },
+            None => (None, Some(fresh)),
         };
-        if let Some(fresh) = unswapped {
+        let post_epoch = if let Some(fresh) = unswapped {
             *self.watcher.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let is_large = fresh.len() >= 65_536;
             self.store.replace_compact(fresh);
+            if is_large {
+                crate::memory::release_allocator_memory();
+            }
             let warm_store = self.store.clone();
             std::thread::spawn(move || warm_store.warm_query_index());
-        }
+            self.store.mutation_epoch()
+        } else {
+            post_epoch.unwrap_or_else(|| self.store.mutation_epoch())
+        };
 
         drop(guard);
         event_handler.on_index_ready(self.volumes.total_entry_count(&self.store));
-        primary_index::persist(
-            &encoded,
-            checkpoint,
-            &snapshot,
-            &primary_index::cache_file(&self.cache_dir),
-        );
+        if let Some((staged, file)) = staged {
+            if let Err(error) = file.sync_data() {
+                eprintln!("[Lokii] index cache save failed: {error}");
+            } else {
+                drop(file);
+                match staged.commit_and_open_v7(open_mmap) {
+                    Ok(Some(base)) => {
+                        self.store.try_remmap_if_epoch_matches(post_epoch, base);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("[Lokii] index cache save failed: {error}");
+                    }
+                }
+            }
+        }
         true
     }
 
@@ -476,6 +512,7 @@ impl LokiiCore {
         let store_for_ready = self.store.clone();
         let options = watcher::WatcherOptions {
             cache_dir: self.cache_dir.clone(),
+            persist_v7_path: Some(primary_index::cache_file(&self.cache_dir)),
             on_config_updated: Some(Arc::new(move |new_config| {
                 if let Some(volumes) = weak_volumes_for_cfg.upgrade() {
                     volumes.on_config_updated(new_config);
@@ -664,15 +701,8 @@ impl LokiiCore {
     /// Save the primary index checkpoint and all dirty volume shard caches/manifest.
     pub fn persist_index(&self) {
         let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((encoded, checkpoint, snapshot)) =
-            watcher.and_then(|watcher| watcher.encode_persistable(&self.store))
-        {
-            primary_index::persist(
-                &encoded,
-                checkpoint,
-                &snapshot,
-                &primary_index::cache_file(&self.cache_dir),
-            );
+        if let Some(watcher) = watcher {
+            watcher.persist_v7(&self.store, &primary_index::cache_file(&self.cache_dir));
         }
         self.volumes.persist_all();
     }

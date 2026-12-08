@@ -152,7 +152,8 @@ pub(crate) fn map_norm_span_with_graphemes(
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 
 use crate::compact_index::{
-    ColumnarQueryPlan, CompactRecord, CsrBucket, NameStaticMeta, QueryIndex, RankedIndex,
+    ColumnarQueryPlan, CsrBucket, HotRecord, NameStaticMeta, OrderedNameIds, RankedHandle,
+    RecordStore,
 };
 
 #[inline]
@@ -205,8 +206,7 @@ fn valid_mask_for_word(word_idx: usize, total: usize) -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_csr_bucket_relevance<'a, F>(
     index: &'a CompactIndex,
-    query_index: &QueryIndex,
-    records: &[CompactRecord],
+    store: RecordStore<'a>,
     bucket: CsrBucket<'_>,
     name: &'a str,
     base: ranking::BaseNameScore,
@@ -215,7 +215,7 @@ pub(crate) fn scan_csr_bucket_relevance<'a, F>(
     top: &mut TopK<'a, ranking::RankScore>,
     mut record_filter: F,
 ) where
-    F: FnMut(&CompactRecord, &'a str) -> bool,
+    F: FnMut(usize, HotRecord, &'a str) -> bool,
 {
     let can_early_break = bucket.is_sorted_base
         && rank_ctx.max_dynamic_bonus() == 0
@@ -224,16 +224,13 @@ pub(crate) fn scan_csr_bucket_relevance<'a, F>(
     let mut scan_segment = |segment: &[u32], allow_break: bool| {
         for &ordinal in segment {
             let ord_usize = ordinal as usize;
-            let Some(record) = records.get(ord_usize) else {
+            let Some(hot) = store.get_hot(ord_usize) else {
                 continue;
             };
-            if record.is_tombstone() {
-                continue;
-            }
-            let (parent_depth, parent_hidden) = index.record_parent_meta(record, query_index);
+            let (parent_depth, parent_hidden) = index.record_parent_meta_hot(hot);
             let final_score = ranking::score_record_with_meta(
                 base,
-                record.is_dir,
+                hot.is_dir,
                 parent_depth,
                 parent_hidden,
                 rank_ctx,
@@ -252,7 +249,7 @@ pub(crate) fn scan_csr_bucket_relevance<'a, F>(
                     }
                 }
             }
-            if !record_filter(record, name) {
+            if !record_filter(ord_usize, hot, name) {
                 continue;
             }
             top.offer(ord_usize, final_score, name);
@@ -272,8 +269,8 @@ pub(crate) fn scan_csr_bucket_relevance<'a, F>(
     }
 }
 
-/// Phase-A：独立求值增量覆盖集 `QueryIndex::overlay_names`，先行写入 Top-K 推高剪枝下界。
-/// 不读取基线 `ranked.name_meta[name_id]`，避免复用槽位沿用旧元数据；基线扫描按位图跳过覆盖集。
+/// Phase-A：独立求值增量覆盖集 `QueryView::overlay_names`，先行写入 Top-K 推高剪枝下界。
+/// 不读取基线 `ranked.name_meta(name_id)`，避免复用槽位沿用旧元数据；基线扫描按位图跳过覆盖集。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_overlay_relevance<'a, S, R>(
     index: &'a CompactIndex,
@@ -286,23 +283,23 @@ pub(crate) fn eval_overlay_relevance<'a, S, R>(
     record_filter: R,
 ) where
     S: Fn(u32, &'a str, Option<&'a str>) -> Option<ranking::BaseNameScore>,
-    R: Fn(&CompactRecord, &'a str) -> bool,
+    R: Fn(usize, HotRecord, &'a str) -> bool,
 {
-    let query_index = index.query_index();
-    let overlay = query_index.overlay_names();
+    let query_view = index.query_view();
+    let overlay = query_view.overlay_names();
     if overlay.is_empty() {
         return;
     }
-    let records = index.records();
+    let store = index.record_store();
     let has_sig = required_sig != NameSignature::default();
     for &name_id in overlay {
-        if !query_index.is_ready(name_id) {
+        if !query_view.is_ready(name_id) {
             continue;
         }
-        if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+        if has_sig && !query_view.matches_sig(name_id, required_sig, None) {
             continue;
         }
-        let bucket = query_index.bucket(name_id);
+        let bucket = query_view.bucket(name_id);
         if bucket.entries.is_empty() {
             continue;
         }
@@ -312,7 +309,7 @@ pub(crate) fn eval_overlay_relevance<'a, S, R>(
         let folded = if name.is_ascii() {
             None
         } else {
-            query_index.folded(name_id)
+            query_view.folded(name_id)
         };
         let Some(base) = score_fn(name_id, name, folded) else {
             continue;
@@ -325,15 +322,14 @@ pub(crate) fn eval_overlay_relevance<'a, S, R>(
         }
         scan_csr_bucket_relevance(
             index,
-            query_index,
-            records,
+            store,
             bucket,
             name,
             base,
             targets_hidden,
             rank_ctx,
             top,
-            |record, n| record_filter(record, n),
+            |ord, hot, n| record_filter(ord, hot, n),
         );
     }
 }
@@ -349,23 +345,23 @@ pub(crate) fn eval_overlay_sorted<'a, M, R>(
     record_filter: R,
 ) where
     M: Fn(&'a str, Option<&'a str>) -> bool,
-    R: Fn(&CompactRecord, &'a str) -> bool,
+    R: Fn(usize, HotRecord, &'a str) -> bool,
 {
-    let query_index = index.query_index();
-    let overlay = query_index.overlay_names();
+    let query_view = index.query_view();
+    let overlay = query_view.overlay_names();
     if overlay.is_empty() {
         return;
     }
-    let records = index.records();
+    let store = index.record_store();
     let has_sig = required_sig != NameSignature::default();
     for &name_id in overlay {
-        if !query_index.is_ready(name_id) {
+        if !query_view.is_ready(name_id) {
             continue;
         }
-        if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+        if has_sig && !query_view.matches_sig(name_id, required_sig, None) {
             continue;
         }
-        let entries = query_index.entries(name_id);
+        let entries = query_view.entries(name_id);
         if entries.is_empty() {
             continue;
         }
@@ -375,26 +371,23 @@ pub(crate) fn eval_overlay_sorted<'a, M, R>(
         let folded = if name.is_ascii() {
             None
         } else {
-            query_index.folded(name_id)
+            query_view.folded(name_id)
         };
         if !match_name(name, folded) {
             continue;
         }
         for &ordinal in entries {
             let ord_usize = ordinal as usize;
-            let Some(record) = records.get(ord_usize) else {
+            let Some(hot) = store.get_hot(ord_usize) else {
                 continue;
             };
-            if record.is_tombstone() {
-                continue;
-            }
-            let key = sort_key_for_record(record, sort);
+            let key = sort_key_for_store(store, ord_usize, sort);
             if let Some(worst) = top.worst() {
                 if key < worst.score || (key == worst.score && name > worst.name()) {
                     continue;
                 }
             }
-            if !record_filter(record, name) {
+            if !record_filter(ord_usize, hot, name) {
                 continue;
             }
             if let Some(view) = index.view(crate::compact_index::EntryId(ord_usize)) {
@@ -411,8 +404,8 @@ pub(crate) fn eval_overlay_sorted<'a, M, R>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rank_ordered_slice_relevance<'a, U, S, R>(
     index: &'a CompactIndex,
-    ranked: &RankedIndex,
-    ids: &[u32],
+    ranked: &RankedHandle,
+    ids: OrderedNameIds<'_>,
     initial_top: Option<TopK<'a, ranking::RankScore>>,
     max_results: usize,
     required_sig: NameSignature,
@@ -427,17 +420,18 @@ pub(crate) fn rank_ordered_slice_relevance<'a, U, S, R>(
 where
     U: Fn(NameStaticMeta) -> ranking::RankScore + Sync,
     S: Fn(u32, &'a str, Option<&'a str>) -> Option<ranking::BaseNameScore> + Sync,
-    R: Fn(&CompactRecord, &'a str) -> bool + Sync,
+    R: Fn(usize, HotRecord, &'a str) -> bool + Sync,
 {
     let mut top = initial_top.unwrap_or_else(|| TopK::new(max_results));
     if max_results == 0 || ids.is_empty() {
         return top;
     }
 
-    let query_index = index.query_index();
-    let records = index.records();
+    let query_view = index.query_view();
+    let store = index.record_store();
     let has_sig = required_sig != NameSignature::default();
-    let has_overlay = query_index.has_overlay();
+    let col_plan = has_sig.then(|| ColumnarQueryPlan::compile(ranked.col_sigs(), required_sig));
+    let has_overlay = query_view.has_overlay();
 
     let probe_len = if ids.len() >= pool::PREFIX_PROBE_NAMES + pool::PAR_UNIQUE_NAMES_MIN {
         pool::PREFIX_PROBE_NAMES
@@ -445,11 +439,11 @@ where
         ids.len()
     };
 
-    for &name_id in &ids[..probe_len] {
-        if has_overlay && query_index.is_overlay_name(name_id) {
+    for name_id in ids.slice(0, probe_len).iter() {
+        if has_overlay && query_view.is_overlay_name(name_id) {
             continue;
         }
-        let meta = ranked.name_meta[name_id as usize];
+        let meta = ranked.name_meta(name_id);
         if allow_cross_name_break {
             if let Some(worst) = top.worst() {
                 let upper = upper_fn(meta);
@@ -465,10 +459,10 @@ where
                 }
             }
         }
-        if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+        if has_sig && !query_view.matches_sig(name_id, required_sig, col_plan.as_ref()) {
             continue;
         }
-        let bucket = query_index.bucket(name_id);
+        let bucket = query_view.bucket(name_id);
         if bucket.entries.is_empty() {
             continue;
         }
@@ -478,7 +472,7 @@ where
         let folded = if meta.is_ascii() {
             None
         } else {
-            query_index.folded(name_id)
+            query_view.folded(name_id)
         };
         let Some(base) = score_fn(name_id, name, folded) else {
             continue;
@@ -491,19 +485,18 @@ where
         }
         scan_csr_bucket_relevance(
             index,
-            query_index,
-            records,
+            store,
             bucket,
             name,
             base,
             targets_hidden,
             rank_ctx,
             &mut top,
-            |record, n| record_filter(record, n),
+            |ord, hot, n| record_filter(ord, hot, n),
         );
     }
 
-    let rest = &ids[probe_len..];
+    let rest = ids.slice(probe_len, ids.len());
     if rest.is_empty() {
         return top;
     }
@@ -511,22 +504,28 @@ where
     use rayon::prelude::*;
     let global_floor = AtomicI64::new(top.worst().map_or(i64::MIN, |w| w.score.0));
     let chunk_size = pool::PAR_UNIQUE_NAMES_CHUNK;
+    let num_chunks = rest.len().div_ceil(chunk_size);
     let chunk_tops: Vec<TopK<'a, ranking::RankScore>> = pool::search_pool().install(|| {
-        rest.par_chunks(chunk_size)
-            .map(|chunk| {
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let chunk = rest.slice(
+                    chunk_idx * chunk_size,
+                    ((chunk_idx + 1) * chunk_size).min(rest.len()),
+                );
                 let mut local = TopK::new(max_results);
-                let Some(&first_id) = chunk.first() else {
+                let Some(first_id) = chunk.first() else {
                     return local;
                 };
                 let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
-                if allow_cross_name_break && upper_fn(ranked.name_meta[first_id as usize]).0 < floor_cache {
+                if allow_cross_name_break && upper_fn(ranked.name_meta(first_id)).0 < floor_cache {
                     return local;
                 }
-                for &name_id in chunk {
-                    if has_overlay && query_index.is_overlay_name(name_id) {
+                for name_id in chunk.iter() {
+                    if has_overlay && query_view.is_overlay_name(name_id) {
                         continue;
                     }
-                    let meta = ranked.name_meta[name_id as usize];
+                    let meta = ranked.name_meta(name_id);
                     if allow_cross_name_break {
                         let upper = upper_fn(meta);
                         if upper.0 < floor_cache {
@@ -547,10 +546,11 @@ where
                     } else if upper_fn(meta).0 < floor_cache {
                         continue;
                     }
-                    if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+                    if has_sig && !query_view.matches_sig(name_id, required_sig, col_plan.as_ref())
+                    {
                         continue;
                     }
-                    let bucket = query_index.bucket(name_id);
+                    let bucket = query_view.bucket(name_id);
                     if bucket.entries.is_empty() {
                         continue;
                     }
@@ -560,7 +560,7 @@ where
                     let folded = if meta.is_ascii() {
                         None
                     } else {
-                        query_index.folded(name_id)
+                        query_view.folded(name_id)
                     };
                     let Some(base) = score_fn(name_id, name, folded) else {
                         continue;
@@ -579,15 +579,14 @@ where
                     }
                     scan_csr_bucket_relevance(
                         index,
-                        query_index,
-                        records,
+                        store,
                         bucket,
                         name,
                         base,
                         targets_hidden,
                         rank_ctx,
                         &mut local,
-                        |record, n| record_filter(record, n),
+                        |ord, hot, n| record_filter(ord, hot, n),
                     );
                     if let Some(worst) = local.worst() {
                         if worst.score.0 > floor_cache {
@@ -607,13 +606,13 @@ where
     top
 }
 
-/// 面向 `ranked.ranked_names` 的 64 路列式字符位图探针 + 并行升级相关度检索器：
+/// 面向 `ranked.ordered_all()` 的 64 路列式字符位图探针 + 并行升级相关度检索器：
 /// 每 64 个名一次性按特征位稀缺度做列式位与屏蔽非命中名，跳过指针追逐与名称评分，
 /// 同时完整保留预探针、跨名精确早停、并行 `AtomicI64` 下界同步与严格同分决胜语义。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rank_ranked_names_relevance_columnar<'a, U, S, R>(
     index: &'a CompactIndex,
-    ranked: &RankedIndex,
+    ranked: &RankedHandle,
     initial_top: Option<TopK<'a, ranking::RankScore>>,
     max_results: usize,
     required_sig: NameSignature,
@@ -628,19 +627,20 @@ pub(crate) fn rank_ranked_names_relevance_columnar<'a, U, S, R>(
 where
     U: Fn(NameStaticMeta) -> ranking::RankScore + Sync,
     S: Fn(u32, &'a str, Option<&'a str>) -> Option<ranking::BaseNameScore> + Sync,
-    R: Fn(&CompactRecord, &'a str) -> bool + Sync,
+    R: Fn(usize, HotRecord, &'a str) -> bool + Sync,
 {
     let mut top = initial_top.unwrap_or_else(|| TopK::new(max_results));
-    let total_names = ranked.ranked_names.len();
-    let words = ranked.col_sigs.words;
+    let total_names = ranked.len();
+    let col_sigs = ranked.col_sigs();
+    let words = col_sigs.words;
     if max_results == 0 || total_names == 0 || words == 0 {
         return top;
     }
 
-    let query_index = index.query_index();
-    let records = index.records();
-    let has_overlay = query_index.has_overlay();
-    let plan = ColumnarQueryPlan::compile(&ranked.col_sigs, required_sig);
+    let query_view = index.query_view();
+    let store = index.record_store();
+    let has_overlay = query_view.has_overlay();
+    let plan = ColumnarQueryPlan::compile(col_sigs, required_sig);
     let unconstrained = plan.is_unconstrained();
     let can_break_tie_by_name = !targets_hidden;
 
@@ -654,13 +654,13 @@ where
     for w in 0..probe_words {
         if allow_cross_name_break {
             if let Some(worst) = top.worst() {
-                let first_id = ranked.ranked_names[w * 64];
-                let first_meta = ranked.name_meta[first_id as usize];
+                let first_id = ranked.rank_name_id(w * 64);
+                let first_meta = ranked.name_meta(first_id);
                 let upper = upper_fn(first_meta);
                 if upper < worst.score
                     || (can_break_tie_by_name
                         && upper == worst.score
-                        && !(has_overlay && query_index.is_overlay_name(first_id))
+                        && !(has_overlay && query_view.is_overlay_name(first_id))
                         && index.name_text(first_id).is_some_and(|n| n > worst.name()))
                 {
                     return top;
@@ -671,16 +671,16 @@ where
         let mut mask = if unconstrained {
             valid
         } else {
-            plan.match_word(&ranked.col_sigs, w, valid)
+            plan.match_word(col_sigs, w, valid)
         };
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let name_id = ranked.ranked_names[w * 64 + bit];
-            if has_overlay && query_index.is_overlay_name(name_id) {
+            let name_id = ranked.rank_name_id(w * 64 + bit);
+            if has_overlay && query_view.is_overlay_name(name_id) {
                 continue;
             }
-            let meta = ranked.name_meta[name_id as usize];
+            let meta = ranked.name_meta(name_id);
             if allow_cross_name_break {
                 if let Some(worst) = top.worst() {
                     let upper = upper_fn(meta);
@@ -693,7 +693,7 @@ where
                     }
                 }
             }
-            let bucket = query_index.bucket(name_id);
+            let bucket = query_view.bucket(name_id);
             if bucket.entries.is_empty() {
                 continue;
             }
@@ -703,7 +703,7 @@ where
             let folded = if meta.is_ascii() {
                 None
             } else {
-                query_index.folded(name_id)
+                query_view.folded(name_id)
             };
             let Some(base) = score_fn(name_id, name, folded) else {
                 continue;
@@ -719,15 +719,14 @@ where
             }
             scan_csr_bucket_relevance(
                 index,
-                query_index,
-                records,
+                store,
                 bucket,
                 name,
                 base,
                 targets_hidden,
                 rank_ctx,
                 &mut top,
-                |record, n| record_filter(record, n),
+                |ord, hot, n| record_filter(ord, hot, n),
             );
         }
     }
@@ -748,16 +747,14 @@ where
                 let w_start = probe_words + chunk_idx * chunk_words;
                 let w_end = (w_start + chunk_words).min(words);
                 let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
-                let first_id = ranked.ranked_names[w_start * 64];
-                if allow_cross_name_break
-                    && upper_fn(ranked.name_meta[first_id as usize]).0 < floor_cache
-                {
+                let first_id = ranked.rank_name_id(w_start * 64);
+                if allow_cross_name_break && upper_fn(ranked.name_meta(first_id)).0 < floor_cache {
                     return local;
                 }
                 'word_loop: for w in w_start..w_end {
-                    let word_first_id = ranked.ranked_names[w * 64];
+                    let word_first_id = ranked.rank_name_id(w * 64);
                     if allow_cross_name_break {
-                        let word_upper = upper_fn(ranked.name_meta[word_first_id as usize]);
+                        let word_upper = upper_fn(ranked.name_meta(word_first_id));
                         if word_upper.0 < floor_cache {
                             break;
                         }
@@ -765,7 +762,7 @@ where
                             if word_upper < worst.score
                                 || (can_break_tie_by_name
                                     && word_upper == worst.score
-                                    && !(has_overlay && query_index.is_overlay_name(word_first_id))
+                                    && !(has_overlay && query_view.is_overlay_name(word_first_id))
                                     && index
                                         .name_text(word_first_id)
                                         .is_some_and(|n| n > worst.name()))
@@ -778,16 +775,16 @@ where
                     let mut mask = if unconstrained {
                         valid
                     } else {
-                        plan.match_word(&ranked.col_sigs, w, valid)
+                        plan.match_word(col_sigs, w, valid)
                     };
                     while mask != 0 {
                         let bit = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
-                        let name_id = ranked.ranked_names[w * 64 + bit];
-                        if has_overlay && query_index.is_overlay_name(name_id) {
+                        let name_id = ranked.rank_name_id(w * 64 + bit);
+                        if has_overlay && query_view.is_overlay_name(name_id) {
                             continue;
                         }
-                        let meta = ranked.name_meta[name_id as usize];
+                        let meta = ranked.name_meta(name_id);
                         if allow_cross_name_break {
                             let upper = upper_fn(meta);
                             if upper.0 < floor_cache {
@@ -807,7 +804,7 @@ where
                         } else if upper_fn(meta).0 < floor_cache {
                             continue;
                         }
-                        let bucket = query_index.bucket(name_id);
+                        let bucket = query_view.bucket(name_id);
                         if bucket.entries.is_empty() {
                             continue;
                         }
@@ -817,7 +814,7 @@ where
                         let folded = if meta.is_ascii() {
                             None
                         } else {
-                            query_index.folded(name_id)
+                            query_view.folded(name_id)
                         };
                         let Some(base) = score_fn(name_id, name, folded) else {
                             continue;
@@ -836,15 +833,14 @@ where
                         }
                         scan_csr_bucket_relevance(
                             index,
-                            query_index,
-                            records,
+                            store,
                             bucket,
                             name,
                             base,
                             targets_hidden,
                             rank_ctx,
                             &mut local,
-                            |record, n| record_filter(record, n),
+                            |ord, hot, n| record_filter(ord, hot, n),
                         );
                         if let Some(worst) = local.worst() {
                             if worst.score.0 > floor_cache {
@@ -866,12 +862,12 @@ where
 }
 
 /// 面向全库自定义属性排序（如 ModifiedDesc / SizeDesc）的记录优先并行扫描器：
-/// 直接按 16,384 条分片顺序流式遍历连续 `records`，通过共享 `AtomicU64` 下界先用单一整数比较剔除 >99.9% 的低分记录，
+/// 直接按 16,384 条分片顺序流式遍历连续存储，通过共享 `AtomicU64` 下界先用单一整数比较剔除 >99.9% 的低分记录，
 /// 仅对通过 `key >= floor_cache` 的稀少幸存记录按需校验签名、名字与记录过滤器，彻底消除热重名桶负载失衡与大数组随机跳址。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rank_all_records_sorted<'a, M, R>(
     index: &'a CompactIndex,
-    _ranked: &RankedIndex,
+    ranked: &RankedHandle,
     max_results: usize,
     required_sig: NameSignature,
     sort: SearchSort,
@@ -880,34 +876,37 @@ pub(crate) fn rank_all_records_sorted<'a, M, R>(
 ) -> Vec<Candidate<'a, u64>>
 where
     M: Fn(&'a str, Option<&'a str>) -> bool + Sync,
-    R: Fn(&CompactRecord, &'a str) -> bool + Sync,
+    R: Fn(usize, HotRecord, &'a str) -> bool + Sync,
 {
     if max_results == 0 {
         return Vec::new();
     }
-    let query_index = index.query_index();
-    let records = index.records();
-    if records.is_empty() {
+    let query_view = index.query_view();
+    let store = index.record_store();
+    let total_records = store.len();
+    if total_records == 0 {
         return Vec::new();
     }
     let has_sig = required_sig != NameSignature::default();
+    let col_plan = has_sig.then(|| ColumnarQueryPlan::compile(ranked.col_sigs(), required_sig));
 
     use rayon::prelude::*;
     let global_floor = AtomicU64::new(0);
     let chunk_size = pool::PAR_RECORDS_CHUNK;
+    let num_chunks = total_records.div_ceil(chunk_size);
     let chunk_tops: Vec<TopK<'a, u64>> = pool::search_pool().install(|| {
-        records
-            .par_chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| {
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
                 let mut local = TopK::new(max_results);
                 let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
                 let base_ord = chunk_idx * chunk_size;
-                for (offset, record) in chunk.iter().enumerate() {
-                    if record.is_tombstone() {
+                let end_ord = (base_ord + chunk_size).min(total_records);
+                for ordinal in base_ord..end_ord {
+                    if store.is_tombstone(ordinal) {
                         continue;
                     }
-                    let key = sort_key_for_record(record, sort);
+                    let key = sort_key_for_store(store, ordinal, sort);
                     if key < floor_cache {
                         continue;
                     }
@@ -916,8 +915,13 @@ where
                             continue;
                         }
                     }
-                    let name_id = record.name;
-                    if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+                    let Some(hot) = store.get_hot(ordinal) else {
+                        continue;
+                    };
+                    let name_id = hot.name;
+                    if has_sig
+                        && !query_view.matches_sig(name_id, required_sig, col_plan.as_ref())
+                    {
                         continue;
                     }
                     let Some(name) = index.name_text(name_id) else {
@@ -931,15 +935,14 @@ where
                     let folded = if name.is_ascii() {
                         None
                     } else {
-                        query_index.folded(name_id)
+                        query_view.folded(name_id)
                     };
                     if !match_name(name, folded) {
                         continue;
                     }
-                    if !record_filter(record, name) {
+                    if !record_filter(ordinal, hot, name) {
                         continue;
                     }
-                    let ordinal = base_ord + offset;
                     if let Some(view) = index.view(crate::compact_index::EntryId(ordinal)) {
                         local.offer_path(ordinal, key, view);
                         if let Some(worst) = local.worst() {
@@ -965,8 +968,8 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rank_ordered_slice_sorted<'a, M, R>(
     index: &'a CompactIndex,
-    ranked: &RankedIndex,
-    ids: &[u32],
+    ranked: &RankedHandle,
+    ids: OrderedNameIds<'_>,
     initial_top: Option<TopK<'a, u64>>,
     max_results: usize,
     required_sig: NameSignature,
@@ -976,7 +979,7 @@ pub(crate) fn rank_ordered_slice_sorted<'a, M, R>(
 ) -> Vec<Candidate<'a, u64>>
 where
     M: Fn(&'a str, Option<&'a str>) -> bool + Sync,
-    R: Fn(&CompactRecord, &'a str) -> bool + Sync,
+    R: Fn(usize, HotRecord, &'a str) -> bool + Sync,
 {
     if max_results == 0 {
         return Vec::new();
@@ -985,50 +988,48 @@ where
     if ids.is_empty() {
         return top.finish();
     }
-    let query_index = index.query_index();
-    let records = index.records();
+    let query_view = index.query_view();
+    let store = index.record_store();
     let has_sig = required_sig != NameSignature::default();
-    let has_overlay = query_index.has_overlay();
+    let col_plan = has_sig.then(|| ColumnarQueryPlan::compile(ranked.col_sigs(), required_sig));
+    let has_overlay = query_view.has_overlay();
 
     if ids.len() < pool::PAR_UNIQUE_NAMES_MIN {
-        for &name_id in ids {
-            if has_overlay && query_index.is_overlay_name(name_id) {
+        for name_id in ids.iter() {
+            if has_overlay && query_view.is_overlay_name(name_id) {
                 continue;
             }
-            if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+            if has_sig && !query_view.matches_sig(name_id, required_sig, col_plan.as_ref()) {
                 continue;
             }
-            let entries = query_index.entries(name_id);
+            let entries = query_view.entries(name_id);
             if entries.is_empty() {
                 continue;
             }
             let Some(name) = index.name_text(name_id) else {
                 continue;
             };
-            let meta = ranked.name_meta[name_id as usize];
+            let meta = ranked.name_meta(name_id);
             let folded = if meta.is_ascii() {
                 None
             } else {
-                query_index.folded(name_id)
+                query_view.folded(name_id)
             };
             if !match_name(name, folded) {
                 continue;
             }
             for &ordinal in entries {
                 let ord_usize = ordinal as usize;
-                let Some(record) = records.get(ord_usize) else {
+                let Some(hot) = store.get_hot(ord_usize) else {
                     continue;
                 };
-                if record.is_tombstone() {
-                    continue;
-                }
-                let key = sort_key_for_record(record, sort);
+                let key = sort_key_for_store(store, ord_usize, sort);
                 if let Some(worst) = top.worst() {
                     if key < worst.score || (key == worst.score && name > worst.name()) {
                         continue;
                     }
                 }
-                if !record_filter(record, name) {
+                if !record_filter(ord_usize, hot, name) {
                     continue;
                 }
                 if let Some(view) = index.view(crate::compact_index::EntryId(ord_usize)) {
@@ -1042,43 +1043,48 @@ where
     use rayon::prelude::*;
     let global_floor = AtomicU64::new(top.worst().map_or(0, |w| w.score));
     let chunk_size = 2_048;
+    let num_chunks = ids.len().div_ceil(chunk_size);
     let chunk_tops: Vec<TopK<'a, u64>> = pool::search_pool().install(|| {
-        ids.par_chunks(chunk_size)
-            .map(|chunk| {
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let chunk = ids.slice(
+                    chunk_idx * chunk_size,
+                    ((chunk_idx + 1) * chunk_size).min(ids.len()),
+                );
                 let mut local = TopK::new(max_results);
                 let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
-                for &name_id in chunk {
-                    if has_overlay && query_index.is_overlay_name(name_id) {
+                for name_id in chunk.iter() {
+                    if has_overlay && query_view.is_overlay_name(name_id) {
                         continue;
                     }
-                    if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+                    if has_sig
+                        && !query_view.matches_sig(name_id, required_sig, col_plan.as_ref())
+                    {
                         continue;
                     }
-                    let entries = query_index.entries(name_id);
+                    let entries = query_view.entries(name_id);
                     if entries.is_empty() {
                         continue;
                     }
                     let Some(name) = index.name_text(name_id) else {
                         continue;
                     };
-                    let meta = ranked.name_meta[name_id as usize];
+                    let meta = ranked.name_meta(name_id);
                     let folded = if meta.is_ascii() {
                         None
                     } else {
-                        query_index.folded(name_id)
+                        query_view.folded(name_id)
                     };
                     if !match_name(name, folded) {
                         continue;
                     }
                     for &ordinal in entries {
                         let ord_usize = ordinal as usize;
-                        let Some(record) = records.get(ord_usize) else {
+                        let Some(hot) = store.get_hot(ord_usize) else {
                             continue;
                         };
-                        if record.is_tombstone() {
-                            continue;
-                        }
-                        let key = sort_key_for_record(record, sort);
+                        let key = sort_key_for_store(store, ord_usize, sort);
                         if key < floor_cache {
                             continue;
                         }
@@ -1087,7 +1093,7 @@ where
                                 continue;
                             }
                         }
-                        if !record_filter(record, name) {
+                        if !record_filter(ord_usize, hot, name) {
                             continue;
                         }
                         if let Some(view) = index.view(crate::compact_index::EntryId(ord_usize)) {
@@ -1125,7 +1131,8 @@ pub(crate) fn rank_unique_names<'a>(
     if max_results == 0 {
         return Vec::new();
     }
-    let ranked = index.ranked_index();
+    let ranked = index.ranked_handle();
+    let store = index.record_store();
     let passthrough = filter.is_passthrough();
     let allow_dirs = filter.allow_dirs();
     let dyn_bonus = rank_ctx.max_dynamic_bonus();
@@ -1138,7 +1145,7 @@ pub(crate) fn rank_unique_names<'a>(
         targets_hidden,
         rank_ctx,
         |_name_id, name, folded| score(name, folded),
-        |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+        |ord, hot, name| passthrough || filter.matches_hot_in(index, store, ord, hot, Some(name)),
     );
     rank_ranked_names_relevance_columnar(
         index,
@@ -1164,13 +1171,13 @@ pub(crate) fn rank_unique_names<'a>(
             )
         },
         |_name_id, name, folded| score(name, folded),
-        |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+        |ord, hot, name| passthrough || filter.matches_hot_in(index, store, ord, hot, Some(name)),
     )
     .finish()
 }
 
 /// 按记录字段（体积、修改时间、创建时间）执行全索引 Top-K 筛选与排序：
-/// 基于 `RankedIndex` / 记录优先并行分块扫描并使用 `TopK<u64>` 堆顶阈值前置短路。
+/// 基于 `RankedHandle` / 记录优先并行分块扫描并使用 `TopK<u64>` 堆顶阈值前置短路。
 pub(crate) fn rank_unique_names_sorted<'a>(
     index: &'a CompactIndex,
     filter: &CompiledRecordFilter,
@@ -1182,9 +1189,10 @@ pub(crate) fn rank_unique_names_sorted<'a>(
     if max_results == 0 {
         return Vec::new();
     }
-    let ranked = index.ranked_index();
+    let ranked = index.ranked_handle();
+    let store = index.record_store();
     let passthrough = filter.is_passthrough();
-    if index.records().len() >= pool::PAR_RECORDS_MIN {
+    if store.len() >= pool::PAR_RECORDS_MIN {
         rank_all_records_sorted(
             index,
             &ranked,
@@ -1192,7 +1200,7 @@ pub(crate) fn rank_unique_names_sorted<'a>(
             required_sig,
             sort,
             match_name,
-            |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+            |ord, hot, name| passthrough || filter.matches_hot_in(index, store, ord, hot, Some(name)),
         )
     } else {
         let mut top = TopK::new(max_results);
@@ -1202,18 +1210,18 @@ pub(crate) fn rank_unique_names_sorted<'a>(
             required_sig,
             sort,
             &match_name,
-            |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+            |ord, hot, name| passthrough || filter.matches_hot_in(index, store, ord, hot, Some(name)),
         );
         rank_ordered_slice_sorted(
             index,
             &ranked,
-            &ranked.ranked_names,
+            ranked.ordered_all(),
             Some(top),
             max_results,
             required_sig,
             sort,
             match_name,
-            |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+            |ord, hot, name| passthrough || filter.matches_hot_in(index, store, ord, hot, Some(name)),
         )
     }
 }

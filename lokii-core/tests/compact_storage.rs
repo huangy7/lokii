@@ -69,7 +69,7 @@ fn compact_cache_migrates_legacy_and_rejects_corruption() {
         fingerprint: 7,
     };
     lokii_core::cache::save_compact(&compact, Some(saved), &path).unwrap();
-    assert_eq!(&std::fs::read(&path).unwrap()[4..8], &5u32.to_le_bytes());
+    assert_eq!(&std::fs::read(&path).unwrap()[4..8], &7u32.to_le_bytes());
     let (restored, checkpoint) = lokii_core::cache::load_compact(&path).unwrap();
     assert_eq!(checkpoint, Some(saved));
     for (ordinal, original) in originals.iter().enumerate() {
@@ -80,6 +80,8 @@ fn compact_cache_migrates_legacy_and_rejects_corruption() {
     std::fs::write(&path, b"LOKI\x05\0\0\0bad").unwrap();
     assert!(lokii_core::cache::load_compact(&path).is_err());
     std::fs::write(&path, b"LOKI\x06\0\0\0short").unwrap();
+    assert!(lokii_core::cache::load_compact(&path).is_err());
+    std::fs::write(&path, b"LOKI\x07\0\0\0short").unwrap();
     assert!(lokii_core::cache::load_compact(&path).is_err());
 }
 

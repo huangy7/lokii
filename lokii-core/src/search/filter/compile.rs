@@ -452,8 +452,8 @@ impl CompiledRecordFilter {
         {
             Vec::new()
         } else {
-            index.evaluate_parent_mask(|parent| {
-                exclude_terms
+            index.evaluate_parents_dfs(false, |parent| {
+                let matched = exclude_terms
                     .iter()
                     .any(|term| text_contains_excluded_term(parent, term, case_sensitive))
                     || exclude_rel_single_paths
@@ -461,7 +461,8 @@ impl CompiledRecordFilter {
                         .any(|pat| path_matches_excluded_subpath(parent, pat))
                     || exclude_slash_paths
                         .iter()
-                        .any(|pat| path_matches_excluded_subpath(parent, pat))
+                        .any(|pat| path_matches_excluded_subpath(parent, pat));
+                (matched, matched && parent.len() > 1)
             })
         };
 
@@ -484,33 +485,20 @@ impl CompiledRecordFilter {
             })
         };
 
-        // 4. 编译 `in:<scope>` 作用域位掩码（使非 PathQuery 检索模式以 O(1) 查表正交复用作用域过滤）
+        // 4. 编译 `in:<scope>` 作用域位掩码（绝对路径走目录树子树区间零 formatting 投影，相对路径走 DFS 剪枝）
         let has_scope_filter = !scope_candidates.is_empty();
         let (scope_parent_mask, scope_raw_path_mask) = if has_scope_filter {
-            let parent_mask = if index.parent_slot_len() >= crate::search::pool::PAR_PARENTS_MIN {
-                use rayon::prelude::*;
-                let slots = index.parent_slot_len();
-                let mut mask = vec![false; slots];
-                crate::search::pool::search_pool().install(|| {
-                    mask.par_chunks_mut(4_096)
-                        .enumerate()
-                        .for_each(|(chunk_idx, out)| {
-                            let base = chunk_idx * 4_096;
-                            for (offset, slot) in out.iter_mut().enumerate() {
-                                let pid = (base + offset) as u32;
-                                if let Some(parent) = index.parent_text(pid) {
-                                    *slot = crate::search::path_search::match_scope_candidates_raw(
-                                        parent,
-                                        scope_candidates,
-                                    );
-                                }
-                            }
-                        });
-                });
-                mask
+            let parent_mask = if scope_candidates.iter().all(|c| c.is_absolute) {
+                let patterns: Vec<&str> = scope_candidates
+                    .iter()
+                    .map(|cand| cand.pattern.as_str())
+                    .collect();
+                index.collect_subtree_parent_mask(&patterns)
             } else {
-                index.evaluate_parent_mask(|parent| {
-                    crate::search::path_search::match_scope_candidates_raw(parent, scope_candidates)
+                index.evaluate_parents_dfs(false, |parent| {
+                    let matched =
+                        crate::search::path_search::match_scope_candidates_raw(parent, scope_candidates);
+                    (matched, matched && parent.len() > 1)
                 })
             };
             let raw_mask = index.evaluate_raw_path_mask(|raw| {
@@ -565,11 +553,13 @@ impl CompiledRecordFilter {
         }
 
         // 0. `in:<scope>` 作用域校验
+        let view_parent_cow = (self.has_scope_filter || (self.has_negative_filter && view.raw_path().is_none()))
+            .then(|| match view.raw_path() {
+                Some(raw) => std::borrow::Cow::Borrowed(crate::compact_index::split_path(raw).0),
+                None => view.parent_cow(),
+            });
         if self.has_scope_filter {
-            let parent = match view.raw_path() {
-                Some(raw) => crate::compact_index::split_path(raw).0,
-                None => view.parent,
-            };
+            let parent = view_parent_cow.as_deref().unwrap_or("");
             let parent_folded = crate::cjk::fold_cow(parent);
             if crate::search::path_search::match_scope_candidates(&parent_folded, &self.scope_candidates)
                 .is_none()
@@ -601,9 +591,10 @@ impl CompiledRecordFilter {
                     return false;
                 }
             } else {
+                let parent = view_parent_cow.as_deref().unwrap_or("");
                 if self.exclude_terms.iter().any(|term| {
                     text_contains_excluded_term(view.name, term, self.exclude_case_sensitive)
-                        || text_contains_excluded_term(view.parent, term, self.exclude_case_sensitive)
+                        || text_contains_excluded_term(parent, term, self.exclude_case_sensitive)
                 }) {
                     return false;
                 }
@@ -611,14 +602,14 @@ impl CompiledRecordFilter {
                     let name_folded = crate::cjk::fold_cow(view.name);
                     if self.exclude_rel_single_paths.iter().any(|pat| {
                         name_folded.as_ref() == pat.as_str()
-                            || path_matches_excluded_subpath(view.parent, pat)
+                            || path_matches_excluded_subpath(parent, pat)
                     }) {
                         return false;
                     }
                 }
                 if self.exclude_slash_paths.iter().any(|pat| {
-                    path_matches_excluded_subpath(view.parent, pat)
-                        || full_path_matches_excluded_subpath(view.parent, view.name, pat)
+                    path_matches_excluded_subpath(parent, pat)
+                        || full_path_matches_excluded_subpath(parent, view.name, pat)
                 }) {
                     return false;
                 }
@@ -689,7 +680,15 @@ impl CompiledRecordFilter {
         record: &CompactRecord,
         get_name: impl FnOnce() -> Option<&'a str>,
     ) -> bool {
-        self.matches_record_core(None, record, get_name)
+        self.matches_record_core(
+            None,
+            None,
+            0,
+            crate::compact_index::HotRecord::from_compact(record),
+            Some(record.size),
+            Some(record.modified),
+            get_name,
+        )
     }
 
     /// 结合完整 `CompactIndex` 上下文评估单条底层 `CompactRecord`（支持跨层级否定路径精确判定）。
@@ -699,15 +698,42 @@ impl CompiledRecordFilter {
         record: &CompactRecord,
         name: Option<&str>,
     ) -> bool {
-        self.matches_record_core(Some(index), record, || {
-            name.or_else(|| Some(index.record_name(record)))
+        let hot = crate::compact_index::HotRecord::from_compact(record);
+        self.matches_record_core(
+            Some(index),
+            None,
+            0,
+            hot,
+            Some(record.size),
+            Some(record.modified),
+            || name.or_else(|| Some(index.record_name_hot(hot))),
+        )
+    }
+
+    /// 结合完整 `CompactIndex` 上下文评估单条热记录视图（按需懒读 `size`/`modified` 冷列）。
+    #[inline]
+    pub(crate) fn matches_hot_in(
+        &self,
+        index: &CompactIndex,
+        store: crate::compact_index::RecordStore<'_>,
+        ordinal: usize,
+        hot: crate::compact_index::HotRecord,
+        name: Option<&str>,
+    ) -> bool {
+        self.matches_record_core(Some(index), Some(store), ordinal, hot, None, None, || {
+            name.or_else(|| Some(index.record_name_hot(hot)))
         })
     }
 
+    #[inline]
     fn matches_record_core<'a>(
         &self,
         index: Option<&CompactIndex>,
-        record: &CompactRecord,
+        store: Option<crate::compact_index::RecordStore<'_>>,
+        ordinal: usize,
+        record: crate::compact_index::HotRecord,
+        size_opt: Option<u64>,
+        modified_opt: Option<u64>,
         get_name: impl FnOnce() -> Option<&'a str>,
     ) -> bool {
         if self.is_passthrough() {
@@ -782,12 +808,12 @@ impl CompiledRecordFilter {
                     .unwrap_or(false)
                 {
                     if let Some(idx) = index {
-                        let parent = idx.record_parent(record);
-                        let rec_name = idx.record_name(record);
+                        let parent = idx.record_parent_cow_hot(record);
+                        let rec_name = idx.record_name_hot(record);
                         if self
                             .exclude_slash_paths
                             .iter()
-                            .any(|pat| full_path_matches_excluded_subpath(parent, rec_name, pat))
+                            .any(|pat| full_path_matches_excluded_subpath(parent.as_ref(), rec_name, pat))
                         {
                             return false;
                         }
@@ -796,12 +822,11 @@ impl CompiledRecordFilter {
             }
         }
 
-        if self.has_modified_filter
-            && (record.modified == 0
-                || record.modified < self.min_modified
-                || record.modified > self.max_modified)
-        {
-            return false;
+        if self.has_modified_filter {
+            let modified = modified_opt.unwrap_or_else(|| store.map_or(0, |s| s.modified(ordinal)));
+            if modified == 0 || modified < self.min_modified || modified > self.max_modified {
+                return false;
+            }
         }
 
         if !self.has_type_filter && !self.has_custom_ext && !self.has_size_filter {
@@ -814,7 +839,11 @@ impl CompiledRecordFilter {
                 return false;
             }
             if self.dirs_only {
-                return record.size >= self.min_size_bytes && record.size <= self.max_size_bytes;
+                if !self.has_size_filter {
+                    return true;
+                }
+                let size = size_opt.unwrap_or_else(|| store.map_or(0, |s| s.size(ordinal)));
+                return size >= self.min_size_bytes && size <= self.max_size_bytes;
             }
             return !self.has_size_filter;
         }
@@ -822,9 +851,12 @@ impl CompiledRecordFilter {
             return false;
         }
 
-        // 2. 文件大小标量范围比对（单时钟周期指令，零堆分配极速剪枝）
-        if record.size < self.min_size_bytes || record.size > self.max_size_bytes {
-            return false;
+        // 2. 文件大小标量范围比对（无大小约束时跳过冷列读取）
+        if self.has_size_filter {
+            let size = size_opt.unwrap_or_else(|| store.map_or(0, |s| s.size(ordinal)));
+            if size < self.min_size_bytes || size > self.max_size_bytes {
+                return false;
+            }
         }
 
         // 3. 用户仅指定大小过滤而无类型与扩展名约束时，直通放行非目录文件

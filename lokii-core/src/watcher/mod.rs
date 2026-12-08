@@ -36,6 +36,12 @@ use service::*;
 pub(crate) const PERSIST_EVERY: Duration = Duration::from_secs(12 * 3600);
 /// 未落盘的索引事件达到这么多条就先落一次盘：与启动回放要处理的事件数一一对应；取 REPLAY_PATH_LIMIT 的 1/4 留余量。
 pub(crate) const PERSIST_EVENTS: usize = 50_000;
+/// 大索引因极端批量事件或范围裁剪暂时退化为堆索引后，等待事件流静默多久再自动流式重落盘切回 mmap。
+pub(in crate::watcher) const HEAP_REMMAP_QUIET: Duration = Duration::from_secs(5);
+/// 两次自动堆转 mmap 重落盘之间的最小冷却间隔，防止写入失败或持续高突发期频繁重写。
+pub(in crate::watcher) const HEAP_REMMAP_COOLDOWN: Duration = Duration::from_secs(30);
+/// 持续低频活动导致静默窗口不断被重置时的最大等待上限，确保退化后的堆索引必然在有限时间内切回 mmap。
+pub(in crate::watcher) const HEAP_REMMAP_MAX_WAIT: Duration = Duration::from_secs(60);
 /// 全量对账拿不到扫描锁（重建进行中）时的重试间隔，与扫描出错后的退避。
 pub(in crate::watcher) const RECONCILE_RETRY: Duration = Duration::from_secs(2);
 pub(in crate::watcher) const RECONCILE_BACKOFF: Duration = Duration::from_secs(60);
@@ -96,7 +102,7 @@ pub(in crate::watcher) struct ReplaceCommand {
     pub index: crate::compact_index::CompactIndex,
     pub checkpoint: crate::cache::Checkpoint,
     pub snapshot: PrimaryScopeSnapshot,
-    pub done: mpsc::Sender<()>,
+    pub done: mpsc::Sender<u64>,
 }
 
 pub(in crate::watcher) enum Control {
@@ -196,14 +202,48 @@ impl WatcherHandle {
         self.is_persist_safe().then_some(payload)
     }
 
+    /// 使用流式 v7 写入主索引缓存，并在索引无并发修改时原地切换 mmap 基座。
+    pub fn persist_v7(&self, store: &IndexStore, path: &std::path::Path) {
+        let Some((checkpoint, snapshot)) = self.checkpoint_with_snapshot() else {
+            return;
+        };
+        let event_id = checkpoint.event_id;
+        let fingerprint = checkpoint.fingerprint;
+        if let Err(error) = store.persist_v7_and_maybe_remmap_with_guard(
+            Some(checkpoint),
+            Some(&snapshot),
+            path,
+            crate::indexer::REMMAP_MIN_ENTRIES,
+            || {
+                self.is_persist_safe()
+                    && self.applied.load(Ordering::Acquire) == event_id
+                    && self.fingerprint.load(Ordering::Acquire) == fingerprint
+            },
+        ) {
+            eprintln!("[Lokii] index cache save failed: {error}");
+        }
+    }
+
     /// 由服务线程换入整体重建的索引；`checkpoint` 是重建扫描开始前取的，服务会从其事件 ID 起重放补齐。
     /// 服务已退出时原样交还索引，由调用方自行替换。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replace(
         &self,
         index: crate::compact_index::CompactIndex,
         checkpoint: crate::cache::Checkpoint,
         snapshot: PrimaryScopeSnapshot,
     ) -> Result<(), Box<crate::compact_index::CompactIndex>> {
+        self.replace_with_epoch(index, checkpoint, snapshot)
+            .map(|_| ())
+    }
+
+    /// 与 `replace` 相同，但额外返回换入后 `IndexStore` 的 `mutation_epoch`，供重建线程无竞态地核验延迟 remmap。
+    pub fn replace_with_epoch(
+        &self,
+        index: crate::compact_index::CompactIndex,
+        checkpoint: crate::cache::Checkpoint,
+        snapshot: PrimaryScopeSnapshot,
+    ) -> Result<u64, Box<crate::compact_index::CompactIndex>> {
         let (done, replaced) = mpsc::channel();
         let cmd = Box::new(ReplaceCommand {
             index,
@@ -212,10 +252,7 @@ impl WatcherHandle {
             done,
         });
         match self.control.send(Control::Replace(cmd)) {
-            Ok(()) => {
-                let _ = replaced.recv();
-                Ok(())
-            }
+            Ok(()) => Ok(replaced.recv().unwrap_or(0)),
             Err(mpsc::SendError(Control::Replace(cmd))) => Err(Box::new(cmd.index)),
             Err(_) => unreachable!(),
         }
@@ -253,6 +290,7 @@ where
 /// 主卷监听的隔离与回调选项。
 pub struct WatcherOptions {
     pub cache_dir: PathBuf,
+    pub persist_v7_path: Option<PathBuf>,
     pub on_config_updated: Option<ConfigUpdatedCallback>,
     pub on_reconcile_progress: Option<ReconcileProgressCallback>,
     pub on_reconcile_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -311,6 +349,7 @@ where
     let initial_config = config_store.read().clone();
     let (
         primary_volumes_dir,
+        persist_v7_path,
         on_config_updated,
         on_reconcile_progress,
         on_reconcile_ready,
@@ -319,13 +358,14 @@ where
     ) = match options {
         Some(opts) => (
             Some(opts.cache_dir.join("volumes")),
+            opts.persist_v7_path,
             opts.on_config_updated,
             opts.on_reconcile_progress,
             opts.on_reconcile_ready,
             opts.on_reconcile_error,
             opts.on_scope_applied,
         ),
-        None => (None, None, None, None, None, None),
+        None => (None, None, None, None, None, None, None),
     };
     let scope = match &primary_volumes_dir {
         Some(volumes_dir) => Scope::new_primary(&initial_config, volumes_dir),
@@ -395,8 +435,10 @@ where
             history_paths: 0,
             dirty: false,
             last_persist: Instant::now(),
+            last_mutation_at: Instant::now(),
             unpersisted_events: 0,
             primary_volumes_dir,
+            persist_v7_path,
             last_index_config: initial_config.index,
             on_config_updated,
             on_reconcile_progress,
