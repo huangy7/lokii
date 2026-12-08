@@ -295,63 +295,48 @@ impl IndexStore {
                         ))
                 };
                 let ext_ascii = extension.is_ascii();
-                let mut top = crate::search::top_k::TopK::new(max_results);
-                let query_index = read.query_index();
-                let sorted = read.sorted_names();
-                let records = read.records();
-                for &name_id in &sorted.ids {
-                    if !extension.is_empty() {
-                        if let Some(sig) = read.name_signature(name_id) {
-                            if !sig.contains(req) {
-                                continue;
-                            }
-                        }
-                    }
-                    let entries = read.entries_for_name(name_id);
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    let Some((name, folded)) = read.name_entry(name_id) else {
-                        continue;
-                    };
-                    let matched = if let Some(f) = folded {
-                        f.rsplit('.').next() == Some(extension.as_str())
-                    } else if ext_ascii {
-                        name.rsplit('.')
-                            .next()
-                            .is_some_and(|v| v.eq_ignore_ascii_case(extension))
-                    } else {
-                        name.rsplit('.').next() == Some(extension.as_str())
-                    };
-                    if matched {
-                        let base = crate::search::ranking::BaseNameScore::for_exact_fast_path(name);
-                        let upper = base.upper_bound(&rank_ctx, true, false);
-                        if let Some(worst) = top.worst() {
-                            if upper < worst.score || (upper == worst.score && name > worst.name()) {
-                                continue;
-                            }
-                        }
-                        let (head, tail) = crate::search::ranking::bucket_slices(entries);
-                        for &ordinal in head.iter().chain(tail.iter()) {
-                            let Some(record) = records.get(ordinal as usize) else {
-                                continue;
-                            };
-                            let (parent_depth, parent_hidden) =
-                                read.record_parent_meta(record, query_index);
-                            let score = crate::search::ranking::score_record_with_meta(
-                                base,
-                                record.is_dir,
-                                parent_depth,
-                                parent_hidden,
-                                &rank_ctx,
-                                false,
-                                0,
-                            );
-                            top.offer(ordinal as usize, score, name);
-                        }
-                    }
-                }
-                top.finish()
+                let ranked = read.ranked_index();
+                let target_ids: &[u32] = if !extension.is_empty() && !extension.contains('.') {
+                    ranked.ext_bucket(crate::string_pool::hash_str_64(extension))
+                } else {
+                    &ranked.ranked_names
+                };
+                let dyn_bonus = rank_ctx.max_dynamic_bonus();
+                crate::search::rank_ordered_slice_relevance(
+                    &read,
+                    &ranked,
+                    target_ids,
+                    None,
+                    max_results,
+                    req,
+                    true,
+                    false,
+                    true,
+                    &rank_ctx,
+                    |meta| {
+                        let (hidden_demoted, adj) = meta.static_exact_key();
+                        crate::search::ranking::RankScore::assemble(
+                            crate::search::ranking::MatchTier::FullExact,
+                            0,
+                            adj + dyn_bonus,
+                            hidden_demoted,
+                        )
+                    },
+                    |_name_id, name, folded| {
+                        let matched = if let Some(f) = folded {
+                            f.rsplit('.').next() == Some(extension.as_str())
+                        } else if ext_ascii {
+                            name.rsplit('.')
+                                .next()
+                                .is_some_and(|v| v.eq_ignore_ascii_case(extension))
+                        } else {
+                            name.rsplit('.').next() == Some(extension.as_str())
+                        };
+                        matched.then(|| crate::search::ranking::BaseNameScore::for_exact_fast_path(name))
+                    },
+                    |_record, _name| true,
+                )
+                .finish()
             }
             None => {
                 let mut req = crate::string_pool::NameSignature::default();

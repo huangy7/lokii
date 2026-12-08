@@ -1,8 +1,8 @@
 use super::*;
 
 /// 单个分片达到该条目阈值且至少存在两个大盘分片时，才启用跨分片并发检索；
-/// 常规场景（主索引 + 若干中小容量挂载卷）直接在调用线程串行执行，避免每次按键反复创建和销毁 OS 线程。
-pub(super) const PARALLEL_SHARD_MIN_ENTRIES: usize = 50_000;
+/// 常规场景直接在常驻并行池外串行执行，避免小分片同步调度开销。
+pub(super) const PARALLEL_SHARD_MIN_ENTRIES: usize = 10_000;
 
 pub(super) fn run_parallel_map<T: Send>(
     active_shards: &[&SearchShard<'_>],
@@ -20,30 +20,8 @@ pub(super) fn run_parallel_map<T: Send>(
         return active_shards.iter().map(|shard| f(shard)).collect();
     }
 
-    // 主调用线程直接承担首个分片，其余分片按 CPU 上限分组并发，避免多盘场景派生过多 OS 线程。
-    let max_workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
-    let extra_shards = &active_shards[1..];
-    let worker_count = (max_workers - 1).min(extra_shards.len());
-    let chunk_size = extra_shards.len().div_ceil(worker_count);
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for chunk in extra_shards.chunks(chunk_size) {
-            let f_ref = &f;
-            handles.push(scope.spawn(move || {
-                chunk.iter().map(|shard| f_ref(shard)).collect::<Vec<_>>()
-            }));
-        }
-        let first = f(active_shards[0]);
-        let mut results = Vec::with_capacity(active_shards.len());
-        results.push(first);
-        for handle in handles {
-            results.extend(handle.join().unwrap());
-        }
-        results
-    })
+    use rayon::prelude::*;
+    super::pool::search_pool().install(|| active_shards.par_iter().map(|shard| f(shard)).collect())
 }
 
 pub(super) fn wrap_shard_results(

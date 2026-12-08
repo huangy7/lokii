@@ -186,21 +186,434 @@ impl<'a> EntryView<'a> {
     }
 }
 
-pub(crate) struct SortedNames {
-    pub(crate) ids: Vec<u32>,
+pub(crate) struct CsrBucket<'a> {
+    pub(crate) entries: &'a [u32],
+    pub(crate) non_hidden_len: usize,
+    pub(crate) is_sorted_base: bool,
+}
+
+const FLAG_IS_NAME_HIDDEN: u8 = 1 << 0;
+const FLAG_HAS_DIR: u8 = 1 << 1;
+const FLAG_IS_APP_BUNDLE: u8 = 1 << 2;
+const FLAG_IS_ASCII: u8 = 1 << 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct NameStaticMeta {
+    /// 非隐藏父目录集合下的最大 record_adj；若该名全为隐藏父记录，则为 i16::MIN
+    pub(crate) max_non_hidden_adj: i16,
+    /// 全量记录（含隐藏父目录）下的最大 record_adj；无活跃记录时为 i16::MIN
+    pub(crate) max_any_adj: i16,
+    /// `ranking::len_penalty(orig_name) ∈ [-3200, 0]`
+    pub(crate) len_penalty: i16,
+    /// `fold_str(orig_name)` 首字节（空串记为 0）
+    pub(crate) folded_head: u8,
+    /// 标志位：`IS_NAME_HIDDEN | HAS_DIR | IS_APP_BUNDLE | IS_ASCII`
+    pub(crate) flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<NameStaticMeta>() == 8);
+
+impl NameStaticMeta {
+    #[inline]
+    pub(crate) fn is_name_hidden(self) -> bool {
+        (self.flags & FLAG_IS_NAME_HIDDEN) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_dir(self) -> bool {
+        (self.flags & FLAG_HAS_DIR) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_ascii(self) -> bool {
+        (self.flags & FLAG_IS_ASCII) != 0
+    }
+
+    /// 计算 `targets_hidden == false` 下该唯一名的精准静态基键 `(hidden_demoted, static_adj)`。
+    #[inline]
+    pub(crate) fn static_exact_key(self) -> (bool, i64) {
+        if !self.is_name_hidden() && self.max_non_hidden_adj != i16::MIN {
+            (
+                false,
+                self.len_penalty as i64 + self.max_non_hidden_adj as i64,
+            )
+        } else {
+            (true, self.len_penalty as i64 + self.max_any_adj as i64)
+        }
+    }
+
+    /// `targets_hidden == true` 时隐藏降权恒豁免，返回全局最大可能静态调整分。
+    #[inline]
+    pub(crate) fn static_targets_hidden_adj(self) -> i64 {
+        self.len_penalty as i64 + self.max_any_adj as i64
+    }
+}
+
+pub(crate) struct RankedIndex {
+    pub(crate) name_meta: Vec<NameStaticMeta>,
+    pub(crate) ranked_names: Vec<u32>,
+    pub(crate) head_off: [u32; 257],
+    pub(crate) head_names: Vec<u32>,
+    pub(crate) ext_keys: Vec<u64>,
+    pub(crate) ext_off: Vec<u32>,
+    pub(crate) ext_ids: Vec<u32>,
+    pub(crate) exact_hashes: Vec<u64>,
+    pub(crate) exact_name_ids: Vec<u32>,
+    pub(crate) case_sensitive_head_anomalies: Vec<u32>,
+}
+
+impl RankedIndex {
+    #[inline]
+    pub(crate) fn ext_bucket(&self, ext_hash: u64) -> &[u32] {
+        let Ok(pos) = self.ext_keys.binary_search(&ext_hash) else {
+            return &[];
+        };
+        let start = self.ext_off[pos] as usize;
+        let end = self.ext_off[pos + 1] as usize;
+        &self.ext_ids[start..end]
+    }
+
+    #[inline]
+    pub(crate) fn head_bucket(&self, head: u8) -> &[u32] {
+        let start = self.head_off[head as usize] as usize;
+        let end = self.head_off[head as usize + 1] as usize;
+        &self.head_names[start..end]
+    }
+
+    #[inline]
+    pub(crate) fn exact_bucket(&self, hash: u64) -> &[u32] {
+        let start = self.exact_hashes.partition_point(|&h| h < hash);
+        let len = self.exact_hashes[start..]
+            .iter()
+            .take_while(|&&h| h == hash)
+            .count();
+        &self.exact_name_ids[start..start + len]
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.name_meta.capacity() * std::mem::size_of::<NameStaticMeta>()
+            + self.ranked_names.capacity() * 4
+            + std::mem::size_of::<[u32; 257]>()
+            + self.head_names.capacity() * 4
+            + self.ext_keys.capacity() * 8
+            + self.ext_off.capacity() * 4
+            + self.ext_ids.capacity() * 4
+            + self.exact_hashes.capacity() * 8
+            + self.exact_name_ids.capacity() * 4
+            + self.case_sensitive_head_anomalies.capacity() * 4
+    }
+
+    fn build(index: &CompactIndex, qi: &QueryIndex) -> Self {
+        let slots = qi.slot_count();
+        let records = &index.records;
+        let csr = qi.ensure_csr(records, slots, &index.names, &index.parents, &index.raw_paths);
+
+        let default_meta = NameStaticMeta {
+            max_non_hidden_adj: i16::MIN,
+            max_any_adj: i16::MIN,
+            len_penalty: 0,
+            folded_head: 0,
+            flags: 0,
+        };
+        let mut name_meta = vec![default_meta; slots];
+        let mut ranked_names = Vec::with_capacity(slots);
+
+        for name_id in 0..slots as u32 {
+            let Some(name) = index.names.get(name_id) else {
+                continue;
+            };
+            let bucket = csr.bucket(name_id);
+            if bucket.entries.is_empty() {
+                continue;
+            }
+            let is_app_bundle = crate::search::ranking::is_app_bundle_name(name);
+            let is_name_hidden = name.starts_with('.');
+            let is_ascii = name.is_ascii();
+            let len_penalty = crate::search::ranking::len_penalty(name) as i16;
+            let folded_head = if is_ascii {
+                name.as_bytes().first().map_or(0, |b| b.to_ascii_lowercase())
+            } else if let Some(folded) = qi.folded(name_id) {
+                folded.as_bytes().first().copied().unwrap_or(0)
+            } else {
+                name.as_bytes().first().copied().unwrap_or(0)
+            };
+
+            let mut max_non_hidden = i16::MIN;
+            let mut max_any = i16::MIN;
+            let mut has_dir = false;
+
+            if bucket.is_sorted_base {
+                has_dir = csr
+                    .bucket_has_dir
+                    .get(name_id as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0;
+                if bucket.non_hidden_len > 0 {
+                    if let Some(rec) = records.get(bucket.entries[0] as usize) {
+                        let (depth, _) = record_parent_meta_fast(
+                            rec,
+                            &index.parents,
+                            &index.raw_paths,
+                            &qi.parent_meta,
+                        );
+                        let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle) as i16;
+                        max_non_hidden = adj;
+                        max_any = adj;
+                    }
+                }
+                if bucket.non_hidden_len < bucket.entries.len() {
+                    if let Some(rec) = records.get(bucket.entries[bucket.non_hidden_len] as usize) {
+                        let (depth, _) = record_parent_meta_fast(
+                            rec,
+                            &index.parents,
+                            &index.raw_paths,
+                            &qi.parent_meta,
+                        );
+                        let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle) as i16;
+                        max_any = max_any.max(adj);
+                    }
+                }
+            } else {
+                for &ord in bucket.entries {
+                    let Some(rec) = records.get(ord as usize) else {
+                        continue;
+                    };
+                    if rec.is_dir {
+                        has_dir = true;
+                    }
+                    let (depth, parent_hidden) = record_parent_meta_fast(
+                        rec,
+                        &index.parents,
+                        &index.raw_paths,
+                        &qi.parent_meta,
+                    );
+                    let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle) as i16;
+                    if !parent_hidden {
+                        max_non_hidden = max_non_hidden.max(adj);
+                    }
+                    max_any = max_any.max(adj);
+                }
+            }
+
+            if max_any == i16::MIN {
+                continue;
+            }
+
+            let mut flags = 0u8;
+            if is_name_hidden {
+                flags |= FLAG_IS_NAME_HIDDEN;
+            }
+            if has_dir {
+                flags |= FLAG_HAS_DIR;
+            }
+            if is_app_bundle {
+                flags |= FLAG_IS_APP_BUNDLE;
+            }
+            if is_ascii {
+                flags |= FLAG_IS_ASCII;
+            }
+
+            name_meta[name_id as usize] = NameStaticMeta {
+                max_non_hidden_adj: max_non_hidden,
+                max_any_adj: max_any,
+                len_penalty,
+                folded_head,
+                flags,
+            };
+            ranked_names.push(name_id);
+        }
+
+        ranked_names.sort_unstable_by(|&left_id, &right_id| {
+            let left_meta = name_meta[left_id as usize];
+            let right_meta = name_meta[right_id as usize];
+            let (left_hid, left_adj) = left_meta.static_exact_key();
+            let (right_hid, right_adj) = right_meta.static_exact_key();
+            left_hid
+                .cmp(&right_hid)
+                .then_with(|| right_adj.cmp(&left_adj))
+                .then_with(|| {
+                    let ln = index.names.get(left_id).unwrap_or("");
+                    let rn = index.names.get(right_id).unwrap_or("");
+                    ln.cmp(rn)
+                })
+                .then_with(|| left_id.cmp(&right_id))
+        });
+
+        // 一次线性扫 ranked_names 构建 head_buckets、ext_names、exact_stem_table 与 case_sensitive_head_anomalies
+        let mut head_counts = [0u32; 256];
+        for &name_id in &ranked_names {
+            let head = name_meta[name_id as usize].folded_head;
+            head_counts[head as usize] += 1;
+        }
+        let mut head_off = [0u32; 257];
+        for i in 0..256 {
+            head_off[i + 1] = head_off[i] + head_counts[i];
+        }
+        let mut head_cursor = [0u32; 256];
+        head_cursor.copy_from_slice(&head_off[..256]);
+        let mut head_names = vec![0u32; ranked_names.len()];
+
+        let mut ext_pairs: Vec<(u64, u32)> = Vec::with_capacity(ranked_names.len());
+        let mut exact_pairs: Vec<(u64, u32)> = Vec::with_capacity(ranked_names.len() * 2);
+        let mut case_sensitive_head_anomalies = Vec::new();
+
+        for (rank_pos, &name_id) in ranked_names.iter().enumerate() {
+            let meta = name_meta[name_id as usize];
+            let head = meta.folded_head as usize;
+            let dst = head_cursor[head] as usize;
+            head_names[dst] = name_id;
+            head_cursor[head] += 1;
+
+            let orig = index.names.get(name_id).unwrap_or("");
+            if meta.is_ascii() {
+                if let Some((_stem, ext)) = orig.rsplit_once('.') {
+                    if !ext.is_empty() {
+                        let eh = crate::string_pool::hash_ascii_lower_64(ext.as_bytes());
+                        ext_pairs.push((eh, rank_pos as u32));
+                    }
+                }
+                exact_pairs.push((
+                    crate::string_pool::hash_ascii_lower_64(orig.as_bytes()),
+                    name_id,
+                ));
+                if let Some(stem) = crate::search::ranking::valid_stem(orig) {
+                    exact_pairs.push((
+                        crate::string_pool::hash_ascii_lower_64(stem.as_bytes()),
+                        name_id,
+                    ));
+                }
+            } else {
+                let folded = qi.folded(name_id).unwrap_or(orig);
+                if let Some((_stem, ext)) = folded.rsplit_once('.') {
+                    if !ext.is_empty() {
+                        let eh = crate::string_pool::hash_str_64(ext);
+                        ext_pairs.push((eh, rank_pos as u32));
+                    }
+                }
+                exact_pairs.push((crate::string_pool::hash_str_64(folded), name_id));
+                if let Some(stem) = crate::search::ranking::valid_stem(folded) {
+                    exact_pairs.push((crate::string_pool::hash_str_64(stem), name_id));
+                }
+
+                let nfc_simp = crate::cjk::normalize_and_simplify_cow(orig);
+                if let Some(first_ch) = nfc_simp.chars().next() {
+                    let mut ch_buf = [0u8; 4];
+                    let first_str = first_ch.encode_utf8(&mut ch_buf);
+                    let expected_head = crate::cjk::fold_cow(first_str)
+                        .as_bytes()
+                        .first()
+                        .copied()
+                        .unwrap_or(0);
+                    if expected_head != meta.folded_head {
+                        case_sensitive_head_anomalies.push(name_id);
+                    }
+                }
+            }
+        }
+
+        // 按 (ext_hash, rank_pos) 排序以精确保持各扩展名桶与全局 ranked_names 顺序一致
+        ext_pairs.sort_unstable();
+        let mut ext_keys = Vec::new();
+        let mut ext_off = Vec::with_capacity(1);
+        let mut ext_ids = Vec::with_capacity(ext_pairs.len());
+        ext_off.push(0);
+        for (idx, &(hash, rank_pos)) in ext_pairs.iter().enumerate() {
+            if idx == 0 || ext_keys.last().copied() != Some(hash) {
+                if idx > 0 {
+                    ext_off.push(ext_ids.len() as u32);
+                }
+                ext_keys.push(hash);
+            }
+            ext_ids.push(ranked_names[rank_pos as usize]);
+        }
+        if !ext_keys.is_empty() {
+            ext_off.push(ext_ids.len() as u32);
+        }
+
+        exact_pairs.sort_unstable();
+        exact_pairs.dedup();
+        let mut exact_hashes = Vec::with_capacity(exact_pairs.len());
+        let mut exact_name_ids = Vec::with_capacity(exact_pairs.len());
+        for (h, id) in exact_pairs {
+            exact_hashes.push(h);
+            exact_name_ids.push(id);
+        }
+
+        Self {
+            name_meta,
+            ranked_names,
+            head_off,
+            head_names,
+            ext_keys,
+            ext_off,
+            ext_ids,
+            exact_hashes,
+            exact_name_ids,
+            case_sensitive_head_anomalies,
+        }
+    }
+}
+
+#[inline]
+fn compute_record_adj(depth: usize, is_dir: bool, is_app_bundle: bool) -> i64 {
+    let depth_penalty =
+        -((depth.min(crate::search::ranking::MAX_DEPTH)) as i64) * crate::search::ranking::DEPTH_PENALTY_STEP;
+    let dir_bonus = if is_dir {
+        crate::search::ranking::DIR_BONUS
+    } else {
+        0
+    };
+    let app_bonus = if is_dir && is_app_bundle {
+        crate::search::ranking::APP_BUNDLE_BONUS
+    } else {
+        0
+    };
+    depth_penalty + dir_bonus + app_bonus
+}
+
+#[inline]
+fn record_parent_meta_fast(
+    record: &CompactRecord,
+    parents: &StringPool,
+    raw_paths: &StringPool,
+    parent_meta: &[u8],
+) -> (usize, bool) {
+    if !record.raw_path {
+        if let Some(&meta) = parent_meta.get(record.path as usize) {
+            if (meta & PARENT_META_VALID) != 0 {
+                return (
+                    (meta & PARENT_META_DEPTH_MASK) as usize,
+                    (meta & PARENT_META_HIDDEN) != 0,
+                );
+            }
+        }
+        let parent = parents.get(record.path).unwrap_or("");
+        (parent_depth(parent), is_parent_hidden(parent.as_bytes()))
+    } else {
+        let parent = raw_paths
+            .get(record.path)
+            .map_or("", |p| split_path(p).0);
+        (parent_depth(parent), is_parent_hidden(parent.as_bytes()))
+    }
 }
 
 #[derive(Default)]
 struct CsrTable {
     /// Base CSR 构建时覆盖的 `records` 前缀长度（`0..base_records_len`）。
     base_records_len: usize,
-    /// 是否存在发生在 `0..base_records_len` 范围内的原地改名操作。
-    has_base_renames: bool,
-    /// 每个名字池槽位对应的记录下标列表（CSR 扁平存储）。
+    /// 是否存在发生在 `0..base_records_len` 范围内的改名、改父路径或属性修改。
+    has_base_mutations: bool,
+    /// 每个名字池槽位对应的记录下标列表（CSR 扁平存储，桶内按 `(parent_hidden ASC, record_adj DESC, ordinal ASC)` 预排）。
     name_entries_off: Vec<u32>,
     name_entries: Vec<u32>,
-    /// 增量追加或原地改名后覆盖的 `name_id -> ordinals` 升序列表；
-    /// 命中此表的 `name_id` 直接返回切片，避免增量写入时重建全量 Base CSR。
+    /// 每个 Base CSR 桶中 `parent_hidden == false` 前导段长度。
+    non_hidden_len: Vec<u32>,
+    /// 每个 Base CSR 桶中是否包含至少一条目录记录。
+    bucket_has_dir: Vec<u8>,
+    /// 增量追加或原地改名/脏桶迁移后的 `name_id -> ordinals` 列表；
+    /// 命中此表的 `name_id` 不走预排桶早停。
     overflow_entries: std::collections::HashMap<u32, Vec<u32>>,
 }
 
@@ -227,10 +640,42 @@ impl CsrTable {
         self.base_slice(name_id)
     }
 
-    /// 原地复用 `name_entries_off` 完成计数、前缀和与游标写入，零临时 buffer 分配。
-    fn rebuild(&mut self, records: &[CompactRecord], slots: usize) {
+    #[inline]
+    fn bucket(&self, name_id: u32) -> CsrBucket<'_> {
+        if !self.overflow_entries.is_empty() {
+            if let Some(list) = self.overflow_entries.get(&name_id) {
+                return CsrBucket {
+                    entries: list.as_slice(),
+                    non_hidden_len: 0,
+                    is_sorted_base: false,
+                };
+            }
+        }
+        let entries = self.base_slice(name_id);
+        let non_hidden_len = self
+            .non_hidden_len
+            .get(name_id as usize)
+            .copied()
+            .unwrap_or(0) as usize;
+        CsrBucket {
+            entries,
+            non_hidden_len: non_hidden_len.min(entries.len()),
+            is_sorted_base: true,
+        }
+    }
+
+    /// 原地复用 `name_entries_off` 完成计数、前缀和与游标写入，并按 `(parent_hidden ASC, record_adj DESC, ordinal ASC)` 预排每个桶。
+    fn rebuild(
+        &mut self,
+        records: &[CompactRecord],
+        slots: usize,
+        names: &StringPool,
+        parents: &StringPool,
+        raw_paths: &StringPool,
+        parent_meta: &[u8],
+    ) {
         self.overflow_entries.clear();
-        self.has_base_renames = false;
+        self.has_base_mutations = false;
         self.base_records_len = records.len();
 
         self.name_entries_off.clear();
@@ -260,6 +705,59 @@ impl CsrTable {
             }
         }
         self.name_entries_off.truncate(slots + 1);
+
+        self.non_hidden_len.clear();
+        self.non_hidden_len.resize(slots, 0);
+        self.bucket_has_dir.clear();
+        self.bucket_has_dir.resize(slots, 0);
+
+        let mut sort_buf: Vec<u64> = Vec::new();
+        for name_id in 0..slots {
+            let start = self.name_entries_off[name_id] as usize;
+            let end = self.name_entries_off[name_id + 1] as usize;
+            let len = end - start;
+            if len == 0 {
+                continue;
+            }
+            if len == 1 {
+                let ord = self.name_entries[start] as usize;
+                let rec = &records[ord];
+                let (_, parent_hidden) =
+                    record_parent_meta_fast(rec, parents, raw_paths, parent_meta);
+                self.non_hidden_len[name_id] = u32::from(!parent_hidden);
+                self.bucket_has_dir[name_id] = u8::from(rec.is_dir);
+                continue;
+            }
+
+            let is_app_bundle = names
+                .get(name_id as u32)
+                .is_some_and(crate::search::ranking::is_app_bundle_name);
+            let mut has_dir = false;
+            sort_buf.clear();
+            for &ord in &self.name_entries[start..end] {
+                let rec = &records[ord as usize];
+                if rec.is_dir {
+                    has_dir = true;
+                }
+                let (depth, parent_hidden) =
+                    record_parent_meta_fast(rec, parents, raw_paths, parent_meta);
+                let adj = compute_record_adj(depth, rec.is_dir, is_app_bundle);
+                let inv_adj = (3_800i64 - adj) as u64;
+                let packed =
+                    (u64::from(parent_hidden) << 47) | (inv_adj << 32) | u64::from(ord);
+                sort_buf.push(packed);
+            }
+            sort_buf.sort_unstable();
+            let mut non_hidden = 0u32;
+            for (offset, &packed) in sort_buf.iter().enumerate() {
+                self.name_entries[start + offset] = packed as u32;
+                if (packed >> 47) == 0 {
+                    non_hidden += 1;
+                }
+            }
+            self.non_hidden_len[name_id] = non_hidden;
+            self.bucket_has_dir[name_id] = u8::from(has_dir);
+        }
     }
 
     fn append_record(&mut self, name_id: u32, ordinal: u32) {
@@ -274,20 +772,30 @@ impl CsrTable {
         self.overflow_entries.insert(name_id, list);
     }
 
+    fn mark_bucket_unsorted(&mut self, name_id: u32, ordinal: u32) {
+        if (ordinal as usize) < self.base_records_len {
+            self.has_base_mutations = true;
+        }
+        if !self.overflow_entries.contains_key(&name_id) {
+            let base = self.base_slice(name_id).to_vec();
+            self.overflow_entries.insert(name_id, base);
+        }
+    }
+
     fn replace_record_name(&mut self, ordinal: u32, old_name: u32, new_name: u32) {
         if old_name == new_name {
             return;
         }
         if (ordinal as usize) < self.base_records_len {
-            self.has_base_renames = true;
+            self.has_base_mutations = true;
         }
         if !self.overflow_entries.contains_key(&old_name) {
             let base = self.base_slice(old_name).to_vec();
             self.overflow_entries.insert(old_name, base);
         }
         if let Some(old_list) = self.overflow_entries.get_mut(&old_name) {
-            if let Ok(pos) = old_list.binary_search(&ordinal) {
-                old_list.remove(pos);
+            if let Some(pos) = old_list.iter().position(|&o| o == ordinal) {
+                old_list.swap_remove(pos);
             }
         }
         if !self.overflow_entries.contains_key(&new_name) {
@@ -295,8 +803,8 @@ impl CsrTable {
             self.overflow_entries.insert(new_name, base);
         }
         if let Some(new_list) = self.overflow_entries.get_mut(&new_name) {
-            if let Err(pos) = new_list.binary_search(&ordinal) {
-                new_list.insert(pos, ordinal);
+            if !new_list.contains(&ordinal) {
+                new_list.push(ordinal);
             }
         }
     }
@@ -323,12 +831,16 @@ impl CsrTable {
             .values()
             .map(|list| list.capacity() * 4 + std::mem::size_of::<Vec<u32>>() + 8)
             .sum();
-        self.name_entries_off.capacity() * 4 + self.name_entries.capacity() * 4 + overflow_bytes
+        self.name_entries_off.capacity() * 4
+            + self.name_entries.capacity() * 4
+            + self.non_hidden_len.capacity() * 4
+            + self.bucket_has_dir.capacity()
+            + overflow_bytes
     }
 }
 
 /// `QueryIndex::parent_meta` 单字节位布局：
-/// - bits 0..=5 (`0x3F`): 父目录路径深度（截断至 32，与排序深度上限 `ranking::MAX_DEPTH` 对齐）
+/// - bits 0..=5 (`0x3F`): 父目录路径深度（截断至 32，与排序深度上限 `ranking::MAX_DEPTH` 保持一致）
 /// - bit  6     (`0x40`): 槽位有效位（`0` 表示尚未计算或槽位已被释放）
 /// - bit  7     (`0x80`): 父目录是否存在任意以 `.` 开头的隐藏段
 const PARENT_META_DEPTH_MASK: u8 = 0x3F;
@@ -369,11 +881,127 @@ fn encode_parent_meta(parent: &str) -> u8 {
     PARENT_META_VALID | hidden | (depth & PARENT_META_DEPTH_MASK)
 }
 
+#[inline]
+pub(crate) fn cmp_folded_str(left: &str, right: &str) -> std::cmp::Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        return left
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()));
+    }
+    let l = crate::cjk::fold_cow(left);
+    let r = crate::cjk::fold_cow(right);
+    l.as_ref().cmp(r.as_ref())
+}
+
+#[derive(Default)]
+pub(crate) struct ParentCsr {
+    pub(crate) parent_entries_off: Vec<u32>,
+    pub(crate) parent_entries: Vec<u32>,
+    pub(crate) overflow_entries: std::collections::HashMap<u32, Vec<u32>>,
+    pub(crate) raw_path_ordinals: Vec<u32>,
+    pub(crate) sorted_parent_ids: Vec<u32>,
+}
+
+impl ParentCsr {
+    #[inline]
+    pub(crate) fn base_slice(&self, parent_id: u32) -> &[u32] {
+        let slot = parent_id as usize;
+        let (Some(&start), Some(&end)) = (
+            self.parent_entries_off.get(slot),
+            self.parent_entries_off.get(slot + 1),
+        ) else {
+            return &[];
+        };
+        &self.parent_entries[start as usize..end as usize]
+    }
+
+    #[inline]
+    pub(crate) fn parent_slices(&self, parent_id: u32) -> (&[u32], &[u32]) {
+        let base = self.base_slice(parent_id);
+        let overflow = if !self.overflow_entries.is_empty() {
+            self.overflow_entries
+                .get(&parent_id)
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
+        };
+        (base, overflow)
+    }
+
+    fn rebuild(&mut self, records: &[CompactRecord], parents: &StringPool) {
+        self.overflow_entries.clear();
+        self.raw_path_ordinals.clear();
+        let parent_slots = parents.slot_len();
+        self.parent_entries_off.clear();
+        self.parent_entries_off.resize(parent_slots + 2, 0);
+
+        let mut pooled_count = 0usize;
+        for (ordinal, record) in records.iter().enumerate() {
+            if record.raw_path {
+                self.raw_path_ordinals.push(ordinal as u32);
+            } else if let Some(slot) = self.parent_entries_off.get_mut(record.path as usize + 2) {
+                *slot += 1;
+                pooled_count += 1;
+            }
+        }
+
+        let mut total = 0u32;
+        for slot in &mut self.parent_entries_off[1..=parent_slots + 1] {
+            total += *slot;
+            *slot = total;
+        }
+
+        self.parent_entries.clear();
+        if self.parent_entries.capacity() < pooled_count {
+            self.parent_entries
+                .reserve_exact(pooled_count - self.parent_entries.capacity());
+        }
+        self.parent_entries.resize(pooled_count, 0);
+        for (ordinal, record) in records.iter().enumerate() {
+            if !record.raw_path {
+                if let Some(cursor) = self.parent_entries_off.get_mut(record.path as usize + 1) {
+                    self.parent_entries[*cursor as usize] = ordinal as u32;
+                    *cursor += 1;
+                }
+            }
+        }
+        self.parent_entries_off.truncate(parent_slots + 1);
+
+        self.sorted_parent_ids.clear();
+        self.sorted_parent_ids.extend(
+            (0..parent_slots as u32).filter(|&pid| parents.ref_count(pid) > 0),
+        );
+        self.sorted_parent_ids.sort_unstable_by(|&left, &right| {
+            let left_str = parents.get(left).unwrap_or("");
+            let right_str = parents.get(right).unwrap_or("");
+            cmp_folded_str(left_str, right_str).then_with(|| left.cmp(&right))
+        });
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let overflow_bytes: usize = self
+            .overflow_entries
+            .values()
+            .map(|list| list.capacity() * 4 + std::mem::size_of::<Vec<u32>>() + 8)
+            .sum();
+        self.parent_entries_off.capacity() * 4
+            + self.parent_entries.capacity() * 4
+            + self.raw_path_ordinals.capacity() * 4
+            + self.sorted_parent_ids.capacity() * 4
+            + overflow_bytes
+    }
+}
+
 pub(crate) struct QueryIndex {
     /// 按需构建并支持增量溢出的 CSR 反表。
     csr: std::sync::OnceLock<CsrTable>,
     /// 当发生中间记录删除使 CSR 失效时，回收 `CsrTable` 以在下一次查询时零分配复用容量。
     csr_scratch: std::sync::Mutex<Option<CsrTable>>,
+    /// 查询期按需惰性构建的父目录 CSR 与折叠字典序父目录索引。
+    parent_csr: std::sync::OnceLock<ParentCsr>,
+    /// 父目录 CSR 失效时回收缓冲以便下次零分配重建。
+    parent_csr_scratch: std::sync::Mutex<Option<ParentCsr>>,
     /// 按名字池槽位索引的签名；槽位复用时会清空，下次新增按需重算。
     signatures: Vec<crate::string_pool::NameSignature>,
     /// `signatures` 的有效位；签名本身可能全零，不能拿零值当“未计算”。
@@ -381,8 +1009,8 @@ pub(crate) struct QueryIndex {
     /// 按父目录池槽位缓存的单字节元数据（深度 + 隐藏标记 + 有效位），
     /// 让重名桶展开时的 `score_record` 退化为 O(1) 字节查表，免除父路径字符串解引用与双遍扫描。
     parent_meta: Vec<u8>,
-    /// 等分查询（通配/正则/扩展名）需要的字典序名字表；按需构建，变更后失效。
-    sorted: std::sync::Mutex<Option<std::sync::Arc<SortedNames>>>,
+    /// 静态上界有序多级索引表（按 `static_exact_key` 排序 + 首字节/扩展名/精确名加速结构）。
+    ranked: std::sync::Mutex<Option<std::sync::Arc<RankedIndex>>>,
     /// 仅缓存“小写折叠后与原串不同”的非 ASCII 名字；CJK 小写恒等，不再复制一份。
     folded_non_ascii: std::collections::HashMap<u32, Box<str>>,
 }
@@ -392,10 +1020,12 @@ impl Default for QueryIndex {
         Self {
             csr: std::sync::OnceLock::new(),
             csr_scratch: std::sync::Mutex::new(None),
+            parent_csr: std::sync::OnceLock::new(),
+            parent_csr_scratch: std::sync::Mutex::new(None),
             signatures: Vec::new(),
             signature_ready: Vec::new(),
             parent_meta: Vec::new(),
-            sorted: std::sync::Mutex::new(None),
+            ranked: std::sync::Mutex::new(None),
             folded_non_ascii: std::collections::HashMap::new(),
         }
     }
@@ -406,6 +1036,7 @@ impl QueryIndex {
         records: &[CompactRecord],
         names: &crate::string_pool::StringPool,
         parents: &crate::string_pool::StringPool,
+        raw_paths: &crate::string_pool::StringPool,
     ) -> Self {
         let mut index = Self::default();
         let slots = names.slot_len();
@@ -429,13 +1060,20 @@ impl QueryIndex {
         }
 
         let mut table = CsrTable::default();
-        table.rebuild(records, slots);
+        table.rebuild(records, slots, names, parents, raw_paths, &index.parent_meta);
         let _ = index.csr.set(table);
         index
     }
 
     #[inline]
-    fn ensure_csr(&self, records: &[CompactRecord], slots: usize) -> &CsrTable {
+    fn ensure_csr(
+        &self,
+        records: &[CompactRecord],
+        slots: usize,
+        names: &StringPool,
+        parents: &StringPool,
+        raw_paths: &StringPool,
+    ) -> &CsrTable {
         self.csr.get_or_init(|| {
             let mut table = self
                 .csr_scratch
@@ -443,7 +1081,7 @@ impl QueryIndex {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
                 .unwrap_or_default();
-            table.rebuild(records, slots);
+            table.rebuild(records, slots, names, parents, raw_paths, &self.parent_meta);
             table
         })
     }
@@ -451,9 +1089,34 @@ impl QueryIndex {
     fn invalidate_csr(&mut self) {
         if let Some(mut table) = self.csr.take() {
             table.overflow_entries.clear();
-            table.has_base_renames = false;
+            table.has_base_mutations = false;
             *self
                 .csr_scratch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(table);
+        }
+    }
+
+    #[inline]
+    fn ensure_parent_csr(&self, records: &[CompactRecord], parents: &StringPool) -> &ParentCsr {
+        self.parent_csr.get_or_init(|| {
+            let mut table = self
+                .parent_csr_scratch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .unwrap_or_default();
+            table.rebuild(records, parents);
+            table
+        })
+    }
+
+    fn invalidate_parent_csr(&mut self) {
+        if let Some(mut table) = self.parent_csr.take() {
+            table.overflow_entries.clear();
+            table.raw_path_ordinals.clear();
+            *self
+                .parent_csr_scratch
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(table);
         }
@@ -476,14 +1139,6 @@ impl QueryIndex {
         self.folded_non_ascii.get(&name_id).map(|text| text.as_ref())
     }
 
-    pub(crate) fn signature(&self, name_id: u32) -> Option<crate::string_pool::NameSignature> {
-        if self.is_ready(name_id) {
-            self.signatures.get(name_id as usize).copied()
-        } else {
-            None
-        }
-    }
-
     /// 热路径使用：直接读槽位签名。调用方需先用 `is_ready` 兜住全零签名，
     /// 或者确认该槽位一定有条目（构建/刷新保证存活槽位已计算）。
     pub(crate) fn signature_at(&self, name_id: u32) -> crate::string_pool::NameSignature {
@@ -503,6 +1158,18 @@ impl QueryIndex {
     #[inline]
     pub(crate) fn entries(&self, name_id: u32) -> &[u32] {
         self.csr.get().map_or(&[], |table| table.entries(name_id))
+    }
+
+    #[inline]
+    pub(crate) fn bucket(&self, name_id: u32) -> CsrBucket<'_> {
+        self.csr.get().map_or(
+            CsrBucket {
+                entries: &[],
+                non_hidden_len: 0,
+                is_sorted_base: false,
+            },
+            |table| table.bucket(name_id),
+        )
     }
 
     #[inline]
@@ -594,19 +1261,18 @@ impl QueryIndex {
         if let Some(csr) = self.csr.get_mut() {
             csr.clear_name(name_id);
         }
-        self.invalidate_sorted();
+        self.invalidate_ranked();
     }
 
-    fn invalidate_sorted(&self) {
-        let mut sorted = self
-            .sorted
+    fn invalidate_ranked(&self) {
+        let mut ranked = self
+            .ranked
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *sorted = None;
+        *ranked = None;
     }
 
-    /// 仅为本批次新注册的记录补算签名与父目录元数据；若出现新唯一名则以 O(1) 惰性失效字典序名字表，
-    /// 避免在独占写锁内拷贝并归并数十万条 `SortedNames`，推迟到通配符/正则查询按需重建。
+    /// 仅为本批次新注册的记录补算签名与父目录元数据；`RankedIndex` 随变更按需惰性失效，避免独占写锁耗时。
     fn register_records(
         &mut self,
         records: &[CompactRecord],
@@ -627,22 +1293,16 @@ impl QueryIndex {
             self.parent_meta.resize(parent_slots, 0);
         }
 
-        let mut has_new_name = false;
         for record in records {
             let name_id = record.name;
             if !self.is_ready(name_id) {
                 if let Some(name) = names.get(name_id) {
                     self.set_name(name_id, name);
-                    has_new_name = true;
                 }
             }
             if !record.raw_path {
                 self.register_parent(record.path, parents);
             }
-        }
-
-        if has_new_name {
-            self.invalidate_sorted();
         }
     }
 
@@ -652,11 +1312,11 @@ impl QueryIndex {
             .values()
             .map(|text| text.len() + std::mem::size_of::<Box<str>>() + 16)
             .sum();
-        let sorted_bytes = self
-            .sorted
+        let ranked_bytes = self
+            .ranked
             .lock()
             .ok()
-            .and_then(|sorted| sorted.as_ref().map(|names| names.ids.capacity() * 4))
+            .and_then(|ranked| ranked.as_ref().map(|r| r.estimated_bytes()))
             .unwrap_or(0);
         let csr_bytes = self.csr.get().map_or_else(
             || {
@@ -668,12 +1328,23 @@ impl QueryIndex {
             },
             CsrTable::estimated_bytes,
         );
+        let parent_csr_bytes = self.parent_csr.get().map_or_else(
+            || {
+                self.parent_csr_scratch
+                    .lock()
+                    .ok()
+                    .and_then(|scratch| scratch.as_ref().map(ParentCsr::estimated_bytes))
+                    .unwrap_or(0)
+            },
+            ParentCsr::estimated_bytes,
+        );
         csr_bytes
+            + parent_csr_bytes
             + self.signatures.capacity() * std::mem::size_of::<crate::string_pool::NameSignature>()
             + self.signature_ready.capacity() * 8
             + self.parent_meta.capacity()
             + folded_bytes
-            + sorted_bytes
+            + ranked_bytes
     }
 }
 
@@ -941,12 +1612,37 @@ impl CompactIndex {
         } = self;
         if let Some(index) = query_index.get_mut() {
             index.register_records(added, names, parents);
+            index.invalidate_ranked();
             if let Some(csr) = index.csr.get_mut() {
                 for (offset, record) in added.iter().enumerate() {
                     csr.append_record(record.name, (base_ordinal + offset) as u32);
                 }
                 if csr.overflow_entries.len() > 8192 {
                     index.invalidate_csr();
+                }
+            }
+            if let Some(pcsr) = index.parent_csr.get_mut() {
+                let mut invalidate = false;
+                for (offset, record) in added.iter().enumerate() {
+                    let ordinal = (base_ordinal + offset) as u32;
+                    if record.raw_path {
+                        pcsr.raw_path_ordinals.push(ordinal);
+                    } else if !pcsr.base_slice(record.path).is_empty() {
+                        pcsr.overflow_entries
+                            .entry(record.path)
+                            .or_default()
+                            .push(ordinal);
+                        if pcsr.overflow_entries.len() > 4_096 {
+                            invalidate = true;
+                            break;
+                        }
+                    } else {
+                        invalidate = true;
+                        break;
+                    }
+                }
+                if invalidate {
+                    index.invalidate_parent_csr();
                 }
             }
         }
@@ -960,44 +1656,53 @@ impl CompactIndex {
         } = self;
         if let Some(index) = query_index.get_mut() {
             if let Some(csr) = index.csr.get_mut() {
-                if !csr.has_base_renames && first_removed >= csr.base_records_len {
+                if !csr.has_base_mutations && first_removed >= csr.base_records_len {
                     csr.rebuild_overflow(records);
                 } else {
                     index.invalidate_csr();
                 }
             }
+            index.invalidate_ranked();
+            index.invalidate_parent_csr();
         }
     }
 
     fn ensure_query_index(&self) -> &QueryIndex {
-        let index = self
-            .query_index
-            .get_or_init(|| QueryIndex::build(&self.records, &self.names, &self.parents));
-        index.ensure_csr(&self.records, self.names.slot_len());
+        let index = self.query_index.get_or_init(|| {
+            QueryIndex::build(&self.records, &self.names, &self.parents, &self.raw_paths)
+        });
+        index.ensure_csr(
+            &self.records,
+            self.names.slot_len(),
+            &self.names,
+            &self.parents,
+            &self.raw_paths,
+        );
         index
     }
 
     #[inline]
-    pub(crate) fn sorted_names(&self) -> std::sync::Arc<SortedNames> {
-        let index = self.ensure_query_index();
-        let mut sorted = index
-            .sorted
+    pub(crate) fn ranked_index(&self) -> std::sync::Arc<RankedIndex> {
+        let qi = self.ensure_query_index();
+        {
+            let guard = qi
+                .ranked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ranked) = guard.as_ref() {
+                return std::sync::Arc::clone(ranked);
+            }
+        }
+        let built = std::sync::Arc::new(RankedIndex::build(self, qi));
+        let mut guard = qi
+            .ranked
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(names) = sorted.as_ref() {
-            return std::sync::Arc::clone(names);
+        if let Some(existing) = guard.as_ref() {
+            return std::sync::Arc::clone(existing);
         }
-        let mut ids: Vec<u32> = (0..index.slot_count() as u32)
-            .filter(|&name_id| self.names.get(name_id).is_some())
-            .collect();
-        ids.sort_unstable_by(|&left, &right| {
-            let left_name = self.names.get(left).unwrap_or("");
-            let right_name = self.names.get(right).unwrap_or("");
-            left_name.cmp(right_name).then(left.cmp(&right))
-        });
-        let names = std::sync::Arc::new(SortedNames { ids });
-        *sorted = Some(std::sync::Arc::clone(&names));
-        names
+        *guard = Some(std::sync::Arc::clone(&built));
+        built
     }
 
     #[inline]
@@ -1010,15 +1715,10 @@ impl CompactIndex {
         self.names.get(name_id)
     }
 
-    #[inline]
-    pub(crate) fn name_signature(&self, name_id: u32) -> Option<crate::string_pool::NameSignature> {
-        self.ensure_query_index().signature(name_id)
-    }
-
-    /// 在后台线程预热查询侧索引，避免用户第一次按键为构建 CSR/签名付费。
+    /// 在后台线程预热查询侧索引，避免用户第一次按键为构建 CSR/签名/`RankedIndex` 付费。
     pub fn warm_query_index(&self) {
         let _ = self.ensure_query_index();
-        let _ = self.sorted_names();
+        let _ = self.ranked_index();
     }
 
     #[inline]
@@ -1035,9 +1735,44 @@ impl CompactIndex {
         Some((name, folded))
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn entries_for_name(&self, name_id: u32) -> &[u32] {
         self.ensure_query_index().entries(name_id)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bucket_for_name(&self, name_id: u32) -> CsrBucket<'_> {
+        self.ensure_query_index().bucket(name_id)
+    }
+
+    #[inline]
+    pub(crate) fn parent_csr(&self) -> &ParentCsr {
+        self.ensure_query_index()
+            .ensure_parent_csr(&self.records, &self.parents)
+    }
+
+    #[inline]
+    pub(crate) fn parent_csr_if_ready(&self) -> Option<&ParentCsr> {
+        self.query_index
+            .get()
+            .and_then(|qi| qi.parent_csr.get())
+    }
+
+    #[inline]
+    pub(crate) fn parent_text(&self, parent_id: u32) -> Option<&str> {
+        self.parents.get(parent_id)
+    }
+
+    #[inline]
+    pub(crate) fn parent_slot_len(&self) -> usize {
+        self.parents.slot_len()
+    }
+
+    #[inline]
+    pub(crate) fn parent_ref_count(&self, parent_id: u32) -> usize {
+        self.parents.ref_count(parent_id)
     }
 
     pub fn push(&mut self, entry: FileEntry) -> Result<(), IndexError> {
@@ -1402,17 +2137,29 @@ impl CompactIndex {
         let count = staged.len();
         for (ordinal, record) in staged {
             let previous = std::mem::replace(&mut self.records[ordinal], record);
-            if previous.name != record.name {
-                if let Some(index) = self.query_index.get_mut() {
-                    if let Some(csr) = index.csr.get_mut() {
+            let parent_or_raw_changed =
+                previous.raw_path != record.raw_path || previous.path != record.path;
+            let meta_changed = previous.is_dir != record.is_dir || parent_or_raw_changed;
+            if let Some(index) = self.query_index.get_mut() {
+                let mut need_invalidate_csr = false;
+                if let Some(csr) = index.csr.get_mut() {
+                    if previous.name != record.name {
                         csr.replace_record_name(ordinal as u32, previous.name, record.name);
+                        need_invalidate_csr = csr.overflow_entries.len() > 8192;
+                    } else if meta_changed {
+                        csr.mark_bucket_unsorted(record.name, ordinal as u32);
+                        need_invalidate_csr = csr.overflow_entries.len() > 8192;
                     }
                 }
+                if need_invalidate_csr {
+                    index.invalidate_csr();
+                }
+                index.invalidate_ranked();
             }
             self.release(previous);
             let parent_changed =
                 !record.raw_path && (previous.raw_path || previous.path != record.path);
-            if previous.name != record.name || parent_changed {
+            if previous.name != record.name || parent_changed || parent_or_raw_changed {
                 let Self {
                     query_index,
                     names,
@@ -1424,6 +2171,9 @@ impl CompactIndex {
                         index.register_records(std::slice::from_ref(&record), names, parents);
                     } else if parent_changed {
                         index.register_parent(record.path, parents);
+                    }
+                    if parent_or_raw_changed {
+                        index.invalidate_parent_csr();
                     }
                 }
             }
@@ -1461,7 +2211,7 @@ impl CompactIndex {
         let new_prefix = format!("{new_clean}/");
 
         // 先处理体量极小的 raw_paths 再处理 parents，降低碰撞回退时的部分变更概率
-        let _raw_remapped = self
+        let raw_remapped = self
             .raw_paths
             .remap_prefix(old_clean, new_clean, case_insensitive)?;
         let parents_remapped = self
@@ -1469,14 +2219,19 @@ impl CompactIndex {
             .remap_prefix(&old_prefix, &new_prefix, case_insensitive)?;
 
         // 保留已预热的 QueryIndex（签名/CSR/折叠表），仅按重映射后的父目录池刷新 parent_meta 单字节表
-        if parents_remapped > 0 {
+        if parents_remapped > 0 || raw_remapped > 0 {
             let Self {
                 query_index,
                 parents,
                 ..
             } = self;
             if let Some(index) = query_index.get_mut() {
-                index.refresh_all_parents(parents);
+                if parents_remapped > 0 {
+                    index.refresh_all_parents(parents);
+                }
+                index.invalidate_csr();
+                index.invalidate_ranked();
+                index.invalidate_parent_csr();
             }
         }
 
@@ -1567,6 +2322,11 @@ impl CompactIndex {
                         } else if parent_changed {
                             index.register_parent(record.path, parents);
                         }
+                        if parent_changed {
+                            index.invalidate_csr();
+                            index.invalidate_parent_csr();
+                        }
+                        index.invalidate_ranked();
                     }
                 }
                 if self.parents.get(record.path) == Some(new_parent)
@@ -1813,17 +2573,29 @@ impl CompactIndex {
         }
         for (ordinal, replacement) in replacements {
             let previous = std::mem::replace(&mut self.records[ordinal], replacement);
-            if previous.name != replacement.name {
-                if let Some(index) = self.query_index.get_mut() {
-                    if let Some(csr) = index.csr.get_mut() {
+            let parent_or_raw_changed =
+                previous.raw_path != replacement.raw_path || previous.path != replacement.path;
+            let meta_changed = previous.is_dir != replacement.is_dir || parent_or_raw_changed;
+            if let Some(index) = self.query_index.get_mut() {
+                let mut need_invalidate_csr = false;
+                if let Some(csr) = index.csr.get_mut() {
+                    if previous.name != replacement.name {
                         csr.replace_record_name(ordinal as u32, previous.name, replacement.name);
+                        need_invalidate_csr = csr.overflow_entries.len() > 8192;
+                    } else if meta_changed {
+                        csr.mark_bucket_unsorted(replacement.name, ordinal as u32);
+                        need_invalidate_csr = csr.overflow_entries.len() > 8192;
                     }
                 }
+                if need_invalidate_csr {
+                    index.invalidate_csr();
+                }
+                index.invalidate_ranked();
             }
             self.release(previous);
             let parent_changed = !replacement.raw_path
                 && (previous.raw_path || previous.path != replacement.path);
-            if previous.name != replacement.name || parent_changed {
+            if previous.name != replacement.name || parent_changed || parent_or_raw_changed {
                 let Self {
                     query_index,
                     names,
@@ -1835,6 +2607,9 @@ impl CompactIndex {
                         index.register_records(std::slice::from_ref(&replacement), names, parents);
                     } else if parent_changed {
                         index.register_parent(replacement.path, parents);
+                    }
+                    if parent_or_raw_changed {
+                        index.invalidate_parent_csr();
                     }
                 }
             }
@@ -2761,17 +3536,17 @@ mod tests {
         assert_eq!(index.len(), 51);
         index.validate().unwrap();
 
-        // 新增唯一名触发 SortedNames 惰性失效（不阻塞写锁），待下次 sorted_names() 按需重建
+        // 新增唯一名触发 RankedIndex 惰性失效（不阻塞写锁），待下次 ranked_index() 按需重建
         {
             let qi = index.query_index.get().unwrap();
             assert!(
-                qi.sorted.lock().unwrap().is_none(),
-                "new unique name should lazily invalidate SortedNames under write lock"
+                qi.ranked.lock().unwrap().is_none(),
+                "new unique name should lazily invalidate RankedIndex under write lock"
             );
         }
-        let rebuilt = index.sorted_names();
+        let rebuilt = index.ranked_index();
         let new_id = index.names.find("brand_new.rs").unwrap();
-        assert!(rebuilt.ids.contains(&new_id));
+        assert!(rebuilt.ranked_names.contains(&new_id));
     }
 
     #[test]
@@ -2839,6 +3614,191 @@ mod tests {
         assert_eq!(qi.entries(index.names.find("keep.txt").unwrap()).len(), 1);
         let raw_keep_id = index.names.find("raw_keep_alias").unwrap();
         assert_eq!(qi.entries(raw_keep_id).len(), 1);
-        assert!(index.sorted_names().ids.contains(&raw_keep_id));
+        assert!(index.ranked_index().ranked_names.contains(&raw_keep_id));
+    }
+
+    #[test]
+    fn parent_csr_tracks_sorted_ids_and_all_mutations() {
+        let make = |name: &str, path: &str, is_dir: bool| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            size: 10,
+            modified: 100,
+            created_at: 10,
+            extension: String::new(),
+        };
+        let mut index = CompactIndex::from_entries(vec![
+            make("a.txt", "/Users/Beta/a.txt", false),
+            make("b.txt", "/Users/alpha/b.txt", false),
+            make("c.txt", "/Users/开发/c.txt", false),
+            make("raw_alias", "/Users/alpha/real_target", false),
+        ])
+        .unwrap();
+
+        let assert_csr_consistent = |idx: &CompactIndex| {
+            let pcsr = idx.parent_csr();
+            let sorted_strings: Vec<String> = pcsr
+                .sorted_parent_ids
+                .iter()
+                .map(|&pid| crate::cjk::fold_str(idx.parent_text(pid).unwrap()))
+                .collect();
+            let mut expected_sorted = sorted_strings.clone();
+            expected_sorted.sort();
+            assert_eq!(sorted_strings, expected_sorted);
+
+            let mut seen_ordinals: Vec<u32> = Vec::new();
+            for &pid in &pcsr.sorted_parent_ids {
+                let (base, overflow) = pcsr.parent_slices(pid);
+                for &ord in base.iter().chain(overflow.iter()) {
+                    let rec = &idx.records()[ord as usize];
+                    assert!(!rec.raw_path);
+                    assert_eq!(rec.path, pid);
+                    seen_ordinals.push(ord);
+                }
+            }
+            for &ord in &pcsr.raw_path_ordinals {
+                assert!(idx.records()[ord as usize].raw_path);
+                seen_ordinals.push(ord);
+            }
+            seen_ordinals.sort();
+            let all_ordinals: Vec<u32> = (0..idx.len() as u32).collect();
+            assert_eq!(seen_ordinals, all_ordinals);
+        };
+
+        assert_csr_consistent(&index);
+
+        // 1. Append into existing parent (hits overflow delta)
+        index.push(make("b2.txt", "/Users/alpha/b2.txt", false)).unwrap();
+        assert_csr_consistent(&index);
+
+        // 2. Append into brand new parent (must invalidate & rebuild sorted_parent_ids)
+        index.push(make("z.txt", "/Users/zeta/z.txt", false)).unwrap();
+        assert_csr_consistent(&index);
+
+        // 3. Rename prefix changing parent and converting raw_path <-> pooled
+        index.rename_prefix("/Users/alpha/real_target", "/Users/zeta/real_target").unwrap();
+        assert_csr_consistent(&index);
+
+        // 4. Remove exact path
+        let drop_set: HashSet<String> = ["/Users/alpha/b.txt".to_string()].into_iter().collect();
+        index.remove_exact_paths(&drop_set);
+        assert_csr_consistent(&index);
+
+        // 5. Append again to exercise reused freed hole slot guard
+        index.push(make("reused.txt", "/Users/BrandNew/reused.txt", false)).unwrap();
+        assert_csr_consistent(&index);
+
+        // 6. Rebase mount root
+        index.rebase_mount_root("/Users", "/Volumes/Data/Users").unwrap();
+        assert_csr_consistent(&index);
+    }
+
+    #[test]
+    fn csr_presorted_bucket_and_replace_record_name_no_ghost() {
+        let make = |name: &str, path: &str, is_dir: bool| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            size: 10,
+            modified: 100,
+            created_at: 10,
+            extension: String::new(),
+        };
+        let mut index = CompactIndex::from_entries(vec![
+            make("dup.txt", "/a/b/c/dup.txt", false),         // depth 3, non-hidden
+            make("dup.txt", "/.hidden/dup.txt", false),       // depth 1, hidden parent
+            make("dup.txt", "/dup.txt", true),                // depth 0, dir (+600), non-hidden
+            make("dup.txt", "/a/dup.txt", false),             // depth 1, non-hidden
+            make("other.txt", "/a/other.txt", false),
+        ])
+        .unwrap();
+
+        let dup_id = index.names.find("dup.txt").unwrap();
+        let bucket = index.bucket_for_name(dup_id);
+        assert!(bucket.is_sorted_base);
+        assert_eq!(bucket.non_hidden_len, 3);
+        // 段内非隐藏序：ord 2 (dir depth 0, +600) -> ord 3 (depth 1, -320) -> ord 0 (depth 3, -960)；后段隐藏：ord 1
+        assert_eq!(bucket.entries, &[2, 3, 0, 1]);
+
+        // rename_prefix 使 ordinal 1 改名为 renamed.txt：依赖线性查找 swap_remove，不能留幽灵
+        index.rename_prefix("/.hidden/dup.txt", "/.hidden/renamed.txt").unwrap();
+        let dup_after = index.entries_for_name(dup_id);
+        assert_eq!(dup_after.len(), 3);
+        assert!(!dup_after.contains(&1));
+        let renamed_id = index.names.find("renamed.txt").unwrap();
+        assert_eq!(index.entries_for_name(renamed_id), &[1]);
+
+        // rename_prefix 仅改父目录（文件名保持 dup.txt）：必须将桶移至 overflow（is_sorted_base == false）
+        index.rename_prefix("/a/b/c/dup.txt", "/dup_moved/dup.txt").unwrap();
+        assert!(!index.bucket_for_name(dup_id).is_sorted_base);
+        assert_eq!(index.entries_for_name(dup_id).len(), 3);
+    }
+
+    #[test]
+    fn ranked_index_stays_consistent_across_all_write_operations() {
+        let make = |name: &str, path: &str, is_dir: bool| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            size: 10,
+            modified: 100,
+            created_at: 10,
+            extension: name
+                .rsplit_once('.')
+                .map_or_else(String::new, |(_, e)| e.to_string()),
+        };
+        let mut index = CompactIndex::from_entries(vec![
+            make("target.rs", "/deep/a/b/c/target.rs", false),
+            make("alpha.rs", "/x/alpha.rs", false),
+            make("beta.rs", "/y/beta.rs", false),
+        ])
+        .unwrap();
+        index.warm_query_index();
+
+        // 1. 向已有 name_id (target.rs) 追加更浅记录：必须失效 RankedIndex 并抬高其 static_exact_key
+        index.add_entries(vec![make("target.rs", "/target.rs", false)]).unwrap();
+        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let r1 = index.ranked_index();
+        let tid = index.names.find("target.rs").unwrap();
+        assert!(r1.ranked_names.contains(&tid));
+        let target_pos = r1.ranked_names.iter().position(|&id| id == tid).unwrap();
+        let alpha_pos = r1
+            .ranked_names
+            .iter()
+            .position(|&id| id == index.names.find("alpha.rs").unwrap())
+            .unwrap();
+        assert!(target_pos < alpha_pos, "shallower target.rs must outrank /x/alpha.rs");
+
+        // 2. push / remove_exact_paths / rename_prefix / apply_event_batch / retain_paths / rebase_mount_root
+        index.push(make("added.txt", "/z/added.txt", false)).unwrap();
+        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.ranked_index();
+
+        let drop_set: HashSet<String> = ["/deep/a/b/c/target.rs".to_string()].into_iter().collect();
+        index.remove_exact_paths(&drop_set);
+        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.ranked_index();
+
+        index.rename_prefix("/y/beta.rs", "/beta.rs").unwrap();
+        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.ranked_index();
+
+        index
+            .apply_event_batch(&[], &[], &["/z/added.txt".into()], vec![make("new.md", "/new.md", false)])
+            .unwrap();
+        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let _ = index.ranked_index();
+
+        index.retain_paths(|p, _| p != "/x/alpha.rs");
+        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let r2 = index.ranked_index();
+        assert_eq!(index.names.find("alpha.rs"), None);
+        assert!(!r2.exact_bucket(crate::string_pool::hash_ascii_lower_64(b"alpha")).is_empty() == false);
+
+        index.rebase_mount_root("/beta.rs", "/Volumes/Disk/beta.rs").unwrap();
+        assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
+        let r3 = index.ranked_index();
+        assert!(r3.ranked_names.contains(&index.names.find("beta.rs").unwrap()));
     }
 }

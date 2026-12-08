@@ -334,7 +334,7 @@ type IdentityBuildHasher = std::hash::BuildHasherDefault<IdentityU64Hasher>;
 /// 针对文件名与路径字符串的 64 位高速哈希（8 字节分块 + SplitMix64 终结混洗）：
 /// 确保低位桶索引与高 7 位 SIMD 控制标签均充分雪崩，供 `IdentityU64Hasher` 直通查表。
 #[inline]
-fn hash_str_64(text: &str) -> u64 {
+pub(crate) fn hash_str_64(text: &str) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (text.len() as u64).wrapping_mul(K);
     let bytes = text.as_bytes();
@@ -347,6 +347,40 @@ fn hash_str_64(text: &str) -> u64 {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
             tail |= (b as u64) << (i * 8);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// 零堆分配 ASCII 小写折叠哈希：与 `hash_str_64(&s.to_ascii_lowercase())` 严格逐位一致。
+#[inline]
+pub(crate) fn hash_ascii_lower_64(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (bytes.len() as u64).wrapping_mul(K);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let lower = [
+            chunk[0].to_ascii_lowercase(),
+            chunk[1].to_ascii_lowercase(),
+            chunk[2].to_ascii_lowercase(),
+            chunk[3].to_ascii_lowercase(),
+            chunk[4].to_ascii_lowercase(),
+            chunk[5].to_ascii_lowercase(),
+            chunk[6].to_ascii_lowercase(),
+            chunk[7].to_ascii_lowercase(),
+        ];
+        let word = u64::from_ne_bytes(lower);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b.to_ascii_lowercase() as u64) << (i * 8);
         }
         h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
     }
@@ -1136,5 +1170,22 @@ mod tests {
 
         assert_eq!(pool.get(p1), Some("/Volumes/Share/"));
         assert_eq!(pool.get(p2), Some("/Volumes/Share-1/"));
+    }
+
+    #[test]
+    fn hash_ascii_lower_64_matches_hash_str_64_across_lengths() {
+        let alphabet = b"AbCdEfGhIjKlMnOpQrStUvWxYz_0123456789-.!@#$%^&*()_+/\\[]{}";
+        for len in 0..=64usize {
+            let mut raw = String::with_capacity(len);
+            for i in 0..len {
+                raw.push(alphabet[(i * 7 + len) % alphabet.len()] as char);
+            }
+            let lower = raw.to_ascii_lowercase();
+            assert_eq!(
+                hash_ascii_lower_64(raw.as_bytes()),
+                hash_str_64(&lower),
+                "hash mismatch at len={len}, raw={raw:?}"
+            );
+        }
     }
 }
