@@ -354,9 +354,12 @@ pub(in crate::watcher) struct Service<F, P> {
     /// 上次落盘后是否写入过变更。
     pub(in crate::watcher) dirty: bool,
     pub(in crate::watcher) last_persist: Instant,
+    /// 最近一次发生索引变更的时刻，用于大索引退化到堆态后在静默窗口自动重落盘切回 mmap。
+    pub(in crate::watcher) last_mutation_at: Instant,
     /// 上次落盘后收下的索引事件数，对应下次启动要回放的量。
     pub(in crate::watcher) unpersisted_events: usize,
     pub(in crate::watcher) primary_volumes_dir: Option<PathBuf>,
+    pub(in crate::watcher) persist_v7_path: Option<PathBuf>,
     pub(in crate::watcher) last_index_config: IndexConfig,
     pub(in crate::watcher) on_config_updated: Option<ConfigUpdatedCallback>,
     pub(in crate::watcher) on_reconcile_progress: Option<ReconcileProgressCallback>,
@@ -497,22 +500,78 @@ where
     }
 
     pub(in crate::watcher) fn persist_if_due(&mut self) {
+        self.persist_if_due_with_min(crate::indexer::REMMAP_MIN_ENTRIES);
+    }
+
+    pub(in crate::watcher) fn persist_if_due_with_min(&mut self, remmap_min_entries: usize) {
         if !self.can_persist() {
             return;
         }
-        if self.dirty
+        let periodic_due = self.dirty
             && (self.unpersisted_events >= PERSIST_EVENTS
-                || self.last_persist.elapsed() >= PERSIST_EVERY)
-        {
-            self.persist_now();
+                || self.last_persist.elapsed() >= PERSIST_EVERY);
+        let quiet_or_max_wait = self.last_mutation_at.elapsed() >= HEAP_REMMAP_QUIET
+            || self.last_persist.elapsed() >= HEAP_REMMAP_MAX_WAIT;
+        let heap_remmap_due = self.persist_v7_path.is_some()
+            && self.batch.is_empty()
+            && quiet_or_max_wait
+            && self.last_persist.elapsed() >= HEAP_REMMAP_COOLDOWN
+            && self.store.needs_heap_remmap(remmap_min_entries);
+        if periodic_due || heap_remmap_due {
+            self.persist_now_with_min(remmap_min_entries);
         }
     }
 
     pub(in crate::watcher) fn persist_now(&mut self) {
+        self.persist_now_with_min(crate::indexer::REMMAP_MIN_ENTRIES);
+    }
+
+    pub(in crate::watcher) fn persist_now_with_min(&mut self, remmap_min_entries: usize) {
         // 处于先删后补中间态或外部预裁尚未对账时跳过存盘，绝不写出“已裁索引 + 旧快照”
         if !self.can_persist() {
             return;
         }
+        if let Some(path) = self.persist_v7_path.clone() {
+            let event_id = self.applied.load(Ordering::Acquire);
+            let payload = (event_id != 0).then(|| {
+                let snapshot = self.applied_snapshot.read().clone();
+                let checkpoint = crate::cache::Checkpoint {
+                    event_id,
+                    fingerprint: self.fingerprint.load(Ordering::Acquire),
+                };
+                (checkpoint, snapshot)
+            });
+            if !self.can_persist() {
+                self.dirty = true;
+                return;
+            }
+            self.dirty = false;
+            self.unpersisted_events = 0;
+            self.last_persist = Instant::now();
+            if let Some((checkpoint, snapshot)) = payload {
+                let pending_none = self.pending_snapshot.is_none();
+                let scope_dirty_seq = &self.scope_dirty_seq;
+                let applied_scope_seq = &self.applied_scope_seq;
+                if let Err(error) = self.store.persist_v7_and_maybe_remmap_with_guard(
+                    Some(checkpoint),
+                    Some(&snapshot),
+                    &path,
+                    remmap_min_entries,
+                    || {
+                        pending_none
+                            && scope_dirty_seq.load(Ordering::Acquire)
+                                == applied_scope_seq.load(Ordering::Acquire)
+                    },
+                ) {
+                    eprintln!("[Lokii] index cache save failed: {error}");
+                }
+                if !self.can_persist() {
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
+        // 未配置 v7 路径的测试入口：保留内存编码回调供测试断言存盘次数与快照字段
         // 仅在短读锁内提取检查点并完成内存编码，立即释放读锁后再把字节流交给回调落盘与 sync_data()，
         // 防止在 parking_lot::RwLock 写优先策略下因慢磁盘 fsync 引发写锁与 UI 搜索读锁的级联阻塞。
         let payload = {
@@ -701,6 +760,7 @@ where
             self.restart(self.applied.load(Ordering::Acquire));
         }
         if changed || pruned || completed_incremental_snapshot {
+            self.last_mutation_at = Instant::now();
             (self.on_batch)(self.store.len());
         }
         if completed_incremental_snapshot {
@@ -783,6 +843,7 @@ where
         let from = checkpoint.event_id;
         self.applied.store(from, Ordering::Release);
         self.store.replace_compact(index);
+        self.last_mutation_at = Instant::now();
         *self.applied_snapshot.write() = snapshot;
         self.fingerprint.store(checkpoint.fingerprint, Ordering::Release);
         self.pending_prune = false;
@@ -835,7 +896,7 @@ where
                             .fetch_max(target_seq, Ordering::Release);
                     }
                     // 先应答再预热：重建线程（及其后等着存盘退出的主线程）不必等预热。
-                    let _ = done.send(());
+                    let _ = done.send(self.store.mutation_epoch());
                     self.store.warm_query_index();
                 }
                 Control::RefreshScope => {

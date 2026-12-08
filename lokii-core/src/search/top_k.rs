@@ -1,13 +1,15 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::dir_tree::ParentRef;
+
 /// A ranked match: `score` is the caller's ranking key (higher is better).
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Candidate<'a, K> {
     pub ordinal: usize,
     pub score: K,
     name: &'a str,
-    path: Option<(&'a str, &'a str)>,
+    path: Option<(ParentRef<'a>, &'a str)>,
 }
 
 impl<'a, K> Candidate<'a, K> {
@@ -25,10 +27,9 @@ impl<K: Ord> Ord for Candidate<'_, K> {
             .cmp(&self.score)
             .then_with(|| self.name.cmp(other.name))
             .then_with(|| match (self.path, other.path) {
-                (Some((left_parent, left_name)), Some((right_parent, right_name))) => left_parent
-                    .bytes()
-                    .chain(left_name.bytes())
-                    .cmp(right_parent.bytes().chain(right_name.bytes())),
+                (Some((left_parent, left_name)), Some((right_parent, right_name))) => {
+                    left_parent.cmp_with_name(left_name, &right_parent, right_name)
+                }
                 (left, right) => left.cmp(&right),
             })
             .then_with(|| self.ordinal.cmp(&other.ordinal))
@@ -80,7 +81,7 @@ impl<'a, K: Ord> TopK<'a, K> {
     ) -> (bool, Option<usize>) {
         let path = view
             .raw_path()
-            .map_or((view.parent, view.name), |path| (path, ""));
+            .map_or((view.parent, view.name), |path| (ParentRef::Slice(path), ""));
         self.offer_candidate_tracked(Candidate {
             ordinal,
             score,

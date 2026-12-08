@@ -185,11 +185,11 @@ pub fn initialize_primary_index_with_progress(
         cache_path,
     )?;
     if let Some((checkpoint, snapshot)) = cold_persist {
-        let encoded = {
-            let guard = store.read();
-            cache::encode_compact(&guard)
-        };
-        crate::primary_index::persist(&encoded, checkpoint, &snapshot, cache_path);
+        if let Err(error) =
+            store.persist_v7_and_maybe_remmap(Some(checkpoint), Some(&snapshot), cache_path)
+        {
+            eprintln!("[Lokii] index cache save failed: {error}");
+        }
     }
     Ok(mode)
 }
@@ -248,6 +248,7 @@ pub(crate) fn initialize_primary_index_deferred_persist(
     match cache::load_compact_with_snapshot(cache_path) {
         Ok((entries, saved_cp, Some(saved_snapshot))) => {
             let count = entries.len();
+            let needs_v7_upgrade = !entries.is_mmap_v7();
             progress.store(count, std::sync::atomic::Ordering::Relaxed);
             store.replace_compact(entries);
             on_progress("cached", count as u64);
@@ -257,7 +258,7 @@ pub(crate) fn initialize_primary_index_deferred_persist(
                     checkpoint: saved_cp,
                     saved_snapshot: Some(saved_snapshot),
                     upgrade_rescans: Vec::new(),
-                    needs_v6_persist: false,
+                    needs_v6_persist: needs_v7_upgrade,
                 },
                 None,
             ))

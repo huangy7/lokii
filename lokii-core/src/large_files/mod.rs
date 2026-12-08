@@ -502,9 +502,13 @@ pub(crate) fn query_large_files_with_inputs(
             if !path_built {
                 view.path_into(&mut full_path);
             }
+            let parent_cow;
             let raw_parent = match view.raw_path() {
                 Some(_) => split_path(&full_path).0,
-                None => view.parent,
+                None => {
+                    parent_cow = view.parent_cow();
+                    parent_cow.as_ref()
+                }
             };
             let parent = normalize_parent_dir(raw_parent);
             let item = LargeFileItem {

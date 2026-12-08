@@ -3,6 +3,7 @@ pub mod cjk;
 pub(crate) mod cjk_data;
 pub mod compact_index;
 pub mod config;
+pub(crate) mod dir_tree;
 pub(crate) mod event_session;
 pub mod filter;
 pub mod indexer;
@@ -25,6 +26,8 @@ pub mod watcher;
 
 mod ffi;
 mod fsevents;
+pub(crate) mod memory;
 mod string_pool;
+pub(crate) mod v7_format;
 
 uniffi::setup_scaffolding!();

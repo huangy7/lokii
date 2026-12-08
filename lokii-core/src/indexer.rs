@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bitcode::{Decode, Encode};
@@ -184,16 +185,29 @@ pub fn score_match_zero_alloc(
     None
 }
 
+pub(crate) const REMMAP_MIN_ENTRIES: usize = 16_384;
+
 #[derive(Clone)]
 pub struct IndexStore {
     entries: Arc<RwLock<crate::compact_index::CompactIndex>>,
+    mutation_epoch: Arc<AtomicU64>,
 }
 
 impl IndexStore {
     pub fn new() -> Self {
         Self {
             entries: Arc::new(RwLock::new(crate::compact_index::CompactIndex::new())),
+            mutation_epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn needs_heap_remmap(&self, min_entries: usize) -> bool {
+        let guard = self.entries.read();
+        !guard.is_mmap_v7() && guard.len() >= min_entries
     }
 
     pub fn replace(&self, entries: Vec<FileEntry>) {
@@ -204,7 +218,9 @@ impl IndexStore {
     }
 
     pub fn replace_compact(&self, entries: crate::compact_index::CompactIndex) {
-        *self.entries.write() = entries;
+        let mut write = self.entries.write();
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+        *write = entries;
     }
 
     pub fn len(&self) -> usize {
@@ -226,14 +242,18 @@ impl IndexStore {
     pub(crate) fn write(
         &self,
     ) -> parking_lot::RwLockWriteGuard<'_, crate::compact_index::CompactIndex> {
-        self.entries.write()
+        let guard = self.entries.write();
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+        guard
     }
 
     #[cfg(test)]
     pub(crate) fn try_write(
         &self,
     ) -> Option<parking_lot::RwLockWriteGuard<'_, crate::compact_index::CompactIndex>> {
-        self.entries.try_write()
+        let guard = self.entries.try_write()?;
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+        Some(guard)
     }
 
     #[cfg(test)]
@@ -245,13 +265,17 @@ impl IndexStore {
     }
 
     pub fn add_entries(&self, entries: Vec<FileEntry>) {
-        if let Err(error) = self.entries.write().add_entries(entries) {
+        let mut write = self.entries.write();
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+        if let Err(error) = write.add_entries(entries) {
             eprintln!("[Lokii] index additions failed: {error}");
         }
     }
 
     pub fn remove_paths(&self, paths: &HashSet<String>) {
-        self.entries.write().remove_exact_paths(paths);
+        let mut write = self.entries.write();
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+        write.remove_exact_paths(paths);
     }
 
     /// 批量从紧凑倒排索引中立即剔除指定排除目录树（含自身及所有子条目），并就地重整查询索引
@@ -260,12 +284,105 @@ impl IndexStore {
             return;
         }
         let mut write = self.entries.write();
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
         let _ = write.apply_event_batch(&[], paths, &[], Vec::new());
     }
 
     /// Retains only entries matching `keep(path, is_dir)` and compacts query indexes.
     pub fn retain_paths(&self, keep: impl FnMut(&str, bool) -> bool) -> usize {
-        self.entries.write().retain_paths(keep)
+        let mut write = self.entries.write();
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+        write.retain_paths(keep)
+    }
+
+    pub(crate) fn try_remmap_if_epoch_matches(
+        &self,
+        expected_epoch: u64,
+        base: Arc<crate::v7_format::MmapV7Base>,
+    ) -> bool {
+        let old_index = {
+            let mut write = self.entries.write();
+            if self.mutation_epoch.load(Ordering::Acquire) != expected_epoch {
+                return false;
+            }
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
+            std::mem::replace(
+                &mut *write,
+                crate::compact_index::CompactIndex::from_v7(base),
+            )
+        };
+        drop(old_index);
+        crate::memory::release_allocator_memory();
+        true
+    }
+
+    pub(crate) fn persist_v7_stage_and_commit_unlocked(
+        &self,
+        checkpoint: Option<crate::cache::Checkpoint>,
+        snapshot: Option<&crate::scope_diff::PrimaryScopeSnapshot>,
+        path: &std::path::Path,
+        remmap_min_entries: usize,
+        can_commit: impl Fn() -> bool,
+    ) -> Result<Option<(u64, Arc<crate::v7_format::MmapV7Base>)>, crate::cache::CacheError> {
+        let (epoch, should_remmap, staged, file) = {
+            let guard = self.entries.read();
+            let epoch = self.mutation_epoch.load(Ordering::Acquire);
+            let should_remmap =
+                guard.should_remmap_after_persist() && guard.len() >= remmap_min_entries;
+            let (staged, file) =
+                crate::cache::write_v7_temp_unsynced(&guard, checkpoint, snapshot, path)?;
+            (epoch, should_remmap, staged, file)
+        };
+        if !can_commit() {
+            return Ok(None);
+        }
+        file.sync_data()?;
+        drop(file);
+        if !can_commit() {
+            return Ok(None);
+        }
+        let base_opt = staged.commit_and_open_v7_unlocked(should_remmap)?;
+        Ok(base_opt.map(|base| (epoch, base)))
+    }
+
+    pub(crate) fn persist_v7_and_maybe_remmap_with_guard(
+        &self,
+        checkpoint: Option<crate::cache::Checkpoint>,
+        snapshot: Option<&crate::scope_diff::PrimaryScopeSnapshot>,
+        path: &std::path::Path,
+        remmap_min_entries: usize,
+        can_commit: impl Fn() -> bool,
+    ) -> Result<(), crate::cache::CacheError> {
+        let remmap_info = {
+            let lock = crate::cache::path_write_lock(path);
+            let _path_guard = lock.lock();
+            self.persist_v7_stage_and_commit_unlocked(
+                checkpoint,
+                snapshot,
+                path,
+                remmap_min_entries,
+                can_commit,
+            )?
+        };
+        if let Some((epoch, base)) = remmap_info {
+            self.try_remmap_if_epoch_matches(epoch, base);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn persist_v7_and_maybe_remmap(
+        &self,
+        checkpoint: Option<crate::cache::Checkpoint>,
+        snapshot: Option<&crate::scope_diff::PrimaryScopeSnapshot>,
+        path: &std::path::Path,
+    ) -> Result<(), crate::cache::CacheError> {
+        self.persist_v7_and_maybe_remmap_with_guard(
+            checkpoint,
+            snapshot,
+            path,
+            REMMAP_MIN_ENTRIES,
+            || true,
+        )
     }
 
     pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchResult> {
@@ -295,11 +412,13 @@ impl IndexStore {
                         ))
                 };
                 let ext_ascii = extension.is_ascii();
-                let ranked = read.ranked_index();
-                let target_ids: &[u32] = if !extension.is_empty() && !extension.contains('.') {
-                    ranked.ext_bucket(crate::string_pool::hash_str_64(extension))
+                let ranked = read.ranked_handle();
+                let target_ids = if !extension.is_empty() && !extension.contains('.') {
+                    crate::compact_index::OrderedNameIds::Slice(
+                        ranked.ext_bucket(crate::string_pool::hash_str_64(extension)),
+                    )
                 } else {
-                    &ranked.ranked_names
+                    ranked.ordered_all()
                 };
                 let dyn_bonus = rank_ctx.max_dynamic_bonus();
                 let mut top = crate::search::top_k::TopK::new(max_results);
@@ -323,7 +442,7 @@ impl IndexStore {
                     false,
                     &rank_ctx,
                     |_name_id, name, folded| match_ext(name, folded),
-                    |_record, _name| true,
+                    |_ordinal, _hot, _name| true,
                 );
                 crate::search::rank_ordered_slice_relevance(
                     &read,
@@ -346,7 +465,7 @@ impl IndexStore {
                         )
                     },
                     |_name_id, name, folded| match_ext(name, folded),
-                    |_record, _name| true,
+                    |_ordinal, _hot, _name| true,
                 )
                 .finish()
             }
@@ -769,5 +888,35 @@ mod tests {
         assert_eq!(store.len(), 1);
         let entries = store.entries();
         assert_eq!(entries[0].name, "keep.rs");
+    }
+
+    #[test]
+    fn persist_v7_remmaps_when_epoch_unchanged_and_skips_on_concurrent_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remmap.cache");
+        let store = IndexStore::new();
+        let items: Vec<FileEntry> = (0..32)
+            .map(|i| make_entry(&format!("f_{i:02}.rs"), &format!("/src/f_{i:02}.rs"), false))
+            .collect();
+        store.replace(items);
+        assert!(!store.read().is_mmap_v7());
+
+        // 1. Threshold met + epoch unchanged -> swaps to MmapV7 cleanly.
+        store
+            .persist_v7_and_maybe_remmap_with_guard(None, None, &path, 10, || true)
+            .unwrap();
+        assert!(store.read().is_mmap_v7());
+        assert_eq!(store.len(), 32);
+
+        // 2. Concurrent mutation advances epoch before try_remmap -> swap is skipped and mutation kept.
+        let mut_epoch_before = store.mutation_epoch();
+        store.add_entries(vec![make_entry("added.rs", "/src/added.rs", false)]);
+        let (staged, file) =
+            crate::cache::write_v7_temp_unsynced(&store.read(), None, None, &path).unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+        let base = staged.commit_and_open_v7(true).unwrap().unwrap();
+        assert!(!store.try_remmap_if_epoch_matches(mut_epoch_before, base));
+        assert_eq!(store.len(), 33);
     }
 }

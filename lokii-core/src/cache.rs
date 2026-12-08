@@ -17,6 +17,8 @@ const CACHE_VERSION_COMPACT: u32 = 4;
 const CACHE_VERSION_CHECKPOINT: u32 = 5;
 /// Compact payload preceded by [`Checkpoint`] and an embedded UTF-8 JSON [`PrimaryScopeSnapshot`].
 const CACHE_VERSION_SCOPE_SNAPSHOT: u32 = 6;
+/// Mmap-backed compact v7 layout with zero-copy startup and lazy cold columns.
+pub(crate) const CACHE_VERSION_MMAP_V7: u32 = crate::v7_format::CACHE_VERSION_MMAP_V7;
 
 /// What the cached snapshot is known to reflect: every FSEvents event up to
 /// `event_id`, scanned under the config/permission state hashed into
@@ -46,6 +48,7 @@ pub enum CacheError {
     /// Failed to encode or decode the embedded v6 scope snapshot header.
     InvalidSnapshot(String),
     InvalidIndex(crate::compact_index::IndexError),
+    V7Format(String),
 }
 
 impl std::fmt::Display for CacheError {
@@ -63,6 +66,7 @@ impl std::fmt::Display for CacheError {
             CacheError::Decode(e) => write!(f, "cache decode error: {e}"),
             CacheError::InvalidSnapshot(msg) => write!(f, "invalid cache scope snapshot: {msg}"),
             CacheError::InvalidIndex(error) => write!(f, "invalid cached index: {error}"),
+            CacheError::V7Format(msg) => write!(f, "v7 cache error: {msg}"),
         }
     }
 }
@@ -80,6 +84,15 @@ impl std::error::Error for CacheError {
 impl From<std::io::Error> for CacheError {
     fn from(e: std::io::Error) -> Self {
         CacheError::Io(e)
+    }
+}
+
+impl From<crate::v7_format::V7Error> for CacheError {
+    fn from(e: crate::v7_format::V7Error) -> Self {
+        match e {
+            crate::v7_format::V7Error::Io(io) => CacheError::Io(io),
+            other => CacheError::V7Format(other.to_string()),
+        }
     }
 }
 
@@ -203,12 +216,11 @@ pub fn save_compact(
     checkpoint: Option<Checkpoint>,
     path: &Path,
 ) -> Result<(), CacheError> {
-    // Hold the per-path lock across encoding and atomic rename so concurrent callers
+    // Hold the per-path lock across streaming and atomic rename so concurrent callers
     // saving the same cache file cannot commit snapshots out of order.
     let lock = path_write_lock(path);
     let _guard = lock.lock();
-    let encoded = encode_compact(index);
-    save_encoded_compact_unlocked(&encoded, checkpoint, path)
+    write_v7_unlocked(index, checkpoint, None, path)
 }
 
 /// 将已编码的主索引字节流、回放检查点与结构化 `PrimaryScopeSnapshot` 以 v6 格式单次原子落盘，
@@ -239,7 +251,7 @@ pub fn save_encoded_compact_with_snapshot(
     )
 }
 
-/// 将紧凑索引连同检查点与结构化主范围快照原子写入 v6 缓存文件。
+/// 将紧凑索引连同检查点与结构化主范围快照流式原子写入 v7 缓存文件。
 pub fn save_compact_with_snapshot(
     index: &crate::compact_index::CompactIndex,
     checkpoint: Checkpoint,
@@ -248,22 +260,7 @@ pub fn save_compact_with_snapshot(
 ) -> Result<(), CacheError> {
     let lock = path_write_lock(path);
     let _guard = lock.lock();
-    let encoded = encode_compact(index);
-    let snapshot_json = serde_json::to_vec(snapshot)
-        .map_err(|e| CacheError::InvalidSnapshot(e.to_string()))?;
-    let snapshot_len = u32::try_from(snapshot_json.len())
-        .map_err(|_| CacheError::InvalidSnapshot("scope snapshot exceeds u32 length".into()))?;
-    write_cache_unlocked(
-        CACHE_VERSION_SCOPE_SNAPSHOT,
-        &[
-            &checkpoint.event_id.to_le_bytes(),
-            &checkpoint.fingerprint.to_le_bytes(),
-            &snapshot_len.to_le_bytes(),
-            &snapshot_json,
-            &encoded,
-        ],
-        path,
-    )
+    write_v7_unlocked(index, Some(checkpoint), Some(snapshot), path)
 }
 
 pub fn load_compact(
@@ -273,7 +270,7 @@ pub fn load_compact(
     Ok((index, checkpoint))
 }
 
-/// 解码 v3/v4/v5/v6 缓存；v6 额外返回内嵌的 `PrimaryScopeSnapshot`，旧版本返回 `None`。
+/// 解码 v3/v4/v5/v6 或零拷贝挂载 v7 缓存；v6/v7 额外返回内嵌的 `PrimaryScopeSnapshot`，旧版本返回 `None`。
 pub fn load_compact_with_snapshot(
     path: &Path,
 ) -> Result<
@@ -284,6 +281,31 @@ pub fn load_compact_with_snapshot(
     ),
     CacheError,
 > {
+    let header_version = peek_cache_version(path)?;
+    if header_version == CACHE_VERSION_MMAP_V7 {
+        let mmap = crate::memory::MmapFile::open_readonly(path)?.ok_or(CacheError::TooSmall)?;
+        let base = Arc::new(crate::v7_format::MmapV7Base::open(mmap)?);
+        let checkpoint = base
+            .checkpoint()
+            .filter(|(event_id, _)| *event_id != 0)
+            .map(|(event_id, fingerprint)| Checkpoint {
+                event_id,
+                fingerprint,
+            });
+        let snapshot = match base.scope_snapshot_bytes() {
+            Some(raw) => Some(
+                serde_json::from_slice(raw)
+                    .map_err(|e| CacheError::InvalidSnapshot(e.to_string()))?,
+            ),
+            None => None,
+        };
+        return Ok((
+            crate::compact_index::CompactIndex::from_v7(base),
+            checkpoint,
+            snapshot,
+        ));
+    }
+
     let (version, data) = read_cache(path)?;
     let result = match version {
         CACHE_VERSION => {
@@ -346,11 +368,14 @@ pub fn load_compact_with_snapshot(
         }
         found => Err(CacheError::VersionMismatch {
             found,
-            expected: CACHE_VERSION_SCOPE_SNAPSHOT,
+            expected: CACHE_VERSION_MMAP_V7,
         }),
     };
-    // 零拷贝解码进入字符串池后立即释放原始文件字节缓冲，压低热启动峰值内存
+    // 零拷贝解码进入字符串池后立即释放原始文件字节缓冲，并在大索引负载下回收分配器空闲页
     drop(data);
+    if result.as_ref().is_ok_and(|(idx, _, _)| idx.len() >= 65_536) {
+        crate::memory::release_allocator_memory();
+    }
     result
 }
 
@@ -465,6 +490,142 @@ fn write_cache_unlocked(version: u32, payload: &[&[u8]], path: &Path) -> Result<
         let _ = fs::remove_file(&temporary);
     }
     write_res
+}
+
+fn write_v7_to_file_unsynced(
+    index: &crate::compact_index::CompactIndex,
+    checkpoint: Option<Checkpoint>,
+    snapshot: Option<&crate::scope_diff::PrimaryScopeSnapshot>,
+    file: fs::File,
+) -> Result<fs::File, CacheError> {
+    let snapshot_json = match snapshot {
+        Some(snap) => {
+            let bytes = serde_json::to_vec(snap)
+                .map_err(|e| CacheError::InvalidSnapshot(e.to_string()))?;
+            u32::try_from(bytes.len()).map_err(|_| {
+                CacheError::InvalidSnapshot("scope snapshot exceeds u32 length".into())
+            })?;
+            Some(bytes)
+        }
+        None => None,
+    };
+    let cp_pair = checkpoint.map(|c| (c.event_id, c.fingerprint));
+
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+    index.write_v7(&mut writer, cp_pair, snapshot_json.as_deref())?;
+    writer.flush()?;
+    writer
+        .into_inner()
+        .map_err(|e| CacheError::Io(e.into_error()))
+}
+
+pub(crate) struct StagedV7File {
+    temporary: PathBuf,
+    target: PathBuf,
+    committed: bool,
+}
+
+impl StagedV7File {
+    pub(crate) fn commit_and_open_v7_unlocked(
+        mut self,
+        open_mmap: bool,
+    ) -> Result<Option<Arc<crate::v7_format::MmapV7Base>>, CacheError> {
+        fs::rename(&self.temporary, &self.target)?;
+        self.committed = true;
+        if !open_mmap {
+            return Ok(None);
+        }
+        let mmap =
+            crate::memory::MmapFile::open_readonly(&self.target)?.ok_or(CacheError::TooSmall)?;
+        let base = Arc::new(crate::v7_format::MmapV7Base::open(mmap)?);
+        Ok(Some(base))
+    }
+
+    pub(crate) fn commit_and_open_v7(
+        self,
+        open_mmap: bool,
+    ) -> Result<Option<Arc<crate::v7_format::MmapV7Base>>, CacheError> {
+        let lock = path_write_lock(&self.target);
+        let _guard = lock.lock();
+        self.commit_and_open_v7_unlocked(open_mmap)
+    }
+}
+
+impl Drop for StagedV7File {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+/// 在不持有 `path_write_lock` 与 `sync_data` 的前提下，向同目录唯一临时文件流式写出完整 v7 负载。
+pub(crate) fn write_v7_temp_unsynced(
+    index: &crate::compact_index::CompactIndex,
+    checkpoint: Option<Checkpoint>,
+    snapshot: Option<&crate::scope_diff::PrimaryScopeSnapshot>,
+    path: &Path,
+) -> Result<(StagedV7File, fs::File), CacheError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = temporary_cache_path(path);
+    let staged = StagedV7File {
+        temporary: temporary.clone(),
+        target: path.to_path_buf(),
+        committed: false,
+    };
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged.temporary)?;
+    let file = write_v7_to_file_unsynced(index, checkpoint, snapshot, file)?;
+    Ok((staged, file))
+}
+
+fn write_v7_unlocked(
+    index: &crate::compact_index::CompactIndex,
+    checkpoint: Option<Checkpoint>,
+    snapshot: Option<&crate::scope_diff::PrimaryScopeSnapshot>,
+    path: &Path,
+) -> Result<(), CacheError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = temporary_cache_path(path);
+    let write_res = (|| -> Result<(), CacheError> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let file = write_v7_to_file_unsynced(index, checkpoint, snapshot, file)?;
+        // 先落盘再改名：断电后要么是旧缓存，要么是完整的新缓存。
+        file.sync_data()?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_res
+}
+
+fn peek_cache_version(path: &Path) -> Result<u32, CacheError> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 8];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(CacheError::TooSmall);
+        }
+        Err(e) => return Err(CacheError::Io(e)),
+    }
+    if &header[..4] != CACHE_MAGIC {
+        return Err(CacheError::BadMagic);
+    }
+    Ok(u32::from_le_bytes(header[4..8].try_into().unwrap()))
 }
 
 /// Read a cache file, returning its version and raw contents (header included).
@@ -810,5 +971,37 @@ mod tests {
             load_compact_with_snapshot(&bad_v6),
             Err(CacheError::InvalidSnapshot(_))
         ));
+    }
+
+    #[test]
+    fn staged_v7_drop_cleans_temp_and_commit_publishes() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("staged_v7.cache");
+        let compact = crate::compact_index::CompactIndex::from_entries(make_entries(8)).unwrap();
+        let cp = Checkpoint {
+            event_id: 55,
+            fingerprint: 99,
+        };
+
+        // 1. Dropping StagedV7File without committing deletes temp file and keeps target absent.
+        let (staged, file) = write_v7_temp_unsynced(&compact, Some(cp), None, &target).unwrap();
+        drop(file);
+        assert!(staged.temporary.exists());
+        drop(staged);
+        assert!(!target.exists());
+        let leftovers: Vec<_> = fs::read_dir(tmp.path()).unwrap().collect();
+        assert!(leftovers.is_empty(), "aborted stage must remove temp files");
+
+        // 2. Committing publishes v7 target and opens valid mmap base.
+        let (staged2, file2) = write_v7_temp_unsynced(&compact, Some(cp), None, &target).unwrap();
+        file2.sync_data().unwrap();
+        drop(file2);
+        let base2 = staged2.commit_and_open_v7(true).unwrap().unwrap();
+        assert_eq!(base2.record_count(), 8);
+        drop(base2);
+        let (loaded, loaded_cp, loaded_snap) = load_compact_with_snapshot(&target).unwrap();
+        assert_eq!(loaded.len(), 8);
+        assert_eq!(loaded_cp, Some(cp));
+        assert_eq!(loaded_snap, None);
     }
 }

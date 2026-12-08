@@ -1,7 +1,6 @@
-use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use crate::compact_index::{split_path, CompactIndex, CompactRecord, EntryId};
+use crate::compact_index::{split_path, CompactIndex, EntryId};
 use crate::indexer::IndexStore;
 use crate::search::path_query::{PathCandidate, PathQuery};
 use crate::search::ranking::{
@@ -22,35 +21,6 @@ fn starts_with_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 fn ends_with_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     haystack.len() >= needle_lower.len()
         && haystack[haystack.len() - needle_lower.len()..].eq_ignore_ascii_case(needle_lower)
-}
-
-#[inline]
-fn cmp_folded_with_folded(parent: &str, pat_folded: &str) -> Ordering {
-    if parent.is_ascii() && pat_folded.is_ascii() {
-        return parent
-            .bytes()
-            .map(|b| b.to_ascii_lowercase())
-            .cmp(pat_folded.bytes());
-    }
-    let parent_folded = crate::cjk::fold_cow(parent);
-    parent_folded.as_ref().cmp(pat_folded)
-}
-
-#[inline]
-fn folded_starts_with(parent: &str, pat_folded: &str) -> bool {
-    if parent.is_ascii() {
-        return pat_folded.is_ascii()
-            && starts_with_ascii_ci(parent.as_bytes(), pat_folded.as_bytes());
-    }
-    crate::cjk::fold_cow(parent).starts_with(pat_folded)
-}
-
-#[inline]
-fn folded_eq(parent: &str, pat_folded: &str) -> bool {
-    if parent.is_ascii() {
-        return pat_folded.is_ascii() && parent.eq_ignore_ascii_case(pat_folded);
-    }
-    crate::cjk::fold_cow(parent).as_ref() == pat_folded
 }
 
 /// 零分配快速匹配 `in:` 作用域候选：纯 ASCII 父路径直接按大小写无关字节匹配，免除 `fold_cow` 堆分配。
@@ -545,21 +515,13 @@ fn evaluate_stage0_parents(read: &CompactIndex, query: &PathQuery) -> (ParentMat
     let all_scope_abs =
         !query.scope_candidates.is_empty() && query.scope_candidates.iter().all(|c| c.is_absolute);
     if all_scope_abs {
-        let pcsr = read.parent_csr();
-        let sorted = &pcsr.sorted_parent_ids;
         let mut pids: Vec<u32> = Vec::new();
         for cand in &query.scope_candidates {
-            let pat = cand.pattern.as_str();
-            let start = sorted.partition_point(|&pid| {
-                let parent = read.parent_text(pid).unwrap_or("");
-                cmp_folded_with_folded(parent, pat) == Ordering::Less
+            read.for_each_subtree_parent_folded(cand.pattern.as_str(), |pid, _| {
+                if read.parent_ref_count(pid) > 0 {
+                    pids.push(pid);
+                }
             });
-            let end = start
-                + sorted[start..].partition_point(|&pid| {
-                    let parent = read.parent_text(pid).unwrap_or("");
-                    folded_starts_with(parent, pat)
-                });
-            pids.extend_from_slice(&sorted[start..end]);
         }
         if query.scope_candidates.len() > 1 {
             pids.sort_unstable();
@@ -567,14 +529,15 @@ fn evaluate_stage0_parents(read: &CompactIndex, query: &PathQuery) -> (ParentMat
         }
         let mut matched_list = Vec::with_capacity(pids.len());
         let mut matched_entry_count = 0usize;
+        let mut parent_buf = String::with_capacity(256);
         for pid in pids {
             let quality = if query.path_candidates.is_empty() {
                 ParentQuality::Direct
             } else {
-                let Some(parent) = read.parent_text(pid) else {
+                if !read.parent_into(pid, &mut parent_buf) {
                     continue;
-                };
-                evaluate_path_candidates_fast(parent, &query.path_candidates)
+                }
+                evaluate_path_candidates_fast(&parent_buf, &query.path_candidates)
             };
             if quality != ParentQuality::None {
                 matched_list.push((pid, quality));
@@ -588,32 +551,23 @@ fn evaluate_stage0_parents(read: &CompactIndex, query: &PathQuery) -> (ParentMat
         && !query.path_candidates.is_empty()
         && query.path_candidates.iter().all(|c| c.is_absolute);
     if all_path_abs {
-        let pcsr = read.parent_csr();
-        let sorted = &pcsr.sorted_parent_ids;
         let mut pairs: Vec<(u32, ParentQuality)> = Vec::new();
         for cand in &query.path_candidates {
             let pat = cand.pattern.as_str();
             if pat.is_empty() {
                 continue;
             }
-            let start = sorted.partition_point(|&pid| {
-                let parent = read.parent_text(pid).unwrap_or("");
-                cmp_folded_with_folded(parent, pat) == Ordering::Less
-            });
-            let end = start
-                + sorted[start..].partition_point(|&pid| {
-                    let parent = read.parent_text(pid).unwrap_or("");
-                    folded_starts_with(parent, pat)
-                });
-            for &pid in &sorted[start..end] {
-                let parent = read.parent_text(pid).unwrap_or("");
-                let quality = if folded_eq(parent, pat) {
+            read.for_each_subtree_parent_folded(pat, |pid, root_is_direct| {
+                if read.parent_ref_count(pid) == 0 {
+                    return;
+                }
+                let quality = if root_is_direct {
                     ParentQuality::Direct
                 } else {
                     ParentQuality::Ancestor
                 };
                 pairs.push((pid, quality));
-            }
+            });
         }
         if query.path_candidates.len() > 1 {
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1 as u8).cmp(&(a.1 as u8))));
@@ -629,24 +583,34 @@ fn evaluate_stage0_parents(read: &CompactIndex, query: &PathQuery) -> (ParentMat
     let parent_slots = read.parent_slot_len();
     let status: Vec<ParentQuality> = if parent_slots >= crate::search::pool::PAR_PARENTS_MIN {
         use rayon::prelude::*;
-        let mut out = vec![ParentQuality::None; parent_slots];
-        crate::search::pool::search_pool().install(|| {
-            out.par_chunks_mut(4_096)
-                .enumerate()
-                .for_each(|(chunk_idx, slice)| {
-                    let base = chunk_idx * 4_096;
-                    for (offset, slot) in slice.iter_mut().enumerate() {
-                        let pid = (base + offset) as u32;
-                        if let Some(parent) = read.parent_text(pid) {
-                            *slot = evaluate_parent_quality(parent, query);
-                        }
-                    }
-                });
+        let max_chunk = (parent_slots / (rayon::current_num_threads().max(2) * 4)).max(2_048);
+        let chunks = read.dfs_subtree_chunks(max_chunk);
+        let chunk_hits: Vec<Vec<(u32, ParentQuality)>> = crate::search::pool::search_pool().install(|| {
+            chunks
+                .into_par_iter()
+                .map(|(s, e)| {
+                    let mut local = Vec::new();
+                    read.eval_dfs_collect_chunk(
+                        s,
+                        e,
+                        |q| q != ParentQuality::None,
+                        &mut |parent| (evaluate_parent_quality(parent, query), false),
+                        &mut local,
+                    );
+                    local
+                })
+                .collect()
         });
+        let mut out = vec![ParentQuality::None; parent_slots];
+        for hits in chunk_hits {
+            for (pid, q) in hits {
+                out[pid as usize] = q;
+            }
+        }
         out
     } else {
-        read.evaluate_parents(ParentQuality::None, |parent| {
-            evaluate_parent_quality(parent, query)
+        read.evaluate_parents_dfs(ParentQuality::None, |parent| {
+            (evaluate_parent_quality(parent, query), false)
         })
     };
 
@@ -699,10 +663,10 @@ fn name_matches_target_leaves(name: &str, folded_opt: Option<&str>, leaves: &[&s
 
 #[inline]
 fn dir_candidate_name_ids(read: &CompactIndex, query: &PathQuery, leaves: &[&str]) -> Vec<u32> {
-    let ranked = read.ranked_index();
-    let qi = read.query_index();
+    let ranked = read.ranked_handle();
+    let query_view = read.query_view();
     let mut ids = Vec::new();
-    let has_overlay = qi.has_overlay();
+    let has_overlay = query_view.has_overlay();
     for &leaf in leaves {
         let h = if leaf.is_ascii() {
             crate::string_pool::hash_ascii_lower_64(leaf.as_bytes())
@@ -710,14 +674,18 @@ fn dir_candidate_name_ids(read: &CompactIndex, query: &PathQuery, leaves: &[&str
             crate::string_pool::hash_str_64(leaf)
         };
         for &name_id in ranked.exact_bucket(h) {
-            if has_overlay && qi.is_overlay_name(name_id) {
+            if has_overlay && query_view.is_overlay_name(name_id) {
                 continue;
             }
-            if !ranked.name_meta[name_id as usize].has_dir() {
+            if !ranked.name_meta(name_id).has_dir() {
                 continue;
             }
             if let Some(name) = read.name_text(name_id) {
-                let folded_opt = if name.is_ascii() { None } else { qi.folded(name_id) };
+                let folded_opt = if name.is_ascii() {
+                    None
+                } else {
+                    query_view.folded(name_id)
+                };
                 if name_matches_target_leaves(name, folded_opt, leaves) {
                     ids.push(name_id);
                 }
@@ -725,12 +693,16 @@ fn dir_candidate_name_ids(read: &CompactIndex, query: &PathQuery, leaves: &[&str
         }
     }
     if has_overlay {
-        for &name_id in qi.overlay_names() {
-            if !qi.is_ready(name_id) || qi.entries(name_id).is_empty() {
+        for &name_id in query_view.overlay_names() {
+            if !query_view.is_ready(name_id) || query_view.entries(name_id).is_empty() {
                 continue;
             }
             if let Some(name) = read.name_text(name_id) {
-                let folded_opt = if name.is_ascii() { None } else { qi.folded(name_id) };
+                let folded_opt = if name.is_ascii() {
+                    None
+                } else {
+                    query_view.folded(name_id)
+                };
                 if name_matches_target_leaves(name, folded_opt, leaves) {
                     ids.push(name_id);
                 }
@@ -746,8 +718,9 @@ fn dir_candidate_name_ids(read: &CompactIndex, query: &PathQuery, leaves: &[&str
 #[allow(clippy::too_many_arguments)]
 fn scan_raw_path_stage1a<'a>(
     read: &'a CompactIndex,
+    store: crate::compact_index::RecordStore<'a>,
     ordinal: usize,
-    record: &CompactRecord,
+    hot: crate::compact_index::HotRecord,
     query: &PathQuery,
     filter: &CompiledRecordFilter,
     passthrough: bool,
@@ -764,27 +737,28 @@ fn scan_raw_path_stage1a<'a>(
     sorted_top_k: &mut TopK<'a, u64>,
     ascii_buf: &mut Vec<u8>,
 ) {
-    let (parent, name) = read.split_record(record);
+    let parent = read.record_parent_cow_hot(hot);
+    let name = read.record_name_hot(hot);
     if use_custom_sort {
-        let key = super::sort_key_for_record(record, sort);
+        let key = super::sort_key_for_store(store, ordinal, sort);
         if let Some(worst) = sorted_top_k.worst() {
             if key < worst.score || (key == worst.score && name > worst.name()) {
                 return;
             }
         }
     }
-    let parent_quality = evaluate_parent_quality(parent, query);
+    let parent_quality = evaluate_parent_quality(parent.as_ref(), query);
     let is_dir_self =
-        query.is_dir_only && record.is_dir && is_target_directory_self(parent, name, query);
+        query.is_dir_only && hot.is_dir && is_target_directory_self(parent.as_ref(), name, query);
     if !is_dir_self && parent_quality == ParentQuality::None {
         return;
     }
     if let Some(matcher) = ext_matcher {
-        if !matcher.matches(record.extension) {
+        if !matcher.matches(hot.extension) {
             return;
         }
     }
-    if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+    if !passthrough && !filter.matches_hot_in(read, store, ordinal, hot, Some(name)) {
         return;
     }
     let raw_folded =
@@ -802,7 +776,7 @@ fn scan_raw_path_stage1a<'a>(
         return;
     };
     if use_custom_sort {
-        let key = super::sort_key_for_record(record, sort);
+        let key = super::sort_key_for_store(store, ordinal, sort);
         if let Some(view) = read.view(EntryId(ordinal)) {
             sorted_top_k.offer_path(ordinal, key, view);
         }
@@ -814,8 +788,8 @@ fn scan_raw_path_stage1a<'a>(
         };
         let final_score = ranking::score_record_with_extra(
             base_score,
-            record.is_dir,
-            parent,
+            hot.is_dir,
+            parent.as_ref(),
             rank_ctx,
             targets_hidden,
             path_bonus,
@@ -846,7 +820,7 @@ pub(crate) fn search_index_with_sort(
         None => None,
     };
 
-    // 阶段 0：全绝对路径走 sorted_parent_ids 二分快路径（零全父表扫描/状态数组分配），相对路径走零分配并行评估
+    // 阶段 0：全绝对路径走 DirTree 子树区间 O(depth) 快路径，相对路径走并行 DFS 评估
     let (stage0_plan, matched_entry_count) = evaluate_stage0_parents(read, query);
     let has_raw_paths = read.pool_counts().3 > 0;
     let any_parent_hit = match &stage0_plan {
@@ -872,8 +846,10 @@ pub(crate) fn search_index_with_sort(
     let targets_hidden = path_query_targets_hidden(query);
     let passthrough = filter.is_passthrough();
     let allow_dirs = filter.allow_dirs();
-    let query_index = read.query_index();
-    let records = read.records();
+    let query_view = read.query_view();
+    let ranked = read.ranked_handle();
+    let store = read.record_store();
+    let total_records = store.len();
 
     if !query.name_terms.is_empty() {
         let required_signature = query.name_terms.iter().fold(NameSignature::default(), |sig, term| {
@@ -883,10 +859,13 @@ pub(crate) fn search_index_with_sort(
                 NameSignature::from_substring_query(term)
             })
         });
+        let col_plan = (required_signature != NameSignature::default()).then(|| {
+            crate::compact_index::ColumnarQueryPlan::compile(ranked.col_sigs(), required_signature)
+        });
 
         let use_dir_driven = matched_entry_count <= 32_768
             && (matched_entry_count <= 2_048
-                || matched_entry_count <= query_index.slot_count() / 4);
+                || matched_entry_count <= query_view.slot_count() / 4);
 
         if use_dir_driven {
             let pcsr = read.parent_csr();
@@ -903,45 +882,42 @@ pub(crate) fn search_index_with_sort(
                 let (base_slice, overflow_slice) = pcsr.parent_slices(pid);
                 for &ordinal in base_slice.iter().chain(overflow_slice.iter()) {
                     let ord_usize = ordinal as usize;
-                    let Some(record) = records.get(ord_usize) else {
+                    let Some(hot) = store.get_hot(ord_usize) else {
                         continue;
                     };
-                    if record.is_tombstone() {
-                        continue;
-                    }
-                    let sig = query_index.signature_at(record.name);
-                    if sig == NameSignature::default() && !query_index.is_ready(record.name) {
-                        continue;
-                    }
-                    if !sig.contains(required_signature) {
+                    if !query_view.is_ready(hot.name)
+                        || !query_view.matches_sig(hot.name, required_signature, col_plan.as_ref())
+                    {
                         continue;
                     }
                     if let Some(ref matcher) = ext_matcher {
-                        if !matcher.matches(record.extension) {
+                        if !matcher.matches(hot.extension) {
                             continue;
                         }
                     }
-                    let Some(name) = read.name_text(record.name) else {
+                    let Some(name) = read.name_text(hot.name) else {
                         continue;
                     };
                     if use_custom_sort {
-                        let key = super::sort_key_for_record(record, sort);
+                        let key = super::sort_key_for_store(store, ord_usize, sort);
                         if let Some(worst) = sorted_top_k.worst() {
                             if key < worst.score || (key == worst.score && name > worst.name()) {
                                 continue;
                             }
                         }
                     }
-                    if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                    if !passthrough
+                        && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name))
+                    {
                         continue;
                     }
-                    let base_score = if record.name == cached_name_id {
+                    let base_score = if hot.name == cached_name_id {
                         cached_base
                     } else {
                         let folded_opt = if name.is_ascii() {
                             None
                         } else {
-                            query_index.folded(record.name)
+                            query_view.folded(hot.name)
                         };
                         let scored = score_name(
                             name,
@@ -953,7 +929,7 @@ pub(crate) fn search_index_with_sort(
                             case_sensitive,
                             explicit_lock,
                         );
-                        cached_name_id = record.name;
+                        cached_name_id = hot.name;
                         cached_base = scored;
                         scored
                     };
@@ -961,7 +937,7 @@ pub(crate) fn search_index_with_sort(
                         continue;
                     };
                     if use_custom_sort {
-                        let key = super::sort_key_for_record(record, sort);
+                        let key = super::sort_key_for_store(store, ord_usize, sort);
                         if let Some(view) = read.view(EntryId(ord_usize)) {
                             sorted_top_k.offer_path(ord_usize, key, view);
                         }
@@ -971,11 +947,10 @@ pub(crate) fn search_index_with_sort(
                             ParentQuality::Ancestor => PATH_BONUS_ANCESTOR,
                             ParentQuality::None => 0,
                         };
-                        let (parent_depth, parent_hidden) =
-                            read.record_parent_meta(record, query_index);
+                        let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                         let final_score = ranking::score_record_with_meta(
                             base_score,
-                            record.is_dir,
+                            hot.is_dir,
                             parent_depth,
                             parent_hidden,
                             &rank_ctx,
@@ -993,11 +968,13 @@ pub(crate) fn search_index_with_sort(
                 if !leaves.is_empty() {
                     let matched_pids_sorted = build_sorted_matched_pids(matched_list);
                     for name_id in dir_candidate_name_ids(read, query, &leaves) {
-                        let sig = query_index.signature_at(name_id);
-                        if sig == NameSignature::default() && !query_index.is_ready(name_id) {
-                            continue;
-                        }
-                        if !sig.contains(required_signature) {
+                        if !query_view.is_ready(name_id)
+                            || !query_view.matches_sig(
+                                name_id,
+                                required_signature,
+                                col_plan.as_ref(),
+                            )
+                        {
                             continue;
                         }
                         let Some(name) = read.name_text(name_id) else {
@@ -1006,9 +983,9 @@ pub(crate) fn search_index_with_sort(
                         let folded_opt = if name.is_ascii() {
                             None
                         } else {
-                            query_index.folded(name_id)
+                            query_view.folded(name_id)
                         };
-                        let entries = query_index.entries(name_id);
+                        let entries = query_view.entries(name_id);
                         if entries.is_empty() {
                             continue;
                         }
@@ -1026,26 +1003,29 @@ pub(crate) fn search_index_with_sort(
                         };
                         for &ordinal in entries {
                             let ord_usize = ordinal as usize;
-                            let Some(record) = records.get(ord_usize) else {
+                            let Some(hot) = store.get_hot(ord_usize) else {
                                 continue;
                             };
-                            if record.is_tombstone()
-                                || record.raw_path
-                                || !record.is_dir
-                                || matched_pids_sorted.binary_search(&record.path).is_ok()
+                            if hot.raw_path
+                                || !hot.is_dir
+                                || matched_pids_sorted.binary_search(&hot.path).is_ok()
                             {
                                 continue;
                             }
                             if let Some(ref matcher) = ext_matcher {
-                                if !matcher.matches(record.extension) {
+                                if !matcher.matches(hot.extension) {
                                     continue;
                                 }
                             }
-                            if !is_target_directory_self(read.record_parent(record), name, query) {
+                            if !is_target_directory_self(
+                                read.record_parent_cow_hot(hot).as_ref(),
+                                name,
+                                query,
+                            ) {
                                 continue;
                             }
                             if use_custom_sort {
-                                let key = super::sort_key_for_record(record, sort);
+                                let key = super::sort_key_for_store(store, ord_usize, sort);
                                 if let Some(worst) = sorted_top_k.worst() {
                                     if key < worst.score
                                         || (key == worst.score && name > worst.name())
@@ -1053,21 +1033,24 @@ pub(crate) fn search_index_with_sort(
                                         continue;
                                     }
                                 }
-                                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                                if !passthrough
+                                    && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name))
+                                {
                                     continue;
                                 }
                                 if let Some(view) = read.view(EntryId(ord_usize)) {
                                     sorted_top_k.offer_path(ord_usize, key, view);
                                 }
                             } else {
-                                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                                if !passthrough
+                                    && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name))
+                                {
                                     continue;
                                 }
-                                let (parent_depth, parent_hidden) =
-                                    read.record_parent_meta(record, query_index);
+                                let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                                 let final_score = ranking::score_record_with_meta(
                                     base_score,
-                                    record.is_dir,
+                                    hot.is_dir,
                                     parent_depth,
                                     parent_hidden,
                                     &rank_ctx,
@@ -1084,14 +1067,12 @@ pub(crate) fn search_index_with_sort(
             // 通道 3：`raw_path` 别名记录补扫（严禁用 signature_at(record.name) 预筛）
             for &ordinal in &pcsr.raw_path_ordinals {
                 let ord_usize = ordinal as usize;
-                if let Some(record) = records.get(ord_usize) {
-                    if record.is_tombstone() {
-                        continue;
-                    }
+                if let Some(hot) = store.get_hot(ord_usize) {
                     scan_raw_path_stage1a(
                         read,
+                        store,
                         ord_usize,
-                        record,
+                        hot,
                         query,
                         filter,
                         passthrough,
@@ -1113,15 +1094,13 @@ pub(crate) fn search_index_with_sort(
         } else {
             // 阶段 1A 宽路径回退：展开为 status 查表并在唯一名粒度扫描
             let parent_status = stage0_plan.into_status_vec(read.parent_slot_len());
-            for name_id in 0..query_index.slot_count() as u32 {
-                let sig = query_index.signature_at(name_id);
-                if sig == NameSignature::default() && !query_index.is_ready(name_id) {
+            for name_id in 0..query_view.slot_count() as u32 {
+                if !query_view.is_ready(name_id)
+                    || !query_view.matches_sig(name_id, required_signature, col_plan.as_ref())
+                {
                     continue;
                 }
-                if !sig.contains(required_signature) {
-                    continue;
-                }
-                let entries = query_index.entries(name_id);
+                let entries = query_view.entries(name_id);
                 if entries.is_empty() {
                     continue;
                 }
@@ -1131,7 +1110,7 @@ pub(crate) fn search_index_with_sort(
                 let folded_opt = if name.is_ascii() {
                     None
                 } else {
-                    query_index.folded(name_id)
+                    query_view.folded(name_id)
                 };
                 let Some(base_score) = score_name(
                     name,
@@ -1149,35 +1128,41 @@ pub(crate) fn search_index_with_sort(
                 if use_custom_sort {
                     for &ordinal in entries {
                         let ord_usize = ordinal as usize;
-                        let Some(record) = records.get(ord_usize) else {
+                        let Some(hot) = store.get_hot(ord_usize) else {
                             continue;
                         };
-                        if record.is_tombstone() || record.raw_path {
+                        if hot.raw_path {
                             continue;
                         }
-                        let key = super::sort_key_for_record(record, sort);
+                        let key = super::sort_key_for_store(store, ord_usize, sort);
                         if let Some(worst) = sorted_top_k.worst() {
                             if key < worst.score || (key == worst.score && name > worst.name()) {
                                 continue;
                             }
                         }
                         let parent_quality = parent_status
-                            .get(record.path as usize)
+                            .get(hot.path as usize)
                             .copied()
                             .unwrap_or(ParentQuality::None);
                         let is_dir_self = parent_quality == ParentQuality::None
                             && query.is_dir_only
-                            && record.is_dir
-                            && is_target_directory_self(read.record_parent(record), name, query);
+                            && hot.is_dir
+                            && is_target_directory_self(
+                                read.record_parent_cow_hot(hot).as_ref(),
+                                name,
+                                query,
+                            );
                         if parent_quality == ParentQuality::None && !is_dir_self {
                             continue;
                         }
                         if let Some(ref matcher) = ext_matcher {
-                            if !matcher.matches(record.extension) {
+                            if !matcher.matches(hot.extension) {
                                 continue;
                             }
                         }
-                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                        if !passthrough
+                            && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name))
+                        {
                             continue;
                         }
                         if let Some(view) = read.view(EntryId(ord_usize)) {
@@ -1201,29 +1186,35 @@ pub(crate) fn search_index_with_sort(
 
                 for &ordinal in entries {
                     let ord_usize = ordinal as usize;
-                    let Some(record) = records.get(ord_usize) else {
+                    let Some(hot) = store.get_hot(ord_usize) else {
                         continue;
                     };
-                    if record.is_tombstone() || record.raw_path {
+                    if hot.raw_path {
                         continue;
                     }
                     let parent_quality = parent_status
-                        .get(record.path as usize)
+                        .get(hot.path as usize)
                         .copied()
                         .unwrap_or(ParentQuality::None);
                     let is_dir_self = parent_quality == ParentQuality::None
                         && query.is_dir_only
-                        && record.is_dir
-                        && is_target_directory_self(read.record_parent(record), name, query);
+                        && hot.is_dir
+                        && is_target_directory_self(
+                            read.record_parent_cow_hot(hot).as_ref(),
+                            name,
+                            query,
+                        );
                     if parent_quality == ParentQuality::None && !is_dir_self {
                         continue;
                     }
                     if let Some(ref matcher) = ext_matcher {
-                        if !matcher.matches(record.extension) {
+                        if !matcher.matches(hot.extension) {
                             continue;
                         }
                     }
-                    if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                    if !passthrough
+                        && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name))
+                    {
                         continue;
                     }
 
@@ -1232,11 +1223,10 @@ pub(crate) fn search_index_with_sort(
                         ParentQuality::Ancestor => PATH_BONUS_ANCESTOR,
                         ParentQuality::None => 0,
                     };
-                    let (parent_depth, parent_hidden) =
-                        read.record_parent_meta(record, query_index);
+                    let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                     let final_score = ranking::score_record_with_meta(
                         base_score,
-                        record.is_dir,
+                        hot.is_dir,
                         parent_depth,
                         parent_hidden,
                         &rank_ctx,
@@ -1250,14 +1240,12 @@ pub(crate) fn search_index_with_sort(
             if has_raw_paths {
                 if let Some(pcsr) = read.parent_csr_if_ready() {
                     for &ordinal in &pcsr.raw_path_ordinals {
-                        if let Some(record) = records.get(ordinal as usize) {
-                            if record.is_tombstone() {
-                                continue;
-                            }
+                        if let Some(hot) = store.get_hot(ordinal as usize) {
                             scan_raw_path_stage1a(
                                 read,
+                                store,
                                 ordinal as usize,
-                                record,
+                                hot,
                                 query,
                                 filter,
                                 passthrough,
@@ -1277,35 +1265,38 @@ pub(crate) fn search_index_with_sort(
                         }
                     }
                 } else {
-                    for (ordinal, record) in records.iter().enumerate() {
-                        if !record.is_tombstone() && record.raw_path {
-                            scan_raw_path_stage1a(
-                                read,
-                                ordinal,
-                                record,
-                                query,
-                                filter,
-                                passthrough,
-                                ext_matcher.as_ref(),
-                                has_wildcard,
-                                all_terms_ascii,
-                                case_sensitive,
-                                explicit_lock,
-                                targets_hidden,
-                                &rank_ctx,
-                                use_custom_sort,
-                                sort,
-                                &mut top_k,
-                                &mut sorted_top_k,
-                                &mut ascii_buf,
-                            );
+                    for ordinal in 0..total_records {
+                        if let Some(hot) = store.get_hot(ordinal) {
+                            if hot.raw_path {
+                                scan_raw_path_stage1a(
+                                    read,
+                                    store,
+                                    ordinal,
+                                    hot,
+                                    query,
+                                    filter,
+                                    passthrough,
+                                    ext_matcher.as_ref(),
+                                    has_wildcard,
+                                    all_terms_ascii,
+                                    case_sensitive,
+                                    explicit_lock,
+                                    targets_hidden,
+                                    &rank_ctx,
+                                    use_custom_sort,
+                                    sort,
+                                    &mut top_k,
+                                    &mut sorted_top_k,
+                                    &mut ascii_buf,
+                                );
+                            }
                         }
                     }
                 }
             }
         }
     } else if matched_entry_count <= 65_536
-        && (matched_entry_count <= 4_096 || matched_entry_count <= records.len() / 8)
+        && (matched_entry_count <= 4_096 || matched_entry_count <= total_records / 8)
     {
         // 阶段 1B 目录驱动快路径：三通道严格互斥直出小目录及目录本体，免除百万全记录扫描
         let pcsr = read.parent_csr();
@@ -1319,14 +1310,11 @@ pub(crate) fn search_index_with_sort(
             let (base_slice, overflow_slice) = pcsr.parent_slices(pid);
             for &ordinal in base_slice.iter().chain(overflow_slice.iter()) {
                 let ord_usize = ordinal as usize;
-                let Some(record) = records.get(ord_usize) else {
+                let Some(hot) = store.get_hot(ord_usize) else {
                     continue;
                 };
-                if record.is_tombstone() {
-                    continue;
-                }
                 if use_custom_sort {
-                    let key = super::sort_key_for_record(record, sort);
+                    let key = super::sort_key_for_store(store, ord_usize, sort);
                     if let Some(worst) = sorted_top_k.worst() {
                         if key < worst.score {
                             continue;
@@ -1334,23 +1322,23 @@ pub(crate) fn search_index_with_sort(
                     }
                 }
                 if let Some(ref matcher) = ext_matcher {
-                    if !matcher.matches(record.extension) {
+                    if !matcher.matches(hot.extension) {
                         continue;
                     }
                 }
-                let name = read.record_name(record);
-                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                let name = read.record_name_hot(hot);
+                if !passthrough && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name)) {
                     continue;
                 }
                 if use_custom_sort {
-                    let key = super::sort_key_for_record(record, sort);
+                    let key = super::sort_key_for_store(store, ord_usize, sort);
                     if let Some(view) = read.view(EntryId(ord_usize)) {
                         sorted_top_k.offer_path(ord_usize, key, view);
                     }
                 } else {
-                    let is_dir_self = query.is_dir_only && record.is_dir && {
-                        let parent = read.parent_text(record.path).unwrap_or("");
-                        is_target_directory_self(parent, name, query)
+                    let is_dir_self = query.is_dir_only && hot.is_dir && {
+                        let parent = read.record_parent_cow_hot(hot);
+                        is_target_directory_self(parent.as_ref(), name, query)
                     };
                     let base = if is_dir_self {
                         BaseNameScore::for_exact_fast_path(name)
@@ -1359,10 +1347,10 @@ pub(crate) fn search_index_with_sort(
                     } else {
                         BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
                     };
-                    let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
+                    let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                     let final_score = ranking::score_record_with_meta(
                         base,
-                        record.is_dir,
+                        hot.is_dir,
                         parent_depth,
                         parent_hidden,
                         &rank_ctx,
@@ -1383,24 +1371,23 @@ pub(crate) fn search_index_with_sort(
                     let Some(name) = read.name_text(name_id) else {
                         continue;
                     };
-                    let entries = query_index.entries(name_id);
+                    let entries = query_view.entries(name_id);
                     if entries.is_empty() {
                         continue;
                     }
                     for &ordinal in entries {
                         let ord_usize = ordinal as usize;
-                        let Some(record) = records.get(ord_usize) else {
+                        let Some(hot) = store.get_hot(ord_usize) else {
                             continue;
                         };
-                        if record.is_tombstone()
-                            || record.raw_path
-                            || !record.is_dir
-                            || matched_pids_sorted.binary_search(&record.path).is_ok()
+                        if hot.raw_path
+                            || !hot.is_dir
+                            || matched_pids_sorted.binary_search(&hot.path).is_ok()
                         {
                             continue;
                         }
                         if use_custom_sort {
-                            let key = super::sort_key_for_record(record, sort);
+                            let key = super::sort_key_for_store(store, ord_usize, sort);
                             if let Some(worst) = sorted_top_k.worst() {
                                 if key < worst.score || (key == worst.score && name > worst.name())
                                 {
@@ -1409,28 +1396,33 @@ pub(crate) fn search_index_with_sort(
                             }
                         }
                         if let Some(ref matcher) = ext_matcher {
-                            if !matcher.matches(record.extension) {
+                            if !matcher.matches(hot.extension) {
                                 continue;
                             }
                         }
-                        if !is_target_directory_self(read.record_parent(record), name, query) {
+                        if !is_target_directory_self(
+                            read.record_parent_cow_hot(hot).as_ref(),
+                            name,
+                            query,
+                        ) {
                             continue;
                         }
-                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                        if !passthrough
+                            && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name))
+                        {
                             continue;
                         }
                         if use_custom_sort {
-                            let key = super::sort_key_for_record(record, sort);
+                            let key = super::sort_key_for_store(store, ord_usize, sort);
                             if let Some(view) = read.view(EntryId(ord_usize)) {
                                 sorted_top_k.offer_path(ord_usize, key, view);
                             }
                         } else {
                             let base = BaseNameScore::for_exact_fast_path(name);
-                            let (parent_depth, parent_hidden) =
-                                read.record_parent_meta(record, query_index);
+                            let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                             let final_score = ranking::score_record_with_meta(
                                 base,
-                                record.is_dir,
+                                hot.is_dir,
                                 parent_depth,
                                 parent_hidden,
                                 &rank_ctx,
@@ -1447,38 +1439,36 @@ pub(crate) fn search_index_with_sort(
         // 通道 3：`raw_path` 别名记录补扫
         for &ordinal in &pcsr.raw_path_ordinals {
             let ord_usize = ordinal as usize;
-            let Some(record) = records.get(ord_usize) else {
+            let Some(hot) = store.get_hot(ord_usize) else {
                 continue;
             };
-            if record.is_tombstone() {
-                continue;
-            }
             if use_custom_sort {
-                let key = super::sort_key_for_record(record, sort);
+                let key = super::sort_key_for_store(store, ord_usize, sort);
                 if let Some(worst) = sorted_top_k.worst() {
                     if key < worst.score {
                         continue;
                     }
                 }
             }
-            let (parent, name) = read.split_record(record);
-            let parent_quality = evaluate_parent_quality(parent, query);
+            let parent = read.record_parent_cow_hot(hot);
+            let name = read.record_name_hot(hot);
+            let parent_quality = evaluate_parent_quality(parent.as_ref(), query);
             let is_dir_self = query.is_dir_only
-                && record.is_dir
-                && is_target_directory_self(parent, name, query);
+                && hot.is_dir
+                && is_target_directory_self(parent.as_ref(), name, query);
             if !is_dir_self && parent_quality == ParentQuality::None {
                 continue;
             }
             if let Some(ref matcher) = ext_matcher {
-                if !matcher.matches(record.extension) {
+                if !matcher.matches(hot.extension) {
                     continue;
                 }
             }
-            if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+            if !passthrough && !filter.matches_hot_in(read, store, ord_usize, hot, Some(name)) {
                 continue;
             }
             if use_custom_sort {
-                let key = super::sort_key_for_record(record, sort);
+                let key = super::sort_key_for_store(store, ord_usize, sort);
                 if let Some(view) = read.view(EntryId(ord_usize)) {
                     sorted_top_k.offer_path(ord_usize, key, view);
                 }
@@ -1490,10 +1480,10 @@ pub(crate) fn search_index_with_sort(
                 } else {
                     BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
                 };
-                let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
+                let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                 let final_score = ranking::score_record_with_meta(
                     base,
-                    record.is_dir,
+                    hot.is_dir,
                     parent_depth,
                     parent_hidden,
                     &rank_ctx,
@@ -1506,51 +1496,54 @@ pub(crate) fn search_index_with_sort(
     } else {
         // 阶段 1B 宽目录全记录扫描：命中占比 > 50% 时转全表扫，超阈值切入常驻并行池分块归并
         let parent_status = stage0_plan.into_status_vec(read.parent_slot_len());
-        if records.len() >= crate::search::pool::PAR_RECORDS_MIN {
+        if total_records >= crate::search::pool::PAR_RECORDS_MIN {
             use rayon::prelude::*;
             let chunk_size = crate::search::pool::PAR_RECORDS_CHUNK;
+            let num_chunks = total_records.div_ceil(chunk_size);
             if use_custom_sort {
                 let global_floor = AtomicU64::new(0);
                 let chunk_tops: Vec<TopK<'_, u64>> = crate::search::pool::search_pool().install(|| {
-                    records
-                        .par_chunks(chunk_size)
-                        .enumerate()
-                        .map(|(chunk_idx, slice)| {
-                            let base_ord = chunk_idx * chunk_size;
+                    (0..num_chunks)
+                        .into_par_iter()
+                        .map(|chunk_idx| {
+                            let start_ord = chunk_idx * chunk_size;
+                            let end_ord = (start_ord + chunk_size).min(total_records);
                             let mut local = TopK::new(max_results);
                             let mut floor_cache = 0u64;
-                            for (offset, record) in slice.iter().enumerate() {
-                                if record.is_tombstone() {
+                            for ordinal in start_ord..end_ord {
+                                let Some(hot) = store.get_hot(ordinal) else {
                                     continue;
-                                }
-                                let ordinal = base_ord + offset;
-                                let key = super::sort_key_for_record(record, sort);
+                                };
+                                let key = super::sort_key_for_store(store, ordinal, sort);
                                 if key < floor_cache {
                                     continue;
                                 }
-                                let parent_quality = if record.raw_path {
-                                    let (parent, _) = read.split_record(record);
-                                    evaluate_parent_quality(parent, query)
+                                let parent_quality = if hot.raw_path {
+                                    let parent = read.record_parent_cow_hot(hot);
+                                    evaluate_parent_quality(parent.as_ref(), query)
                                 } else {
                                     parent_status
-                                        .get(record.path as usize)
+                                        .get(hot.path as usize)
                                         .copied()
                                         .unwrap_or(ParentQuality::None)
                                 };
-                                let is_dir_self = query.is_dir_only && record.is_dir && {
-                                    let (parent, name) = read.split_record(record);
-                                    is_target_directory_self(parent, name, query)
+                                let is_dir_self = query.is_dir_only && hot.is_dir && {
+                                    let parent = read.record_parent_cow_hot(hot);
+                                    let name = read.record_name_hot(hot);
+                                    is_target_directory_self(parent.as_ref(), name, query)
                                 };
                                 if !is_dir_self && parent_quality == ParentQuality::None {
                                     continue;
                                 }
                                 if let Some(ref matcher) = ext_matcher {
-                                    if !matcher.matches(record.extension) {
+                                    if !matcher.matches(hot.extension) {
                                         continue;
                                     }
                                 }
-                                let name = read.record_name(record);
-                                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                                let name = read.record_name_hot(hot);
+                                if !passthrough
+                                    && !filter.matches_hot_in(read, store, ordinal, hot, Some(name))
+                                {
                                     continue;
                                 }
                                 if let Some(view) = read.view(EntryId(ordinal)) {
@@ -1574,41 +1567,41 @@ pub(crate) fn search_index_with_sort(
             } else {
                 let chunk_tops: Vec<TopK<'_, RankScore>> =
                     crate::search::pool::search_pool().install(|| {
-                        records
-                            .par_chunks(chunk_size)
-                            .enumerate()
-                            .map(|(chunk_idx, slice)| {
-                                let base_ord = chunk_idx * chunk_size;
+                        (0..num_chunks)
+                            .into_par_iter()
+                            .map(|chunk_idx| {
+                                let start_ord = chunk_idx * chunk_size;
+                                let end_ord = (start_ord + chunk_size).min(total_records);
                                 let mut local = TopK::new(max_results);
-                                for (offset, record) in slice.iter().enumerate() {
-                                    if record.is_tombstone() {
+                                for ordinal in start_ord..end_ord {
+                                    let Some(hot) = store.get_hot(ordinal) else {
                                         continue;
-                                    }
-                                    let ordinal = base_ord + offset;
-                                    let parent_quality = if record.raw_path {
-                                        let (parent, _) = read.split_record(record);
-                                        evaluate_parent_quality(parent, query)
+                                    };
+                                    let parent_quality = if hot.raw_path {
+                                        let parent = read.record_parent_cow_hot(hot);
+                                        evaluate_parent_quality(parent.as_ref(), query)
                                     } else {
                                         parent_status
-                                            .get(record.path as usize)
+                                            .get(hot.path as usize)
                                             .copied()
                                             .unwrap_or(ParentQuality::None)
                                     };
-                                    let is_dir_self = query.is_dir_only && record.is_dir && {
-                                        let (parent, name) = read.split_record(record);
-                                        is_target_directory_self(parent, name, query)
+                                    let is_dir_self = query.is_dir_only && hot.is_dir && {
+                                        let parent = read.record_parent_cow_hot(hot);
+                                        let name = read.record_name_hot(hot);
+                                        is_target_directory_self(parent.as_ref(), name, query)
                                     };
                                     if !is_dir_self && parent_quality == ParentQuality::None {
                                         continue;
                                     }
                                     if let Some(ref matcher) = ext_matcher {
-                                        if !matcher.matches(record.extension) {
+                                        if !matcher.matches(hot.extension) {
                                             continue;
                                         }
                                     }
-                                    let name = read.record_name(record);
+                                    let name = read.record_name_hot(hot);
                                     if !passthrough
-                                        && !filter.matches_record_in(read, record, Some(name))
+                                        && !filter.matches_hot_in(read, store, ordinal, hot, Some(name))
                                     {
                                         continue;
                                     }
@@ -1620,10 +1613,10 @@ pub(crate) fn search_index_with_sort(
                                         BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
                                     };
                                     let (parent_depth, parent_hidden) =
-                                        read.record_parent_meta(record, query_index);
+                                        read.record_parent_meta_hot(hot);
                                     let final_score = ranking::score_record_with_meta(
                                         base,
-                                        record.is_dir,
+                                        hot.is_dir,
                                         parent_depth,
                                         parent_hidden,
                                         &rank_ctx,
@@ -1641,48 +1634,49 @@ pub(crate) fn search_index_with_sort(
                 }
             }
         } else {
-            for (ordinal, record) in records.iter().enumerate() {
-                if record.is_tombstone() {
+            for ordinal in 0..total_records {
+                let Some(hot) = store.get_hot(ordinal) else {
                     continue;
-                }
+                };
                 if use_custom_sort {
-                    let key = super::sort_key_for_record(record, sort);
+                    let key = super::sort_key_for_store(store, ordinal, sort);
                     if let Some(worst) = sorted_top_k.worst() {
                         if key < worst.score {
                             continue;
                         }
                     }
                 }
-                let parent_quality = if record.raw_path {
-                    let (parent, _) = read.split_record(record);
-                    evaluate_parent_quality(parent, query)
+                let parent_quality = if hot.raw_path {
+                    let parent = read.record_parent_cow_hot(hot);
+                    evaluate_parent_quality(parent.as_ref(), query)
                 } else {
                     parent_status
-                        .get(record.path as usize)
+                        .get(hot.path as usize)
                         .copied()
                         .unwrap_or(ParentQuality::None)
                 };
 
-                let is_dir_self = query.is_dir_only && record.is_dir && {
-                    let (parent, name) = read.split_record(record);
-                    is_target_directory_self(parent, name, query)
+                let is_dir_self = query.is_dir_only && hot.is_dir && {
+                    let parent = read.record_parent_cow_hot(hot);
+                    let name = read.record_name_hot(hot);
+                    is_target_directory_self(parent.as_ref(), name, query)
                 };
 
                 if !is_dir_self && parent_quality == ParentQuality::None {
                     continue;
                 }
                 if let Some(ref matcher) = ext_matcher {
-                    if !matcher.matches(record.extension) {
+                    if !matcher.matches(hot.extension) {
                         continue;
                     }
                 }
-                let name = read.record_name(record);
-                if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                let name = read.record_name_hot(hot);
+                if !passthrough && !filter.matches_hot_in(read, store, ordinal, hot, Some(name)) {
                     continue;
                 }
 
                 if use_custom_sort {
-                    let key = super::sort_key_for_record(record, sort);
+                    let key = super::sort_key_for_store(store, ordinal, sort);
                     if let Some(view) = read.view(EntryId(ordinal)) {
                         sorted_top_k.offer_path(ordinal, key, view);
                     }
@@ -1694,11 +1688,10 @@ pub(crate) fn search_index_with_sort(
                     } else {
                         BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
                     };
-                    let (parent_depth, parent_hidden) =
-                        read.record_parent_meta(record, query_index);
+                    let (parent_depth, parent_hidden) = read.record_parent_meta_hot(hot);
                     let final_score = ranking::score_record_with_meta(
                         base,
-                        record.is_dir,
+                        hot.is_dir,
                         parent_depth,
                         parent_hidden,
                         &rank_ctx,
@@ -1749,7 +1742,12 @@ pub(crate) fn search_index_with_sort(
             let view = read
                 .view(EntryId(ordinal))
                 .expect("valid compact reference");
-            let (parent, name) = read.split_record(&read.records()[ordinal]);
+            let parent_cow = match view.raw_path() {
+                Some(raw) => std::borrow::Cow::Borrowed(split_path(raw).0),
+                None => view.parent_cow(),
+            };
+            let parent = parent_cow.as_ref();
+            let name = view.name;
 
             let is_dir_self = view.is_dir && is_target_directory_self(parent, name, query);
             let parent_match_positions = find_parent_highlight_range(parent, query)
