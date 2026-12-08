@@ -879,3 +879,255 @@ fn incremental_mutations_preserve_exact_equivalence() {
         }
     }
 }
+
+#[test]
+fn large_index_tombstone_overlay_exact_equivalence() {
+    let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
+    let mut mirror: BTreeMap<String, FileEntry> = BTreeMap::new();
+
+    for i in 0..10_000usize {
+        let dir_idx = i / 20;
+        let is_dir = i % 20 == 0;
+        let path = if is_dir {
+            if i % 100 == 0 {
+                format!("/work/d{dir_idx:03}/Demo{dir_idx:03}.app")
+            } else {
+                format!("/work/d{dir_idx:03}")
+            }
+        } else {
+            let name = match i % 8 {
+                0 => format!("item_{i:05}.rs"),
+                1 => format!("文档_{i:05}.md"),
+                2 => format!("Makefile_{i:05}"),
+                3 => format!(".gitignore_{i:05}"),
+                4 => format!("Café_{i:05}.txt"),
+                5 => format!("noext_{i:05}"),
+                6 => format!("開發_{i:05}.rs"),
+                _ => format!("helper_{i:05}.rs"),
+            };
+            format!("/work/d{dir_idx:03}/{name}")
+        };
+        let name = path.rsplit('/').next().unwrap().to_string();
+        let entry = make_entry(
+            &name,
+            &path,
+            is_dir,
+            100 + ((i as u64 * 97) % 50_000),
+            1_700_000_000 + ((i as u64 * 31) % 200_000),
+        );
+        mirror.insert(path, entry);
+    }
+
+    let mut idx_mut = CompactIndex::from_entries(mirror.values().cloned()).unwrap();
+    idx_mut.warm_query_index();
+    let ranked_ptr = idx_mut.debug_ranked_identity();
+
+    // 施加 150 次混合增量变更（新增、覆盖更新、单条目重命名、删除并复用释放槽位，包含字典序更大的复用名）
+    let mut seq = 10_000usize;
+    let mut freed_reused = 0usize;
+    for step in 0..150usize {
+        match step % 5 {
+            0 => {
+                // Create new ASCII / CJK / dotfile / empty-ext / dir entries (plus slot-reuse lexicographically larger names)
+                let dir_idx = step % 50;
+                let (name, is_dir) = match step % 15 {
+                    0 => (format!("NewDir_{seq:05}"), true),
+                    5 => (format!("测试创建_{seq:05}.md"), false),
+                    10 => (format!("zzz_reused_overlay_{seq:05}"), false),
+                    _ => (format!(".env_ov_{seq:05}"), false),
+                };
+                let p = format!("/work/d{dir_idx:03}/{name}");
+                let e = make_entry(&name, &p, is_dir, 5_000 + seq as u64, 1_900_000_000 + seq as u64);
+                seq += 1;
+                mirror.insert(p, e.clone());
+                idx_mut.apply_event_batch(&[], &[], &[], vec![e]).unwrap();
+            }
+            1 => {
+                // Upsert existing file with higher modified/size
+                let keys: Vec<String> = mirror
+                    .iter()
+                    .filter(|(_, e)| !e.is_dir)
+                    .take(500)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if let Some(k) = keys.get(rng.gen_range(keys.len())) {
+                    let mut updated = mirror.get(k).unwrap().clone();
+                    updated.size += 12_345;
+                    updated.modified += 50_000;
+                    mirror.insert(k.clone(), updated.clone());
+                    idx_mut
+                        .apply_event_batch(&[], &[], &[], vec![updated])
+                        .unwrap();
+                }
+            }
+            2 => {
+                // Single-file rename
+                let keys: Vec<String> = mirror
+                    .iter()
+                    .filter(|(p, e)| !e.is_dir && p.contains("helper_"))
+                    .take(200)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if let Some(old_path) = keys.get(rng.gen_range(keys.len())) {
+                    let parent = old_path.rsplit_once('/').unwrap().0;
+                    let new_name = format!("zzz_renamed_{seq:05}.rs");
+                    let new_path = format!("{parent}/{new_name}");
+                    seq += 1;
+                    let mut moved = mirror.remove(old_path).unwrap();
+                    moved.path = new_path.clone();
+                    moved.name = new_name;
+                    mirror.insert(new_path.clone(), moved);
+                    idx_mut
+                        .apply_event_batch(&[(old_path.clone(), new_path)], &[], &[], Vec::new())
+                        .unwrap();
+                }
+            }
+            3 => {
+                // Delete file & recreate into freed name slot to exercise overlay slot reuse
+                let keys: Vec<String> = mirror
+                    .iter()
+                    .filter(|(p, e)| !e.is_dir && (p.contains("item_") || p.contains("noext_")))
+                    .take(300)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if let Some(victim) = keys.get(rng.gen_range(keys.len())) {
+                    let old_name = mirror.get(victim).unwrap().name.clone();
+                    mirror.remove(victim);
+                    let reuse_name = format!("zzz_slot_reuse_{old_name}");
+                    let reuse_path = format!("/work/d001/{reuse_name}");
+                    let e = make_entry(&reuse_name, &reuse_path, false, 777, 1_950_000_000 + seq as u64);
+                    seq += 1;
+                    freed_reused += 1;
+                    mirror.insert(reuse_path, e.clone());
+                    idx_mut
+                        .apply_event_batch(&[], &[], std::slice::from_ref(victim), vec![e])
+                        .unwrap();
+                }
+            }
+            _ => {
+                // Pure delete (file or directory) to leave live tombstones
+                let keys: Vec<String> = mirror.keys().take(400).cloned().collect();
+                if let Some(k) = keys.get(rng.gen_range(keys.len())) {
+                    let was_dir = mirror.get(k).unwrap().is_dir;
+                    mirror.remove(k);
+                    if was_dir {
+                        let prefix = format!("{k}/");
+                        mirror.retain(|p, _| !p.starts_with(&prefix));
+                    }
+                    idx_mut
+                        .apply_event_batch(&[], &[], std::slice::from_ref(k), Vec::new())
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    assert!(freed_reused > 0);
+    // 确保整轮变更均维持在基线 RankedIndex Arc 未重建 + 活墓碑/覆盖集有效状态
+    assert_eq!(
+        idx_mut.debug_ranked_identity(),
+        ranked_ptr,
+        "large index incremental batches unexpectedly rebuilt RankedIndex"
+    );
+    idx_mut.validate().unwrap();
+    assert_eq!(idx_mut.len(), mirror.len());
+
+    let store_mut = IndexStore::new();
+    store_mut.replace_compact(idx_mut);
+    let mut_entries: Vec<FileEntry> = store_mut
+        .read()
+        .iter()
+        .map(|(_, v)| v.materialize())
+        .collect();
+    let actual_mirror: BTreeMap<String, FileEntry> = mut_entries
+        .iter()
+        .cloned()
+        .map(|e| (e.path.clone(), e))
+        .collect();
+    if actual_mirror != mirror {
+        let only_actual: Vec<_> = actual_mirror
+            .iter()
+            .filter(|(k, v)| mirror.get(*k) != Some(*v))
+            .take(5)
+            .collect();
+        let only_mirror: Vec<_> = mirror
+            .iter()
+            .filter(|(k, v)| actual_mirror.get(*k) != Some(*v))
+            .take(5)
+            .collect();
+        panic!(
+            "live entry set diverged from mirror (actual={} mirror={})\nonly_actual={only_actual:?}\nonly_mirror={only_mirror:?}",
+            actual_mirror.len(),
+            mirror.len()
+        );
+    }
+
+    let store_fresh = IndexStore::new();
+    store_fresh.replace(mut_entries);
+    store_fresh.warm_query_index();
+
+    let queries: &[(&str, SearchMode)] = &[
+        ("item", SearchMode::Substring),
+        ("文档", SearchMode::Substring),
+        ("Cafe", SearchMode::Substring),
+        ("开发", SearchMode::Substring),
+        ("zzz_slot_reuse", SearchMode::Substring),
+        ("zzz_renamed", SearchMode::Substring),
+        ("NewDir", SearchMode::Substring),
+        (".gitignore", SearchMode::Substring),
+        (".env_ov", SearchMode::Substring),
+        (".rs", SearchMode::Substring),
+        (".md", SearchMode::Substring),
+        (".", SearchMode::Substring),
+        ("item d001", SearchMode::Substring),
+        ("测试 d0", SearchMode::Substring),
+        ("item_0001 | 测试创建 | zzz_slot_reuse", SearchMode::Auto),
+        ("*", SearchMode::Wildcard),
+        ("*.rs", SearchMode::Wildcard),
+        ("zzz*", SearchMode::Wildcard),
+        ("*reuse*", SearchMode::Wildcard),
+        ("itm", SearchMode::Fuzzy),
+        ("zzrus", SearchMode::Fuzzy),
+        ("^item_00", SearchMode::Regex),
+        ("/測試.*\\.md$|测试/", SearchMode::Auto),
+        ("in:/work/d001", SearchMode::Auto),
+        ("d001/", SearchMode::Auto),
+        ("/work/d001/", SearchMode::Auto),
+    ];
+
+    for &(query, mode) in queries {
+        for &sort in &[
+            SearchSort::Relevance,
+            SearchSort::ModifiedDesc,
+            SearchSort::SizeDesc,
+            SearchSort::SizeAsc,
+        ] {
+            for &cs in &[CaseSensitivity::Auto, CaseSensitivity::Sensitive] {
+                for &limit in &[10usize, 50, 500] {
+                    let req = SearchRequest {
+                        query,
+                        mode,
+                        filter: QueryFilter::default(),
+                        case_sensitivity: cs,
+                        max_results: limit,
+                        sort,
+                    };
+                    let actual: Vec<ResultSig> = search_store(&store_mut, &req)
+                        .results
+                        .iter()
+                        .map(snapshot_sig)
+                        .collect();
+                    let expected: Vec<ResultSig> = search_store(&store_fresh, &req)
+                        .results
+                        .iter()
+                        .map(snapshot_sig)
+                        .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "large tombstone/overlay mismatch q={query:?} mode={mode:?} sort={sort:?} cs={cs:?} lim={limit}"
+                    );
+                }
+            }
+        }
+    }
+}

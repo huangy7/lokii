@@ -75,6 +75,11 @@ fn marked(mask: &[bool], ordinal: u32) -> bool {
     mask.get(ordinal as usize).copied().unwrap_or(false)
 }
 
+pub(crate) const TOMBSTONE_NAME_ID: u32 = u32::MAX;
+const TOMBSTONE_DEFER_MIN_RECORDS: usize = 4_096;
+const TOMBSTONE_COMPACT_ABS: usize = 16_384;
+const OVERLAY_COMPACT_LIMIT: usize = 2_048;
+
 #[derive(Clone, Copy, bitcode::Encode, bitcode::Decode)]
 pub struct CompactRecord {
     pub(crate) name: u32,
@@ -89,6 +94,11 @@ pub struct CompactRecord {
 }
 
 impl CompactRecord {
+    #[inline]
+    pub(crate) fn is_tombstone(&self) -> bool {
+        self.name == TOMBSTONE_NAME_ID
+    }
+
     #[cfg(test)]
     pub(crate) fn from_raw_parts(is_dir: bool, extension: u32) -> Self {
         Self {
@@ -250,9 +260,152 @@ impl NameStaticMeta {
     }
 }
 
+pub(crate) struct ColumnarSignatures {
+    pub(crate) words: usize,
+    /// 128 个平铺位平面：`planes[bit * words + word_idx]`
+    pub(crate) planes: Vec<u64>,
+    /// 每个特征位在当前全局名表中的置位数，供按稀缺度升序短路重排。
+    pub(crate) popcounts: [u32; 128],
+}
+
+impl ColumnarSignatures {
+    fn build(ranked_names: &[u32], qi: &QueryIndex) -> Self {
+        let words = ranked_names.len().div_ceil(64);
+        let mut planes = vec![0u64; 128 * words];
+        let mut popcounts = [0u32; 128];
+        if words > 0 {
+            for (rank_pos, &name_id) in ranked_names.iter().enumerate() {
+                let (mut lo, mut hi) = qi.signature_at(name_id).raw_words();
+                let w = rank_pos >> 6;
+                let mask = 1u64 << (rank_pos & 63);
+                while lo != 0 {
+                    let b = lo.trailing_zeros() as usize;
+                    lo &= lo - 1;
+                    planes[b * words + w] |= mask;
+                    popcounts[b] += 1;
+                }
+                while hi != 0 {
+                    let b = 64 + hi.trailing_zeros() as usize;
+                    hi &= hi - 1;
+                    planes[b * words + w] |= mask;
+                    popcounts[b] += 1;
+                }
+            }
+        }
+        Self {
+            words,
+            planes,
+            popcounts,
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.planes.capacity() * 8
+    }
+}
+
+pub(crate) struct ColumnarQueryPlan {
+    base_bits: [u8; 55],
+    base_len: u8,
+    extra_bits: [u8; 73],
+    extra_len: u8,
+    relax_cjk: bool,
+}
+
+impl ColumnarQueryPlan {
+    pub(crate) fn compile(
+        col: &ColumnarSignatures,
+        req: crate::string_pool::NameSignature,
+    ) -> Self {
+        const CHARS_MASK: u64 = (1u64 << 55) - 1;
+        const LETTERS_MASK: u64 = 0x3FF_FFFFu64;
+
+        let (lo, hi) = req.raw_words();
+        let mut base_bits = [0u8; 55];
+        let mut base_len = 0usize;
+        let mut extra_bits = [0u8; 73];
+        let mut extra_len = 0usize;
+
+        let mut base_word = lo & CHARS_MASK;
+        while base_word != 0 {
+            let b = base_word.trailing_zeros() as u8;
+            base_word &= base_word - 1;
+            base_bits[base_len] = b;
+            base_len += 1;
+        }
+        base_bits[..base_len].sort_unstable_by_key(|&b| col.popcounts[b as usize]);
+
+        let mut extra_lo = lo >> 55;
+        while extra_lo != 0 {
+            let b = 55 + extra_lo.trailing_zeros() as u8;
+            extra_lo &= extra_lo - 1;
+            extra_bits[extra_len] = b;
+            extra_len += 1;
+        }
+        let mut extra_hi = hi;
+        while extra_hi != 0 {
+            let b = 64 + extra_hi.trailing_zeros() as u8;
+            extra_hi &= extra_hi - 1;
+            extra_bits[extra_len] = b;
+            extra_len += 1;
+        }
+        extra_bits[..extra_len].sort_unstable_by_key(|&b| col.popcounts[b as usize]);
+
+        Self {
+            base_bits,
+            base_len: base_len as u8,
+            extra_bits,
+            extra_len: extra_len as u8,
+            relax_cjk: (lo & LETTERS_MASK) != 0 && extra_len > 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_unconstrained(&self) -> bool {
+        self.base_len == 0 && self.extra_len == 0
+    }
+
+    #[inline]
+    pub(crate) fn match_word(&self, col: &ColumnarSignatures, word_idx: usize, valid_mask: u64) -> u64 {
+        let words = col.words;
+        let mut base = valid_mask;
+        for &b in &self.base_bits[..self.base_len as usize] {
+            base &= col.planes[(b as usize) * words + word_idx];
+            if base == 0 {
+                return 0;
+            }
+        }
+        if self.extra_len == 0 {
+            return base;
+        }
+        if !self.relax_cjk {
+            for &b in &self.extra_bits[..self.extra_len as usize] {
+                base &= col.planes[(b as usize) * words + word_idx];
+                if base == 0 {
+                    return 0;
+                }
+            }
+            return base;
+        }
+        let cjk = base & col.planes[52 * words + word_idx];
+        let mut non_cjk = base & !cjk;
+        if non_cjk != 0 {
+            for &b in &self.extra_bits[..self.extra_len as usize] {
+                non_cjk &= col.planes[(b as usize) * words + word_idx];
+                if non_cjk == 0 {
+                    break;
+                }
+            }
+        }
+        cjk | non_cjk
+    }
+}
+
 pub(crate) struct RankedIndex {
     pub(crate) name_meta: Vec<NameStaticMeta>,
     pub(crate) ranked_names: Vec<u32>,
+    pub(crate) col_sigs: ColumnarSignatures,
+    pub(crate) empty_ext_names: Vec<u32>,
     pub(crate) head_off: [u32; 257],
     pub(crate) head_names: Vec<u32>,
     pub(crate) ext_keys: Vec<u64>,
@@ -294,6 +447,8 @@ impl RankedIndex {
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.name_meta.capacity() * std::mem::size_of::<NameStaticMeta>()
             + self.ranked_names.capacity() * 4
+            + self.col_sigs.estimated_bytes()
+            + self.empty_ext_names.capacity() * 4
             + std::mem::size_of::<[u32; 257]>()
             + self.head_names.capacity() * 4
             + self.ext_keys.capacity() * 8
@@ -307,7 +462,15 @@ impl RankedIndex {
     fn build(index: &CompactIndex, qi: &QueryIndex) -> Self {
         let slots = qi.slot_count();
         let records = &index.records;
-        let csr = qi.ensure_csr(records, slots, &index.names, &index.parents, &index.raw_paths);
+        let csr = qi.ensure_csr(
+            records,
+            slots,
+            &index.names,
+            &index.parents,
+            &index.extensions,
+            &index.raw_paths,
+        );
+        let empty_ext_id = index.extensions.find("");
 
         let default_meta = NameStaticMeta {
             max_non_hidden_adj: i16::MIN,
@@ -343,12 +506,13 @@ impl RankedIndex {
             let mut max_any = i16::MIN;
             let mut has_dir = false;
 
-            if bucket.is_sorted_base {
-                has_dir = csr
-                    .bucket_has_dir
+            if index.tombstone_count == 0 && bucket.is_sorted_base {
+                has_dir = (csr
+                    .bucket_flags
                     .get(name_id as usize)
                     .copied()
                     .unwrap_or(0)
+                    & CSR_BUCKET_HAS_DIR)
                     != 0;
                 if bucket.non_hidden_len > 0 {
                     if let Some(rec) = records.get(bucket.entries[0] as usize) {
@@ -380,6 +544,9 @@ impl RankedIndex {
                     let Some(rec) = records.get(ord as usize) else {
                         continue;
                     };
+                    if rec.is_tombstone() {
+                        continue;
+                    }
                     if rec.is_dir {
                         has_dir = true;
                     }
@@ -441,7 +608,9 @@ impl RankedIndex {
                 .then_with(|| left_id.cmp(&right_id))
         });
 
-        // 一次线性扫 ranked_names 构建 head_buckets、ext_names、exact_stem_table 与 case_sensitive_head_anomalies
+        let col_sigs = ColumnarSignatures::build(&ranked_names, qi);
+
+        // 一次线性扫 ranked_names 构建 head_buckets、ext_names、empty_ext_names、exact_stem_table 与 case_sensitive_head_anomalies
         let mut head_counts = [0u32; 256];
         for &name_id in &ranked_names {
             let head = name_meta[name_id as usize].folded_head;
@@ -455,6 +624,7 @@ impl RankedIndex {
         head_cursor.copy_from_slice(&head_off[..256]);
         let mut head_names = vec![0u32; ranked_names.len()];
 
+        let mut empty_ext_names = Vec::new();
         let mut ext_pairs: Vec<(u64, u32)> = Vec::with_capacity(ranked_names.len());
         let mut exact_pairs: Vec<(u64, u32)> = Vec::with_capacity(ranked_names.len() * 2);
         let mut case_sensitive_head_anomalies = Vec::new();
@@ -465,6 +635,10 @@ impl RankedIndex {
             let dst = head_cursor[head] as usize;
             head_names[dst] = name_id;
             head_cursor[head] += 1;
+
+            if csr.bucket_has_empty_ext(name_id, records, empty_ext_id) {
+                empty_ext_names.push(name_id);
+            }
 
             let orig = index.names.get(name_id).unwrap_or("");
             if meta.is_ascii() {
@@ -544,6 +718,8 @@ impl RankedIndex {
         Self {
             name_meta,
             ranked_names,
+            col_sigs,
+            empty_ext_names,
             head_off,
             head_names,
             ext_keys,
@@ -599,6 +775,9 @@ fn record_parent_meta_fast(
     }
 }
 
+const CSR_BUCKET_HAS_DIR: u8 = 1 << 0;
+const CSR_BUCKET_HAS_EMPTY_EXT: u8 = 1 << 1;
+
 #[derive(Default)]
 struct CsrTable {
     /// Base CSR 构建时覆盖的 `records` 前缀长度（`0..base_records_len`）。
@@ -610,8 +789,8 @@ struct CsrTable {
     name_entries: Vec<u32>,
     /// 每个 Base CSR 桶中 `parent_hidden == false` 前导段长度。
     non_hidden_len: Vec<u32>,
-    /// 每个 Base CSR 桶中是否包含至少一条目录记录。
-    bucket_has_dir: Vec<u8>,
+    /// 每个 Base CSR 桶标志位（`CSR_BUCKET_HAS_DIR | CSR_BUCKET_HAS_EMPTY_EXT`）。
+    bucket_flags: Vec<u8>,
     /// 增量追加或原地改名/脏桶迁移后的 `name_id -> ordinals` 列表；
     /// 命中此表的 `name_id` 不走预排桶早停。
     overflow_entries: std::collections::HashMap<u32, Vec<u32>>,
@@ -664,6 +843,27 @@ impl CsrTable {
         }
     }
 
+    #[inline]
+    fn bucket_has_empty_ext(
+        &self,
+        name_id: u32,
+        records: &[CompactRecord],
+        empty_ext_id: Option<u32>,
+    ) -> bool {
+        let Some(eid) = empty_ext_id else {
+            return false;
+        };
+        if !self.overflow_entries.is_empty() {
+            if let Some(list) = self.overflow_entries.get(&name_id) {
+                return list
+                    .iter()
+                    .any(|&ord| records.get(ord as usize).is_some_and(|r| r.extension == eid));
+            }
+        }
+        (self.bucket_flags.get(name_id as usize).copied().unwrap_or(0) & CSR_BUCKET_HAS_EMPTY_EXT)
+            != 0
+    }
+
     /// 原地复用 `name_entries_off` 完成计数、前缀和与游标写入，并按 `(parent_hidden ASC, record_adj DESC, ordinal ASC)` 预排每个桶。
     fn rebuild(
         &mut self,
@@ -671,9 +871,11 @@ impl CsrTable {
         slots: usize,
         names: &StringPool,
         parents: &StringPool,
+        extensions: &StringPool,
         raw_paths: &StringPool,
         parent_meta: &[u8],
     ) {
+        let empty_ext_id = extensions.find("");
         self.overflow_entries.clear();
         self.has_base_mutations = false;
         self.base_records_len = records.len();
@@ -681,6 +883,9 @@ impl CsrTable {
         self.name_entries_off.clear();
         self.name_entries_off.resize(slots + 2, 0);
         for record in records {
+            if record.is_tombstone() {
+                continue;
+            }
             if let Some(slot) = self.name_entries_off.get_mut(record.name as usize + 2) {
                 *slot += 1;
             }
@@ -692,13 +897,17 @@ impl CsrTable {
             *slot = total;
         }
 
+        let live_total = total as usize;
         self.name_entries.clear();
-        if self.name_entries.capacity() < records.len() {
+        if self.name_entries.capacity() < live_total {
             self.name_entries
-                .reserve_exact(records.len() - self.name_entries.capacity());
+                .reserve_exact(live_total - self.name_entries.capacity());
         }
-        self.name_entries.resize(records.len(), 0);
+        self.name_entries.resize(live_total, 0);
         for (ordinal, record) in records.iter().enumerate() {
+            if record.is_tombstone() {
+                continue;
+            }
             if let Some(cursor) = self.name_entries_off.get_mut(record.name as usize + 1) {
                 self.name_entries[*cursor as usize] = ordinal as u32;
                 *cursor += 1;
@@ -708,8 +917,8 @@ impl CsrTable {
 
         self.non_hidden_len.clear();
         self.non_hidden_len.resize(slots, 0);
-        self.bucket_has_dir.clear();
-        self.bucket_has_dir.resize(slots, 0);
+        self.bucket_flags.clear();
+        self.bucket_flags.resize(slots, 0);
 
         let mut sort_buf: Vec<u64> = Vec::new();
         for name_id in 0..slots {
@@ -725,7 +934,14 @@ impl CsrTable {
                 let (_, parent_hidden) =
                     record_parent_meta_fast(rec, parents, raw_paths, parent_meta);
                 self.non_hidden_len[name_id] = u32::from(!parent_hidden);
-                self.bucket_has_dir[name_id] = u8::from(rec.is_dir);
+                let mut flags = 0u8;
+                if rec.is_dir {
+                    flags |= CSR_BUCKET_HAS_DIR;
+                }
+                if empty_ext_id == Some(rec.extension) {
+                    flags |= CSR_BUCKET_HAS_EMPTY_EXT;
+                }
+                self.bucket_flags[name_id] = flags;
                 continue;
             }
 
@@ -733,11 +949,15 @@ impl CsrTable {
                 .get(name_id as u32)
                 .is_some_and(crate::search::ranking::is_app_bundle_name);
             let mut has_dir = false;
+            let mut has_empty_ext = false;
             sort_buf.clear();
             for &ord in &self.name_entries[start..end] {
                 let rec = &records[ord as usize];
                 if rec.is_dir {
                     has_dir = true;
+                }
+                if empty_ext_id == Some(rec.extension) {
+                    has_empty_ext = true;
                 }
                 let (depth, parent_hidden) =
                     record_parent_meta_fast(rec, parents, raw_paths, parent_meta);
@@ -756,7 +976,14 @@ impl CsrTable {
                 }
             }
             self.non_hidden_len[name_id] = non_hidden;
-            self.bucket_has_dir[name_id] = u8::from(has_dir);
+            let mut flags = 0u8;
+            if has_dir {
+                flags |= CSR_BUCKET_HAS_DIR;
+            }
+            if has_empty_ext {
+                flags |= CSR_BUCKET_HAS_EMPTY_EXT;
+            }
+            self.bucket_flags[name_id] = flags;
         }
     }
 
@@ -809,9 +1036,27 @@ impl CsrTable {
         }
     }
 
+    fn remove_record(&mut self, name_id: u32, ordinal: u32) {
+        if (ordinal as usize) < self.base_records_len {
+            self.has_base_mutations = true;
+        }
+        if !self.overflow_entries.contains_key(&name_id) {
+            let base = self.base_slice(name_id).to_vec();
+            self.overflow_entries.insert(name_id, base);
+        }
+        if let Some(list) = self.overflow_entries.get_mut(&name_id) {
+            if let Some(pos) = list.iter().position(|&o| o == ordinal) {
+                list.swap_remove(pos);
+            }
+        }
+    }
+
     fn rebuild_overflow(&mut self, records: &[CompactRecord]) {
         self.overflow_entries.clear();
         for (offset, record) in records[self.base_records_len..].iter().enumerate() {
+            if record.is_tombstone() {
+                continue;
+            }
             let ordinal = (self.base_records_len + offset) as u32;
             self.append_record(record.name, ordinal);
         }
@@ -834,7 +1079,7 @@ impl CsrTable {
         self.name_entries_off.capacity() * 4
             + self.name_entries.capacity() * 4
             + self.non_hidden_len.capacity() * 4
-            + self.bucket_has_dir.capacity()
+            + self.bucket_flags.capacity()
             + overflow_bytes
     }
 }
@@ -938,6 +1183,9 @@ impl ParentCsr {
 
         let mut pooled_count = 0usize;
         for (ordinal, record) in records.iter().enumerate() {
+            if record.is_tombstone() {
+                continue;
+            }
             if record.raw_path {
                 self.raw_path_ordinals.push(ordinal as u32);
             } else if let Some(slot) = self.parent_entries_off.get_mut(record.path as usize + 2) {
@@ -959,6 +1207,9 @@ impl ParentCsr {
         }
         self.parent_entries.resize(pooled_count, 0);
         for (ordinal, record) in records.iter().enumerate() {
+            if record.is_tombstone() {
+                continue;
+            }
             if !record.raw_path {
                 if let Some(cursor) = self.parent_entries_off.get_mut(record.path as usize + 1) {
                     self.parent_entries[*cursor as usize] = ordinal as u32;
@@ -977,6 +1228,18 @@ impl ParentCsr {
             let right_str = parents.get(right).unwrap_or("");
             cmp_folded_str(left_str, right_str).then_with(|| left.cmp(&right))
         });
+    }
+
+    fn remove_record(&mut self, parent_id: u32, ordinal: u32, raw_path: bool) {
+        if raw_path {
+            if let Some(pos) = self.raw_path_ordinals.iter().position(|&o| o == ordinal) {
+                self.raw_path_ordinals.swap_remove(pos);
+            }
+        } else if let Some(list) = self.overflow_entries.get_mut(&parent_id) {
+            if let Some(pos) = list.iter().position(|&o| o == ordinal) {
+                list.swap_remove(pos);
+            }
+        }
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -1011,6 +1274,10 @@ pub(crate) struct QueryIndex {
     parent_meta: Vec<u8>,
     /// 静态上界有序多级索引表（按 `static_exact_key` 排序 + 首字节/扩展名/精确名加速结构）。
     ranked: std::sync::Mutex<Option<std::sync::Arc<RankedIndex>>>,
+    /// 增量变更名字覆盖集：延迟失效期间仅在此记录增删改涉及的 `name_id`，与基线 `RankedIndex` 隔离求值。
+    overlay_names: Vec<u32>,
+    /// `overlay_names` 的 O(1) 位图索引；基线扫描凭此跳过已被覆盖集接管的槽位。
+    overlay_bitset: Vec<u64>,
     /// 仅缓存“小写折叠后与原串不同”的非 ASCII 名字；CJK 小写恒等，不再复制一份。
     folded_non_ascii: std::collections::HashMap<u32, Box<str>>,
 }
@@ -1026,6 +1293,8 @@ impl Default for QueryIndex {
             signature_ready: Vec::new(),
             parent_meta: Vec::new(),
             ranked: std::sync::Mutex::new(None),
+            overlay_names: Vec::new(),
+            overlay_bitset: Vec::new(),
             folded_non_ascii: std::collections::HashMap::new(),
         }
     }
@@ -1036,6 +1305,7 @@ impl QueryIndex {
         records: &[CompactRecord],
         names: &crate::string_pool::StringPool,
         parents: &crate::string_pool::StringPool,
+        extensions: &crate::string_pool::StringPool,
         raw_paths: &crate::string_pool::StringPool,
     ) -> Self {
         let mut index = Self::default();
@@ -1060,7 +1330,15 @@ impl QueryIndex {
         }
 
         let mut table = CsrTable::default();
-        table.rebuild(records, slots, names, parents, raw_paths, &index.parent_meta);
+        table.rebuild(
+            records,
+            slots,
+            names,
+            parents,
+            extensions,
+            raw_paths,
+            &index.parent_meta,
+        );
         let _ = index.csr.set(table);
         index
     }
@@ -1072,6 +1350,7 @@ impl QueryIndex {
         slots: usize,
         names: &StringPool,
         parents: &StringPool,
+        extensions: &StringPool,
         raw_paths: &StringPool,
     ) -> &CsrTable {
         self.csr.get_or_init(|| {
@@ -1081,7 +1360,15 @@ impl QueryIndex {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
                 .unwrap_or_default();
-            table.rebuild(records, slots, names, parents, raw_paths, &self.parent_meta);
+            table.rebuild(
+                records,
+                slots,
+                names,
+                parents,
+                extensions,
+                raw_paths,
+                &self.parent_meta,
+            );
             table
         })
     }
@@ -1249,6 +1536,10 @@ impl QueryIndex {
     }
 
     fn clear_name(&mut self, name_id: u32) {
+        self.clear_name_with_policy(name_id, false);
+    }
+
+    fn clear_name_with_policy(&mut self, name_id: u32, defer_ranked: bool) {
         let slot = name_id as usize;
         if let Some(signature) = self.signatures.get_mut(slot) {
             *signature = crate::string_pool::NameSignature::default();
@@ -1261,15 +1552,63 @@ impl QueryIndex {
         if let Some(csr) = self.csr.get_mut() {
             csr.clear_name(name_id);
         }
-        self.invalidate_ranked();
+        if defer_ranked && self.has_ranked() {
+            self.mark_overlay_name(name_id);
+            if self.overlay_names.len() > OVERLAY_COMPACT_LIMIT {
+                self.invalidate_ranked();
+            }
+        } else {
+            self.invalidate_ranked();
+        }
     }
 
-    fn invalidate_ranked(&self) {
-        let mut ranked = self
+    #[inline]
+    fn has_ranked(&mut self) -> bool {
+        self.ranked
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_overlay(&self) -> bool {
+        !self.overlay_names.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn overlay_names(&self) -> &[u32] {
+        &self.overlay_names
+    }
+
+    #[inline]
+    pub(crate) fn is_overlay_name(&self, name_id: u32) -> bool {
+        let slot = name_id as usize;
+        self.overlay_bitset
+            .get(slot / 64)
+            .is_some_and(|word| (word & (1u64 << (slot % 64))) != 0)
+    }
+
+    fn mark_overlay_name(&mut self, name_id: u32) {
+        if self.is_overlay_name(name_id) {
+            return;
+        }
+        let slot = name_id as usize;
+        let word = slot / 64;
+        if word >= self.overlay_bitset.len() {
+            self.overlay_bitset.resize(word + 1, 0);
+        }
+        self.overlay_bitset[word] |= 1u64 << (slot % 64);
+        self.overlay_names.push(name_id);
+    }
+
+    fn invalidate_ranked(&mut self) {
+        let ranked = self
             .ranked
-            .lock()
+            .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *ranked = None;
+        self.overlay_names.clear();
+        self.overlay_bitset.clear();
     }
 
     /// 仅为本批次新注册的记录补算签名与父目录元数据；`RankedIndex` 随变更按需惰性失效，避免独占写锁耗时。
@@ -1343,6 +1682,8 @@ impl QueryIndex {
             + self.signatures.capacity() * std::mem::size_of::<crate::string_pool::NameSignature>()
             + self.signature_ready.capacity() * 8
             + self.parent_meta.capacity()
+            + self.overlay_names.capacity() * 4
+            + self.overlay_bitset.capacity() * 8
             + folded_bytes
             + ranked_bytes
     }
@@ -1350,6 +1691,7 @@ impl QueryIndex {
 
 pub struct CompactIndex {
     records: Vec<CompactRecord>,
+    tombstone_count: usize,
     names: StringPool,
     parents: StringPool,
     extensions: StringPool,
@@ -1361,6 +1703,7 @@ impl Default for CompactIndex {
     fn default() -> Self {
         Self {
             records: Vec::new(),
+            tombstone_count: 0,
             names: StringPool::default(),
             parents: StringPool::default(),
             extensions: StringPool::default(),
@@ -1450,15 +1793,35 @@ impl<'a> From<&'a FileEntry> for BorrowedFileEntry<'a> {
 #[derive(Default)]
 struct CompiledPathMatcher {
     subtree_parents: Vec<bool>,
+    fast_subtree_pids: Option<Vec<u32>>,
     exact_parents: Vec<bool>,
     exact_ids: HashSet<(u32, u32)>,
     raw_matches: Vec<bool>,
 }
 
 impl CompiledPathMatcher {
+    fn new_empty() -> Self {
+        Self {
+            subtree_parents: Vec::new(),
+            fast_subtree_pids: None,
+            exact_parents: Vec::new(),
+            exact_ids: HashSet::new(),
+            raw_matches: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn has_subtree(&self) -> bool {
+        !self.subtree_parents.is_empty()
+            || self
+                .fast_subtree_pids
+                .as_ref()
+                .is_some_and(|pids| !pids.is_empty())
+    }
+
     #[inline]
     fn is_empty(&self) -> bool {
-        self.subtree_parents.is_empty()
+        !self.has_subtree()
             && self.exact_ids.is_empty()
             && self.raw_matches.is_empty()
     }
@@ -1468,7 +1831,11 @@ impl CompiledPathMatcher {
         if record.raw_path {
             marked(&self.raw_matches, record.path)
         } else {
-            marked(&self.subtree_parents, record.path)
+            let subtree_hit = match self.fast_subtree_pids {
+                Some(ref pids) => pids.binary_search(&record.path).is_ok(),
+                None => marked(&self.subtree_parents, record.path),
+            };
+            subtree_hit
                 || (marked(&self.exact_parents, record.path)
                     && self.exact_ids.contains(&(record.path, record.name)))
         }
@@ -1572,6 +1939,13 @@ impl CompactIndex {
     }
 
     fn release(&mut self, record: CompactRecord) {
+        self.release_with_policy(record, false);
+    }
+
+    fn release_with_policy(&mut self, record: CompactRecord, defer_ranked: bool) {
+        if record.is_tombstone() {
+            return;
+        }
         self.names.release(record.name);
         self.extensions.release(record.extension);
         if record.raw_path {
@@ -1581,6 +1955,7 @@ impl CompactIndex {
             if self.parents.ref_count(record.path) == 0 {
                 if let Some(index) = self.query_index.get_mut() {
                     index.clear_parent(record.path);
+                    index.invalidate_parent_csr();
                 }
             }
         }
@@ -1588,7 +1963,7 @@ impl CompactIndex {
         // 否则下一次查询会把新名字当成旧名字的缓存。
         if self.names.ref_count(record.name) == 0 {
             if let Some(index) = self.query_index.get_mut() {
-                index.clear_name(record.name);
+                index.clear_name_with_policy(record.name, defer_ranked);
             }
         }
     }
@@ -1600,10 +1975,72 @@ impl CompactIndex {
         }
     }
 
+    fn tombstone_ordinal(&mut self, ordinal: usize) {
+        let old = self.records[ordinal];
+        if old.is_tombstone() {
+            return;
+        }
+        self.records[ordinal].name = TOMBSTONE_NAME_ID;
+        self.tombstone_count += 1;
+        let defer_ranked = self.records.len() > TOMBSTONE_DEFER_MIN_RECORDS;
+        if let Some(qi) = self.query_index.get_mut() {
+            let mut need_invalidate_csr = false;
+            if let Some(csr) = qi.csr.get_mut() {
+                csr.remove_record(old.name, ordinal as u32);
+                need_invalidate_csr = csr.overflow_entries.len() > 8_192;
+            }
+            if need_invalidate_csr {
+                qi.invalidate_csr();
+            }
+            if defer_ranked && qi.has_ranked() {
+                qi.mark_overlay_name(old.name);
+                if qi.overlay_names.len() > OVERLAY_COMPACT_LIMIT {
+                    qi.invalidate_ranked();
+                }
+            } else {
+                qi.invalidate_ranked();
+            }
+            if let Some(pcsr) = qi.parent_csr.get_mut() {
+                pcsr.remove_record(old.path, ordinal as u32, old.raw_path);
+            }
+        }
+        self.release_with_policy(old, defer_ranked);
+    }
+
+    #[inline]
+    fn should_compact_tombstones(&self) -> bool {
+        self.tombstone_count > 0
+            && (self.records.len() <= TOMBSTONE_DEFER_MIN_RECORDS
+                || self.tombstone_count >= TOMBSTONE_COMPACT_ABS
+                || self.tombstone_count.saturating_mul(8) >= self.records.len())
+    }
+
+    pub(crate) fn compact_tombstones(&mut self) {
+        if self.tombstone_count == 0 {
+            return;
+        }
+        self.records.retain(|record| !record.is_tombstone());
+        self.tombstone_count = 0;
+        if let Some(qi) = self.query_index.get_mut() {
+            qi.invalidate_csr();
+            qi.invalidate_parent_csr();
+            qi.invalidate_ranked();
+        }
+    }
+
+    #[inline]
+    fn maybe_compact_tombstones(&mut self) {
+        if self.should_compact_tombstones() {
+            self.compact_tombstones();
+        }
+    }
+
     fn on_records_appended(&mut self, base_ordinal: usize, added: &[CompactRecord]) {
         if added.is_empty() {
             return;
         }
+        let defer_ranked =
+            self.records.len().max(base_ordinal + added.len()) > TOMBSTONE_DEFER_MIN_RECORDS;
         let Self {
             query_index,
             names,
@@ -1612,7 +2049,16 @@ impl CompactIndex {
         } = self;
         if let Some(index) = query_index.get_mut() {
             index.register_records(added, names, parents);
-            index.invalidate_ranked();
+            if defer_ranked && index.has_ranked() {
+                for record in added {
+                    index.mark_overlay_name(record.name);
+                }
+                if index.overlay_names.len() > OVERLAY_COMPACT_LIMIT {
+                    index.invalidate_ranked();
+                }
+            } else {
+                index.invalidate_ranked();
+            }
             if let Some(csr) = index.csr.get_mut() {
                 for (offset, record) in added.iter().enumerate() {
                     csr.append_record(record.name, (base_ordinal + offset) as u32);
@@ -1669,13 +2115,20 @@ impl CompactIndex {
 
     fn ensure_query_index(&self) -> &QueryIndex {
         let index = self.query_index.get_or_init(|| {
-            QueryIndex::build(&self.records, &self.names, &self.parents, &self.raw_paths)
+            QueryIndex::build(
+                &self.records,
+                &self.names,
+                &self.parents,
+                &self.extensions,
+                &self.raw_paths,
+            )
         });
         index.ensure_csr(
             &self.records,
             self.names.slot_len(),
             &self.names,
             &self.parents,
+            &self.extensions,
             &self.raw_paths,
         );
         index
@@ -1719,6 +2172,11 @@ impl CompactIndex {
     pub fn warm_query_index(&self) {
         let _ = self.ensure_query_index();
         let _ = self.ranked_index();
+    }
+
+    #[doc(hidden)]
+    pub fn debug_ranked_identity(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.ranked_index()) as usize
     }
 
     #[inline]
@@ -1813,13 +2271,16 @@ impl CompactIndex {
     }
 
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.records.len().saturating_sub(self.tombstone_count)
     }
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.len() == 0
     }
 
     fn record_view(&self, record: &CompactRecord) -> Option<EntryView<'_>> {
+        if record.is_tombstone() {
+            return None;
+        }
         let path = if record.raw_path {
             self.raw_paths.get(record.path)?
         } else {
@@ -1842,21 +2303,27 @@ impl CompactIndex {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (EntryId, EntryView<'_>)> {
-        self.records.iter().enumerate().map(|(ordinal, record)| {
-            (
-                EntryId(ordinal),
-                self.record_view(record).expect("valid compact reference"),
-            )
-        })
+        self.records
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, record)| {
+                self.record_view(record)
+                    .map(|view| (EntryId(ordinal), view))
+            })
     }
 
     pub fn names(&self) -> impl Iterator<Item = (EntryId, &str)> {
-        self.records.iter().enumerate().map(|(ordinal, record)| {
-            (
-                EntryId(ordinal),
-                self.names.get(record.name).expect("valid name reference"),
-            )
-        })
+        self.records
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, record)| {
+                if record.is_tombstone() {
+                    return None;
+                }
+                self.names
+                    .get(record.name)
+                    .map(|name| (EntryId(ordinal), name))
+            })
     }
 
     pub fn records(&self) -> &[CompactRecord] {
@@ -2008,6 +2475,35 @@ impl CompactIndex {
         if exact_ids.is_empty() && !raw_matches.iter().any(|&matched| matched) {
             return 0;
         }
+        if self.records.len() > TOMBSTONE_DEFER_MIN_RECORDS
+            && self.raw_paths.len() == 0
+            && self
+                .query_index
+                .get()
+                .and_then(|qi| qi.csr.get())
+                .is_some()
+        {
+            let mut matched_ordinals = Vec::new();
+            if let Some(csr) = self.query_index.get().and_then(|qi| qi.csr.get()) {
+                for &(pid, nid) in &exact_ids {
+                    for &ord in csr.entries(nid) {
+                        if let Some(rec) = self.records.get(ord as usize) {
+                            if !rec.is_tombstone() && !rec.raw_path && rec.path == pid {
+                                matched_ordinals.push(ord as usize);
+                            }
+                        }
+                    }
+                }
+            }
+            matched_ordinals.sort_unstable();
+            matched_ordinals.dedup();
+            let removed = matched_ordinals.len();
+            for ord in matched_ordinals {
+                self.tombstone_ordinal(ord);
+            }
+            self.maybe_compact_tombstones();
+            return removed;
+        }
         let (removed, first_removed) = self.remove_records_matching(|_, record| {
             if record.raw_path {
                 marked(&raw_matches, record.path)
@@ -2025,7 +2521,9 @@ impl CompactIndex {
         &mut self,
         mut predicate: impl FnMut(EntryView<'_>) -> bool,
     ) -> (usize, Option<usize>) {
-        self.remove_records_matching(|index, record| predicate(index.record_view(record).unwrap()))
+        self.remove_records_matching(|index, record| {
+            index.record_view(record).is_some_and(&mut predicate)
+        })
     }
 
     fn remove_records_matching(
@@ -2033,14 +2531,23 @@ impl CompactIndex {
         mut predicate: impl FnMut(&Self, &CompactRecord) -> bool,
     ) -> (usize, Option<usize>) {
         let mut retained = 0;
+        let mut removed = 0;
         let mut first_removed = None;
         let count = self.records.len();
         for ordinal in 0..count {
             let record = self.records[ordinal];
+            if record.is_tombstone() {
+                self.tombstone_count -= 1;
+                if first_removed.is_none() {
+                    first_removed = Some(ordinal);
+                }
+                continue;
+            }
             if predicate(self, &record) {
                 if first_removed.is_none() {
                     first_removed = Some(ordinal);
                 }
+                removed += 1;
                 self.release(record);
             } else {
                 self.records[retained] = record;
@@ -2048,7 +2555,7 @@ impl CompactIndex {
             }
         }
         self.records.truncate(retained);
-        (count - retained, first_removed)
+        (removed, first_removed)
     }
 
     pub fn add_entries(&mut self, entries: Vec<FileEntry>) -> Result<(), IndexError> {
@@ -2107,6 +2614,9 @@ impl CompactIndex {
         let mut staged = Vec::new();
         for ordinal in 0..self.records.len() {
             let record = self.records[ordinal];
+            if record.is_tombstone() {
+                continue;
+            }
             if record.raw_path {
                 if !raw_affected[record.path as usize] {
                     continue;
@@ -2135,6 +2645,7 @@ impl CompactIndex {
             }
         }
         let count = staged.len();
+        let defer_ranked = self.records.len() > TOMBSTONE_DEFER_MIN_RECORDS;
         for (ordinal, record) in staged {
             let previous = std::mem::replace(&mut self.records[ordinal], record);
             let parent_or_raw_changed =
@@ -2154,9 +2665,17 @@ impl CompactIndex {
                 if need_invalidate_csr {
                     index.invalidate_csr();
                 }
-                index.invalidate_ranked();
+                if defer_ranked && index.has_ranked() {
+                    index.mark_overlay_name(previous.name);
+                    index.mark_overlay_name(record.name);
+                    if index.overlay_names.len() > OVERLAY_COMPACT_LIMIT {
+                        index.invalidate_ranked();
+                    }
+                } else {
+                    index.invalidate_ranked();
+                }
             }
-            self.release(previous);
+            self.release_with_policy(previous, defer_ranked);
             let parent_changed =
                 !record.raw_path && (previous.raw_path || previous.path != record.path);
             if previous.name != record.name || parent_changed || parent_or_raw_changed {
@@ -2206,6 +2725,7 @@ impl CompactIndex {
     }
 
     fn rebase_in_place(&mut self, old_clean: &str, new_clean: &str) -> Result<usize, IndexError> {
+        self.compact_tombstones();
         let case_insensitive = cfg!(target_os = "macos");
         let old_prefix = format!("{old_clean}/");
         let new_prefix = format!("{new_clean}/");
@@ -2453,19 +2973,65 @@ impl CompactIndex {
     /// - `exact_ids` 将单路径精确匹配预解析为 `(parent_id, name_id)` 整数对，消除同目录存活文件的字符串比对。
     fn compile_path_matcher(&self, paths: &[String]) -> CompiledPathMatcher {
         if paths.is_empty() {
-            return CompiledPathMatcher::default();
+            return CompiledPathMatcher::new_empty();
         }
         let prefixes: Vec<String> = paths.iter().map(|path| format!("{path}/")).collect();
         let any_trailing_slash = paths.iter().any(|path| path.ends_with('/'));
-        let prefix_set: HashSet<&str> = prefixes.iter().map(String::as_str).collect();
-        let subtree_parents = self.parents.matching_ids(|parent| {
-            if any_trailing_slash {
-                prefixes.iter().any(|prefix| parent.starts_with(prefix))
-            } else {
-                touches_path(parent, &prefix_set)
+        let mut subtree_parents = Vec::new();
+        let mut fast_subtree_pids: Option<Vec<u32>> = None;
+
+        if !any_trailing_slash
+            && self.raw_paths.len() == 0
+            && paths.len() <= 64
+            && paths.iter().all(|p| p.is_ascii())
+        {
+            if let Some(pcsr) = self.query_index.get().and_then(|qi| qi.parent_csr.get()) {
+                let mut pids = Vec::new();
+                for prefix in &prefixes {
+                    let prefix_lower = prefix.to_ascii_lowercase();
+                    let start = pcsr.sorted_parent_ids.partition_point(|&pid| {
+                        let p = self.parents.get(pid).unwrap_or("");
+                        cmp_folded_str(p, &prefix_lower) == std::cmp::Ordering::Less
+                    });
+                    for &pid in &pcsr.sorted_parent_ids[start..] {
+                        let Some(p) = self.parents.get(pid) else {
+                            break;
+                        };
+                        let in_range = if p.is_ascii() {
+                            p.len() >= prefix_lower.len()
+                                && p.as_bytes()[..prefix_lower.len()]
+                                    .eq_ignore_ascii_case(prefix_lower.as_bytes())
+                        } else {
+                            crate::cjk::fold_cow(p).starts_with(&prefix_lower)
+                        };
+                        if !in_range {
+                            break;
+                        }
+                        if p.starts_with(prefix.as_str()) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+                if pids.len() > 1 {
+                    pids.sort_unstable();
+                    pids.dedup();
+                }
+                fast_subtree_pids = Some(pids);
             }
-        });
-        let has_subtree = subtree_parents.iter().any(|&matched| matched);
+        }
+        if fast_subtree_pids.is_none() {
+            let prefix_set: HashSet<&str> = prefixes.iter().map(String::as_str).collect();
+            let scanned = self.parents.matching_ids(|parent| {
+                if any_trailing_slash {
+                    prefixes.iter().any(|prefix| parent.starts_with(prefix))
+                } else {
+                    touches_path(parent, &prefix_set)
+                }
+            });
+            if scanned.iter().any(|&matched| matched) {
+                subtree_parents = scanned;
+            }
+        }
 
         let mut exact_parents: Vec<bool> = Vec::new();
         let mut exact_ids: HashSet<(u32, u32)> = HashSet::with_capacity(paths.len());
@@ -2484,6 +3050,7 @@ impl CompactIndex {
         }
 
         let raw_matches = if self.raw_paths.len() > 0 {
+            let prefix_set: HashSet<&str> = prefixes.iter().map(String::as_str).collect();
             let exact_set: HashSet<&str> = paths.iter().map(String::as_str).collect();
             self.raw_paths.matching_ids(|raw| {
                 exact_set.contains(raw)
@@ -2499,7 +3066,8 @@ impl CompactIndex {
         let has_raw = raw_matches.iter().any(|&matched| matched);
 
         CompiledPathMatcher {
-            subtree_parents: if has_subtree { subtree_parents } else { Vec::new() },
+            subtree_parents,
+            fast_subtree_pids,
             exact_parents,
             exact_ids,
             raw_matches: if has_raw { raw_matches } else { Vec::new() },
@@ -2516,41 +3084,152 @@ impl CompactIndex {
         let mut replacements = Vec::new();
         let rename_prefixes: Vec<_> = renames.iter().map(|(old, _)| format!("{old}/")).collect();
         if !renames.is_empty() {
-            let old_paths: Vec<&str> = renames.iter().map(|(old, _)| old.as_str()).collect();
-            let (affected_parents, affected_raw_paths) = self.affected_masks(&old_paths);
-            let mut rename_hints = InternHints::default();
-            for ordinal in 0..self.records.len() {
-                let record = self.records[ordinal];
-                let affected = if record.raw_path {
-                    marked(&affected_raw_paths, record.path)
-                } else {
-                    marked(&affected_parents, record.path)
+            let csr_ready = self
+                .query_index
+                .get()
+                .and_then(|qi| qi.csr.get())
+                .is_some();
+            let pcsr_ready = self
+                .query_index
+                .get()
+                .and_then(|qi| qi.parent_csr.get())
+                .is_some();
+
+            // 大索引且只有精确单条目重命名（无子树父目录、无 raw_path）时，直取 CSR 桶内候选，免去全表遍历。
+            let mut targeted_rename_ordinals: Option<Vec<usize>> = None;
+            if self.records.len() > TOMBSTONE_DEFER_MIN_RECORDS
+                && self.raw_paths.len() == 0
+                && renames.len() <= 16
+                && csr_ready
+                && pcsr_ready
+                && rename_prefixes.iter().all(|p| p.is_ascii())
+                && renames.iter().all(|(o, _)| !o.ends_with('/'))
+            {
+                let has_any_subtree = {
+                    let pcsr = self
+                        .query_index
+                        .get()
+                        .and_then(|qi| qi.parent_csr.get())
+                        .expect("checked pcsr_ready");
+                    rename_prefixes.iter().any(|prefix| {
+                        let prefix_lower = prefix.to_ascii_lowercase();
+                        let start = pcsr.sorted_parent_ids.partition_point(|&pid| {
+                            let p = self.parents.get(pid).unwrap_or("");
+                            cmp_folded_str(p, &prefix_lower) == std::cmp::Ordering::Less
+                        });
+                        pcsr.sorted_parent_ids[start..]
+                            .iter()
+                            .map_while(|&pid| {
+                                let p = self.parents.get(pid)?;
+                                let in_range = if p.is_ascii() {
+                                    p.len() >= prefix_lower.len()
+                                        && p.as_bytes()[..prefix_lower.len()]
+                                            .eq_ignore_ascii_case(prefix_lower.as_bytes())
+                                } else {
+                                    crate::cjk::fold_cow(p).starts_with(&prefix_lower)
+                                };
+                                in_range.then_some(p)
+                            })
+                            .any(|p| p.starts_with(prefix.as_str()))
+                    })
                 };
-                if !affected {
-                    continue;
-                }
-                let view = self.view(EntryId(ordinal)).unwrap();
-                let mut changed = None;
-                for ((old, new), prefix) in renames.iter().zip(&rename_prefixes) {
-                    let mut entry = match changed.take() {
-                        Some(entry) => entry,
-                        None if view.path_equals(old) || view.path_starts_with(prefix) => {
-                            view.materialize()
+                if !has_any_subtree {
+                    let csr = self
+                        .query_index
+                        .get()
+                        .and_then(|qi| qi.csr.get())
+                        .expect("checked csr_ready");
+                    let mut cands = Vec::new();
+                    for (old, _) in renames {
+                        let (old_parent, old_name) = split_path(old);
+                        if let (Some(pid), Some(nid)) =
+                            (self.parents.find(old_parent), self.names.find(old_name))
+                        {
+                            for &ord in csr.entries(nid) {
+                                if let Some(rec) = self.records.get(ord as usize) {
+                                    if !rec.is_tombstone() && !rec.raw_path && rec.path == pid {
+                                        cands.push(ord as usize);
+                                    }
+                                }
+                            }
                         }
-                        None => continue,
-                    };
-                    rewrite_rename(&mut entry, old, new, prefix);
-                    changed = Some(entry);
+                    }
+                    cands.sort_unstable();
+                    cands.dedup();
+                    targeted_rename_ordinals = Some(cands);
                 }
-                if let Some(entry) = changed {
-                    match self.acquire_borrowed_with_hints(
-                        &BorrowedFileEntry::from(&entry),
-                        &mut rename_hints,
-                    ) {
-                        Ok(record) => replacements.push((ordinal, record)),
-                        Err(error) => {
-                            self.release_all(replacements.into_iter().map(|(_, record)| record));
-                            return Err(error);
+            }
+
+            let mut rename_hints = InternHints::default();
+            if let Some(cands) = targeted_rename_ordinals {
+                for ordinal in cands {
+                    let Some(view) = self.view(EntryId(ordinal)) else {
+                        continue;
+                    };
+                    let mut changed = None;
+                    for ((old, new), prefix) in renames.iter().zip(&rename_prefixes) {
+                        let mut entry = match changed.take() {
+                            Some(entry) => entry,
+                            None if view.path_equals(old) || view.path_starts_with(prefix) => {
+                                view.materialize()
+                            }
+                            None => continue,
+                        };
+                        rewrite_rename(&mut entry, old, new, prefix);
+                        changed = Some(entry);
+                    }
+                    if let Some(entry) = changed {
+                        match self.acquire_borrowed_with_hints(
+                            &BorrowedFileEntry::from(&entry),
+                            &mut rename_hints,
+                        ) {
+                            Ok(record) => replacements.push((ordinal, record)),
+                            Err(error) => {
+                                self.release_all(replacements.into_iter().map(|(_, record)| record));
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let old_paths: Vec<&str> = renames.iter().map(|(old, _)| old.as_str()).collect();
+                let (affected_parents, affected_raw_paths) = self.affected_masks(&old_paths);
+                for ordinal in 0..self.records.len() {
+                    let record = self.records[ordinal];
+                    if record.is_tombstone() {
+                        continue;
+                    }
+                    let affected = if record.raw_path {
+                        marked(&affected_raw_paths, record.path)
+                    } else {
+                        marked(&affected_parents, record.path)
+                    };
+                    if !affected {
+                        continue;
+                    }
+                    let view = self.view(EntryId(ordinal)).unwrap();
+                    let mut changed = None;
+                    for ((old, new), prefix) in renames.iter().zip(&rename_prefixes) {
+                        let mut entry = match changed.take() {
+                            Some(entry) => entry,
+                            None if view.path_equals(old) || view.path_starts_with(prefix) => {
+                                view.materialize()
+                            }
+                            None => continue,
+                        };
+                        rewrite_rename(&mut entry, old, new, prefix);
+                        changed = Some(entry);
+                    }
+                    if let Some(entry) = changed {
+                        match self.acquire_borrowed_with_hints(
+                            &BorrowedFileEntry::from(&entry),
+                            &mut rename_hints,
+                        ) {
+                            Ok(record) => replacements.push((ordinal, record)),
+                            Err(error) => {
+                                self.release_all(replacements.into_iter().map(|(_, record)| record));
+                                return Err(error);
+                            }
                         }
                     }
                 }
@@ -2571,6 +3250,7 @@ impl CompactIndex {
                 }
             }
         }
+        let defer_ranked_renames = self.records.len() > TOMBSTONE_DEFER_MIN_RECORDS;
         for (ordinal, replacement) in replacements {
             let previous = std::mem::replace(&mut self.records[ordinal], replacement);
             let parent_or_raw_changed =
@@ -2590,9 +3270,17 @@ impl CompactIndex {
                 if need_invalidate_csr {
                     index.invalidate_csr();
                 }
-                index.invalidate_ranked();
+                if defer_ranked_renames && index.has_ranked() {
+                    index.mark_overlay_name(previous.name);
+                    index.mark_overlay_name(replacement.name);
+                    if index.overlay_names.len() > OVERLAY_COMPACT_LIMIT {
+                        index.invalidate_ranked();
+                    }
+                } else {
+                    index.invalidate_ranked();
+                }
             }
-            self.release(previous);
+            self.release_with_policy(previous, defer_ranked_renames);
             let parent_changed = !replacement.raw_path
                 && (previous.raw_path || previous.path != replacement.path);
             if previous.name != replacement.name || parent_changed || parent_or_raw_changed {
@@ -2700,39 +3388,164 @@ impl CompactIndex {
         let has_removes = !remove_matcher.is_empty();
         let has_upserts = !upsert_ids.is_empty() || !raw_upsert_mask.is_empty();
 
-        // 单遍扫描同时完成 excluded 剔除、removes 删除与 upsert 覆盖，彻底免除同目录存活文件的字符串比对；
-        // excluded 优先匹配且不计入返回的 removed 计数，保持与原有统计口径严格一致。
+        // 大索引优先走 O(1) CSR/ParentCsr 墓碑直删与延迟压缩，免去移动数十 MB 记录数组；
+        // 小索引仍保持就地紧凑移位，确保轻量变更直接保持密集序号。
         let mut first_removed: Option<usize> = None;
         let mut removed = 0usize;
         if has_excluded || has_removes || has_upserts {
-            let mut retained = 0usize;
-            let count = self.records.len();
-            for ordinal in 0..count {
-                let record = self.records[ordinal];
-                let drop_excluded = has_excluded && excluded_matcher.matches(&record);
-                let drop_removed = !drop_excluded
-                    && ((has_upserts
-                        && if record.raw_path {
-                            marked(&raw_upsert_mask, record.path)
-                        } else {
-                            marked(&upsert_parents, record.path)
-                                && upsert_ids.contains(&(record.path, record.name))
-                        })
-                        || (has_removes && remove_matcher.matches(&record)));
-                if drop_excluded || drop_removed {
-                    if first_removed.is_none() {
-                        first_removed = Some(ordinal);
+            if self.records.len() > TOMBSTONE_DEFER_MIN_RECORDS {
+                let csr_ready = self
+                    .query_index
+                    .get()
+                    .and_then(|qi| qi.csr.get())
+                    .is_some();
+                let pcsr_ready = self
+                    .query_index
+                    .get()
+                    .and_then(|qi| qi.parent_csr.get())
+                    .is_some();
+                let raw_needed = !excluded_matcher.raw_matches.is_empty()
+                    || !remove_matcher.raw_matches.is_empty()
+                    || !raw_upsert_mask.is_empty();
+                let can_targeted = csr_ready
+                    && (!excluded_matcher.has_subtree() || pcsr_ready)
+                    && (!remove_matcher.has_subtree() || pcsr_ready)
+                    && (!raw_needed || pcsr_ready);
+
+                if can_targeted {
+                    let mut cand_ordinals: Vec<u32> = Vec::new();
+                    if let Some(qi) = self.query_index.get() {
+                        if let Some(csr) = qi.csr.get() {
+                            for &(pid, nid) in excluded_matcher
+                                .exact_ids
+                                .iter()
+                                .chain(&remove_matcher.exact_ids)
+                                .chain(&upsert_ids)
+                            {
+                                for &ord in csr.entries(nid) {
+                                    if let Some(rec) = self.records.get(ord as usize) {
+                                        if !rec.is_tombstone() && !rec.raw_path && rec.path == pid {
+                                            cand_ordinals.push(ord);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(pcsr) = qi.parent_csr.get() {
+                            for matcher in [&excluded_matcher, &remove_matcher] {
+                                if matcher.has_subtree() {
+                                    if let Some(ref pids) = matcher.fast_subtree_pids {
+                                        for &pid in pids {
+                                            let (base, overflow) = pcsr.parent_slices(pid);
+                                            cand_ordinals.extend_from_slice(base);
+                                            cand_ordinals.extend_from_slice(overflow);
+                                        }
+                                    } else {
+                                        for (pid, &m) in matcher.subtree_parents.iter().enumerate() {
+                                            if m {
+                                                let (base, overflow) =
+                                                    pcsr.parent_slices(pid as u32);
+                                                cand_ordinals.extend_from_slice(base);
+                                                cand_ordinals.extend_from_slice(overflow);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if raw_needed {
+                                cand_ordinals.extend_from_slice(&pcsr.raw_path_ordinals);
+                            }
+                        }
                     }
-                    if drop_removed {
-                        removed += 1;
+                    cand_ordinals.sort_unstable();
+                    cand_ordinals.dedup();
+                    for ord in cand_ordinals {
+                        let ord_usize = ord as usize;
+                        let Some(&record) = self.records.get(ord_usize) else {
+                            continue;
+                        };
+                        if record.is_tombstone() {
+                            continue;
+                        }
+                        let drop_excluded = has_excluded && excluded_matcher.matches(&record);
+                        let drop_removed = !drop_excluded
+                            && ((has_upserts
+                                && if record.raw_path {
+                                    marked(&raw_upsert_mask, record.path)
+                                } else {
+                                    marked(&upsert_parents, record.path)
+                                        && upsert_ids.contains(&(record.path, record.name))
+                                })
+                                || (has_removes && remove_matcher.matches(&record)));
+                        if drop_excluded || drop_removed {
+                            if drop_removed {
+                                removed += 1;
+                            }
+                            self.tombstone_ordinal(ord_usize);
+                        }
                     }
-                    self.release(record);
                 } else {
-                    self.records[retained] = record;
-                    retained += 1;
+                    let count = self.records.len();
+                    for ordinal in 0..count {
+                        let record = self.records[ordinal];
+                        if record.is_tombstone() {
+                            continue;
+                        }
+                        let drop_excluded = has_excluded && excluded_matcher.matches(&record);
+                        let drop_removed = !drop_excluded
+                            && ((has_upserts
+                                && if record.raw_path {
+                                    marked(&raw_upsert_mask, record.path)
+                                } else {
+                                    marked(&upsert_parents, record.path)
+                                        && upsert_ids.contains(&(record.path, record.name))
+                                })
+                                || (has_removes && remove_matcher.matches(&record)));
+                        if drop_excluded || drop_removed {
+                            if drop_removed {
+                                removed += 1;
+                            }
+                            self.tombstone_ordinal(ordinal);
+                        }
+                    }
                 }
+            } else {
+                let mut retained = 0usize;
+                let count = self.records.len();
+                for ordinal in 0..count {
+                    let record = self.records[ordinal];
+                    if record.is_tombstone() {
+                        self.tombstone_count -= 1;
+                        if first_removed.is_none() {
+                            first_removed = Some(ordinal);
+                        }
+                        continue;
+                    }
+                    let drop_excluded = has_excluded && excluded_matcher.matches(&record);
+                    let drop_removed = !drop_excluded
+                        && ((has_upserts
+                            && if record.raw_path {
+                                marked(&raw_upsert_mask, record.path)
+                            } else {
+                                marked(&upsert_parents, record.path)
+                                    && upsert_ids.contains(&(record.path, record.name))
+                            })
+                            || (has_removes && remove_matcher.matches(&record)));
+                    if drop_excluded || drop_removed {
+                        if first_removed.is_none() {
+                            first_removed = Some(ordinal);
+                        }
+                        if drop_removed {
+                            removed += 1;
+                        }
+                        self.release(record);
+                    } else {
+                        self.records[retained] = record;
+                        retained += 1;
+                    }
+                }
+                self.records.truncate(retained);
             }
-            self.records.truncate(retained);
         }
 
         if let Some(first_removed) = first_removed {
@@ -2743,6 +3556,7 @@ impl CompactIndex {
         self.on_records_appended(base_ordinal, &additions);
         self.records.reserve_exact(added);
         self.records.extend(additions);
+        self.maybe_compact_tombstones();
         Ok((added, removed))
     }
 
@@ -2760,6 +3574,13 @@ impl CompactIndex {
 
         for ordinal in 0..count {
             let record = self.records[ordinal];
+            if record.is_tombstone() {
+                self.tombstone_count -= 1;
+                if first_removed.is_none() {
+                    first_removed = Some(ordinal);
+                }
+                continue;
+            }
             let keep_record = if record.raw_path {
                 let raw = self.raw_paths.get(record.path).unwrap_or("");
                 keep(raw, record.is_dir)
@@ -2828,7 +3649,12 @@ impl CompactIndex {
         let mut parents = self.parents.reference_counts();
         let mut extensions = self.extensions.reference_counts();
         let mut raw_paths = self.raw_paths.reference_counts();
+        let mut actual_tombstones = 0usize;
         for record in &self.records {
+            if record.is_tombstone() {
+                actual_tombstones += 1;
+                continue;
+            }
             self.record_view(record)
                 .ok_or(IndexError::InvalidReference)?;
             names[record.name as usize] += 1;
@@ -2839,6 +3665,9 @@ impl CompactIndex {
                 parents[record.path as usize] += 1;
             }
         }
+        if actual_tombstones != self.tombstone_count {
+            return Err(IndexError::InvalidReference);
+        }
         self.names.validate_references(&names)?;
         self.parents.validate_references(&parents)?;
         self.extensions.validate_references(&extensions)?;
@@ -2847,9 +3676,10 @@ impl CompactIndex {
 
     /// 编码为缓存负载，读取侧用 [`BorrowedCacheIndex`] 或 [`CacheIndex`] 解码。
     ///
-    /// 当四个字符串池均无空洞时直接借用 `&self.records` 序列化，免去 36MB 级记录数组克隆与 ID 重映射表分配。
+    /// 当四个字符串池均无空洞且无墓碑记录时直接借用 `&self.records` 序列化，免去 36MB 级记录数组克隆与 ID 重映射表分配。
     pub(crate) fn encode_cache(&self) -> Vec<u8> {
-        if self.names.is_dense()
+        if self.tombstone_count == 0
+            && self.names.is_dense()
             && self.parents.is_dense()
             && self.extensions.is_dense()
             && self.raw_paths.is_dense()
@@ -2870,6 +3700,7 @@ impl CompactIndex {
         let records: Vec<CompactRecord> = self
             .records
             .iter()
+            .filter(|record| !record.is_tombstone())
             .map(|record| CompactRecord {
                 name: name_ids[record.name as usize],
                 extension: extension_ids[record.extension as usize],
@@ -2964,6 +3795,7 @@ impl CompactIndex {
         }
         Ok(Self {
             records,
+            tombstone_count: 0,
             names: StringPool::from_cache(cache_names, names)?,
             parents: StringPool::from_cache(cache_parents, parents)?,
             extensions: StringPool::from_cache(cache_extensions, extensions)?,
@@ -3800,5 +4632,186 @@ mod tests {
         assert!(index.query_index.get().unwrap().ranked.lock().unwrap().is_none());
         let r3 = index.ranked_index();
         assert!(r3.ranked_names.contains(&index.names.find("beta.rs").unwrap()));
+    }
+
+    #[test]
+    fn columnar_signatures_match_row_contains_and_empty_ext_bucket() {
+        let make = |name: &str, path: &str, is_dir: bool| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            size: 10,
+            modified: 100,
+            created_at: 10,
+            extension: if is_dir {
+                String::new()
+            } else {
+                std::path::Path::new(name)
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            },
+        };
+        let mut entries = vec![
+            make("Makefile", "/Makefile", false),
+            make("noext", "/sub/noext", false),
+            make(".gitignore", "/.gitignore", false),
+            make("foo.", "/foo.", false),
+            make("開發文档.md", "/開發文档.md", false),
+            make("Cafe\u{0301}.txt", "/Cafe\u{0301}.txt", false),
+            make("a_b_c+d(1)[2]{3}@#.rs", "/a_b_c+d(1)[2]{3}@#.rs", false),
+        ];
+        for i in 0..200 {
+            entries.push(make(&format!("file_{i:04}.rs"), &format!("/d{i}/file_{i:04}.rs"), false));
+        }
+        let index = CompactIndex::from_entries(entries).unwrap();
+        let qi = index.query_index();
+        let ranked = index.ranked_index();
+
+        // 验证空扩展名桶精确包含无点号/仅前置点/空扩展条目
+        let empty_names: HashSet<&str> = ranked
+            .empty_ext_names
+            .iter()
+            .filter_map(|&id| index.name_text(id))
+            .collect();
+        assert!(empty_names.contains("Makefile"));
+        assert!(empty_names.contains("noext"));
+        assert!(empty_names.contains(".gitignore"));
+        assert!(empty_names.contains("foo."));
+        assert!(!empty_names.contains("file_0001.rs"));
+
+        let queries = [
+            "", "file", "file_00", "rs", ".rs", "+", "@#", "()", "[]", "{}", "kaifa",
+            "文档", "开发", "cafe", "foo", "z_missing", "ab", "0001", "git", "a_b",
+        ];
+        let words = ranked.col_sigs.words;
+        for q in queries {
+            let sub_req = crate::string_pool::NameSignature::from_substring_query(q);
+            let fuzzy_req = crate::string_pool::NameSignature::from_fuzzy_query(q);
+            for req in [sub_req, fuzzy_req] {
+                let plan = ColumnarQueryPlan::compile(&ranked.col_sigs, req);
+                for w in 0..words {
+                    let valid = if (w + 1) * 64 <= ranked.ranked_names.len() {
+                        u64::MAX
+                    } else {
+                        let rem = ranked.ranked_names.len() - w * 64;
+                        (1u64 << rem) - 1
+                    };
+                    let mask = plan.match_word(&ranked.col_sigs, w, valid);
+                    for bit in 0..64 {
+                        if (valid & (1u64 << bit)) == 0 {
+                            continue;
+                        }
+                        let rank_pos = w * 64 + bit;
+                        let name_id = ranked.ranked_names[rank_pos];
+                        let expected = qi.signature_at(name_id).contains(req);
+                        let actual = ((mask >> bit) & 1) != 0;
+                        assert_eq!(
+                            actual, expected,
+                            "columnar mismatch q={q:?} name={:?} req={:?}",
+                            index.name_text(name_id),
+                            req
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_index_tombstones_and_overlay_preserve_ranked_arc_and_roundtrip() {
+        let make = |name: &str, path: &str, size: u64, modified: u64, is_dir: bool| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            size,
+            modified,
+            created_at: 10,
+            extension: if is_dir {
+                String::new()
+            } else {
+                std::path::Path::new(name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_lowercase)
+                    .unwrap_or_default()
+            },
+        };
+
+        let count = 10_000usize;
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let dir = format!("/vol/d{:03}", i / 20);
+            let name = format!("item_{i:05}.rs");
+            entries.push(make(&name, &format!("{dir}/{name}"), 100 + i as u64, 1_000 + i as u64, false));
+        }
+
+        let mut index = CompactIndex::from_entries(entries).unwrap();
+        index.warm_query_index();
+        let ranked_ptr = std::sync::Arc::as_ptr(&index.ranked_index());
+
+        // 1. Single-file create
+        index
+            .apply_event_batch(
+                &[],
+                &[],
+                &[],
+                vec![make("created_overlay.md", "/vol/d000/created_overlay.md", 777, 9_999, false)],
+            )
+            .unwrap();
+        assert_eq!(index.len(), 10_001);
+        assert_eq!(index.tombstone_count, 0);
+        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+
+        // 2. Single-file edit (upsert)
+        index
+            .apply_event_batch(
+                &[],
+                &[],
+                &[],
+                vec![make("item_00042.rs", "/vol/d002/item_00042.rs", 9_999, 88_888, false)],
+            )
+            .unwrap();
+        assert_eq!(index.len(), 10_001);
+        assert!(index.tombstone_count >= 1);
+        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+
+        // 3. Single-file rename
+        index
+            .apply_event_batch(
+                &[("/vol/d000/item_00001.rs".into(), "/vol/d000/item_00001_renamed.rs".into())],
+                &[],
+                &[],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(index.len(), 10_001);
+        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+
+        // 4. Single-file delete -> tombstone deferred, RankedIndex Arc preserved
+        let (_, removed) = index
+            .apply_event_batch(&[], &[], &["/vol/d000/item_00002.rs".into()], vec![])
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(index.len(), 10_000);
+        assert!(index.tombstone_count >= 2);
+        assert_eq!(std::sync::Arc::as_ptr(&index.ranked_index()), ranked_ptr);
+        index.validate().unwrap();
+        assert!(index.query_index().has_overlay());
+
+        // Verify cache round-trip strips tombstones cleanly
+        let encoded = index.encode_cache();
+        let decoded: BorrowedCacheIndex<'_> = bitcode::decode(&encoded).unwrap();
+        let roundtrip = CompactIndex::from_borrowed_cache(decoded).unwrap();
+        roundtrip.validate().unwrap();
+        assert_eq!(roundtrip.len(), index.len());
+        assert_eq!(roundtrip.tombstone_count, 0);
+
+        // Verify explicit compaction drops tombstones to zero
+        index.compact_tombstones();
+        assert_eq!(index.tombstone_count, 0);
+        assert_eq!(index.len(), 10_000);
+        assert_eq!(index.records().len(), 10_000);
+        index.validate().unwrap();
     }
 }

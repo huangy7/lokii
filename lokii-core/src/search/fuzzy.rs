@@ -175,6 +175,36 @@ pub(crate) fn search_index_tokens_raw_with_sort(
     )
 }
 
+#[inline]
+fn is_ascii_subseq(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut ni = 0usize;
+    let first = needle[0];
+    if case_sensitive {
+        for &hb in haystack {
+            if hb == needle[ni] {
+                ni += 1;
+                if ni == needle.len() {
+                    return true;
+                }
+            }
+        }
+    } else {
+        let _ = first;
+        for &hb in haystack {
+            if hb.eq_ignore_ascii_case(&needle[ni]) {
+                ni += 1;
+                if ni == needle.len() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn search_index_tokens_inner(
     read: &CompactIndex,
     positive_tokens: &[super::filter::QueryToken],
@@ -212,7 +242,36 @@ fn search_index_tokens_inner(
     let req = crate::string_pool::NameSignature::from_fuzzy_query(&query_norm);
     let targets_hidden = positive_tokens.iter().any(|t| t.text.starts_with('.'));
     let rank_ctx = super::ranking::RecordRankContext::default();
+    let max_fuzzy_bonus: i64 = if !query_norm.contains('\\') {
+        (query_norm
+            .split_whitespace()
+            .map(|t| 10 + 26 * (t.chars().count() as u32))
+            .sum::<u32>()
+            .min(2000) as i64)
+            * 10
+    } else {
+        20_000
+    };
+    let ascii_atoms: Option<Vec<&[u8]>> = (query_norm.is_ascii() && !query_norm.contains('\\'))
+        .then(|| {
+            query_norm
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(str::as_bytes)
+                .collect()
+        });
     let score_name = |name: &str, folded: Option<&str>| {
+        if name.is_ascii() {
+            if let Some(ref atoms) = ascii_atoms {
+                let nb = name.as_bytes();
+                if !atoms
+                    .iter()
+                    .all(|atom| is_ascii_subseq(nb, atom, case_sensitive))
+                {
+                    return None;
+                }
+            }
+        }
         // 大小写无关模式下直接复用 QueryIndex 预缓存的非 ASCII 折叠串（已完成 NFC 合成与繁简转换），
         // 避免对每个 macOS NFD 文件名重复做堆分配归一化；ASCII 名直接借用原串保留驼峰边界奖励。
         let name_target: std::borrow::Cow<'_, str> = if !case_sensitive {
@@ -239,60 +298,199 @@ fn search_index_tokens_inner(
     let query_index = read.query_index();
     let records = read.records();
     let matches: Vec<_> = if sort != super::SearchSort::Relevance {
-        let eval_custom_chunk = |ids: &[u32],
-                                 floor: Option<&std::sync::atomic::AtomicU64>|
-         -> super::top_k::TopK<'_, u64> {
-            let mut local = super::top_k::TopK::new(max_results);
-            let mut path = String::new();
-            let mut floor_cache = floor.map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
-            for &name_id in ids {
-                if !query_index.signature_at(name_id).contains(req) {
-                    continue;
-                }
-                let entries = query_index.entries(name_id);
-                if entries.is_empty() {
-                    continue;
-                }
-                let Some(name) = read.name_text(name_id) else {
-                    continue;
-                };
-                let folded = if ranked.name_meta[name_id as usize].is_ascii() {
-                    None
-                } else {
-                    query_index.folded(name_id)
-                };
-                if score_name(name, folded).is_none() {
-                    continue;
-                }
-                for &ordinal in entries {
-                    let ord_usize = ordinal as usize;
-                    let Some(record) = records.get(ord_usize) else {
-                        continue;
-                    };
-                    let key = super::sort_key_for_record(record, sort);
-                    if key < floor_cache {
-                        continue;
-                    }
-                    if let Some(worst) = local.worst() {
-                        if key < worst.score || (key == worst.score && name > worst.name()) {
+        if raw_order_excluding.is_none() {
+            super::rank_unique_names_sorted(
+                read,
+                filter,
+                max_results,
+                req,
+                sort,
+                |name, folded| score_name(name, folded).is_some(),
+            )
+            .into_iter()
+            .map(|candidate| (candidate.ordinal, 1.0f64, 0u32))
+            .collect()
+        } else {
+            let seen = raw_order_excluding.unwrap();
+            let has_overlay = query_index.has_overlay();
+            let eval_custom_chunk = |ids: &[u32],
+                                     skip_overlay: bool,
+                                     floor: Option<&std::sync::atomic::AtomicU64>|
+             -> super::top_k::TopK<'_, u64> {
+                let mut local = super::top_k::TopK::new(max_results);
+                let mut path = String::new();
+                let mut floor_cache =
+                    floor.map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+                for &name_id in ids {
+                    if skip_overlay {
+                        if has_overlay && query_index.is_overlay_name(name_id) {
                             continue;
                         }
-                    }
-                    if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                    } else if !query_index.is_ready(name_id) {
                         continue;
                     }
-                    let Some(view) = read.view(crate::compact_index::EntryId(ord_usize)) else {
+                    if !query_index.signature_at(name_id).contains(req) {
+                        continue;
+                    }
+                    let entries = query_index.entries(name_id);
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    let Some(name) = read.name_text(name_id) else {
                         continue;
                     };
-                    if let Some(seen) = raw_order_excluding {
+                    let folded = if name.is_ascii() {
+                        None
+                    } else {
+                        query_index.folded(name_id)
+                    };
+                    if score_name(name, folded).is_none() {
+                        continue;
+                    }
+                    for &ordinal in entries {
+                        let ord_usize = ordinal as usize;
+                        let Some(record) = records.get(ord_usize) else {
+                            continue;
+                        };
+                        if record.is_tombstone() {
+                            continue;
+                        }
+                        let key = super::sort_key_for_record(record, sort);
+                        if key < floor_cache {
+                            continue;
+                        }
+                        if let Some(worst) = local.worst() {
+                            if key < worst.score || (key == worst.score && name > worst.name()) {
+                                continue;
+                            }
+                        }
+                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                            continue;
+                        }
+                        let Some(view) = read.view(crate::compact_index::EntryId(ord_usize)) else {
+                            continue;
+                        };
                         if !seen.is_empty() {
                             view.path_into(&mut path);
                             if seen.contains(&path) {
                                 continue;
                             }
                         }
+                        local.offer_path(ord_usize, key, view);
+                        if let (Some(worst), Some(f)) = (local.worst(), floor) {
+                            if worst.score > floor_cache {
+                                f.fetch_max(worst.score, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            floor_cache = f.load(std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
-                    local.offer_path(ord_usize, key, view);
+                }
+                local
+            };
+
+            let mut top = if ranked.ranked_names.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
+                use rayon::prelude::*;
+                use std::sync::atomic::AtomicU64;
+
+                let global_floor = AtomicU64::new(0);
+                let chunk_tops: Vec<super::top_k::TopK<'_, u64>> =
+                    super::pool::search_pool().install(|| {
+                        ranked
+                            .ranked_names
+                            .par_chunks(super::pool::PAR_UNIQUE_NAMES_CHUNK)
+                            .map(|chunk| eval_custom_chunk(chunk, true, Some(&global_floor)))
+                            .collect()
+                    });
+                let mut merged = super::top_k::TopK::new(max_results);
+                for ct in chunk_tops {
+                    merged.merge(ct);
+                }
+                merged
+            } else {
+                eval_custom_chunk(&ranked.ranked_names, true, None)
+            };
+            if has_overlay {
+                top.merge(eval_custom_chunk(query_index.overlay_names(), false, None));
+            }
+            top.finish()
+                .into_iter()
+                .map(|candidate| (candidate.ordinal, 1.0f64, 0u32))
+                .collect()
+        }
+    } else if let Some(seen) = raw_order_excluding {
+        let plan = crate::compact_index::ColumnarQueryPlan::compile(&ranked.col_sigs, req);
+        let unconstrained = plan.is_unconstrained();
+        let has_overlay = query_index.has_overlay();
+        let total_names = ranked.ranked_names.len();
+        let words = ranked.col_sigs.words;
+
+        let eval_raw_words = |w_start: usize,
+                              w_end: usize,
+                              floor: Option<&std::sync::atomic::AtomicU32>|
+         -> super::top_k::TopK<'_, u32> {
+            let mut local = super::top_k::TopK::new(max_results);
+            let mut path = String::new();
+            let mut floor_cache = floor.map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+            for w in w_start..w_end {
+                let rem = total_names.saturating_sub(w * 64);
+                let valid = if rem >= 64 {
+                    u64::MAX
+                } else if rem == 0 {
+                    0
+                } else {
+                    (1u64 << rem) - 1
+                };
+                let mut mask = if unconstrained {
+                    valid
+                } else {
+                    plan.match_word(&ranked.col_sigs, w, valid)
+                };
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let name_id = ranked.ranked_names[w * 64 + bit];
+                    if has_overlay && query_index.is_overlay_name(name_id) {
+                        continue;
+                    }
+                    let Some(name) = read.name_text(name_id) else {
+                        continue;
+                    };
+                    let folded = if ranked.name_meta[name_id as usize].is_ascii() {
+                        None
+                    } else {
+                        query_index.folded(name_id)
+                    };
+                    let Some(raw_score) = score_name(name, folded) else {
+                        continue;
+                    };
+                    if raw_score < floor_cache {
+                        continue;
+                    }
+                    if let Some(worst) = local.worst() {
+                        if raw_score < worst.score || (raw_score == worst.score && name > worst.name()) {
+                            continue;
+                        }
+                    }
+                    for &ordinal in query_index.entries(name_id) {
+                        let ordinal = ordinal as usize;
+                        let record = &records[ordinal];
+                        if record.is_tombstone() {
+                            continue;
+                        }
+                        if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
+                            continue;
+                        }
+                        let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) else {
+                            continue;
+                        };
+                        if !seen.is_empty() {
+                            view.path_into(&mut path);
+                            if seen.contains(&path) {
+                                continue;
+                            }
+                        }
+                        local.offer_path(ordinal, raw_score, view);
+                    }
                     if let (Some(worst), Some(f)) = (local.worst(), floor) {
                         if worst.score > floor_cache {
                             f.fetch_max(worst.score, std::sync::atomic::Ordering::Relaxed);
@@ -304,45 +502,51 @@ fn search_index_tokens_inner(
             local
         };
 
-        let top = if ranked.ranked_names.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
+        let mut top = if words >= (super::pool::PAR_UNIQUE_NAMES_MIN / 64) {
             use rayon::prelude::*;
-            use std::sync::atomic::AtomicU64;
+            use std::sync::atomic::AtomicU32;
 
-            let global_floor = AtomicU64::new(0);
-            let chunk_tops: Vec<super::top_k::TopK<'_, u64>> = super::pool::search_pool().install(|| {
-                ranked
-                    .ranked_names
-                    .par_chunks(super::pool::PAR_UNIQUE_NAMES_CHUNK)
-                    .map(|chunk| eval_custom_chunk(chunk, Some(&global_floor)))
-                    .collect()
-            });
+            let global_floor = AtomicU32::new(0);
+            let chunk_words = super::pool::PAR_UNIQUE_NAMES_CHUNK / 64;
+            let num_chunks = words.div_ceil(chunk_words);
+            let chunk_tops: Vec<super::top_k::TopK<'_, u32>> =
+                super::pool::search_pool().install(|| {
+                    (0..num_chunks)
+                        .into_par_iter()
+                        .map(|ci| {
+                            let w_start = ci * chunk_words;
+                            let w_end = (w_start + chunk_words).min(words);
+                            eval_raw_words(w_start, w_end, Some(&global_floor))
+                        })
+                        .collect()
+                });
             let mut merged = super::top_k::TopK::new(max_results);
             for ct in chunk_tops {
                 merged.merge(ct);
             }
             merged
         } else {
-            eval_custom_chunk(&ranked.ranked_names, None)
+            eval_raw_words(0, words, None)
         };
-        top.finish()
-            .into_iter()
-            .map(|candidate| (candidate.ordinal, 1.0f64, 0u32))
-            .collect()
-    } else if let Some(seen) = raw_order_excluding {
-        let eval_raw_chunk = |ids: &[u32],
-                              floor: Option<&std::sync::atomic::AtomicU32>|
-         -> super::top_k::TopK<'_, u32> {
-            let mut local = super::top_k::TopK::new(max_results);
+        if has_overlay {
+            let mut ov_local = super::top_k::TopK::new(max_results);
             let mut path = String::new();
-            let mut floor_cache = floor.map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
-            for &name_id in ids {
-                if !query_index.signature_at(name_id).contains(req) {
+            let has_sig = req != crate::string_pool::NameSignature::default();
+            for &name_id in query_index.overlay_names() {
+                if !query_index.is_ready(name_id) {
+                    continue;
+                }
+                if has_sig && !query_index.signature_at(name_id).contains(req) {
+                    continue;
+                }
+                let entries = query_index.entries(name_id);
+                if entries.is_empty() {
                     continue;
                 }
                 let Some(name) = read.name_text(name_id) else {
                     continue;
                 };
-                let folded = if ranked.name_meta[name_id as usize].is_ascii() {
+                let folded = if name.is_ascii() {
                     None
                 } else {
                     query_index.folded(name_id)
@@ -350,17 +554,17 @@ fn search_index_tokens_inner(
                 let Some(raw_score) = score_name(name, folded) else {
                     continue;
                 };
-                if raw_score < floor_cache {
-                    continue;
-                }
-                if let Some(worst) = local.worst() {
+                if let Some(worst) = ov_local.worst() {
                     if raw_score < worst.score || (raw_score == worst.score && name > worst.name()) {
                         continue;
                     }
                 }
-                for &ordinal in query_index.entries(name_id) {
+                for &ordinal in entries {
                     let ordinal = ordinal as usize;
                     let record = &records[ordinal];
+                    if record.is_tombstone() {
+                        continue;
+                    }
                     if !passthrough && !filter.matches_record_in(read, record, Some(name)) {
                         continue;
                     }
@@ -373,38 +577,11 @@ fn search_index_tokens_inner(
                             continue;
                         }
                     }
-                    local.offer_path(ordinal, raw_score, view);
-                }
-                if let (Some(worst), Some(f)) = (local.worst(), floor) {
-                    if worst.score > floor_cache {
-                        f.fetch_max(worst.score, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    floor_cache = f.load(std::sync::atomic::Ordering::Relaxed);
+                    ov_local.offer_path(ordinal, raw_score, view);
                 }
             }
-            local
-        };
-
-        let top = if ranked.ranked_names.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
-            use rayon::prelude::*;
-            use std::sync::atomic::AtomicU32;
-
-            let global_floor = AtomicU32::new(0);
-            let chunk_tops: Vec<super::top_k::TopK<'_, u32>> = super::pool::search_pool().install(|| {
-                ranked
-                    .ranked_names
-                    .par_chunks(super::pool::PAR_UNIQUE_NAMES_CHUNK)
-                    .map(|chunk| eval_raw_chunk(chunk, Some(&global_floor)))
-                    .collect()
-            });
-            let mut merged = super::top_k::TopK::new(max_results);
-            for ct in chunk_tops {
-                merged.merge(ct);
-            }
-            merged
-        } else {
-            eval_raw_chunk(&ranked.ranked_names, None)
-        };
+            top.merge(ov_local);
+        }
         top.finish()
             .into_iter()
             .map(|candidate| {
@@ -426,11 +603,23 @@ fn search_index_tokens_inner(
             .collect()
     } else {
         let dyn_bonus = rank_ctx.max_dynamic_bonus();
-        super::rank_ordered_slice_relevance(
+        let mut init_top = super::top_k::TopK::new(max_results);
+        super::eval_overlay_relevance(
+            read,
+            &mut init_top,
+            req,
+            allow_dirs,
+            targets_hidden,
+            &rank_ctx,
+            |_name_id, name, folded| {
+                score_name(name, folded).map(|raw| super::ranking::BaseNameScore::for_fuzzy(name, raw))
+            },
+            |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+        );
+        super::rank_ranked_names_relevance_columnar(
             read,
             &ranked,
-            &ranked.ranked_names,
-            None,
+            Some(init_top),
             max_results,
             req,
             allow_dirs,
@@ -446,7 +635,7 @@ fn search_index_tokens_inner(
                 super::ranking::RankScore::assemble(
                     super::ranking::MatchTier::Fuzzy,
                     0,
-                    adj + 20_000 + dyn_bonus,
+                    adj + max_fuzzy_bonus + dyn_bonus,
                     hidden_demoted,
                 )
             },

@@ -29,6 +29,54 @@ fn first_char_folded_head(s: &str) -> Option<u8> {
     crate::cjk::fold_cow(first_str).as_bytes().first().copied()
 }
 
+/// 自定义属性排序下的纯子串布尔判定（免除完整边界与词干打分流水线开销）。
+#[inline]
+fn matches_substring_keywords(
+    orig_name: &str,
+    folded_opt: Option<&str>,
+    keywords: &[String],
+    raw_keywords: &[String],
+    all_ascii: bool,
+    case_sensitive: bool,
+    explicit_lock: bool,
+) -> bool {
+    if !case_sensitive && orig_name.is_ascii() {
+        if !all_ascii {
+            return false;
+        }
+        return keywords.iter().all(|kw| {
+            crate::string_pool::ascii_contains_ignore_case(orig_name.as_bytes(), kw.as_bytes())
+        });
+    }
+    if orig_name.is_ascii() && !all_ascii {
+        return false;
+    }
+    let haystack: Cow<'_, str> = if case_sensitive {
+        if orig_name.is_ascii() {
+            Cow::Borrowed(orig_name)
+        } else {
+            crate::cjk::normalize_and_simplify_cow(orig_name)
+        }
+    } else if let Some(folded) = folded_opt {
+        Cow::Borrowed(folded)
+    } else {
+        Cow::Borrowed(orig_name)
+    };
+    if keywords.iter().all(|kw| haystack.contains(kw.as_str())) {
+        return true;
+    }
+    score_name_rank(
+        orig_name,
+        folded_opt,
+        keywords,
+        raw_keywords,
+        all_ascii,
+        case_sensitive,
+        explicit_lock,
+    )
+    .is_some()
+}
+
 /// 子串检索器，接入预编译位掩码记录过滤器以达成零堆分配预筛选。
 /// 保持原有语义：扩展名过滤、多关键词 AND 匹配、Exact > Prefix > Substring 排序。
 pub fn search(
@@ -244,17 +292,32 @@ fn search_index_tokens_with_ordinals(
             let req = extension_signature(extension);
             let ext_ascii = extension.is_ascii();
             let ranked = read.ranked_index();
-            let target_ids: &[u32] = if !extension.is_empty() && !extension.contains('.') {
+            let target_ids: &[u32] = if extension.is_empty() {
+                &ranked.empty_ext_names
+            } else if !extension.contains('.') {
                 ranked.ext_bucket(crate::string_pool::hash_str_64(extension))
             } else {
                 &ranked.ranked_names
             };
             let passthrough = filter.is_passthrough();
             if sort != super::SearchSort::Relevance {
+                let mut top = super::top_k::TopK::new(max_results);
+                super::eval_overlay_sorted(
+                    read,
+                    &mut top,
+                    req,
+                    sort,
+                    |name, folded| extension_matches(name, folded, extension, ext_ascii),
+                    |record, name| {
+                        ext_matcher.matches(record.extension)
+                            && (passthrough || filter.matches_record_in(read, record, Some(name)))
+                    },
+                );
                 super::rank_ordered_slice_sorted(
                     read,
                     &ranked,
                     target_ids,
+                    Some(top),
                     max_results,
                     req,
                     sort,
@@ -269,11 +332,28 @@ fn search_index_tokens_with_ordinals(
                 .collect()
             } else {
                 let dyn_bonus = rank_ctx.max_dynamic_bonus();
+                let mut top = super::top_k::TopK::new(max_results);
+                super::eval_overlay_relevance(
+                    read,
+                    &mut top,
+                    req,
+                    filter.allow_dirs(),
+                    false,
+                    &rank_ctx,
+                    |_name_id, name, folded| {
+                        extension_matches(name, folded, extension, ext_ascii)
+                            .then(|| BaseNameScore::for_exact_fast_path(name))
+                    },
+                    |record, name| {
+                        ext_matcher.matches(record.extension)
+                            && (passthrough || filter.matches_record_in(read, record, Some(name)))
+                    },
+                );
                 super::rank_ordered_slice_relevance(
                     read,
                     &ranked,
                     target_ids,
-                    None,
+                    Some(top),
                     max_results,
                     req,
                     filter.allow_dirs(),
@@ -325,6 +405,9 @@ fn search_index_tokens_with_ordinals(
                                             global_floor.load(AtomicOrdering::Relaxed);
                                         let base_ord = chunk_idx * chunk_size;
                                         for (offset, record) in chunk.iter().enumerate() {
+                                            if record.is_tombstone() {
+                                                continue;
+                                            }
                                             let key = super::sort_key_for_record(record, sort);
                                             if key < floor_cache {
                                                 continue;
@@ -369,6 +452,9 @@ fn search_index_tokens_with_ordinals(
                         let mut top: super::top_k::TopK<'_, u64> =
                             super::top_k::TopK::new(max_results);
                         for (ordinal, record) in records.iter().enumerate() {
+                            if record.is_tombstone() {
+                                continue;
+                            }
                             let key = super::sort_key_for_record(record, sort);
                             if let Some(worst) = top.worst() {
                                 if key < worst.score {
@@ -388,11 +474,22 @@ fn search_index_tokens_with_ordinals(
                     let ranked = read.ranked_index();
                     let passthrough = filter.is_passthrough();
                     let dyn_bonus = rank_ctx.max_dynamic_bonus();
+                    let mut top = super::top_k::TopK::new(max_results);
+                    super::eval_overlay_relevance(
+                        read,
+                        &mut top,
+                        NameSignature::default(),
+                        filter.allow_dirs(),
+                        false,
+                        &rank_ctx,
+                        |_name_id, name, _folded| Some(BaseNameScore::for_exact_fast_path(name)),
+                        |record, name| passthrough || filter.matches_record_in(read, record, Some(name)),
+                    );
                     super::rank_ordered_slice_relevance(
                         read,
                         &ranked,
                         &ranked.ranked_names,
-                        None,
+                        Some(top),
                         max_results,
                         NameSignature::default(),
                         filter.allow_dirs(),
@@ -430,7 +527,7 @@ fn search_index_tokens_with_ordinals(
                         req,
                         sort,
                         |name, folded| {
-                            score_name_rank(
+                            matches_substring_keywords(
                                 name,
                                 folded,
                                 &keywords,
@@ -439,7 +536,6 @@ fn search_index_tokens_with_ordinals(
                                 case_sensitive,
                                 explicit_lock,
                             )
-                            .is_some()
                         },
                     )
                     .into_iter()
@@ -508,8 +604,32 @@ fn search_index_tokens_with_ordinals(
                         &exact_owned
                     };
 
+                    let has_overlay = query_index.has_overlay();
                     let mut top = super::top_k::TopK::new(max_results);
+                    super::eval_overlay_relevance(
+                        read,
+                        &mut top,
+                        req,
+                        allow_dirs,
+                        false,
+                        &rank_ctx,
+                        |_name_id, name, folded| {
+                            score_name_rank(
+                                name,
+                                folded,
+                                &keywords,
+                                &raw_keywords,
+                                all_ascii,
+                                case_sensitive,
+                                explicit_lock,
+                            )
+                        },
+                        |record, n| passthrough || filter.matches_record_in(read, record, Some(n)),
+                    );
                     for &name_id in exact_candidates {
+                        if has_overlay && query_index.is_overlay_name(name_id) {
+                            continue;
+                        }
                         if has_sig && !query_index.signature_at(name_id).contains(req) {
                             continue;
                         }
@@ -537,7 +657,9 @@ fn search_index_tokens_with_ordinals(
                         ) else {
                             continue;
                         };
-                        let exact_upper = base.upper_bound(&rank_ctx, allow_dirs, false);
+                        let exact_upper = super::exact_upper_with_meta(
+                            base, meta, allow_dirs, false, &rank_ctx,
+                        );
                         if let Some(worst) = top.worst() {
                             if exact_upper < worst.score
                                 || (exact_upper == worst.score && name > worst.name())
@@ -592,36 +714,73 @@ fn search_index_tokens_with_ordinals(
                         if bucket_ids.is_empty() {
                             continue;
                         }
-                        top = super::rank_ordered_slice_relevance(
-                            read,
-                            &ranked,
-                            bucket_ids,
-                            Some(top),
-                            max_results,
-                            req,
-                            allow_dirs,
-                            false,
-                            true,
-                            &rank_ctx,
-                            stage2_upper,
-                            |name_id, name, folded| {
-                                if exact_candidates.binary_search(&name_id).is_ok() {
-                                    return None;
-                                }
-                                score_name_rank(
-                                    name,
-                                    folded,
-                                    &keywords,
-                                    &raw_keywords,
-                                    all_ascii,
-                                    case_sensitive,
-                                    explicit_lock,
-                                )
-                            },
-                            |record, n| {
-                                passthrough || filter.matches_record_in(read, record, Some(n))
-                            },
-                        );
+                        if bucket_ids.len() >= super::pool::PAR_UNIQUE_NAMES_MIN
+                            && bucket_ids.len() * 4 >= ranked.ranked_names.len()
+                            && req != NameSignature::default()
+                        {
+                            top = super::rank_ranked_names_relevance_columnar(
+                                read,
+                                &ranked,
+                                Some(top),
+                                max_results,
+                                req,
+                                allow_dirs,
+                                false,
+                                true,
+                                &rank_ctx,
+                                stage2_upper,
+                                |name_id, name, folded| {
+                                    if ranked.name_meta[name_id as usize].folded_head != h
+                                        || exact_candidates.binary_search(&name_id).is_ok()
+                                    {
+                                        return None;
+                                    }
+                                    score_name_rank(
+                                        name,
+                                        folded,
+                                        &keywords,
+                                        &raw_keywords,
+                                        all_ascii,
+                                        case_sensitive,
+                                        explicit_lock,
+                                    )
+                                },
+                                |record, n| {
+                                    passthrough || filter.matches_record_in(read, record, Some(n))
+                                },
+                            );
+                        } else {
+                            top = super::rank_ordered_slice_relevance(
+                                read,
+                                &ranked,
+                                bucket_ids,
+                                Some(top),
+                                max_results,
+                                req,
+                                allow_dirs,
+                                false,
+                                true,
+                                &rank_ctx,
+                                stage2_upper,
+                                |name_id, name, folded| {
+                                    if exact_candidates.binary_search(&name_id).is_ok() {
+                                        return None;
+                                    }
+                                    score_name_rank(
+                                        name,
+                                        folded,
+                                        &keywords,
+                                        &raw_keywords,
+                                        all_ascii,
+                                        case_sensitive,
+                                        explicit_lock,
+                                    )
+                                },
+                                |record, n| {
+                                    passthrough || filter.matches_record_in(read, record, Some(n))
+                                },
+                            );
+                        }
                     }
 
                     let mut sorted_anomalies: Vec<u32> = Vec::new();
@@ -681,10 +840,9 @@ fn search_index_tokens_with_ordinals(
                         case_sensitive && !ranked.case_sensitive_head_anomalies.is_empty();
                     let use_anomaly_bs = !sorted_anomalies.is_empty();
 
-                    top = super::rank_ordered_slice_relevance(
+                    top = super::rank_ranked_names_relevance_columnar(
                         read,
                         &ranked,
-                        &ranked.ranked_names,
                         Some(top),
                         max_results,
                         req,
@@ -987,59 +1145,186 @@ fn append_hybrid_parent_name_hits(
     let rank_ctx = RecordRankContext::default();
     let pure_seen: HashSet<usize> = pure_matched_ordinals.iter().copied().collect();
 
+    let ranked = read.ranked_index();
     let query_index = read.query_index();
     let records = read.records();
     let passthrough = filter.is_passthrough();
     let allow_dirs = filter.allow_dirs();
-    let has_raw_paths = read.pool_counts().3 > 0;
 
-    // 针对最常见的双词查询（单一划分子计划）：先按父目录池预评估一次，再直接流式写入 TopK 并启用桶级上界剪枝，
-    // 彻底消除记录级 `fold_cow(parent)` 堆分配与无界 `HashMap` 膨胀。
+    let eval_plan_parents = |plan: &HybridSplitPlan| -> Option<Vec<HybridParentMatch>> {
+        let slots = read.parent_slot_len();
+        if slots >= super::pool::PAR_PARENTS_MIN {
+            use rayon::prelude::*;
+            let out = super::pool::search_pool().install(|| {
+                (0..slots as u32)
+                    .into_par_iter()
+                    .map(|pid| {
+                        read.parent_text(pid).map_or(HybridParentMatch::Miss, |p| {
+                            evaluate_hybrid_parent_raw(p, &plan.parent_terms, plan.all_parent_ascii)
+                        })
+                    })
+                    .collect()
+            });
+            Some(out)
+        } else {
+            Some(read.evaluate_parents(HybridParentMatch::Miss, |parent| {
+                evaluate_hybrid_parent_raw(parent, &plan.parent_terms, plan.all_parent_ascii)
+            }))
+        }
+    };
+
+    let collect_name_matches = |plan: &HybridSplitPlan| -> (Vec<(u32, BaseNameScore)>, usize) {
+        let col_plan = crate::compact_index::ColumnarQueryPlan::compile(
+            &ranked.col_sigs,
+            plan.required_sig,
+        );
+        let unconstrained = col_plan.is_unconstrained();
+        let has_overlay = query_index.has_overlay();
+        let total_names = ranked.ranked_names.len();
+        let words = ranked.col_sigs.words;
+        let eval_words = |w_start: usize, w_end: usize| -> (Vec<(u32, BaseNameScore)>, usize) {
+            let mut hits = Vec::new();
+            let mut rec_count = 0usize;
+            for w in w_start..w_end {
+                let rem = total_names.saturating_sub(w * 64);
+                let valid = if rem >= 64 {
+                    u64::MAX
+                } else if rem == 0 {
+                    0
+                } else {
+                    (1u64 << rem) - 1
+                };
+                let mut mask = if unconstrained {
+                    valid
+                } else {
+                    col_plan.match_word(&ranked.col_sigs, w, valid)
+                };
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let name_id = ranked.ranked_names[w * 64 + bit];
+                    if has_overlay && query_index.is_overlay_name(name_id) {
+                        continue;
+                    }
+                    let entries = query_index.entries(name_id);
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    let Some(name) = read.name_text(name_id) else {
+                        continue;
+                    };
+                    let folded = if ranked.name_meta[name_id as usize].is_ascii() {
+                        None
+                    } else {
+                        query_index.folded(name_id)
+                    };
+                    if let Some(base) = score_name_rank(
+                        name,
+                        folded,
+                        &plan.name_keywords,
+                        &plan.name_raw_keywords,
+                        plan.all_name_ascii,
+                        plan.name_case_sensitive,
+                        plan.name_explicit_lock,
+                    ) {
+                        rec_count += entries.len();
+                        hits.push((name_id, base));
+                    }
+                }
+            }
+            (hits, rec_count)
+        };
+        let (mut merged, mut total_rec) = if words >= (super::pool::PAR_UNIQUE_NAMES_MIN / 64) {
+            use rayon::prelude::*;
+            let chunk_words = super::pool::PAR_UNIQUE_NAMES_CHUNK / 64;
+            let num_chunks = words.div_ceil(chunk_words);
+            let parts: Vec<(Vec<(u32, BaseNameScore)>, usize)> =
+                super::pool::search_pool().install(|| {
+                    (0..num_chunks)
+                        .into_par_iter()
+                        .map(|ci| {
+                            let w_start = ci * chunk_words;
+                            let w_end = (w_start + chunk_words).min(words);
+                            eval_words(w_start, w_end)
+                        })
+                        .collect()
+                });
+            let mut merged = Vec::new();
+            let mut total_rec = 0usize;
+            for (part, cnt) in parts {
+                merged.extend(part);
+                total_rec += cnt;
+            }
+            (merged, total_rec)
+        } else {
+            eval_words(0, words)
+        };
+        if has_overlay {
+            let has_sig = plan.required_sig != NameSignature::default();
+            for &name_id in query_index.overlay_names() {
+                if !query_index.is_ready(name_id) {
+                    continue;
+                }
+                if has_sig && !query_index.signature_at(name_id).contains(plan.required_sig) {
+                    continue;
+                }
+                let entries = query_index.entries(name_id);
+                if entries.is_empty() {
+                    continue;
+                }
+                let Some(name) = read.name_text(name_id) else {
+                    continue;
+                };
+                let folded = if name.is_ascii() {
+                    None
+                } else {
+                    query_index.folded(name_id)
+                };
+                if let Some(base) = score_name_rank(
+                    name,
+                    folded,
+                    &plan.name_keywords,
+                    &plan.name_raw_keywords,
+                    plan.all_name_ascii,
+                    plan.name_case_sensitive,
+                    plan.name_explicit_lock,
+                ) {
+                    total_rec += entries.len();
+                    merged.push((name_id, base));
+                }
+            }
+        }
+        (merged, total_rec)
+    };
+
+    // 针对最常见的双词查询（单一划分子计划）：先经列式位图确定名字匹配集合与候选规模；
+    // 若名未命中则零成本返回；若候选记录较稀则惰性记忆化评估实际涉及的父目录，免全库父目录扫描。
     if plans.len() == 1 {
         let plan = &plans[0];
-        let parent_matches = read.evaluate_parents(HybridParentMatch::Miss, |parent| {
-            evaluate_hybrid_parent_raw(parent, &plan.parent_terms, plan.all_parent_ascii)
-        });
-        if !has_raw_paths
-            && !parent_matches
-                .iter()
-                .any(|&m| m != HybridParentMatch::Miss)
-        {
+        let (matched_names, total_candidate_records) = collect_name_matches(plan);
+        if matched_names.is_empty() {
             return;
         }
+        let parent_matches: Option<Vec<HybridParentMatch>> =
+            if total_candidate_records <= 8_192
+                || total_candidate_records.saturating_mul(4) <= read.parent_slot_len()
+            {
+                None
+            } else {
+                eval_plan_parents(plan)
+            };
+        let mut lazy_parent_cache: HashMap<u32, HybridParentMatch> = if parent_matches.is_none() {
+            HashMap::with_capacity(total_candidate_records.min(1024))
+        } else {
+            HashMap::new()
+        };
 
         let mut top = super::top_k::TopK::new(remaining);
         let mut sorted_top: super::top_k::TopK<'_, u64> = super::top_k::TopK::new(remaining);
         let use_custom_sort = sort != super::SearchSort::Relevance;
-        for name_id in 0..query_index.slot_count() as u32 {
-            let sig = query_index.signature_at(name_id);
-            if sig == NameSignature::default() && !query_index.is_ready(name_id) {
-                continue;
-            }
-            if !sig.contains(plan.required_sig) {
-                continue;
-            }
+        for (name_id, name_base) in matched_names {
             let entries = query_index.entries(name_id);
-            if entries.is_empty() {
-                continue;
-            }
             let Some(name) = read.name_text(name_id) else {
-                continue;
-            };
-            let folded = if name.is_ascii() {
-                None
-            } else {
-                query_index.folded(name_id)
-            };
-            let Some(name_base) = score_name_rank(
-                name,
-                folded,
-                &plan.name_keywords,
-                &plan.name_raw_keywords,
-                plan.all_name_ascii,
-                plan.name_case_sensitive,
-                plan.name_explicit_lock,
-            ) else {
                 continue;
             };
 
@@ -1052,6 +1337,9 @@ fn append_hybrid_parent_name_hits(
                     let Some(record) = records.get(ord_usize) else {
                         continue;
                     };
+                    if record.is_tombstone() {
+                        continue;
+                    }
                     let key = super::sort_key_for_record(record, sort);
                     if let Some(worst) = sorted_top.worst() {
                         if key < worst.score || (key == worst.score && name > worst.name()) {
@@ -1064,11 +1352,20 @@ fn append_hybrid_parent_name_hits(
                             &plan.parent_terms,
                             plan.all_parent_ascii,
                         )
-                    } else {
-                        parent_matches
-                            .get(record.path as usize)
+                    } else if let Some(ref pre) = parent_matches {
+                        pre.get(record.path as usize)
                             .copied()
                             .unwrap_or(HybridParentMatch::Miss)
+                    } else {
+                        *lazy_parent_cache.entry(record.path).or_insert_with(|| {
+                            read.parent_text(record.path).map_or(HybridParentMatch::Miss, |p| {
+                                evaluate_hybrid_parent_raw(
+                                    p,
+                                    &plan.parent_terms,
+                                    plan.all_parent_ascii,
+                                )
+                            })
+                        })
                     };
                     if pmatch == HybridParentMatch::Miss {
                         continue;
@@ -1101,17 +1398,29 @@ fn append_hybrid_parent_name_hits(
                 let Some(record) = records.get(ord_usize) else {
                     continue;
                 };
+                if record.is_tombstone() {
+                    continue;
+                }
                 let pmatch = if record.raw_path {
                     evaluate_hybrid_parent_raw(
                         read.record_parent(record),
                         &plan.parent_terms,
                         plan.all_parent_ascii,
                     )
-                } else {
-                    parent_matches
-                        .get(record.path as usize)
+                } else if let Some(ref pre) = parent_matches {
+                    pre.get(record.path as usize)
                         .copied()
                         .unwrap_or(HybridParentMatch::Miss)
+                } else {
+                    *lazy_parent_cache.entry(record.path).or_insert_with(|| {
+                        read.parent_text(record.path).map_or(HybridParentMatch::Miss, |p| {
+                            evaluate_hybrid_parent_raw(
+                                p,
+                                &plan.parent_terms,
+                                plan.all_parent_ascii,
+                            )
+                        })
+                    })
                 };
                 if pmatch == HybridParentMatch::Miss {
                     continue;
@@ -1189,7 +1498,7 @@ fn append_hybrid_parent_name_hits(
         return;
     }
 
-    // 多切分计划（3 词及以上）：每个计划预先在父目录池上完成一次零分配评估，按记录取各计划最高分
+    // 多切分计划（3 词及以上）：同样名优先收集并按规模选择惰性记忆化或并行父目录评估
     let use_custom_sort = sort != super::SearchSort::Relevance;
     let mut best_by_ordinal: HashMap<usize, (usize, RankScore, &str)> = HashMap::new();
     let mut sorted_top: super::top_k::TopK<'_, u64> = super::top_k::TopK::new(remaining);
@@ -1200,49 +1509,29 @@ fn append_hybrid_parent_name_hits(
     };
 
     for (plan_idx, plan) in plans.iter().enumerate() {
-        let parent_matches = read.evaluate_parents(HybridParentMatch::Miss, |parent| {
-            evaluate_hybrid_parent_raw(parent, &plan.parent_terms, plan.all_parent_ascii)
-        });
-        if !has_raw_paths
-            && !parent_matches
-                .iter()
-                .any(|&m| m != HybridParentMatch::Miss)
-        {
+        let (matched_names, total_candidate_records) = collect_name_matches(plan);
+        if matched_names.is_empty() {
             continue;
         }
+        let parent_matches: Option<Vec<HybridParentMatch>> =
+            if total_candidate_records <= 8_192
+                || total_candidate_records.saturating_mul(4) <= read.parent_slot_len()
+            {
+                None
+            } else {
+                eval_plan_parents(plan)
+            };
+        let mut lazy_parent_cache: HashMap<u32, HybridParentMatch> = if parent_matches.is_none() {
+            HashMap::with_capacity(total_candidate_records.min(1024))
+        } else {
+            HashMap::new()
+        };
 
-        for name_id in 0..query_index.slot_count() as u32 {
-            let sig = query_index.signature_at(name_id);
-            if sig == NameSignature::default() && !query_index.is_ready(name_id) {
-                continue;
-            }
-            if !sig.contains(plan.required_sig) {
-                continue;
-            }
+        for (name_id, name_base) in matched_names {
             let entries = query_index.entries(name_id);
-            if entries.is_empty() {
-                continue;
-            }
             let Some(name) = read.name_text(name_id) else {
                 continue;
             };
-            let folded = if name.is_ascii() {
-                None
-            } else {
-                query_index.folded(name_id)
-            };
-            let Some(name_base) = score_name_rank(
-                name,
-                folded,
-                &plan.name_keywords,
-                &plan.name_raw_keywords,
-                plan.all_name_ascii,
-                plan.name_case_sensitive,
-                plan.name_explicit_lock,
-            ) else {
-                continue;
-            };
-
             let name_quality_bonus =
                 ((name_base.tier as i64) * 2_000) + ((name_base.sub_tier as i64) * 200);
 
@@ -1255,6 +1544,9 @@ fn append_hybrid_parent_name_hits(
                     let Some(record) = records.get(ord_usize) else {
                         continue;
                     };
+                    if record.is_tombstone() {
+                        continue;
+                    }
                     let key = super::sort_key_for_record(record, sort);
                     if let Some(worst) = sorted_top.worst() {
                         if key < worst.score || (key == worst.score && name > worst.name()) {
@@ -1270,11 +1562,20 @@ fn append_hybrid_parent_name_hits(
                             &plan.parent_terms,
                             plan.all_parent_ascii,
                         )
-                    } else {
-                        parent_matches
-                            .get(record.path as usize)
+                    } else if let Some(ref pre) = parent_matches {
+                        pre.get(record.path as usize)
                             .copied()
                             .unwrap_or(HybridParentMatch::Miss)
+                    } else {
+                        *lazy_parent_cache.entry(record.path).or_insert_with(|| {
+                            read.parent_text(record.path).map_or(HybridParentMatch::Miss, |p| {
+                                evaluate_hybrid_parent_raw(
+                                    p,
+                                    &plan.parent_terms,
+                                    plan.all_parent_ascii,
+                                )
+                            })
+                        })
                     };
                     if pmatch == HybridParentMatch::Miss {
                         continue;
@@ -1303,17 +1604,29 @@ fn append_hybrid_parent_name_hits(
                 let Some(record) = records.get(ord_usize) else {
                     continue;
                 };
+                if record.is_tombstone() {
+                    continue;
+                }
                 let pmatch = if record.raw_path {
                     evaluate_hybrid_parent_raw(
                         read.record_parent(record),
                         &plan.parent_terms,
                         plan.all_parent_ascii,
                     )
-                } else {
-                    parent_matches
-                        .get(record.path as usize)
+                } else if let Some(ref pre) = parent_matches {
+                    pre.get(record.path as usize)
                         .copied()
                         .unwrap_or(HybridParentMatch::Miss)
+                } else {
+                    *lazy_parent_cache.entry(record.path).or_insert_with(|| {
+                        read.parent_text(record.path).map_or(HybridParentMatch::Miss, |p| {
+                            evaluate_hybrid_parent_raw(
+                                p,
+                                &plan.parent_terms,
+                                plan.all_parent_ascii,
+                            )
+                        })
+                    })
                 };
                 if pmatch == HybridParentMatch::Miss {
                     continue;
@@ -1560,7 +1873,10 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
     let rank_ctx = RecordRankContext::default();
     let records = read.records();
 
+    let has_overlay = query_index.has_overlay();
+
     let process_disjunction_chunk = |ids: &[u32],
+                                     skip_overlay: bool,
                                      rel_floor: Option<&std::sync::atomic::AtomicI64>,
                                      sort_floor: Option<&std::sync::atomic::AtomicU64>|
      -> (super::top_k::TopK<'_, RankScore>, super::top_k::TopK<'_, u64>) {
@@ -1573,6 +1889,13 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
 
         super::pool::with_ascii_buf(|ascii_buf| {
             for &name_id in ids {
+                if skip_overlay {
+                    if has_overlay && query_index.is_overlay_name(name_id) {
+                        continue;
+                    }
+                } else if !query_index.is_ready(name_id) {
+                    continue;
+                }
                 // 1. 单趟 128 位超集签名位运算预筛
                 let sig = query_index.signature_at(name_id);
                 let signature_matched = prepared_clauses.iter().any(|c| {
@@ -1595,7 +1918,7 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
                 let Some(name) = read.name_text(name_id) else {
                     continue;
                 };
-                let folded = if ranked.name_meta[name_id as usize].is_ascii() {
+                let folded = if name.is_ascii() {
                     None
                 } else {
                     query_index.folded(name_id)
@@ -1649,6 +1972,9 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
                         let Some(record) = records.get(ord_usize) else {
                             continue;
                         };
+                        if record.is_tombstone() {
+                            continue;
+                        }
                         let key = super::sort_key_for_record(record, sort);
                         if key < sort_cache {
                             continue;
@@ -1726,6 +2052,9 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
                     let Some(record) = records.get(ordinal as usize) else {
                         continue;
                     };
+                    if record.is_tombstone() {
+                        continue;
+                    }
 
                     let (parent_depth, parent_hidden) = read.record_parent_meta(record, query_index);
                     let mut best_record_score: Option<RankScore> = None;
@@ -1785,32 +2114,48 @@ pub(crate) fn search_disjunction_with_filters_and_sort(
         (local_top, local_sorted_top)
     };
 
-    let (top, sorted_top) = if ranked.ranked_names.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
-        use rayon::prelude::*;
-        use std::sync::atomic::{AtomicI64, AtomicU64};
+    let (mut top, mut sorted_top) =
+        if ranked.ranked_names.len() >= super::pool::PAR_UNIQUE_NAMES_MIN {
+            use rayon::prelude::*;
+            use std::sync::atomic::{AtomicI64, AtomicU64};
 
-        let rel_floor = (!use_custom_sort).then(|| AtomicI64::new(i64::MIN));
-        let sort_floor = use_custom_sort.then(|| AtomicU64::new(0));
-        let chunk_tops: Vec<(super::top_k::TopK<'_, RankScore>, super::top_k::TopK<'_, u64>)> =
-            super::pool::search_pool().install(|| {
-                ranked
-                    .ranked_names
-                    .par_chunks(super::pool::PAR_UNIQUE_NAMES_CHUNK)
-                    .map(|chunk| {
-                        process_disjunction_chunk(chunk, rel_floor.as_ref(), sort_floor.as_ref())
-                    })
-                    .collect()
-            });
-        let mut merged_rel = super::top_k::TopK::new(max_results);
-        let mut merged_sorted = super::top_k::TopK::new(max_results);
-        for (lt, ls) in chunk_tops {
-            merged_rel.merge(lt);
-            merged_sorted.merge(ls);
-        }
-        (merged_rel, merged_sorted)
-    } else {
-        process_disjunction_chunk(&ranked.ranked_names, None, None)
-    };
+            let rel_floor = (!use_custom_sort).then(|| AtomicI64::new(i64::MIN));
+            let sort_floor = use_custom_sort.then(|| AtomicU64::new(0));
+            let chunk_tops: Vec<(super::top_k::TopK<'_, RankScore>, super::top_k::TopK<'_, u64>)> =
+                super::pool::search_pool().install(|| {
+                    ranked
+                        .ranked_names
+                        .par_chunks(super::pool::PAR_UNIQUE_NAMES_CHUNK)
+                        .map(|chunk| {
+                            process_disjunction_chunk(
+                                chunk,
+                                true,
+                                rel_floor.as_ref(),
+                                sort_floor.as_ref(),
+                            )
+                        })
+                        .collect()
+                });
+            let mut merged_rel = super::top_k::TopK::new(max_results);
+            let mut merged_sorted = super::top_k::TopK::new(max_results);
+            for (lt, ls) in chunk_tops {
+                merged_rel.merge(lt);
+                merged_sorted.merge(ls);
+            }
+            (merged_rel, merged_sorted)
+        } else {
+            process_disjunction_chunk(&ranked.ranked_names, true, None, None)
+        };
+    if has_overlay {
+        let (ov_rel, ov_sort) = process_disjunction_chunk(
+            query_index.overlay_names(),
+            false,
+            None,
+            None,
+        );
+        top.merge(ov_rel);
+        sorted_top.merge(ov_sort);
+    }
 
     // 4. 高亮隔离与三态合并
     let candidates: Vec<(usize, f64)> = if use_custom_sort {

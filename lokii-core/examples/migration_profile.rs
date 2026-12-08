@@ -129,6 +129,7 @@ mod string_pool {
         }
 
         pub(crate) fn shrink_slots(&mut self) {
+            self.data.shrink_to_fit();
             self.slots.shrink_to_fit();
         }
     }

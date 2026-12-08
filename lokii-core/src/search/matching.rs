@@ -151,7 +151,53 @@ pub(crate) fn map_norm_span_with_graphemes(
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 
-use crate::compact_index::{CompactRecord, CsrBucket, NameStaticMeta, QueryIndex, RankedIndex};
+use crate::compact_index::{
+    ColumnarQueryPlan, CompactRecord, CsrBucket, NameStaticMeta, QueryIndex, RankedIndex,
+};
+
+#[inline]
+pub(crate) fn exact_upper_with_meta(
+    base: ranking::BaseNameScore,
+    meta: NameStaticMeta,
+    allow_dirs: bool,
+    targets_hidden: bool,
+    rank_ctx: &ranking::RecordRankContext,
+) -> ranking::RankScore {
+    let effective_tier = if base.tier == ranking::MatchTier::StemExact
+        && base.is_app_bundle_name
+        && allow_dirs
+        && meta.has_dir()
+    {
+        ranking::MatchTier::FullExact
+    } else {
+        base.tier
+    };
+    let (hidden_demoted, rec_adj) = if targets_hidden {
+        (false, meta.max_any_adj as i64)
+    } else if !base.is_name_hidden && meta.max_non_hidden_adj != i16::MIN {
+        (false, meta.max_non_hidden_adj as i64)
+    } else {
+        (true, meta.max_any_adj as i64)
+    };
+    ranking::RankScore::assemble(
+        effective_tier,
+        base.sub_tier,
+        base.name_sub + rec_adj + rank_ctx.max_dynamic_bonus(),
+        hidden_demoted,
+    )
+}
+
+#[inline]
+fn valid_mask_for_word(word_idx: usize, total: usize) -> u64 {
+    let rem = total.saturating_sub(word_idx * 64);
+    if rem >= 64 {
+        u64::MAX
+    } else if rem == 0 {
+        0
+    } else {
+        (1u64 << rem) - 1
+    }
+}
 
 /// 对单个预排 CSR 桶执行严格等价早停扫描（若当前处于可早停基桶且无 `.app` 混桶晋升风险，
 /// 按单段或非隐藏/隐藏双段分别在 `final_score < worst.score` 或同分字典序落败时立即 `break`）。
@@ -181,6 +227,9 @@ pub(crate) fn scan_csr_bucket_relevance<'a, F>(
             let Some(record) = records.get(ord_usize) else {
                 continue;
             };
+            if record.is_tombstone() {
+                continue;
+            }
             let (parent_depth, parent_hidden) = index.record_parent_meta(record, query_index);
             let final_score = ranking::score_record_with_meta(
                 base,
@@ -223,6 +272,138 @@ pub(crate) fn scan_csr_bucket_relevance<'a, F>(
     }
 }
 
+/// Phase-A：独立求值增量覆盖集 `QueryIndex::overlay_names`，先行写入 Top-K 推高剪枝下界。
+/// 不读取基线 `ranked.name_meta[name_id]`，避免复用槽位沿用旧元数据；基线扫描按位图跳过覆盖集。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_overlay_relevance<'a, S, R>(
+    index: &'a CompactIndex,
+    top: &mut TopK<'a, ranking::RankScore>,
+    required_sig: NameSignature,
+    allow_dirs: bool,
+    targets_hidden: bool,
+    rank_ctx: &ranking::RecordRankContext,
+    score_fn: S,
+    record_filter: R,
+) where
+    S: Fn(u32, &'a str, Option<&'a str>) -> Option<ranking::BaseNameScore>,
+    R: Fn(&CompactRecord, &'a str) -> bool,
+{
+    let query_index = index.query_index();
+    let overlay = query_index.overlay_names();
+    if overlay.is_empty() {
+        return;
+    }
+    let records = index.records();
+    let has_sig = required_sig != NameSignature::default();
+    for &name_id in overlay {
+        if !query_index.is_ready(name_id) {
+            continue;
+        }
+        if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+            continue;
+        }
+        let bucket = query_index.bucket(name_id);
+        if bucket.entries.is_empty() {
+            continue;
+        }
+        let Some(name) = index.name_text(name_id) else {
+            continue;
+        };
+        let folded = if name.is_ascii() {
+            None
+        } else {
+            query_index.folded(name_id)
+        };
+        let Some(base) = score_fn(name_id, name, folded) else {
+            continue;
+        };
+        let upper = base.upper_bound(rank_ctx, allow_dirs, targets_hidden);
+        if let Some(worst) = top.worst() {
+            if upper < worst.score || (upper == worst.score && name > worst.name()) {
+                continue;
+            }
+        }
+        scan_csr_bucket_relevance(
+            index,
+            query_index,
+            records,
+            bucket,
+            name,
+            base,
+            targets_hidden,
+            rank_ctx,
+            top,
+            |record, n| record_filter(record, n),
+        );
+    }
+}
+
+/// Phase-A：面向自定义属性排序的增量覆盖集独立求值。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_overlay_sorted<'a, M, R>(
+    index: &'a CompactIndex,
+    top: &mut TopK<'a, u64>,
+    required_sig: NameSignature,
+    sort: SearchSort,
+    match_name: M,
+    record_filter: R,
+) where
+    M: Fn(&'a str, Option<&'a str>) -> bool,
+    R: Fn(&CompactRecord, &'a str) -> bool,
+{
+    let query_index = index.query_index();
+    let overlay = query_index.overlay_names();
+    if overlay.is_empty() {
+        return;
+    }
+    let records = index.records();
+    let has_sig = required_sig != NameSignature::default();
+    for &name_id in overlay {
+        if !query_index.is_ready(name_id) {
+            continue;
+        }
+        if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+            continue;
+        }
+        let entries = query_index.entries(name_id);
+        if entries.is_empty() {
+            continue;
+        }
+        let Some(name) = index.name_text(name_id) else {
+            continue;
+        };
+        let folded = if name.is_ascii() {
+            None
+        } else {
+            query_index.folded(name_id)
+        };
+        if !match_name(name, folded) {
+            continue;
+        }
+        for &ordinal in entries {
+            let ord_usize = ordinal as usize;
+            let Some(record) = records.get(ord_usize) else {
+                continue;
+            };
+            if record.is_tombstone() {
+                continue;
+            }
+            let key = sort_key_for_record(record, sort);
+            if let Some(worst) = top.worst() {
+                if key < worst.score || (key == worst.score && name > worst.name()) {
+                    continue;
+                }
+            }
+            if !record_filter(record, name) {
+                continue;
+            }
+            if let Some(view) = index.view(crate::compact_index::EntryId(ord_usize)) {
+                top.offer_path(ord_usize, key, view);
+            }
+        }
+    }
+}
+
 /// 面向静态有序切片的两段式探针 + 并行升级相关度检索器：
 /// 先在调用线程扫前 `PREFIX_PROBE_NAMES` 项（若 `allow_cross_name_break` 且满足上界条件直接零唤醒截断）；
 /// 否则当剩余名量达到 `PAR_UNIQUE_NAMES_MIN` 时携共享 `AtomicI64` `global_floor` 升级 `search::pool` 分块扫描，
@@ -256,6 +437,7 @@ where
     let query_index = index.query_index();
     let records = index.records();
     let has_sig = required_sig != NameSignature::default();
+    let has_overlay = query_index.has_overlay();
 
     let probe_len = if ids.len() >= pool::PREFIX_PROBE_NAMES + pool::PAR_UNIQUE_NAMES_MIN {
         pool::PREFIX_PROBE_NAMES
@@ -264,6 +446,9 @@ where
     };
 
     for &name_id in &ids[..probe_len] {
+        if has_overlay && query_index.is_overlay_name(name_id) {
+            continue;
+        }
         let meta = ranked.name_meta[name_id as usize];
         if allow_cross_name_break {
             if let Some(worst) = top.worst() {
@@ -298,7 +483,7 @@ where
         let Some(base) = score_fn(name_id, name, folded) else {
             continue;
         };
-        let exact_upper = base.upper_bound(rank_ctx, allow_dirs, targets_hidden);
+        let exact_upper = exact_upper_with_meta(base, meta, allow_dirs, targets_hidden, rank_ctx);
         if let Some(worst) = top.worst() {
             if exact_upper < worst.score || (exact_upper == worst.score && name > worst.name()) {
                 continue;
@@ -338,6 +523,9 @@ where
                     return local;
                 }
                 for &name_id in chunk {
+                    if has_overlay && query_index.is_overlay_name(name_id) {
+                        continue;
+                    }
                     let meta = ranked.name_meta[name_id as usize];
                     if allow_cross_name_break {
                         let upper = upper_fn(meta);
@@ -377,7 +565,8 @@ where
                     let Some(base) = score_fn(name_id, name, folded) else {
                         continue;
                     };
-                    let exact_upper = base.upper_bound(rank_ctx, allow_dirs, targets_hidden);
+                    let exact_upper =
+                        exact_upper_with_meta(base, meta, allow_dirs, targets_hidden, rank_ctx);
                     if exact_upper.0 < floor_cache {
                         continue;
                     }
@@ -418,12 +607,271 @@ where
     top
 }
 
-/// 面向静态有序切片的自定义属性排序检索器（大于阈值时在 `search::pool` 并行分块 + `AtomicU64` 下界剪枝）。
+/// 面向 `ranked.ranked_names` 的 64 路列式字符位图探针 + 并行升级相关度检索器：
+/// 每 64 个名一次性按特征位稀缺度做列式位与屏蔽非命中名，跳过指针追逐与名称评分，
+/// 同时完整保留预探针、跨名精确早停、并行 `AtomicI64` 下界同步与严格同分决胜语义。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rank_ordered_slice_sorted<'a, M, R>(
+pub(crate) fn rank_ranked_names_relevance_columnar<'a, U, S, R>(
     index: &'a CompactIndex,
     ranked: &RankedIndex,
-    ids: &[u32],
+    initial_top: Option<TopK<'a, ranking::RankScore>>,
+    max_results: usize,
+    required_sig: NameSignature,
+    allow_dirs: bool,
+    targets_hidden: bool,
+    allow_cross_name_break: bool,
+    rank_ctx: &ranking::RecordRankContext,
+    upper_fn: U,
+    score_fn: S,
+    record_filter: R,
+) -> TopK<'a, ranking::RankScore>
+where
+    U: Fn(NameStaticMeta) -> ranking::RankScore + Sync,
+    S: Fn(u32, &'a str, Option<&'a str>) -> Option<ranking::BaseNameScore> + Sync,
+    R: Fn(&CompactRecord, &'a str) -> bool + Sync,
+{
+    let mut top = initial_top.unwrap_or_else(|| TopK::new(max_results));
+    let total_names = ranked.ranked_names.len();
+    let words = ranked.col_sigs.words;
+    if max_results == 0 || total_names == 0 || words == 0 {
+        return top;
+    }
+
+    let query_index = index.query_index();
+    let records = index.records();
+    let has_overlay = query_index.has_overlay();
+    let plan = ColumnarQueryPlan::compile(&ranked.col_sigs, required_sig);
+    let unconstrained = plan.is_unconstrained();
+    let can_break_tie_by_name = !targets_hidden;
+
+    let probe_words = if words >= (pool::PREFIX_PROBE_NAMES / 64) + (pool::PAR_UNIQUE_NAMES_MIN / 64)
+    {
+        pool::PREFIX_PROBE_NAMES / 64
+    } else {
+        words
+    };
+
+    for w in 0..probe_words {
+        if allow_cross_name_break {
+            if let Some(worst) = top.worst() {
+                let first_id = ranked.ranked_names[w * 64];
+                let first_meta = ranked.name_meta[first_id as usize];
+                let upper = upper_fn(first_meta);
+                if upper < worst.score
+                    || (can_break_tie_by_name
+                        && upper == worst.score
+                        && !(has_overlay && query_index.is_overlay_name(first_id))
+                        && index.name_text(first_id).is_some_and(|n| n > worst.name()))
+                {
+                    return top;
+                }
+            }
+        }
+        let valid = valid_mask_for_word(w, total_names);
+        let mut mask = if unconstrained {
+            valid
+        } else {
+            plan.match_word(&ranked.col_sigs, w, valid)
+        };
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let name_id = ranked.ranked_names[w * 64 + bit];
+            if has_overlay && query_index.is_overlay_name(name_id) {
+                continue;
+            }
+            let meta = ranked.name_meta[name_id as usize];
+            if allow_cross_name_break {
+                if let Some(worst) = top.worst() {
+                    let upper = upper_fn(meta);
+                    if upper < worst.score
+                        || (can_break_tie_by_name
+                            && upper == worst.score
+                            && index.name_text(name_id).is_some_and(|n| n > worst.name()))
+                    {
+                        return top;
+                    }
+                }
+            }
+            let bucket = query_index.bucket(name_id);
+            if bucket.entries.is_empty() {
+                continue;
+            }
+            let Some(name) = index.name_text(name_id) else {
+                continue;
+            };
+            let folded = if meta.is_ascii() {
+                None
+            } else {
+                query_index.folded(name_id)
+            };
+            let Some(base) = score_fn(name_id, name, folded) else {
+                continue;
+            };
+            let exact_upper =
+                exact_upper_with_meta(base, meta, allow_dirs, targets_hidden, rank_ctx);
+            if let Some(worst) = top.worst() {
+                if exact_upper < worst.score
+                    || (exact_upper == worst.score && name > worst.name())
+                {
+                    continue;
+                }
+            }
+            scan_csr_bucket_relevance(
+                index,
+                query_index,
+                records,
+                bucket,
+                name,
+                base,
+                targets_hidden,
+                rank_ctx,
+                &mut top,
+                |record, n| record_filter(record, n),
+            );
+        }
+    }
+
+    if probe_words >= words {
+        return top;
+    }
+
+    use rayon::prelude::*;
+    let global_floor = AtomicI64::new(top.worst().map_or(i64::MIN, |w| w.score.0));
+    let chunk_words = pool::PAR_UNIQUE_NAMES_CHUNK / 64;
+    let num_chunks = (words - probe_words).div_ceil(chunk_words);
+    let chunk_tops: Vec<TopK<'a, ranking::RankScore>> = pool::search_pool().install(|| {
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let mut local = TopK::new(max_results);
+                let w_start = probe_words + chunk_idx * chunk_words;
+                let w_end = (w_start + chunk_words).min(words);
+                let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
+                let first_id = ranked.ranked_names[w_start * 64];
+                if allow_cross_name_break
+                    && upper_fn(ranked.name_meta[first_id as usize]).0 < floor_cache
+                {
+                    return local;
+                }
+                'word_loop: for w in w_start..w_end {
+                    let word_first_id = ranked.ranked_names[w * 64];
+                    if allow_cross_name_break {
+                        let word_upper = upper_fn(ranked.name_meta[word_first_id as usize]);
+                        if word_upper.0 < floor_cache {
+                            break;
+                        }
+                        if let Some(worst) = local.worst() {
+                            if word_upper < worst.score
+                                || (can_break_tie_by_name
+                                    && word_upper == worst.score
+                                    && !(has_overlay && query_index.is_overlay_name(word_first_id))
+                                    && index
+                                        .name_text(word_first_id)
+                                        .is_some_and(|n| n > worst.name()))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    let valid = valid_mask_for_word(w, total_names);
+                    let mut mask = if unconstrained {
+                        valid
+                    } else {
+                        plan.match_word(&ranked.col_sigs, w, valid)
+                    };
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let name_id = ranked.ranked_names[w * 64 + bit];
+                        if has_overlay && query_index.is_overlay_name(name_id) {
+                            continue;
+                        }
+                        let meta = ranked.name_meta[name_id as usize];
+                        if allow_cross_name_break {
+                            let upper = upper_fn(meta);
+                            if upper.0 < floor_cache {
+                                break 'word_loop;
+                            }
+                            if let Some(worst) = local.worst() {
+                                if upper < worst.score
+                                    || (can_break_tie_by_name
+                                        && upper == worst.score
+                                        && index
+                                            .name_text(name_id)
+                                            .is_some_and(|n| n > worst.name()))
+                                {
+                                    break 'word_loop;
+                                }
+                            }
+                        } else if upper_fn(meta).0 < floor_cache {
+                            continue;
+                        }
+                        let bucket = query_index.bucket(name_id);
+                        if bucket.entries.is_empty() {
+                            continue;
+                        }
+                        let Some(name) = index.name_text(name_id) else {
+                            continue;
+                        };
+                        let folded = if meta.is_ascii() {
+                            None
+                        } else {
+                            query_index.folded(name_id)
+                        };
+                        let Some(base) = score_fn(name_id, name, folded) else {
+                            continue;
+                        };
+                        let exact_upper =
+                            exact_upper_with_meta(base, meta, allow_dirs, targets_hidden, rank_ctx);
+                        if exact_upper.0 < floor_cache {
+                            continue;
+                        }
+                        if let Some(worst) = local.worst() {
+                            if exact_upper < worst.score
+                                || (exact_upper == worst.score && name > worst.name())
+                            {
+                                continue;
+                            }
+                        }
+                        scan_csr_bucket_relevance(
+                            index,
+                            query_index,
+                            records,
+                            bucket,
+                            name,
+                            base,
+                            targets_hidden,
+                            rank_ctx,
+                            &mut local,
+                            |record, n| record_filter(record, n),
+                        );
+                        if let Some(worst) = local.worst() {
+                            if worst.score.0 > floor_cache {
+                                global_floor.fetch_max(worst.score.0, AtomicOrdering::Relaxed);
+                            }
+                            floor_cache = global_floor.load(AtomicOrdering::Relaxed);
+                        }
+                    }
+                }
+                local
+            })
+            .collect()
+    });
+
+    for chunk_top in chunk_tops {
+        top.merge(chunk_top);
+    }
+    top
+}
+
+/// 面向全库自定义属性排序（如 ModifiedDesc / SizeDesc）的记录优先并行扫描器：
+/// 直接按 16,384 条分片顺序流式遍历连续 `records`，通过共享 `AtomicU64` 下界先用单一整数比较剔除 >99.9% 的低分记录，
+/// 仅对通过 `key >= floor_cache` 的稀少幸存记录按需校验签名、名字与记录过滤器，彻底消除热重名桶负载失衡与大数组随机跳址。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rank_all_records_sorted<'a, M, R>(
+    index: &'a CompactIndex,
+    _ranked: &RankedIndex,
     max_results: usize,
     required_sig: NameSignature,
     sort: SearchSort,
@@ -434,16 +882,119 @@ where
     M: Fn(&'a str, Option<&'a str>) -> bool + Sync,
     R: Fn(&CompactRecord, &'a str) -> bool + Sync,
 {
-    if max_results == 0 || ids.is_empty() {
+    if max_results == 0 {
         return Vec::new();
     }
     let query_index = index.query_index();
     let records = index.records();
+    if records.is_empty() {
+        return Vec::new();
+    }
     let has_sig = required_sig != NameSignature::default();
 
+    use rayon::prelude::*;
+    let global_floor = AtomicU64::new(0);
+    let chunk_size = pool::PAR_RECORDS_CHUNK;
+    let chunk_tops: Vec<TopK<'a, u64>> = pool::search_pool().install(|| {
+        records
+            .par_chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let mut local = TopK::new(max_results);
+                let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
+                let base_ord = chunk_idx * chunk_size;
+                for (offset, record) in chunk.iter().enumerate() {
+                    if record.is_tombstone() {
+                        continue;
+                    }
+                    let key = sort_key_for_record(record, sort);
+                    if key < floor_cache {
+                        continue;
+                    }
+                    if let Some(worst) = local.worst() {
+                        if key < worst.score {
+                            continue;
+                        }
+                    }
+                    let name_id = record.name;
+                    if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
+                        continue;
+                    }
+                    let Some(name) = index.name_text(name_id) else {
+                        continue;
+                    };
+                    if let Some(worst) = local.worst() {
+                        if key == worst.score && name > worst.name() {
+                            continue;
+                        }
+                    }
+                    let folded = if name.is_ascii() {
+                        None
+                    } else {
+                        query_index.folded(name_id)
+                    };
+                    if !match_name(name, folded) {
+                        continue;
+                    }
+                    if !record_filter(record, name) {
+                        continue;
+                    }
+                    let ordinal = base_ord + offset;
+                    if let Some(view) = index.view(crate::compact_index::EntryId(ordinal)) {
+                        local.offer_path(ordinal, key, view);
+                        if let Some(worst) = local.worst() {
+                            if worst.score > floor_cache {
+                                global_floor.fetch_max(worst.score, AtomicOrdering::Relaxed);
+                            }
+                            floor_cache = global_floor.load(AtomicOrdering::Relaxed);
+                        }
+                    }
+                }
+                local
+            })
+            .collect()
+    });
+    let mut top = TopK::new(max_results);
+    for chunk_top in chunk_tops {
+        top.merge(chunk_top);
+    }
+    top.finish()
+}
+
+/// 面向静态有序切片的自定义属性排序检索器（大于阈值时在 `search::pool` 并行分块 + `AtomicU64` 下界剪枝）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rank_ordered_slice_sorted<'a, M, R>(
+    index: &'a CompactIndex,
+    ranked: &RankedIndex,
+    ids: &[u32],
+    initial_top: Option<TopK<'a, u64>>,
+    max_results: usize,
+    required_sig: NameSignature,
+    sort: SearchSort,
+    match_name: M,
+    record_filter: R,
+) -> Vec<Candidate<'a, u64>>
+where
+    M: Fn(&'a str, Option<&'a str>) -> bool + Sync,
+    R: Fn(&CompactRecord, &'a str) -> bool + Sync,
+{
+    if max_results == 0 {
+        return Vec::new();
+    }
+    let mut top = initial_top.unwrap_or_else(|| TopK::new(max_results));
+    if ids.is_empty() {
+        return top.finish();
+    }
+    let query_index = index.query_index();
+    let records = index.records();
+    let has_sig = required_sig != NameSignature::default();
+    let has_overlay = query_index.has_overlay();
+
     if ids.len() < pool::PAR_UNIQUE_NAMES_MIN {
-        let mut top = TopK::new(max_results);
         for &name_id in ids {
+            if has_overlay && query_index.is_overlay_name(name_id) {
+                continue;
+            }
             if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
                 continue;
             }
@@ -468,6 +1019,9 @@ where
                 let Some(record) = records.get(ord_usize) else {
                     continue;
                 };
+                if record.is_tombstone() {
+                    continue;
+                }
                 let key = sort_key_for_record(record, sort);
                 if let Some(worst) = top.worst() {
                     if key < worst.score || (key == worst.score && name > worst.name()) {
@@ -486,14 +1040,17 @@ where
     }
 
     use rayon::prelude::*;
-    let global_floor = AtomicU64::new(0);
-    let chunk_size = pool::PAR_UNIQUE_NAMES_CHUNK;
+    let global_floor = AtomicU64::new(top.worst().map_or(0, |w| w.score));
+    let chunk_size = 2_048;
     let chunk_tops: Vec<TopK<'a, u64>> = pool::search_pool().install(|| {
         ids.par_chunks(chunk_size)
             .map(|chunk| {
                 let mut local = TopK::new(max_results);
                 let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
                 for &name_id in chunk {
+                    if has_overlay && query_index.is_overlay_name(name_id) {
+                        continue;
+                    }
                     if has_sig && !query_index.signature_at(name_id).contains(required_sig) {
                         continue;
                     }
@@ -518,6 +1075,9 @@ where
                         let Some(record) = records.get(ord_usize) else {
                             continue;
                         };
+                        if record.is_tombstone() {
+                            continue;
+                        }
                         let key = sort_key_for_record(record, sort);
                         if key < floor_cache {
                             continue;
@@ -545,7 +1105,6 @@ where
             })
             .collect()
     });
-    let mut top = TopK::new(max_results);
     for chunk_top in chunk_tops {
         top.merge(chunk_top);
     }
@@ -570,11 +1129,21 @@ pub(crate) fn rank_unique_names<'a>(
     let passthrough = filter.is_passthrough();
     let allow_dirs = filter.allow_dirs();
     let dyn_bonus = rank_ctx.max_dynamic_bonus();
-    rank_ordered_slice_relevance(
+    let mut top = TopK::new(max_results);
+    eval_overlay_relevance(
+        index,
+        &mut top,
+        required_sig,
+        allow_dirs,
+        targets_hidden,
+        rank_ctx,
+        |_name_id, name, folded| score(name, folded),
+        |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+    );
+    rank_ranked_names_relevance_columnar(
         index,
         &ranked,
-        &ranked.ranked_names,
-        None,
+        Some(top),
         max_results,
         required_sig,
         allow_dirs,
@@ -601,7 +1170,7 @@ pub(crate) fn rank_unique_names<'a>(
 }
 
 /// 按记录字段（体积、修改时间、创建时间）执行全索引 Top-K 筛选与排序：
-/// 基于 `RankedIndex` 并行分块扫描并使用 `TopK<u64>` 堆顶阈值前置短路。
+/// 基于 `RankedIndex` / 记录优先并行分块扫描并使用 `TopK<u64>` 堆顶阈值前置短路。
 pub(crate) fn rank_unique_names_sorted<'a>(
     index: &'a CompactIndex,
     filter: &CompiledRecordFilter,
@@ -615,15 +1184,37 @@ pub(crate) fn rank_unique_names_sorted<'a>(
     }
     let ranked = index.ranked_index();
     let passthrough = filter.is_passthrough();
-    rank_ordered_slice_sorted(
-        index,
-        &ranked,
-        &ranked.ranked_names,
-        max_results,
-        required_sig,
-        sort,
-        match_name,
-        |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
-    )
+    if index.records().len() >= pool::PAR_RECORDS_MIN {
+        rank_all_records_sorted(
+            index,
+            &ranked,
+            max_results,
+            required_sig,
+            sort,
+            match_name,
+            |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+        )
+    } else {
+        let mut top = TopK::new(max_results);
+        eval_overlay_sorted(
+            index,
+            &mut top,
+            required_sig,
+            sort,
+            &match_name,
+            |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+        );
+        rank_ordered_slice_sorted(
+            index,
+            &ranked,
+            &ranked.ranked_names,
+            Some(top),
+            max_results,
+            required_sig,
+            sort,
+            match_name,
+            |record, name| passthrough || filter.matches_record_in(index, record, Some(name)),
+        )
+    }
 }
 

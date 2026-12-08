@@ -6,48 +6,155 @@
 //! 两条事件循环只保留各自的事件判定。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::watcher::Change;
 
-/// 静默多久视为一批事件已经落定，可以刷入索引。
+/// 轻量小批次快车道静默防抖：单次编辑/创建/删除 <= 16 条且未触发突发门限时，15ms 即刷入索引。
+pub(crate) const FAST_DEBOUNCE_MS: u64 = 15;
+/// 快车道允许的最多待合并路径数。
+const FAST_BATCH_MAX_PATHS: usize = 16;
+/// 1 秒滑动窗口内达到该事件数则触发突发升级（退出 15ms 快车道）。
+const BURST_EVENTS_PER_SEC: u32 = 64;
+/// 单批内同一父目录下变更超过该阈值时升级为常规批量合并窗口。
+const HOT_DIR_EVENT_LIMIT: u32 = 8;
+/// 静默多久视为常规批量事件已经落定，可以刷入索引。
 pub(crate) const DEFAULT_DEBOUNCE_MS: u64 = 500;
 /// 连续事件最长合并窗口：持续高频写入时也至少每隔这么久刷一次。
 pub(crate) const MAX_DEBOUNCE: Duration = Duration::from_millis(2000);
 /// 一批最多容纳的路径数，超过立即刷入以限制单批写锁时长。
 pub(crate) const MAX_BATCH_SIZE: usize = 10_000;
+/// 嘈杂构建/缓存目录事件静默等待时间。
+pub(crate) const NOISY_QUIET: Duration = Duration::from_secs(5);
+/// 嘈杂目录事件最长延后上限，确保最终收敛入库。
+pub(crate) const NOISY_MAX: Duration = Duration::from_secs(60);
+/// `CACHEDIR.TAG` 探测结果记忆化缓存上限（防长期运行体积膨胀）。
+const CACHEDIR_CACHE_MAX: usize = 512;
 /// 仅用户态丢事件时，静默这么久后从已应用位置重开流重放。
 pub(crate) const GAP_QUIET: Duration = Duration::from_secs(2);
 /// 连续重放这么多次仍丢事件则放弃重放，交由各域的兜底策略（全量对账或待确认）。
 pub(crate) const GAP_REPLAYS: u32 = 3;
 
-/// 按路径合并的待刷入变更队列与合并窗口计时。
+/// 三级自适应按路径合并与防抖队列：
+/// - Tier 1 (15ms): 常规轻量编辑（<= 16 路径、无单目录爆发、速率 < 64/s）
+/// - Tier 2 (500ms / 2s): 常规批量变更（git checkout / 解压 / 大批操作）
+/// - Tier 3 (5s / 60s): 嘈杂构建与缓存目录（`node_modules`、`target`、`CACHEDIR.TAG` 等）
 #[derive(Default)]
 pub(crate) struct EventBatcher {
     pending: HashMap<PathBuf, Change>,
+    deferred_noisy: HashMap<PathBuf, Change>,
     first_pending: Option<Instant>,
+    last_pending: Option<Instant>,
+    first_noisy: Option<Instant>,
+    last_noisy: Option<Instant>,
     events: usize,
+    noisy_events: usize,
+    rate_window_start: Option<Instant>,
+    rate_window_events: u32,
+    burst_until: Option<Instant>,
+    dir_counts: HashMap<PathBuf, u32>,
+    hot_dir_triggered: bool,
+    cachedir_tags: HashMap<PathBuf, bool>,
+}
+
+fn is_static_noisy_component(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules" | "target" | ".build" | "__pycache__" | ".gradle" | ".next" | ".nuxt"
+    ) || name.eq_ignore_ascii_case("DerivedData")
+        || name.eq_ignore_ascii_case("Caches")
 }
 
 impl EventBatcher {
-    /// 合并一条路径变更：标志位按位累积，inode 取最新的非空值。
+    fn is_noisy_path(&mut self, path: &Path) -> bool {
+        if path.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(is_static_noisy_component)
+        }) {
+            return true;
+        }
+        for ancestor in path.ancestors().skip(1).take(4) {
+            if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
+                break;
+            }
+            if let Some(&tagged) = self.cachedir_tags.get(ancestor) {
+                if tagged {
+                    return true;
+                }
+                continue;
+            }
+            let has_tag = ancestor.join("CACHEDIR.TAG").is_file();
+            if self.cachedir_tags.len() >= CACHEDIR_CACHE_MAX {
+                self.cachedir_tags.clear();
+            }
+            self.cachedir_tags.insert(ancestor.to_path_buf(), has_tag);
+            if has_tag {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 合并一条路径变更：按路径噪音分级分流至主队列或低频延迟队列，并维护 1 秒速率与热目录突发升级状态。
     pub fn enqueue(&mut self, path: PathBuf, flags: u32, inode: Option<u64>) {
+        let now = Instant::now();
+        if self
+            .rate_window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1))
+        {
+            self.rate_window_start = Some(now);
+            self.rate_window_events = 0;
+        }
+        self.rate_window_events = self.rate_window_events.saturating_add(1);
+        if self.rate_window_events >= BURST_EVENTS_PER_SEC {
+            self.burst_until = Some(now + Duration::from_secs(2));
+        }
+
+        if self.is_noisy_path(&path) {
+            let change = self.deferred_noisy.entry(path).or_default();
+            change.flags |= flags;
+            change.inode = inode.or(change.inode);
+            self.noisy_events += 1;
+            self.first_noisy.get_or_insert(now);
+            self.last_noisy = Some(now);
+            return;
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Some(count) = self.dir_counts.get_mut(parent) {
+                    *count = count.saturating_add(1);
+                    if *count > HOT_DIR_EVENT_LIMIT {
+                        self.hot_dir_triggered = true;
+                    }
+                } else {
+                    self.dir_counts.insert(parent.to_path_buf(), 1);
+                }
+            }
+        }
+
         let change = self.pending.entry(path).or_default();
         change.flags |= flags;
         change.inode = inode.or(change.inode);
         self.events += 1;
-        self.touch();
+        self.first_pending.get_or_insert(now);
+        self.last_pending = Some(now);
     }
 
     /// 已有窗口时保持起点不变，否则从现在开启合并窗口。
     pub fn touch(&mut self) {
-        self.first_pending.get_or_insert_with(Instant::now);
+        let now = Instant::now();
+        self.first_pending.get_or_insert(now);
+        self.last_pending.get_or_insert(now);
     }
 
     /// 从现在重新开启合并窗口（范围补扫等需要尽快在下一个静默点刷入的场景）。
     pub fn restart_window(&mut self) {
-        self.first_pending = Some(Instant::now());
+        let now = Instant::now();
+        self.first_pending = Some(now);
+        self.last_pending = Some(now);
     }
 
     #[cfg(test)]
@@ -55,45 +162,167 @@ impl EventBatcher {
         self.first_pending.is_some()
     }
 
-    /// 下一次等待事件的超时：常规静默窗口，但不超过最长合并窗口的剩余时间。
-    pub fn debounce_timeout(&self) -> Duration {
-        let debounce = Duration::from_millis(DEFAULT_DEBOUNCE_MS);
-        match self.first_pending {
-            Some(first) => debounce.min(MAX_DEBOUNCE.saturating_sub(first.elapsed())),
-            None => debounce,
-        }
+    #[inline]
+    pub(crate) fn is_fast_lane(&self) -> bool {
+        !self.pending.is_empty()
+            && self.pending.len() <= FAST_BATCH_MAX_PATHS
+            && !self.hot_dir_triggered
+            && self.burst_until.is_none_or(|until| Instant::now() >= until)
     }
 
-    /// 是否应当刷入：已静默、已超过最长合并窗口，或批次已满。
-    pub fn is_due(&self, quiet: bool) -> bool {
+    #[inline]
+    fn normal_is_due(&self, quiet: bool) -> bool {
+        if self.pending.is_empty() && self.first_pending.is_none() {
+            return quiet && self.deferred_noisy.is_empty();
+        }
         quiet
             || self.first_pending.is_some_and(|t| t.elapsed() >= MAX_DEBOUNCE)
             || self.pending.len() >= MAX_BATCH_SIZE
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+    #[inline]
+    fn noisy_is_due(&self) -> bool {
+        !self.deferred_noisy.is_empty()
+            && (self.last_noisy.is_some_and(|t| t.elapsed() >= NOISY_QUIET)
+                || self.first_noisy.is_some_and(|t| t.elapsed() >= NOISY_MAX)
+                || self.deferred_noisy.len() >= MAX_BATCH_SIZE)
     }
 
-    /// 取出全部待刷入变更与其对应的原始事件数，并关闭合并窗口。
+    /// 下一次等待事件的超时：
+    /// - Tier 1 快车道返回剩余 `15ms` 静默等待，同时受 `MAX_DEBOUNCE` 上限约束；
+    /// - Tier 2 返回 `500ms` 常规窗口（受 `MAX_DEBOUNCE` 约束）；
+    /// - Tier 3 仅含嘈杂目录事件时仍上限 `500ms`，避免阻塞控制面与配置变更轮询。
+    pub fn debounce_timeout(&self) -> Duration {
+        let default = Duration::from_millis(DEFAULT_DEBOUNCE_MS);
+        if self.is_fast_lane() {
+            let fast = Duration::from_millis(FAST_DEBOUNCE_MS);
+            let rem_quiet = match self.last_pending {
+                Some(last) => fast.saturating_sub(last.elapsed()),
+                None => fast,
+            };
+            let rem_max = match self.first_pending {
+                Some(first) => MAX_DEBOUNCE.saturating_sub(first.elapsed()),
+                None => fast,
+            };
+            return rem_quiet.min(rem_max);
+        }
+        if !self.pending.is_empty() || self.first_pending.is_some() {
+            return match self.first_pending {
+                Some(first) => default.min(MAX_DEBOUNCE.saturating_sub(first.elapsed())),
+                None => default,
+            };
+        }
+        if !self.deferred_noisy.is_empty() {
+            let rem_quiet = match self.last_noisy {
+                Some(last) => NOISY_QUIET.saturating_sub(last.elapsed()),
+                None => NOISY_QUIET,
+            };
+            let rem_max = match self.first_noisy {
+                Some(first) => NOISY_MAX.saturating_sub(first.elapsed()),
+                None => NOISY_MAX,
+            };
+            return default.min(rem_quiet).min(rem_max);
+        }
+        default
+    }
+
+    /// 是否应当刷入：主队列到期、延迟嘈杂队列到期，或双方均空时沿用 `quiet` 空轮询信号。
+    pub fn is_due(&self, quiet: bool) -> bool {
+        if self.pending.is_empty()
+            && self.first_pending.is_none()
+            && !self.deferred_noisy.is_empty()
+        {
+            return self.noisy_is_due();
+        }
+        self.normal_is_due(quiet) || self.noisy_is_due()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.deferred_noisy.is_empty()
+    }
+
+    /// 仅取出当前已到期的队列变更；未到期的嘈杂目录事件保留在延迟队列中等待后续静默收敛。
+    pub fn take_due(&mut self, quiet: bool) -> (HashMap<PathBuf, Change>, usize) {
+        let drain_normal =
+            self.normal_is_due(quiet) && (!self.pending.is_empty() || self.first_pending.is_some());
+        let drain_noisy = self.noisy_is_due();
+        let mut out = if drain_normal {
+            self.first_pending = None;
+            self.last_pending = None;
+            self.dir_counts.clear();
+            self.hot_dir_triggered = false;
+            std::mem::take(&mut self.pending)
+        } else {
+            HashMap::new()
+        };
+        let mut count = if drain_normal {
+            std::mem::take(&mut self.events)
+        } else {
+            0
+        };
+        if drain_noisy {
+            self.first_noisy = None;
+            self.last_noisy = None;
+            count += std::mem::take(&mut self.noisy_events);
+            let noisy = std::mem::take(&mut self.deferred_noisy);
+            if out.is_empty() {
+                out = noisy;
+            } else {
+                for (path, change) in noisy {
+                    let entry = out.entry(path).or_default();
+                    entry.flags |= change.flags;
+                    entry.inode = change.inode.or(entry.inode);
+                }
+            }
+        }
+        (out, count)
+    }
+
+    /// 取出全部待刷入变更（合并主队列与延迟队列）及其原始事件数，并关闭全部合并窗口。
     pub fn take(&mut self) -> (HashMap<PathBuf, Change>, usize) {
         self.first_pending = None;
-        (
-            std::mem::take(&mut self.pending),
-            std::mem::take(&mut self.events),
-        )
+        self.last_pending = None;
+        self.first_noisy = None;
+        self.last_noisy = None;
+        self.dir_counts.clear();
+        self.hot_dir_triggered = false;
+        let mut out = std::mem::take(&mut self.pending);
+        let noisy = std::mem::take(&mut self.deferred_noisy);
+        for (path, change) in noisy {
+            let entry = out.entry(path).or_default();
+            entry.flags |= change.flags;
+            entry.inode = change.inode.or(entry.inode);
+        }
+        let events = std::mem::take(&mut self.events) + std::mem::take(&mut self.noisy_events);
+        (out, events)
     }
 
     /// 丢弃未刷入的变更（重开流后会重新送达，应用按磁盘现状收敛，可重复）。
     pub fn clear(&mut self) {
         self.pending.clear();
+        self.deferred_noisy.clear();
         self.events = 0;
+        self.noisy_events = 0;
         self.first_pending = None;
+        self.last_pending = None;
+        self.first_noisy = None;
+        self.last_noisy = None;
+        self.dir_counts.clear();
+        self.hot_dir_triggered = false;
     }
 
     #[cfg(test)]
     pub fn backdate_window(&mut self, by: Duration) {
-        self.first_pending = Some(Instant::now() - by);
+        let at = Instant::now() - by;
+        self.first_pending = Some(at);
+        self.last_pending = Some(at);
+    }
+
+    #[cfg(test)]
+    pub fn backdate_noisy(&mut self, first_by: Duration, last_by: Duration) {
+        let now = Instant::now();
+        self.first_noisy = Some(now - first_by);
+        self.last_noisy = Some(now - last_by);
     }
 }
 
@@ -259,5 +488,82 @@ mod tests {
         gap.freeze();
         gap.reset();
         assert!(!gap.is_frozen());
+    }
+
+    #[test]
+    fn fast_lane_targets_15ms_and_escalates_on_hot_dir_or_burst_rate() {
+        let mut batch = EventBatcher::default();
+        batch.enqueue(PathBuf::from("/proj/src/a.rs"), 1, None);
+        assert!(batch.is_fast_lane());
+        assert!(batch.debounce_timeout() <= Duration::from_millis(FAST_DEBOUNCE_MS));
+        assert!(!batch.is_due(false));
+        assert!(batch.is_due(true));
+
+        // 同一目录超过 HOT_DIR_EVENT_LIMIT 触发突发升级，退出 15ms 快车道
+        for i in 0..=HOT_DIR_EVENT_LIMIT {
+            batch.enqueue(PathBuf::from(format!("/proj/src/f{i}.rs")), 1, None);
+        }
+        assert!(!batch.is_fast_lane());
+        assert!(batch.debounce_timeout() > Duration::from_millis(FAST_DEBOUNCE_MS));
+
+        let (drained, _) = batch.take();
+        assert_eq!(drained.len(), 1 + HOT_DIR_EVENT_LIMIT as usize + 1);
+        // 清空热目录标记后新单事件恢复快车道
+        batch.enqueue(PathBuf::from("/proj/src/single.rs"), 1, None);
+        assert!(batch.is_fast_lane());
+
+        // 超过 FAST_BATCH_MAX_PATHS 不同目录路径同样升级为常规合并窗口
+        for i in 0..FAST_BATCH_MAX_PATHS {
+            batch.enqueue(PathBuf::from(format!("/dir_{i}/file.rs")), 1, None);
+        }
+        assert!(!batch.is_fast_lane());
+        batch.clear();
+
+        // 1 秒内达到 BURST_EVENTS_PER_SEC 自动退避为常规 500ms 窗口，即使清空后单文件也在退避期内
+        for i in 0..BURST_EVENTS_PER_SEC {
+            batch.enqueue(PathBuf::from(format!("/burst_{i}/file.rs")), 1, None);
+        }
+        let _ = batch.take();
+        batch.enqueue(PathBuf::from("/proj/after_burst.rs"), 1, None);
+        assert!(!batch.is_fast_lane());
+    }
+
+    #[test]
+    fn noisy_paths_defer_until_quiet_or_max_while_normal_lane_flushes_fast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cachedir = tmp.path().join("my_cache");
+        std::fs::create_dir_all(&cachedir).unwrap();
+        std::fs::write(cachedir.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+
+        let mut batch = EventBatcher::default();
+        batch.enqueue(PathBuf::from("/repo/node_modules/pkg/index.js"), 1, None);
+        batch.enqueue(PathBuf::from("/repo/target/debug/lokii"), 1, None);
+        batch.enqueue(cachedir.join("blob.bin"), 1, None);
+
+        // 仅嘈杂队列时，500ms idle poll (`quiet = true`) 不会提前刷新，超时仍受 DEFAULT_DEBOUNCE_MS 限制
+        assert!(!batch.is_due(false));
+        assert!(!batch.is_due(true));
+        assert!(batch.debounce_timeout() <= Duration::from_millis(DEFAULT_DEBOUNCE_MS));
+        let (early, _) = batch.take_due(true);
+        assert!(early.is_empty());
+        assert!(!batch.is_empty());
+
+        // 混合常规文件 + 嘈杂文件：take_due(true) 仅刷出常规文件，嘈杂文件继续延后
+        batch.enqueue(PathBuf::from("/repo/src/lib.rs"), 1, None);
+        assert!(batch.is_fast_lane());
+        assert!(batch.is_due(true));
+        let (normal_only, normal_events) = batch.take_due(true);
+        assert_eq!(normal_events, 1);
+        assert!(normal_only.contains_key(&PathBuf::from("/repo/src/lib.rs")));
+        assert!(!normal_only.contains_key(&PathBuf::from("/repo/target/debug/lokii")));
+        assert!(!batch.is_empty());
+
+        // 达到 NOISY_QUIET 时 take_due 到期刷出全部嘈杂路径
+        batch.backdate_noisy(NOISY_QUIET, NOISY_QUIET);
+        assert!(batch.is_due(false));
+        let (noisy_due, noisy_events) = batch.take_due(false);
+        assert_eq!(noisy_events, 3);
+        assert_eq!(noisy_due.len(), 3);
+        assert!(batch.is_empty());
     }
 }

@@ -702,6 +702,7 @@ fn dir_candidate_name_ids(read: &CompactIndex, query: &PathQuery, leaves: &[&str
     let ranked = read.ranked_index();
     let qi = read.query_index();
     let mut ids = Vec::new();
+    let has_overlay = qi.has_overlay();
     for &leaf in leaves {
         let h = if leaf.is_ascii() {
             crate::string_pool::hash_ascii_lower_64(leaf.as_bytes())
@@ -709,7 +710,23 @@ fn dir_candidate_name_ids(read: &CompactIndex, query: &PathQuery, leaves: &[&str
             crate::string_pool::hash_str_64(leaf)
         };
         for &name_id in ranked.exact_bucket(h) {
+            if has_overlay && qi.is_overlay_name(name_id) {
+                continue;
+            }
             if !ranked.name_meta[name_id as usize].has_dir() {
+                continue;
+            }
+            if let Some(name) = read.name_text(name_id) {
+                let folded_opt = if name.is_ascii() { None } else { qi.folded(name_id) };
+                if name_matches_target_leaves(name, folded_opt, leaves) {
+                    ids.push(name_id);
+                }
+            }
+        }
+    }
+    if has_overlay {
+        for &name_id in qi.overlay_names() {
+            if !qi.is_ready(name_id) || qi.entries(name_id).is_empty() {
                 continue;
             }
             if let Some(name) = read.name_text(name_id) {
@@ -889,6 +906,9 @@ pub(crate) fn search_index_with_sort(
                     let Some(record) = records.get(ord_usize) else {
                         continue;
                     };
+                    if record.is_tombstone() {
+                        continue;
+                    }
                     let sig = query_index.signature_at(record.name);
                     if sig == NameSignature::default() && !query_index.is_ready(record.name) {
                         continue;
@@ -1009,7 +1029,8 @@ pub(crate) fn search_index_with_sort(
                             let Some(record) = records.get(ord_usize) else {
                                 continue;
                             };
-                            if record.raw_path
+                            if record.is_tombstone()
+                                || record.raw_path
                                 || !record.is_dir
                                 || matched_pids_sorted.binary_search(&record.path).is_ok()
                             {
@@ -1064,6 +1085,9 @@ pub(crate) fn search_index_with_sort(
             for &ordinal in &pcsr.raw_path_ordinals {
                 let ord_usize = ordinal as usize;
                 if let Some(record) = records.get(ord_usize) {
+                    if record.is_tombstone() {
+                        continue;
+                    }
                     scan_raw_path_stage1a(
                         read,
                         ord_usize,
@@ -1128,7 +1152,7 @@ pub(crate) fn search_index_with_sort(
                         let Some(record) = records.get(ord_usize) else {
                             continue;
                         };
-                        if record.raw_path {
+                        if record.is_tombstone() || record.raw_path {
                             continue;
                         }
                         let key = super::sort_key_for_record(record, sort);
@@ -1180,7 +1204,7 @@ pub(crate) fn search_index_with_sort(
                     let Some(record) = records.get(ord_usize) else {
                         continue;
                     };
-                    if record.raw_path {
+                    if record.is_tombstone() || record.raw_path {
                         continue;
                     }
                     let parent_quality = parent_status
@@ -1227,6 +1251,9 @@ pub(crate) fn search_index_with_sort(
                 if let Some(pcsr) = read.parent_csr_if_ready() {
                     for &ordinal in &pcsr.raw_path_ordinals {
                         if let Some(record) = records.get(ordinal as usize) {
+                            if record.is_tombstone() {
+                                continue;
+                            }
                             scan_raw_path_stage1a(
                                 read,
                                 ordinal as usize,
@@ -1251,7 +1278,7 @@ pub(crate) fn search_index_with_sort(
                     }
                 } else {
                     for (ordinal, record) in records.iter().enumerate() {
-                        if record.raw_path {
+                        if !record.is_tombstone() && record.raw_path {
                             scan_raw_path_stage1a(
                                 read,
                                 ordinal,
@@ -1295,6 +1322,9 @@ pub(crate) fn search_index_with_sort(
                 let Some(record) = records.get(ord_usize) else {
                     continue;
                 };
+                if record.is_tombstone() {
+                    continue;
+                }
                 if use_custom_sort {
                     let key = super::sort_key_for_record(record, sort);
                     if let Some(worst) = sorted_top_k.worst() {
@@ -1362,7 +1392,8 @@ pub(crate) fn search_index_with_sort(
                         let Some(record) = records.get(ord_usize) else {
                             continue;
                         };
-                        if record.raw_path
+                        if record.is_tombstone()
+                            || record.raw_path
                             || !record.is_dir
                             || matched_pids_sorted.binary_search(&record.path).is_ok()
                         {
@@ -1419,6 +1450,9 @@ pub(crate) fn search_index_with_sort(
             let Some(record) = records.get(ord_usize) else {
                 continue;
             };
+            if record.is_tombstone() {
+                continue;
+            }
             if use_custom_sort {
                 let key = super::sort_key_for_record(record, sort);
                 if let Some(worst) = sorted_top_k.worst() {
@@ -1486,6 +1520,9 @@ pub(crate) fn search_index_with_sort(
                             let mut local = TopK::new(max_results);
                             let mut floor_cache = 0u64;
                             for (offset, record) in slice.iter().enumerate() {
+                                if record.is_tombstone() {
+                                    continue;
+                                }
                                 let ordinal = base_ord + offset;
                                 let key = super::sort_key_for_record(record, sort);
                                 if key < floor_cache {
@@ -1544,6 +1581,9 @@ pub(crate) fn search_index_with_sort(
                                 let base_ord = chunk_idx * chunk_size;
                                 let mut local = TopK::new(max_results);
                                 for (offset, record) in slice.iter().enumerate() {
+                                    if record.is_tombstone() {
+                                        continue;
+                                    }
                                     let ordinal = base_ord + offset;
                                     let parent_quality = if record.raw_path {
                                         let (parent, _) = read.split_record(record);
@@ -1602,6 +1642,9 @@ pub(crate) fn search_index_with_sort(
             }
         } else {
             for (ordinal, record) in records.iter().enumerate() {
+                if record.is_tombstone() {
+                    continue;
+                }
                 if use_custom_sort {
                     let key = super::sort_key_for_record(record, sort);
                     if let Some(worst) = sorted_top_k.worst() {
