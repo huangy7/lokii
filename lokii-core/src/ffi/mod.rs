@@ -639,17 +639,32 @@ impl LokiiCore {
         include_offline: bool,
         sort: FfiSearchSort,
     ) -> FfiSearchResponse {
+        self.search_with_request(FfiSearchRequest {
+            query,
+            mode,
+            case_sensitivity,
+            include_offline,
+            sort,
+            match_path: false,
+        })
+    }
+
+    /// Search across primary and mounted volume shards using a structured request (supports full-path matching).
+    pub fn search_with_request(&self, request: FfiSearchRequest) -> FfiSearchResponse {
         let max_results = self.config_store.read().index.max_results;
-        let request = search::SearchRequest {
-            mode: SearchMode::from(&mode),
-            case_sensitivity: case_sensitivity.into(),
-            sort: sort.into(),
-            ..search::SearchRequest::new(&query, max_results)
+        let core_request = search::SearchRequest {
+            mode: SearchMode::from(&request.mode),
+            case_sensitivity: request.case_sensitivity.into(),
+            sort: request.sort.into(),
+            match_path: request.match_path,
+            ..search::SearchRequest::new(&request.query, max_results)
         };
-        let outcome = self.volumes.search_all(&self.store, &request, include_offline);
+        let outcome = self
+            .volumes
+            .search_all(&self.store, &core_request, request.include_offline);
         let hint = crate::filter::empty_results_hint(
             outcome.results.len(),
-            &query,
+            &request.query,
             &self.config_store.read(),
         );
 

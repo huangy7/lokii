@@ -47,6 +47,7 @@ const EXACT_CASE_BONUS: i64 = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum MatchTier {
+    PathOnly = 0,
     Fuzzy = 1,
     PinyinWeak = 2,
     PinyinStrong = 3,
@@ -100,9 +101,45 @@ impl RankScore {
     /// 严格保序线性归一化至 `[1e-6, 1.0]`，使所有主层级、隐藏档位与深度梯度在浮点域保持单调严格区分。
     #[inline]
     pub fn to_f64(self) -> f64 {
-        let norm = (self.0 as f64 - MIN_SCORE_F64) / (MAX_SCORE_F64 - MIN_SCORE_F64);
-        norm.clamp(1e-6, 1.0)
+        if (self.0 as f64) >= MIN_SCORE_F64 {
+            let norm = (self.0 as f64 - MIN_SCORE_F64) / (MAX_SCORE_F64 - MIN_SCORE_F64);
+            norm.clamp(1e-6, 1.0)
+        } else {
+            // 极端深层隐藏纯父路径项若落于 MIN_SCORE_F64 下方，单调映射至 (0, 1e-6)，
+            // 保持既有 Fuzzy..FullExact 浮点位模式 100% 不变。
+            const PATH_ONLY_MIN: f64 = -4_500_000.0;
+            let t = ((self.0 as f64 - PATH_ONLY_MIN) / (MIN_SCORE_F64 - PATH_ONLY_MIN))
+                .clamp(0.0, 1.0);
+            1e-9 + t * (1e-6 - 1e-9)
+        }
     }
+}
+
+/// 为仅父路径命中（文件名未直接命中）的记录计算综合排序分：
+/// 主层级固定为 `MatchTier::PathOnly`（次层级 `5`，高于隐藏降权常规子串、低于一切可见文件名命中与混合命中），
+/// 同级内由直接子项加分、浅层目录优先、目录/`.app` 加分及隐藏降权决出顺序。
+#[inline]
+pub fn score_path_only_record(
+    is_dir: bool,
+    is_app_bundle: bool,
+    parent_depth: usize,
+    is_hidden: bool,
+    targets_hidden: bool,
+    is_direct_child: bool,
+) -> RankScore {
+    let mut adj = if is_direct_child {
+        PATH_BONUS_DIRECT
+    } else {
+        PATH_BONUS_ANCESTOR
+    };
+    if is_dir {
+        adj += DIR_BONUS;
+    }
+    if is_app_bundle {
+        adj += APP_BUNDLE_BONUS;
+    }
+    adj -= (parent_depth.min(MAX_DEPTH) as i64) * DEPTH_PENALTY_STEP;
+    RankScore::assemble(MatchTier::PathOnly, 5, adj, is_hidden && !targets_hidden)
 }
 
 /// 唯一文件名粒度的预评分结果，不依赖具体记录的父路径或目录属性。

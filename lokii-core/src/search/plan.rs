@@ -327,6 +327,7 @@ pub(super) fn resolve_effective_mode(tokens: &[QueryToken], mode: SearchMode) ->
 pub struct QueryPreview {
     pub has_effective_uppercase: bool,
     pub has_regex_sugar: bool,
+    pub has_path_syntax: bool,
 }
 
 /// 基于核心词法与正则语法糖解析器预判查询的 Smart Case 与行内正则激活状态。
@@ -375,9 +376,20 @@ pub fn preview_query_flags(query: &str, mode: SearchMode) -> QueryPreview {
         )
     };
 
+    let has_path_syntax = !is_regex
+        && (if routes_to_disjunction(query, tokens, SearchMode::Auto) {
+            split_query_pipes(query).into_iter().any(|raw| {
+                let clause = parse_query_structured(&raw);
+                path_query::PathQuery::is_path_query_tokens(&clause.positive_tokens)
+            })
+        } else {
+            path_query::PathQuery::is_path_query_tokens(tokens)
+        });
+
     QueryPreview {
         has_effective_uppercase,
         has_regex_sugar,
+        has_path_syntax,
     }
 }
 

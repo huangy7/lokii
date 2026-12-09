@@ -9,7 +9,7 @@ use std::time::Duration;
 use lokii_core::query_server::{socket_path, Request, Response};
 use lokii_core::search::SearchMode;
 
-const USAGE: &str = "usage: lokii search [--json | --alfred] [--online-only] [--mode auto|substring|wildcard|regex|fuzzy] [--limit N] [--] <query...>";
+const USAGE: &str = "usage: lokii search [--json | --alfred] [--online-only] [--match-path | -p] [--mode auto|substring|wildcard|regex|fuzzy] [--limit N] [--] <query...>";
 
 // App 卡住（索引写锁排队等）时不让 Alfred / 脚本永久挂起
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,6 +28,7 @@ fn main() {
     }
     let mut format = Format::Lines;
     let mut online_only = false;
+    let mut match_path = false;
     let mut mode = None;
     let mut limit = None;
     let mut words = Vec::new();
@@ -36,6 +37,7 @@ fn main() {
             "--json" => format = Format::Json,
             "--alfred" => format = Format::Alfred,
             "--online-only" => online_only = true,
+            "--match-path" | "-p" => match_path = true,
             "--mode" => {
                 let value = args.next().unwrap_or_default();
                 mode = Some(
@@ -70,6 +72,7 @@ fn main() {
         case_sensitivity: None,
         include_offline: online_only.then_some(false),
         sort: None,
+        match_path: match_path.then_some(true),
     };
     let response = query(&request).unwrap_or_else(|e| {
         fail(

@@ -13,6 +13,21 @@ final class SearchSession {
         let mode: FfiSearchMode
         let caseSensitivity: FfiCaseSensitivity
         let sort: FfiSearchSort
+        let matchPath: Bool
+
+        init(
+            query: String,
+            mode: FfiSearchMode,
+            caseSensitivity: FfiCaseSensitivity,
+            sort: FfiSearchSort,
+            matchPath: Bool = false
+        ) {
+            self.query = query
+            self.mode = mode
+            self.caseSensitivity = caseSensitivity
+            self.sort = sort
+            self.matchPath = matchPath
+        }
     }
 
     /// 线程调度注入点：生产环境走 GCD，测试注入同步执行以获得确定性时序
@@ -30,9 +45,14 @@ final class SearchSession {
 
     /// 输入防抖窗口约为 120Hz 下两帧，合并连续击键又不引入可感知延迟
     static let debounceInterval: TimeInterval = 0.016
+    /// 完整路径匹配模式持久化键名（跨重启记忆，默认关闭）
+    static let matchPathDefaultsKey = "LokiiMatchPathEnabled"
+    /// 完整路径匹配开关变更广播，用于在标准窗口、悬浮搜索条与菜单栏之间即时同步状态
+    static let matchPathDidChangeNotification = Notification.Name("LokiiMatchPathDidChange")
 
     private(set) var mode: FfiSearchMode = .auto
     private(set) var caseSensitivity: FfiCaseSensitivity = .auto
+    private(set) var matchPath: Bool
     var sort: FfiSearchSort = .relevance
     private(set) var lastQuery: String = ""
 
@@ -40,6 +60,8 @@ final class SearchSession {
 
     private let search: (Request) -> FfiSearchResponse
     private let scheduler: Scheduler
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
     private let generationLock = NSLock()
     private var latestGeneration: UInt64 = 0
     private var pendingWorkItem: DispatchWorkItem?
@@ -47,11 +69,16 @@ final class SearchSession {
     init(
         search: @escaping (Request) -> FfiSearchResponse,
         history: RecentSearchHistory = RecentSearchHistory(),
-        scheduler: Scheduler = .live
+        scheduler: Scheduler = .live,
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
     ) {
         self.search = search
         self.history = history
         self.scheduler = scheduler
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        self.matchPath = defaults.bool(forKey: Self.matchPathDefaultsKey)
     }
 
     convenience init(engine: SearchEngine) {
@@ -63,7 +90,8 @@ final class SearchSession {
                 query: request.query,
                 mode: request.mode,
                 caseSensitivity: request.caseSensitivity,
-                sort: request.sort
+                sort: request.sort,
+                matchPath: request.matchPath
             )
         })
     }
@@ -100,19 +128,60 @@ final class SearchSession {
         mode = (mode == target) ? .auto : target
     }
 
+    /// 切换「匹配完整路径」开关，持久化并广播至同进程其他视窗与菜单
+    func toggleMatchPath() {
+        setMatchPath(!matchPath)
+    }
+
+    /// 显式设置「匹配完整路径」状态，变化时写入 UserDefaults 并广播同步通知
+    func setMatchPath(_ enabled: Bool) {
+        let changed = (matchPath != enabled)
+        matchPath = enabled
+        defaults.set(enabled, forKey: Self.matchPathDefaultsKey)
+        if changed {
+            notificationCenter.post(
+                name: Self.matchPathDidChangeNotification,
+                object: self,
+                userInfo: ["enabled": enabled]
+            )
+        }
+    }
+
+    /// 从持久化仓库同步外部视窗或菜单触发的路径匹配状态，避免循环广播
+    @discardableResult
+    func syncMatchPathFromStore() -> Bool {
+        let stored = defaults.bool(forKey: Self.matchPathDefaultsKey)
+        guard stored != matchPath else { return false }
+        matchPath = stored
+        return true
+    }
+
     func request(for query: String) -> Request {
-        Request(query: query, mode: mode, caseSensitivity: caseSensitivity, sort: sort)
+        Request(
+            query: query,
+            mode: mode,
+            caseSensitivity: caseSensitivity,
+            sort: sort,
+            matchPath: matchPath
+        )
     }
 
     // MARK: - Handoff
 
     func handoffState(query: String) -> SearchHandoffState {
-        SearchHandoffState(query: query, mode: mode, caseSensitivity: caseSensitivity)
+        SearchHandoffState(
+            query: query,
+            mode: mode,
+            caseSensitivity: caseSensitivity,
+            matchPath: matchPath
+        )
     }
 
     func apply(_ state: SearchHandoffState) {
         mode = state.mode
         caseSensitivity = state.caseSensitivity
+        matchPath = state.matchPath
+        defaults.set(state.matchPath, forKey: Self.matchPathDefaultsKey)
         adoptQuery(state.query)
     }
 
@@ -212,6 +281,13 @@ final class SearchSession {
         return effective ? .autoActive : .inactive
     }
 
+    /// 完整路径匹配胶囊：显式开启为锁定实心；未开启时若查询显式包含 `/` 或 `in:` 路径语法（且非正则/模糊锁定），呈现柔和微光
+    func matchPathIndicator(query: String) -> InlinePillButton.VisualState {
+        if matchPath { return .locked }
+        if mode == .regex || mode == .fuzzy { return .inactive }
+        return Self.hasPathSyntax(query: query, mode: mode) ? .autoActive : .inactive
+    }
+
     /// 智能大小写预判与后端派发共用同一套查询解释规则，保证胶囊提示与实际检索一致
     static func hasEffectiveUppercase(query: String, mode: FfiSearchMode = .auto) -> Bool {
         previewQueryFlags(query: query, mode: mode).hasEffectiveUppercase
@@ -219,6 +295,10 @@ final class SearchSession {
 
     static func hasRegexSugar(query: String) -> Bool {
         previewQueryFlags(query: query, mode: .auto).hasRegexSugar
+    }
+
+    static func hasPathSyntax(query: String, mode: FfiSearchMode = .auto) -> Bool {
+        previewQueryFlags(query: query, mode: mode).hasPathSyntax
     }
 
     /// 「为什么搜不到」引导：从查询中提取首个包含 `/` 的路径词元（兼容 `in:` 前缀与带引号的含空格路径），

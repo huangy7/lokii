@@ -62,10 +62,15 @@ final class CaseSensitivityTests: XCTestCase {
         let regexButton: InlinePillButton = RegexModeButton()
         XCTAssertFalse(regexButton.acceptsFirstResponder)
 
+        let matchPathButton = MatchPathButton()
+        XCTAssertFalse(matchPathButton.acceptsFirstResponder)
+        XCTAssertEqual(matchPathButton.buttonText, "/")
+
         let swSrc = try TestFixture.readRepoFiles([
             "Lokii/Lokii/SearchWindow/SearchWindow.swift",
             "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
         ])
+        let fbSrc = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift")
         let btnSrc = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
         let zhSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
         let enSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
@@ -77,6 +82,13 @@ final class CaseSensitivityTests: XCTestCase {
         XCTAssertTrue(swSrc.contains("regexModeButtonClicked"))
         XCTAssertTrue(swSrc.contains("updateRegexModeButtonState"))
         XCTAssertTrue(swSrc.contains("session.regexIndicator"))
+        XCTAssertTrue(swSrc.contains("matchPathButton = MatchPathButton()"))
+        XCTAssertTrue(swSrc.contains("matchPathButtonClicked"))
+        XCTAssertTrue(swSrc.contains("updateMatchPathButtonState"))
+        XCTAssertTrue(swSrc.contains("session.matchPathIndicator"))
+        XCTAssertTrue(fbSrc.contains("matchPathButton = MatchPathButton()"))
+        XCTAssertTrue(fbSrc.contains("matchPathButtonClicked"))
+        XCTAssertTrue(fbSrc.contains("updateMatchPathButtonState"))
         XCTAssertTrue(btnSrc.contains("func pulse()"))
 
         for key in [
@@ -85,9 +97,21 @@ final class CaseSensitivityTests: XCTestCase {
             "search.regex.inactive",
             "search.regex.autoActive",
             "search.regex.locked",
+            "search.matchPath.inactive",
+            "search.matchPath.autoActive",
+            "search.matchPath.locked",
         ] {
             XCTAssertTrue(zhSrc.contains(key), "zh-Hans 缺少 \(key)")
             XCTAssertTrue(enSrc.contains(key), "en 缺少 \(key)")
         }
+    }
+
+    func testPathSyntaxDetection() {
+        XCTAssertFalse(SearchSession.hasPathSyntax(query: ""))
+        XCTAssertFalse(SearchSession.hasPathSyntax(query: "report"))
+        XCTAssertTrue(SearchSession.hasPathSyntax(query: "src/main"))
+        XCTAssertTrue(SearchSession.hasPathSyntax(query: "in:docs report"))
+        XCTAssertFalse(SearchSession.hasPathSyntax(query: "/src\\/main/"))
+        XCTAssertTrue(SearchSession.hasPathSyntax(query: "foo | src/main"))
     }
 }

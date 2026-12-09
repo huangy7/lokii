@@ -49,6 +49,7 @@ final class FloatingSearchWindowController: NSWindowController {
     private let caseSensitivityButton = CaseSensitivityButton()
     private let fuzzyModeButton = FuzzyModeButton()
     private let regexModeButton = RegexModeButton()
+    private let matchPathButton = MatchPathButton()
     private let modeDivider = NSBox()
     private let filterButton = FilterTriggerButton()
     private let expandWindowButton = NSButton()
@@ -291,6 +292,7 @@ final class FloatingSearchWindowController: NSWindowController {
         updateFilterButtonState(forQuery: "")
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         tableView.reloadData()
         applyExpansionState(.collapsed, animate: animate)
     }
@@ -308,6 +310,7 @@ final class FloatingSearchWindowController: NSWindowController {
         updateCaseSensitivityButtonState()
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         updateFilterButtonState(forQuery: state.query)
         applyQuerySyntaxHighlighting()
 
@@ -484,6 +487,10 @@ final class FloatingSearchWindowController: NSWindowController {
         regexModeButton.target = self
         regexModeButton.action = #selector(regexModeButtonClicked)
 
+        matchPathButton.translatesAutoresizingMaskIntoConstraints = false
+        matchPathButton.target = self
+        matchPathButton.action = #selector(matchPathButtonClicked)
+
         modeDivider.translatesAutoresizingMaskIntoConstraints = false
         modeDivider.boxType = .custom
         modeDivider.borderWidth = 0
@@ -510,6 +517,7 @@ final class FloatingSearchWindowController: NSWindowController {
             caseSensitivityButton,
             fuzzyModeButton,
             regexModeButton,
+            matchPathButton,
             modeDivider,
             filterButton,
             expandWindowButton,
@@ -558,6 +566,8 @@ final class FloatingSearchWindowController: NSWindowController {
             fuzzyModeButton.heightAnchor.constraint(equalToConstant: 20),
             regexModeButton.widthAnchor.constraint(equalToConstant: 25),
             regexModeButton.heightAnchor.constraint(equalToConstant: 20),
+            matchPathButton.widthAnchor.constraint(equalToConstant: 25),
+            matchPathButton.heightAnchor.constraint(equalToConstant: 20),
             modeDivider.widthAnchor.constraint(equalToConstant: 1),
             modeDivider.heightAnchor.constraint(equalToConstant: 14),
             filterButton.widthAnchor.constraint(equalToConstant: 36),
@@ -716,6 +726,7 @@ final class FloatingSearchWindowController: NSWindowController {
         caseSensitivityButton.alphaValue = (caseSensitivityButton.visualState == .inactive) ? 0.72 : 1.0
         fuzzyModeButton.alphaValue = (fuzzyModeButton.visualState == .inactive) ? 0.72 : 1.0
         regexModeButton.alphaValue = (regexModeButton.visualState == .inactive) ? 0.72 : 1.0
+        matchPathButton.alphaValue = (matchPathButton.visualState == .inactive) ? 0.72 : 1.0
         filterButton.alphaValue = (isFilterBarExpanded || filterButton.activeCount > 0) ? 1.0 : 0.72
         expandWindowButton.alphaValue = 0.72
     }
@@ -895,6 +906,8 @@ final class FloatingSearchWindowController: NSWindowController {
         nc.addObserver(self, selector: #selector(onVolumeStatusesChanged), name: SearchEngine.volumeStatusesChangedNotification, object: nil)
         nc.addObserver(self, selector: #selector(onConfigReloaded), name: SearchEngine.configReloadedNotification, object: nil)
         nc.addObserver(self, selector: #selector(resetSavedPosition), name: .lokiiResetWindowSize, object: nil)
+        nc.addObserver(self, selector: #selector(onMatchPathDidChange(_:)), name: SearchSession.matchPathDidChangeNotification, object: nil)
+        updateMatchPathButtonState()
         nc.addObserver(self, selector: #selector(onWillStartLiveScroll(_:)), name: NSScrollView.willStartLiveScrollNotification, object: tableScrollView)
         nc.addObserver(self, selector: #selector(onDidEndLiveScroll(_:)), name: NSScrollView.didEndLiveScrollNotification, object: tableScrollView)
         nc.addObserver(self, selector: #selector(onScrollClipBoundsChanged(_:)), name: NSView.boundsDidChangeNotification, object: tableScrollView.contentView)
@@ -929,6 +942,7 @@ final class FloatingSearchWindowController: NSWindowController {
         caseSensitivityButton.updateTooltipAndAccessibility()
         fuzzyModeButton.updateTooltipAndAccessibility()
         regexModeButton.updateTooltipAndAccessibility()
+        matchPathButton.updateTooltipAndAccessibility()
         updateFilterButtonState(forQuery: searchField.stringValue)
         inlineFilterBar.refreshLocalization()
         recentSearchDropdownController.reloadLocalization()
@@ -1016,6 +1030,7 @@ final class FloatingSearchWindowController: NSWindowController {
             results = []
             updateCaseSensitivityButtonState()
             updateRegexModeButtonState()
+            updateMatchPathButtonState()
             tableView.reloadData()
             applyExpansionState(.collapsed, animate: true)
             return
@@ -1030,6 +1045,7 @@ final class FloatingSearchWindowController: NSWindowController {
             self.results = response.results
             self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
             self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
+            self.updateMatchPathButtonState()
             self.tableView.reloadData()
 
             if response.results.isEmpty {
@@ -1313,6 +1329,7 @@ final class FloatingSearchWindowController: NSWindowController {
         session.toggleMode(mode)
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         let query = searchField.stringValue
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             performSearch(query: query)
@@ -1328,6 +1345,36 @@ final class FloatingSearchWindowController: NSWindowController {
         regexModeButton.visualState = session.regexIndicator(
             query: searchField?.stringValue ?? "",
             effectiveMode: effectiveMode
+        )
+        updateControlVisualOpacity()
+    }
+
+    @objc private func matchPathButtonClicked() { toggleMatchPath() }
+
+    @objc func toggleMatchPath() {
+        session.toggleMatchPath()
+        updateMatchPathButtonState()
+        let query = searchField.stringValue
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            performSearch(query: query)
+        }
+    }
+
+    @objc private func onMatchPathDidChange(_ notification: Notification) {
+        guard notification.object as AnyObject !== session else { return }
+        session.syncMatchPathFromStore()
+        updateMatchPathButtonState()
+        if window?.isVisible == true {
+            let query = searchField.stringValue
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                performSearch(query: query)
+            }
+        }
+    }
+
+    func updateMatchPathButtonState() {
+        matchPathButton.visualState = session.matchPathIndicator(
+            query: searchField?.stringValue ?? ""
         )
         updateControlVisualOpacity()
     }
@@ -1395,6 +1442,7 @@ final class FloatingSearchWindowController: NSWindowController {
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         focusSearchField()
         evaluateQueryAndSearch(query: query)
     }

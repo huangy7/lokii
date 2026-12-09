@@ -460,11 +460,13 @@ fn posix_colon_fallback_recalls_colon_filename_and_respects_all_guards() {
 }
 
 // =========================================================================
-// Feature 4: 多关键词父目录 + 文件名混合召回及分级排序
+// Feature 4: 完整路径模式下的多关键词父目录 + 文件名联合召回与纯文件名隔离
 // =========================================================================
 
 #[test]
 fn hybrid_parent_filename_recall_tiers_smart_case_and_fuzzy_parity() {
+    use lokii_core::search::{search_store, SearchRequest, SearchSort};
+
     let store = build_store(vec![
         make_file("/Users/alice/notes/project_readme.md", 500),
         make_file("/Users/alice/project/README.md", 500),
@@ -475,9 +477,36 @@ fn hybrid_parent_filename_recall_tiers_smart_case_and_fuzzy_parity() {
         make_file("/Users/alice/other/p_r_o_j_e_c_t_readme.txt", 100),
     ]);
 
-    // 纯文件名命中 (project_readme.md) 必须严格高于混合父目录+文件名命中 (/project/README.md)
-    let (sub_res, err) = dispatch(&store, "project readme", SearchMode::Auto, 20);
+    let run_mp = |q: &str, max_results: usize| {
+        let req = SearchRequest {
+            query: q,
+            mode: SearchMode::Auto,
+            filter: QueryFilter::default(),
+            case_sensitivity: CaseSensitivity::Auto,
+            max_results,
+            sort: SearchSort::Relevance,
+            match_path: true,
+        };
+        search_store(&store, &req).results
+    };
+
+    // 关闭 match_path（默认）时严格只匹配文件名：绝不混入父路径凑词的 `/project/README.md`
+    let (off_res, err) = dispatch(&store, "project readme", SearchMode::Auto, 20);
     assert!(err.is_none());
+    let off_paths: Vec<&str> = off_res.iter().map(|r| r.entry.path.as_str()).collect();
+    assert_eq!(off_paths, vec!["/Users/alice/notes/project_readme.md"]);
+
+    // SearchMode::Fuzzy 前缀一致性（同样保持纯文件名语义）
+    let (fuzzy_res, err) = dispatch(&store, "project readme", SearchMode::Fuzzy, 20);
+    assert!(err.is_none());
+    assert!(fuzzy_res.len() >= off_res.len());
+    assert_eq!(
+        fuzzy_res[0].entry.path,
+        "/Users/alice/notes/project_readme.md"
+    );
+
+    // 开启 match_path 后：纯文件名命中 (project_readme.md) 严格高于跨父目录+文件名命中 (/project/README.md)
+    let sub_res = run_mp("project readme", 20);
     let paths: Vec<&str> = sub_res.iter().map(|r| r.entry.path.as_str()).collect();
     let idx_pure = paths
         .iter()
@@ -501,54 +530,39 @@ fn hybrid_parent_filename_recall_tiers_smart_case_and_fuzzy_parity() {
         &sub_res[idx_hybrid].parent_match_positions,
     );
 
-    // SearchMode::Fuzzy 前缀一致性：fuzzy[..sub_res.len()] 严格一致，且混合命中高于纯 nucleo 模糊命中
-    let (fuzzy_res, err) = dispatch(&store, "project readme", SearchMode::Fuzzy, 20);
-    assert!(err.is_none());
-    assert!(fuzzy_res.len() >= sub_res.len());
-    let fuzzy_prefix_paths: Vec<&str> = fuzzy_res[..sub_res.len()]
-        .iter()
-        .map(|r| r.entry.path.as_str())
-        .collect();
-    assert_eq!(fuzzy_prefix_paths, paths);
-    if let Some(idx_nucleo) = fuzzy_res
-        .iter()
-        .position(|r| r.entry.path == "/Users/alice/other/p_r_o_j_e_c_t_readme.txt")
-    {
-        assert!(
-            idx_hybrid < idx_nucleo,
-            "hybrid ({idx_hybrid}) must outrank pure nucleo fuzzy ({idx_nucleo})"
-        );
-    }
+    // Smart Case 判定：全小写不敏感命中全部大小写变体；含大写 `README` 仅命中精确大写文件名
+    let ci_paths: Vec<&str> = sub_res.iter().map(|r| r.entry.path.as_str()).collect();
+    assert!(ci_paths.contains(&"/Users/alice/project/README.md"));
+    assert!(ci_paths.contains(&"/Users/alice/Project/readme_lowercase.md"));
 
-    // 文件名分片 Smart Case 独立判定：
-    // "Project readme" -> 父目录含大写 "Project" 但始终不区分大小写，文件名 "readme" 全小写 -> 仍命中 README.md
-    let (res, _) = dispatch(&store, "Project readme", SearchMode::Auto, 10);
-    assert!(res.iter().any(|r| r.entry.path == "/Users/alice/project/README.md"));
-
-    // "project README" -> 文件名含大写 "README" -> Smart Case 生效，只命中 README.md 排除 readme_lowercase.md
-    let (res, _) = dispatch(&store, "project README", SearchMode::Auto, 10);
-    let uppercase_paths: Vec<&str> = res.iter().map(|r| r.entry.path.as_str()).collect();
+    let upper_res = run_mp("project README", 10);
+    let uppercase_paths: Vec<&str> = upper_res.iter().map(|r| r.entry.path.as_str()).collect();
     assert!(uppercase_paths.contains(&"/Users/alice/project/README.md"));
     assert!(!uppercase_paths.contains(&"/Users/alice/Project/readme_lowercase.md"));
 
     // 否定词过滤与属性过滤生效
-    let (res, _) = dispatch(&store, "project readme !skip ext:md", SearchMode::Auto, 10);
-    let filtered_paths: Vec<&str> = res.iter().map(|r| r.entry.path.as_str()).collect();
+    let filtered = run_mp("project readme !skip ext:md", 10);
+    let filtered_paths: Vec<&str> = filtered.iter().map(|r| r.entry.path.as_str()).collect();
     assert!(filtered_paths.contains(&"/Users/alice/project/README.md"));
     assert!(!filtered_paths.contains(&"/Users/alice/project/skip_readme.md"));
 
-    // 3 词多段切分：work + 2026 作为父目录，report 作为文件名
-    let (res, _) = dispatch(&store, "work 2026 report", SearchMode::Auto, 10);
-    assert!(res.iter().any(|r| r.entry.path == "/Users/alice/work/2026/report.pdf"));
-
-    // 引号锁定首词时不触发混合父目录拆分
-    let (res, _) = dispatch(&store, r#""project" readme"#, SearchMode::Auto, 10);
-    assert!(!res.iter().any(|r| r.entry.path == "/Users/alice/project/README.md"));
+    // 3 词多段跨路径：work + 2026 作为父目录，report 作为文件名
+    let res3 = run_mp("work 2026 report", 10);
+    assert!(res3.iter().any(|r| r.entry.path == "/Users/alice/work/2026/report.pdf"));
 
     // 去重检查：同时既可在文件名也可在父目录匹配的记录只出现一次
     let dedup_store = build_store(vec![make_file("/Users/alice/project/project_readme.md", 100)]);
-    let (res, _) = dispatch(&dedup_store, "project readme", SearchMode::Auto, 10);
-    assert_eq!(res.len(), 1);
+    let dedup_req = SearchRequest {
+        query: "project readme",
+        mode: SearchMode::Auto,
+        filter: QueryFilter::default(),
+        case_sensitivity: CaseSensitivity::Auto,
+        max_results: 10,
+        sort: SearchSort::Relevance,
+        match_path: true,
+    };
+    let dedup = search_store(&dedup_store, &dedup_req).results;
+    assert_eq!(dedup.len(), 1);
 }
 
 // =========================================================================
@@ -757,6 +771,8 @@ fn relative_alias_directory_self_enforces_segment_boundary() {
 
 #[test]
 fn hybrid_raw_path_record_computes_parent_highlights() {
+    use lokii_core::search::{search_store, SearchRequest, SearchSort};
+
     let raw_entry = FileEntry {
         name: "spec-v2.md".to_string(),
         path: "/Users/alice/projects/spec.md".to_string(),
@@ -768,8 +784,22 @@ fn hybrid_raw_path_record_computes_parent_highlights() {
     };
     let store = build_store(vec![raw_entry]);
 
-    let (res, err) = dispatch(&store, "projects spec-v2.md", SearchMode::Auto, 10);
+    // 关闭 match_path 时不拼接父目录，返回空
+    let (off, err) = dispatch(&store, "projects spec-v2.md", SearchMode::Auto, 10);
     assert!(err.is_none());
+    assert!(off.is_empty());
+
+    // 开启 match_path 时跨原始路径与文件名联合命中，并正确计算父路径与文件名高亮
+    let req = SearchRequest {
+        query: "projects spec-v2.md",
+        mode: SearchMode::Auto,
+        filter: QueryFilter::default(),
+        case_sensitivity: CaseSensitivity::Auto,
+        max_results: 10,
+        sort: SearchSort::Relevance,
+        match_path: true,
+    };
+    let res = search_store(&store, &req).results;
     assert_eq!(res.len(), 1);
     assert_eq!(res[0].entry.path, "/Users/alice/projects/spec.md");
     assert_eq!(res[0].entry.name, "spec-v2.md");

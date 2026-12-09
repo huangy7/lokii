@@ -32,6 +32,7 @@ extension FloatingSearchWindowController: NSSearchFieldDelegate {
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         searchChanged()
     }
 
