@@ -13,6 +13,7 @@ final class FloatingSearchPanel: NSPanel {
     var onEscape: (() -> Void)?
     var onCommandShiftM: (() -> Void)?
     var onOptionF: (() -> Void)?
+    var onOptionP: (() -> Void)?
     var onCommandF: (() -> Void)?
     var onCommandReturn: (() -> Void)?
     var onCommandShiftC: (() -> Void)?
@@ -59,6 +60,10 @@ final class FloatingSearchPanel: NSPanel {
         }
         if flags == .option && key == "f" {
             onOptionF?()
+            return true
+        }
+        if flags == .option && key == "p" {
+            onOptionP?()
             return true
         }
         if flags == .command && key == "f" {

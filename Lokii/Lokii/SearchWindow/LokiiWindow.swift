@@ -8,6 +8,7 @@ final class LokiiWindow: NSWindow {
     var onReturn: (() -> Void)?
     var onCommandF: (() -> Void)?
     var onOptionF: (() -> Void)?
+    var onOptionP: (() -> Void)?
     var onCommandP: (() -> Void)?
     var onCommandShiftM: (() -> Void)?
 
@@ -36,6 +37,12 @@ final class LokiiWindow: NSWindow {
         if flags == .option && event.charactersIgnoringModifiers?.lowercased() == "f" {
             if let onOptionF = onOptionF {
                 onOptionF()
+                return true
+            }
+        }
+        if flags == .option && event.charactersIgnoringModifiers?.lowercased() == "p" {
+            if let onOptionP = onOptionP {
+                onOptionP()
                 return true
             }
         }
@@ -68,6 +75,11 @@ final class LokiiWindow: NSWindow {
             if flags == .option,
                event.charactersIgnoringModifiers?.lowercased() == "f" {
                 onOptionF?()
+                return
+            }
+            if flags == .option,
+               event.charactersIgnoringModifiers?.lowercased() == "p" {
+                onOptionP?()
                 return
             }
             super.keyDown(with: event)

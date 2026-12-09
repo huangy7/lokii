@@ -26,6 +26,8 @@ pub struct Request {
     pub include_offline: Option<bool>,
     #[serde(default)]
     pub sort: Option<search::SearchSort>,
+    #[serde(default)]
+    pub match_path: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -230,6 +232,7 @@ fn handle_connection(
                 mode,
                 case_sensitivity,
                 sort: request.sort.unwrap_or_default(),
+                match_path: request.match_path.unwrap_or(false),
                 ..search::SearchRequest::new(&request.q, limit)
             };
             let mut response = match coordinator {

@@ -180,11 +180,12 @@ pub(crate) fn exact_upper_with_meta(
     } else {
         (true, meta.max_any_adj as i64)
     };
-    ranking::RankScore::assemble(
+    ranking::RankScore::assemble_with_ctx(
         effective_tier,
         base.sub_tier,
         base.name_sub + rec_adj + rank_ctx.max_dynamic_bonus(),
         hidden_demoted,
+        rank_ctx,
     )
 }
 
@@ -1163,11 +1164,12 @@ pub(crate) fn rank_unique_names<'a>(
             } else {
                 meta.static_exact_key()
             };
-            ranking::RankScore::assemble(
+            ranking::RankScore::assemble_with_ctx(
                 ranking::MatchTier::FullExact,
                 0,
                 adj + 1212 + dyn_bonus,
                 hidden_demoted,
+                rank_ctx,
             )
         },
         |_name_id, name, folded| score(name, folded),

@@ -584,7 +584,8 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         mode: FfiSearchMode = .auto,
         caseSensitivity: FfiCaseSensitivity = .auto,
         includeOffline: Bool? = nil,
-        sort: FfiSearchSort = .relevance
+        sort: FfiSearchSort = .relevance,
+        matchPath: Bool = false
     ) -> FfiSearchResponse {
         let shouldIncludeOffline: Bool
         if let includeOffline {
@@ -594,12 +595,15 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
             shouldIncludeOffline = cachedIncludeOfflineResults
             statusLock.unlock()
         }
-        return core.searchWithSort(
-            query: query,
-            mode: mode,
-            caseSensitivity: caseSensitivity,
-            includeOffline: shouldIncludeOffline,
-            sort: sort
+        return core.searchWithRequest(
+            request: FfiSearchRequest(
+                query: query,
+                mode: mode,
+                caseSensitivity: caseSensitivity,
+                includeOffline: shouldIncludeOffline,
+                sort: sort,
+                matchPath: matchPath
+            )
         )
     }
 

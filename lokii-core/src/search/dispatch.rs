@@ -73,6 +73,7 @@ pub(super) fn try_posix_colon_fallback(
     effective_mode: SearchMode,
     max_results: usize,
     sort: SearchSort,
+    rank_ctx: ranking::RecordRankContext,
 ) -> Option<(Vec<AdvancedSearchResult>, bool)> {
     if effective_mode == SearchMode::Regex
         || path_query.scope_prefix.is_some()
@@ -117,16 +118,16 @@ pub(super) fn try_posix_colon_fallback(
         &recompiled
     };
 
-    let results = substring::search_index_tokens_with_hybrid_and_sort(
+    let results = substring::search_index_tokens_with_sort_and_ctx(
         read,
         &colon_tokens,
         filter_ref,
         max_results,
         fallback_cs,
-        case_sensitivity,
         explicit_lock,
         None,
         sort,
+        rank_ctx,
     );
     (!results.is_empty()).then_some((results, fallback_cs))
 }
@@ -357,6 +358,7 @@ pub fn dispatch_with_filter_and_sort(
             case_sensitivity,
             max_results,
             sort,
+            match_path: false,
         },
     )
     .into_parts()
@@ -372,10 +374,11 @@ pub struct SearchRequest<'a> {
     pub case_sensitivity: CaseSensitivity,
     pub max_results: usize,
     pub sort: SearchSort,
+    pub match_path: bool,
 }
 
 impl<'a> SearchRequest<'a> {
-    /// 自动模式、智能大小写、无附加过滤、按相关度排序
+    /// 自动模式、智能大小写、无附加过滤、按相关度排序、默认仅匹配文件名
     pub fn new(query: &'a str, max_results: usize) -> Self {
         Self {
             query,
@@ -384,6 +387,7 @@ impl<'a> SearchRequest<'a> {
             case_sensitivity: CaseSensitivity::Auto,
             max_results,
             sort: SearchSort::Relevance,
+            match_path: false,
         }
     }
 }
@@ -422,6 +426,7 @@ pub fn search_store(store: &IndexStore, request: &SearchRequest<'_>) -> SearchOu
         case_sensitivity,
         max_results,
         sort,
+        match_path,
     } = *request;
     let read = store.read();
     let prepared = prepare_search(query, mode, case_sensitivity, false, |ext| {
@@ -438,6 +443,7 @@ pub fn search_store(store: &IndexStore, request: &SearchRequest<'_>) -> SearchOu
         None,
         FuzzyPass::Both,
         effective_sort,
+        match_path,
     ))
 }
 
@@ -554,8 +560,11 @@ pub(super) fn dispatch_with_filter_inner(
     shard_context: Option<(&SearchShard<'_>, &[SearchShard<'_>])>,
     fuzzy_pass: FuzzyPass<'_>,
     effective_sort: SearchSort,
+    match_path: bool,
 ) -> (Vec<AdvancedSearchResult>, bool, Option<String>, SearchMode) {
     let explicit_lock = case_sensitivity == CaseSensitivity::Sensitive;
+    let shard_drift = shard_context
+        .and_then(|(shard, _)| shard.configured_path.zip(shard.active_path));
     if let Some(disjunction_query) = &prepared.disjunction {
         if disjunction_query.is_empty() {
             return (Vec::new(), false, None, SearchMode::Auto);
@@ -598,15 +607,27 @@ pub(super) fn dispatch_with_filter_inner(
             .collect();
         let fallback_filter =
             CompiledRecordFilter::compile_with_case(read, filter, is_case_sensitive);
-        let results = substring::search_disjunction_with_filters_and_sort(
-            read,
-            disjunction_query,
-            &fallback_filter,
-            Some(&clause_compiled_filters),
-            max_results,
-            explicit_lock,
-            effective_sort,
-        );
+        let results = if match_path {
+            full_path::search_disjunction_full_path(
+                read,
+                disjunction_query,
+                &clause_compiled_filters,
+                max_results,
+                explicit_lock,
+                effective_sort,
+                shard_drift,
+            )
+        } else {
+            substring::search_disjunction_with_filters_and_sort(
+                read,
+                disjunction_query,
+                &fallback_filter,
+                Some(&clause_compiled_filters),
+                max_results,
+                explicit_lock,
+                effective_sort,
+            )
+        };
         return (results, is_case_sensitive, None, SearchMode::Auto);
     }
 
@@ -654,13 +675,15 @@ pub(super) fn dispatch_with_filter_inner(
         (None, case_sens)
     };
 
-    // 为正则模式以及仅带 `in:<scope>`（无 `/` 路径段）的模糊模式编译父目录作用域掩码，
-    // 确保 `in:` 作用域与正则、模糊检索完全正交，且兼容挂载卷漂移别名重写。
+    // 为正则模式、完整路径模式以及仅带 `in:<scope>`（无 `/` 路径段）的模糊模式编译父目录作用域掩码，
+    // 确保 `in:` 作用域与正则、完整路径与模糊检索完全正交，且兼容挂载卷漂移别名重写。
     let has_unquoted_slash = parsed
         .positive_tokens
         .iter()
         .any(|t| !t.negated && !t.quoted && !t.text.starts_with("in:") && t.text.contains('/'));
-    let filter_scope_candidates = if effective_mode == SearchMode::Regex
+    let full_path_active = match_path && effective_mode != SearchMode::Fuzzy;
+    let filter_scope_candidates = if full_path_active
+        || effective_mode == SearchMode::Regex
         || (effective_mode == SearchMode::Fuzzy && !has_unquoted_slash)
     {
         let raw_scopes = path_query::build_scope_candidates_from_tokens(&parsed.positive_tokens);
@@ -684,8 +707,9 @@ pub(super) fn dispatch_with_filter_inner(
         &filter_scope_candidates,
     );
 
-    // 含未加引号路径语法（'/' 或 'in:'）时交由路径检索器（正则及纯 `in:` 模糊已通过作用域掩码正交处理）。
-    let bypass_path_query = effective_mode == SearchMode::Regex
+    // 含未加引号路径语法（'/' 或 'in:'）时交由路径检索器（正则、完整路径模式及纯 `in:` 模糊已通过作用域掩码正交处理）。
+    let bypass_path_query = full_path_active
+        || effective_mode == SearchMode::Regex
         || (effective_mode == SearchMode::Fuzzy && !has_unquoted_slash && !filter_scope_candidates.is_empty());
     if !bypass_path_query {
         if let Some(mut path_query) =
@@ -725,6 +749,7 @@ pub(super) fn dispatch_with_filter_inner(
                 effective_mode,
                 max_results,
                 effective_sort,
+                ranking::RecordRankContext::default(),
             ) {
                 return (colon_results, fallback_cs, None, effective_mode);
             }
@@ -751,40 +776,120 @@ pub(super) fn dispatch_with_filter_inner(
     // 保持高确定性与精准度：普通文本输入严格按连续子串匹配，搜不到即返回空列表，避免无脑降级为模糊跳字匹配。
     let (mut results, error) = match effective_mode {
         SearchMode::Auto | SearchMode::Substring => {
-            let results = substring::search_index_tokens_with_hybrid_and_sort(
-                read,
-                &parsed.positive_tokens,
-                &compiled_filter,
-                max_results,
-                is_case_sensitive,
-                case_sensitivity,
-                explicit_lock,
-                prepared.single_extension_exists,
-                effective_sort,
-            );
+            let results = if full_path_active {
+                let mut res = full_path::search_substring_full_path(
+                    read,
+                    &parsed.positive_tokens,
+                    &compiled_filter,
+                    max_results,
+                    is_case_sensitive,
+                    explicit_lock,
+                    prepared.single_extension_exists,
+                    effective_sort,
+                    shard_drift,
+                );
+                if res.is_empty() && max_results > 0 {
+                    if let Some(mut path_query) = path_query::PathQuery::parse_from_tokens(
+                        &parsed.positive_tokens,
+                        is_case_sensitive,
+                    ) {
+                        if let Some((configured, active)) = shard_drift {
+                            path_query = path_query.rewrite_drift_alias(configured, active);
+                        }
+                        if let Some((colon_results, fallback_cs)) = try_posix_colon_fallback(
+                            read,
+                            &parsed.positive_tokens,
+                            &path_query,
+                            &effective_filter,
+                            &compiled_filter,
+                            case_sensitivity,
+                            is_case_sensitive,
+                            explicit_lock,
+                            effective_mode,
+                            max_results,
+                            effective_sort,
+                            ranking::RecordRankContext::full_path(),
+                        ) {
+                            return (colon_results, fallback_cs, None, effective_mode);
+                        }
+                        if shard_context
+                            .is_none_or(|(shard, shards)| shard_allows_live_fallback(shard, shards, &path_query))
+                        {
+                            let read_dir_results = fallback_read_dir(
+                                &path_query,
+                                &compiled_filter,
+                                max_results,
+                                is_case_sensitive,
+                                explicit_lock,
+                                effective_mode,
+                                effective_sort,
+                            );
+                            if !read_dir_results.is_empty() {
+                                res = read_dir_results;
+                            }
+                        }
+                    }
+                }
+                res
+            } else {
+                substring::search_index_tokens_with_sort(
+                    read,
+                    &parsed.positive_tokens,
+                    &compiled_filter,
+                    max_results,
+                    is_case_sensitive,
+                    explicit_lock,
+                    prepared.single_extension_exists,
+                    effective_sort,
+                )
+            };
             (results, None)
         }
         SearchMode::Wildcard => {
-            let results = wildcard::search_index_tokens_with_sort(
-                read,
-                &parsed.positive_tokens,
-                &compiled_filter,
-                max_results,
-                is_case_sensitive,
-                effective_sort,
-            );
+            let results = if full_path_active {
+                full_path::search_wildcard_full_path(
+                    read,
+                    &parsed.positive_tokens,
+                    &compiled_filter,
+                    max_results,
+                    is_case_sensitive,
+                    explicit_lock,
+                    effective_sort,
+                    shard_drift,
+                )
+            } else {
+                wildcard::search_index_tokens_with_sort(
+                    read,
+                    &parsed.positive_tokens,
+                    &compiled_filter,
+                    max_results,
+                    is_case_sensitive,
+                    effective_sort,
+                )
+            };
             (results, None)
         }
         SearchMode::Regex => {
             let pattern = pattern_to_run.as_deref().unwrap_or(&parsed.clean_query);
-            regex_search::search_index_with_sort(
-                read,
-                pattern,
-                &compiled_filter,
-                max_results,
-                is_case_sensitive,
-                effective_sort,
-            )
+            if full_path_active {
+                full_path::search_regex_full_path(
+                    read,
+                    pattern,
+                    &compiled_filter,
+                    max_results,
+                    is_case_sensitive,
+                    effective_sort,
+                )
+            } else {
+                regex_search::search_index_with_sort(
+                    read,
+                    pattern,
+                    &compiled_filter,
+                    max_results,
+                    is_case_sensitive,
+                    effective_sort,
+                )
+            }
         }
         SearchMode::Fuzzy => {
             let stripped_tokens: Vec<QueryToken>;
@@ -825,15 +930,14 @@ pub(super) fn dispatch_with_filter_inner(
                 *output = raw;
                 return (Vec::new(), is_case_sensitive, None, effective_mode);
             }
-            // 模糊模式是 Auto 的放宽：子串/混合/拼音命中在前，跳字命中去重后补足剩余名额；
+            // 模糊模式是 Auto 的放宽：纯文件名子串/拼音命中在前，跳字命中去重后补足剩余名额；
             // 指定非相关性全局排序时，精确命中与跳字命中各自取 Top-K 后按目标排序字段统一归并截断。
-            let mut results = substring::search_index_tokens_with_hybrid_and_sort(
+            let mut results = substring::search_index_tokens_with_sort(
                 read,
                 fuzzy_tokens,
                 &compiled_filter,
                 max_results,
                 is_case_sensitive,
-                case_sensitivity,
                 explicit_lock,
                 prepared.single_extension_exists,
                 effective_sort,

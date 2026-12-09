@@ -934,7 +934,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertTrue(extTipButton.accessibilityPerformPress())
         XCTAssertEqual(selectedExample, "ext:pdf,docx")
 
-        controller.updateEmptyContext(query: "dsafas", isFuzzyActive: false)
+        controller.updateEmptyContext(query: "dsafas", isFuzzyActive: false, isMatchPathActive: false)
         controller.emptyState = .noMatches
         XCTAssertTrue(controller.emptySyntaxSection.isHidden)
         XCTAssertTrue(controller.emptyRecentSection.isHidden)
@@ -944,11 +944,11 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertFalse(controller.emptyNoMatchActionsGrid.isHidden)
         XCTAssertEqual(controller.noMatchActionCards.count, 4)
 
-        var focusSearchCalls = 0
+        var enableMatchPathCalls = 0
         var enableFuzzyCalls = 0
         var openFilterCalls = 0
         var openIndexCalls = 0
-        controller.onFocusSearchField = { focusSearchCalls += 1 }
+        controller.onEnableMatchPath = { enableMatchPathCalls += 1 }
         controller.onEnableFuzzyMode = { enableFuzzyCalls += 1 }
         controller.onOpenFilterPopover = { openFilterCalls += 1 }
         controller.onManageIndexRules = { openIndexCalls += 1 }
@@ -957,16 +957,28 @@ final class SearchResultsViewControllerTests: XCTestCase {
         controller.noMatchActionCards[1].simulateClick()
         controller.noMatchActionCards[2].simulateClick()
         controller.noMatchActionCards[3].simulateClick()
-        XCTAssertEqual(focusSearchCalls, 1)
+        XCTAssertEqual(enableMatchPathCalls, 1)
         XCTAssertEqual(enableFuzzyCalls, 1)
         XCTAssertEqual(openFilterCalls, 1)
         XCTAssertEqual(openIndexCalls, 1)
 
-        controller.updateEmptyContext(query: "dsafas", isFuzzyActive: true)
+        // 仅 MatchPath 激活时卡片 0 禁用、卡片 1 可用
+        controller.updateEmptyContext(query: "dsafas", isFuzzyActive: false, isMatchPathActive: true)
+        XCTAssertFalse(controller.noMatchActionCards[0].isCardEnabled)
+        XCTAssertFalse(controller.noMatchActionCards[0].accessibilityPerformPress())
+        controller.noMatchActionCards[0].simulateClick()
+        XCTAssertEqual(enableMatchPathCalls, 1)
+        XCTAssertTrue(controller.noMatchActionCards[1].isCardEnabled)
+
+        // Fuzzy 激活时，即使 MatchPath 原本也开启（处于暂停态），卡片 0 仍可点击以切回自动并启用完整路径，卡片 1 禁用
+        controller.updateEmptyContext(query: "dsafas", isFuzzyActive: true, isMatchPathActive: true)
+        XCTAssertTrue(controller.noMatchActionCards[0].isCardEnabled)
         XCTAssertFalse(controller.noMatchActionCards[1].isCardEnabled)
         XCTAssertFalse(controller.noMatchActionCards[1].accessibilityPerformPress())
         controller.noMatchActionCards[1].simulateClick()
         XCTAssertEqual(enableFuzzyCalls, 1)
+        controller.noMatchActionCards[0].simulateClick()
+        XCTAssertEqual(enableMatchPathCalls, 2)
     }
 
     func testShowInfoErrorHandlingAndEntitlementInvariants() throws {

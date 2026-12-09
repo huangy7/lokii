@@ -71,6 +71,7 @@ pub fn preview_query_flags(query: String, mode: FfiSearchMode) -> FfiQueryPrevie
     FfiQueryPreview {
         has_effective_uppercase: preview.has_effective_uppercase,
         has_regex_sugar: preview.has_regex_sugar,
+        has_path_syntax: preview.has_path_syntax,
     }
 }
 

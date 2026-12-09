@@ -191,3 +191,81 @@ fn empty_results_print_exclusion_hint_to_stderr() {
     assert!(out.stdout.is_empty(), "提示不得混入可被管道消费的标准输出");
     assert!(String::from_utf8_lossy(&out.stderr).contains("node_modules"));
 }
+
+#[test]
+fn match_path_flags_send_match_path_true_and_expand_descendants_end_to_end() {
+    use lokii_core::config::{AppConfig, ConfigStore};
+    use lokii_core::indexer::IndexStore;
+
+    // 1. 验证 `--match-path` 与 `-p` 均发送 `"match_path": true`，默认不传（null）
+    for (args, expected) in [
+        (&["search", "--match-path", "docs"][..], serde_json::json!(true)),
+        (&["search", "-p", "docs"][..], serde_json::json!(true)),
+        (&["search", "docs"][..], serde_json::Value::Null),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let listener = fake_app(home.path());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            let response = Response {
+                results: vec![],
+                error: None,
+                is_case_sensitive: Some(false),
+                offline_indices: vec![],
+                hint: None,
+            };
+            (&stream)
+                .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
+                .unwrap();
+            request
+        });
+
+        let os_args: Vec<_> = args.iter().map(OsStr::new).collect();
+        let out = lokii(home.path(), &os_args);
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        let req_json: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+        assert_eq!(req_json["match_path"], expected, "args={args:?}");
+    }
+
+    // 2. 端到端对接真实 query_server::serve：默认仅返回目录名命中，`-p` 返回目录后代
+    let home = tempfile::tempdir().unwrap();
+    let listener = fake_app(home.path());
+    let store = IndexStore::new();
+    store.replace(vec![
+        FileEntry {
+            name: "docs".into(),
+            path: "/Users/dev/docs".into(),
+            is_dir: true,
+            size: 0,
+            modified: 100,
+            created_at: 100,
+            extension: String::new(),
+        },
+        FileEntry {
+            name: "readme.md".into(),
+            path: "/Users/dev/docs/readme.md".into(),
+            is_dir: false,
+            size: 42,
+            modified: 200,
+            created_at: 200,
+            extension: "md".into(),
+        },
+    ]);
+    let cfg = ConfigStore::new(AppConfig::default());
+    std::thread::spawn(move || {
+        lokii_core::query_server::serve(listener, store, cfg, 4);
+    });
+
+    let off = lokii(home.path(), &["search", "docs"].map(OsStr::new));
+    assert_eq!(off.status.code(), Some(0));
+    let off_lines: Vec<&str> = std::str::from_utf8(&off.stdout).unwrap().lines().collect();
+    assert_eq!(off_lines, vec!["/Users/dev/docs"]);
+
+    let on = lokii(home.path(), &["search", "-p", "docs"].map(OsStr::new));
+    assert_eq!(on.status.code(), Some(0));
+    let on_lines: Vec<&str> = std::str::from_utf8(&on.stdout).unwrap().lines().collect();
+    assert!(on_lines.contains(&"/Users/dev/docs"));
+    assert!(on_lines.contains(&"/Users/dev/docs/readme.md"));
+}

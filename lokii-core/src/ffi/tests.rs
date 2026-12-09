@@ -93,6 +93,13 @@ fn preview_query_flags_matches_smart_case_and_regex_sugar_rules() {
     // 显式正则锁定下，反斜杠转义元字符不触发 Smart Case
     assert!(!preview_query_flags(r"\D+\S+".to_string(), FfiSearchMode::Regex).has_effective_uppercase);
     assert!(preview_query_flags(r"Main\d+".to_string(), FfiSearchMode::Regex).has_effective_uppercase);
+
+    // 路径语法预览：含未引号 `/` 或 `in:` 且非正则时激活
+    assert!(!auto("report").has_path_syntax);
+    assert!(auto("src/main").has_path_syntax);
+    assert!(auto("in:docs report").has_path_syntax);
+    assert!(!auto(r"/src\/main/").has_path_syntax);
+    assert!(auto("foo | src/main").has_path_syntax);
 }
 
 #[test]

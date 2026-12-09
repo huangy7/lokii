@@ -118,11 +118,23 @@ impl From<FfiVolumeRescanSetting> for config::VolumeRescanSetting {
     }
 }
 
+/// Structured search request exposed to Swift via UniFFI.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct FfiSearchRequest {
+    pub query: String,
+    pub mode: FfiSearchMode,
+    pub case_sensitivity: FfiCaseSensitivity,
+    pub include_offline: bool,
+    pub sort: FfiSearchSort,
+    pub match_path: bool,
+}
+
 /// Real-time query semantic preview flags for frontend toolbar badges.
 #[derive(uniffi::Record, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FfiQueryPreview {
     pub has_effective_uppercase: bool,
     pub has_regex_sugar: bool,
+    pub has_path_syntax: bool,
 }
 
 /// macOS Dock icon visibility policy exposed via UniFFI.
@@ -212,7 +224,7 @@ pub enum FfiFileType {
     Folder,
 }
 
-#[derive(uniffi::Enum, Clone, Copy, PartialEq, Eq)]
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FfiCaseSensitivity {
     Auto,
     Sensitive,

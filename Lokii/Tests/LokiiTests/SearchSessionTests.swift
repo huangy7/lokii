@@ -58,9 +58,16 @@ final class SearchSessionTests: XCTestCase {
 
     private func makeSession(
         clock: ManualClock,
+        notificationCenter: NotificationCenter = NotificationCenter(),
         onSearch: @escaping (SearchSession.Request) -> FfiSearchResponse
     ) -> SearchSession {
-        SearchSession(search: onSearch, history: RecentSearchHistory(defaults: defaults), scheduler: clock.scheduler)
+        SearchSession(
+            search: onSearch,
+            history: RecentSearchHistory(defaults: defaults),
+            scheduler: clock.scheduler,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
     }
 
     func testDebouncedKeystrokesCollapseIntoLatestQuery() {
@@ -168,12 +175,13 @@ final class SearchSessionTests: XCTestCase {
 
     func testRequestCarriesSessionIntent() {
         let session = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        session.toggleMatchPath()
         session.toggleMode(.fuzzy)
         session.cycleCaseSensitivity()
         session.sort = .sizeDesc
         XCTAssertEqual(
             session.request(for: "x"),
-            SearchSession.Request(query: "x", mode: .fuzzy, caseSensitivity: .sensitive, sort: .sizeDesc)
+            SearchSession.Request(query: "x", mode: .fuzzy, caseSensitivity: .sensitive, sort: .sizeDesc, matchPath: true)
         )
     }
 
@@ -181,15 +189,107 @@ final class SearchSessionTests: XCTestCase {
         let source = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
         source.toggleMode(.regex)
         source.cycleCaseSensitivity()
+        source.setMatchPath(true)
         let state = source.handoffState(query: "foo")
 
         let target = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        target.setMatchPath(false)
         target.sort = .modifiedAsc
         target.apply(state)
         XCTAssertEqual(target.mode, .regex)
         XCTAssertEqual(target.caseSensitivity, .sensitive)
+        XCTAssertTrue(target.matchPath)
         XCTAssertEqual(target.sort, .relevance)
         XCTAssertFalse(target.noteQuery("foo"), "移交写入的查询不应再次触发检索")
+    }
+
+    func testMatchPathPersistsSyncsAndDrivesIndicators() {
+        let nc = NotificationCenter()
+        var notifiedCount = 0
+        let token = nc.addObserver(
+            forName: SearchSession.matchPathDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            notifiedCount += 1
+        }
+        defer { nc.removeObserver(token) }
+
+        let first = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        XCTAssertFalse(first.matchPath, "默认应关闭匹配完整路径")
+        XCTAssertEqual(first.matchPathIndicator(query: "report"), .inactive)
+        XCTAssertEqual(first.matchPathIndicator(query: "src/main"), .autoActive)
+        XCTAssertEqual(first.matchPathIndicator(query: "in:docs report"), .autoActive)
+        XCTAssertEqual(first.matchPathIndicator(query: "/docs\\/main/"), .inactive)
+
+        // 锁定模糊或正则时，未开启匹配路径不显示路径自动激活微光
+        first.toggleMode(.fuzzy)
+        XCTAssertEqual(first.matchPathIndicator(query: "src/main"), .inactive)
+        first.toggleMode(.regex)
+        XCTAssertEqual(first.matchPathIndicator(query: "src/main"), .inactive)
+        first.toggleMode(.regex)
+
+        // 切换开启后应持久化，并让新实例自动恢复，同时支持外部同步
+        first.toggleMatchPath()
+        XCTAssertTrue(first.matchPath)
+        XCTAssertEqual(first.matchPathIndicator(query: "report"), .locked)
+        XCTAssertEqual(notifiedCount, 1)
+
+        let second = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        XCTAssertTrue(second.matchPath, "重启或新建会话应从 UserDefaults 恢复匹配完整路径开关")
+
+        first.setMatchPath(false)
+        XCTAssertEqual(notifiedCount, 2)
+        XCTAssertTrue(second.syncMatchPathFromStore())
+        XCTAssertFalse(second.matchPath)
+        XCTAssertFalse(second.syncMatchPathFromStore(), "状态一致时同步返回 false")
+    }
+
+    func testMatchPathFuzzyInteractionAndEmptyStateActivation() {
+        let nc = NotificationCenter()
+        let first = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        let second = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+
+        // 先开启 Match Path 再切换为模糊匹配：Match Path 开关保留但呈暂停态 (.inactiveSlashed)
+        first.setMatchPath(true)
+        first.toggleMode(.fuzzy)
+        XCTAssertEqual(first.mode, .fuzzy)
+        XCTAssertTrue(first.matchPath)
+        XCTAssertEqual(first.matchPathIndicator(query: "docs"), .inactiveSlashed)
+
+        // 退出模糊匹配后，此前保存的 Match Path 自动恢复锁定激活态 (.locked)
+        first.toggleMode(.fuzzy)
+        XCTAssertEqual(first.mode, .auto)
+        XCTAssertEqual(first.matchPathIndicator(query: "docs"), .locked)
+
+        // 在暂停态 (.inactiveSlashed) 下点击 / 或按 Option+P，应切回自动模式并维持开启状态
+        first.toggleMode(.fuzzy)
+        XCTAssertEqual(first.matchPathIndicator(query: "docs"), .inactiveSlashed)
+        first.toggleMatchPath()
+        XCTAssertEqual(first.mode, .auto)
+        XCTAssertTrue(first.matchPath)
+        XCTAssertEqual(first.matchPathIndicator(query: "docs"), .locked)
+
+        // 在未开启 Match Path 的模糊模式下通过空态引导开启：自动退出模糊并激活 Match Path
+        first.setMatchPath(false)
+        first.toggleMode(.fuzzy)
+        XCTAssertEqual(first.matchPathIndicator(query: "docs"), .inactive)
+        first.enableMatchPathForSearch()
+        XCTAssertEqual(first.mode, .auto)
+        XCTAssertTrue(first.matchPath)
+        XCTAssertEqual(first.matchPathIndicator(query: "docs"), .locked)
+
+        // 外部商店翻转为 true 同步到处于模糊模式的会话时，同样自动退出模糊模式
+        first.setMatchPath(true)
+        XCTAssertTrue(second.syncMatchPathFromStore())
+        second.toggleMode(.fuzzy)
+        first.setMatchPath(false)
+        XCTAssertTrue(second.syncMatchPathFromStore())
+        XCTAssertEqual(second.mode, .fuzzy, "同步为 false 不应退出模糊模式")
+        first.setMatchPath(true)
+        XCTAssertTrue(second.syncMatchPathFromStore())
+        XCTAssertEqual(second.mode, .auto, "同步为 true 时应退出模糊模式使完整路径生效")
+        XCTAssertTrue(second.matchPath)
     }
 
     func testRecentHistoryPrefixMergeAndGuards() {

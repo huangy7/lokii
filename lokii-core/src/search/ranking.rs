@@ -20,6 +20,8 @@ pub const SUB_TIER_STRIDE: i64 = 100_000;
 pub const ADJ_OFFSET: i64 = 40_000;
 /// 隐藏文件或隐藏祖先目录惩罚：整体下移 4 个主层级，仅当查询显式瞄准点号项时豁免。
 pub const HIDDEN_TIER_PENALTY: i64 = 4 * TIER_STRIDE;
+/// 完整路径模式下的严格隐藏惩罚：将任意隐藏文件与隐藏目录祖先统一压至可见 `PathOnly` 以下。
+pub const STRICT_HIDDEN_TIER_PENALTY: i64 = 9 * TIER_STRIDE;
 
 /// 单个重名桶最大扫描记录数：超出后首尾各扫一半，既覆盖早期索引也保留最近变更条目。
 pub const MAX_BUCKET_SCAN: usize = 100_000;
@@ -47,6 +49,7 @@ const EXACT_CASE_BONUS: i64 = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum MatchTier {
+    PathOnly = 0,
     Fuzzy = 1,
     PinyinWeak = 2,
     PinyinStrong = 3,
@@ -70,9 +73,27 @@ impl RankScore {
         adj: i64,
         hidden_demoted: bool,
     ) -> Self {
+        Self::assemble_with_ctx(
+            effective_tier,
+            sub_tier,
+            adj,
+            hidden_demoted,
+            &RecordRankContext::default(),
+        )
+    }
+
+    /// 结合记录级排序上下文组装复合排序分，支持完整路径模式下的严格隐藏降权尺度。
+    #[inline]
+    pub fn assemble_with_ctx(
+        effective_tier: MatchTier,
+        sub_tier: u8,
+        adj: i64,
+        hidden_demoted: bool,
+        ctx: &RecordRankContext,
+    ) -> Self {
         let clamped_adj = adj.clamp(-40_000, 59_999);
         let hidden_shift = if hidden_demoted {
-            HIDDEN_TIER_PENALTY
+            ctx.hidden_penalty()
         } else {
             0
         };
@@ -97,12 +118,49 @@ impl RankScore {
         }
     }
 
-    /// 严格保序线性归一化至 `[1e-6, 1.0]`，使所有主层级、隐藏档位与深度梯度在浮点域保持单调严格区分。
+    /// 严格保序线性归一化至 `(0, 1.0]`，使所有主层级、隐藏档位与深度梯度在浮点域保持单调严格区分。
     #[inline]
     pub fn to_f64(self) -> f64 {
-        let norm = (self.0 as f64 - MIN_SCORE_F64) / (MAX_SCORE_F64 - MIN_SCORE_F64);
-        norm.clamp(1e-6, 1.0)
+        if (self.0 as f64) >= MIN_SCORE_F64 {
+            let norm = (self.0 as f64 - MIN_SCORE_F64) / (MAX_SCORE_F64 - MIN_SCORE_F64);
+            norm.clamp(1e-6, 1.0)
+        } else {
+            // 完整路径模式下经严格降权的隐藏项及极深纯父路径项统一单调映射至 [1e-9, 1e-6)，
+            // 同时保持默认模式 Fuzzy..FullExact 的浮点位模式 100% 不变。
+            const STRICT_HIDDEN_MIN: f64 = -10_000_000.0;
+            let t = ((self.0 as f64 - STRICT_HIDDEN_MIN) / (MIN_SCORE_F64 - STRICT_HIDDEN_MIN))
+                .clamp(0.0, 1.0);
+            1e-9 + t * (1e-6 - 1e-9)
+        }
     }
+}
+
+/// 为仅父路径命中（文件名未直接命中）的记录计算综合排序分：
+/// 主层级固定为 `MatchTier::PathOnly`（次层级 `5`，高于严格降权后的隐藏项、低于一切可见文件名命中与混合命中），
+/// 同级内由直接子项加分、浅层目录优先、目录/`.app` 加分及隐藏降权决出顺序。
+#[inline]
+pub fn score_path_only_record(
+    is_dir: bool,
+    is_app_bundle: bool,
+    parent_depth: usize,
+    is_hidden: bool,
+    targets_hidden: bool,
+    is_direct_child: bool,
+    ctx: &RecordRankContext,
+) -> RankScore {
+    let mut adj = if is_direct_child {
+        PATH_BONUS_DIRECT
+    } else {
+        PATH_BONUS_ANCESTOR
+    };
+    if is_dir {
+        adj += DIR_BONUS;
+    }
+    if is_app_bundle {
+        adj += APP_BUNDLE_BONUS;
+    }
+    adj -= (parent_depth.min(MAX_DEPTH) as i64) * DEPTH_PENALTY_STEP;
+    RankScore::assemble_with_ctx(MatchTier::PathOnly, 5, adj, is_hidden && !targets_hidden, ctx)
 }
 
 /// 唯一文件名粒度的预评分结果，不依赖具体记录的父路径或目录属性。
@@ -203,11 +261,12 @@ impl BaseNameScore {
         };
         let max_record_adj = max_dir_adj + extra_adj_upper + ctx.max_dynamic_bonus();
         let min_hidden_demoted = self.is_name_hidden && !targets_hidden;
-        RankScore::assemble(
+        RankScore::assemble_with_ctx(
             max_tier,
             self.sub_tier,
             self.name_sub + max_record_adj,
             min_hidden_demoted,
+            ctx,
         )
     }
 }
@@ -216,9 +275,29 @@ impl BaseNameScore {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RecordRankContext {
     pub _reserved_recent_max_bonus: i64,
+    pub strict_hidden_demotion: bool,
 }
 
 impl RecordRankContext {
+    /// 构建完整路径模式专用的严格隐藏降权上下文。
+    #[inline]
+    pub const fn full_path() -> Self {
+        Self {
+            _reserved_recent_max_bonus: 0,
+            strict_hidden_demotion: true,
+        }
+    }
+
+    /// 返回当前模式下隐藏记录（自身或祖先目录以 `.` 开头）扣除的主层级惩罚。
+    #[inline]
+    pub const fn hidden_penalty(&self) -> i64 {
+        if self.strict_hidden_demotion {
+            STRICT_HIDDEN_TIER_PENALTY
+        } else {
+            HIDDEN_TIER_PENALTY
+        }
+    }
+
     /// 返回动态信号对单条记录可能贡献的最大加分，参与构建数学完备的桶级剪枝上界。
     #[inline]
     pub fn max_dynamic_bonus(&self) -> i64 {
@@ -267,7 +346,7 @@ pub fn score_record_with_meta(
     is_dir: bool,
     parent_depth: usize,
     parent_hidden: bool,
-    _ctx: &RecordRankContext,
+    ctx: &RecordRankContext,
     targets_hidden: bool,
     extra_adj: i64,
 ) -> RankScore {
@@ -288,11 +367,12 @@ pub fn score_record_with_meta(
     };
     let record_adj = depth_penalty + dir_bonus + app_bonus + extra_adj;
     let hidden_demoted = !targets_hidden && (base.is_name_hidden || parent_hidden);
-    RankScore::assemble(
+    RankScore::assemble_with_ctx(
         effective_tier,
         base.sub_tier,
         base.name_sub + record_adj,
         hidden_demoted,
+        ctx,
     )
 }
 
@@ -333,10 +413,40 @@ pub fn is_record_hidden(name: &str, parent: &str) -> bool {
     name.starts_with('.') || is_parent_hidden(parent.as_bytes())
 }
 
-/// 判断关键词查询是否显式瞄准点号开头项；扩展名快路径不视为显式瞄准隐藏文件。
+/// 识别常见的多段复合扩展名后缀，避免与 `.env.local` 等多段点文件名混淆并意外豁免隐藏降权。
+#[inline]
+pub(crate) fn is_compound_extension_suffix(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('.') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".tar.gz"
+            | ".tar.bz2"
+            | ".tar.xz"
+            | ".tar.zst"
+            | ".tar.lz4"
+            | ".d.ts"
+            | ".d.mts"
+            | ".d.cts"
+            | ".min.js"
+            | ".min.css"
+            | ".spec.ts"
+            | ".test.ts"
+            | ".test.tsx"
+            | ".pb.go"
+    )
+}
+
+/// 判断关键词查询是否显式瞄准点号开头项；扩展名快路径与常见复合后缀不视为显式瞄准隐藏文件。
 #[inline]
 pub fn keywords_target_hidden(is_extension_mode: bool, keywords: &[String]) -> bool {
-    !is_extension_mode && keywords.iter().any(|k| k.starts_with('.'))
+    !is_extension_mode
+        && keywords
+            .iter()
+            .any(|k| k.starts_with('.') && !is_compound_extension_suffix(k))
 }
 
 /// 零分配统计父路径中的非空目录层级数。
@@ -1113,5 +1223,42 @@ mod tests {
         assert_eq!(RankScore::assemble(MatchTier::Substring, 0, 0, false).to_match_score(), MatchScore::Substring);
         assert_eq!(RankScore::assemble(MatchTier::PinyinStrong, 1, 0, false).to_match_score(), MatchScore::Substring);
         assert_eq!(RankScore::assemble(MatchTier::FullExact, 0, 0, true).to_match_score(), MatchScore::Substring);
+    }
+
+    #[test]
+    fn strict_hidden_demotion_ranks_all_visible_tiers_above_all_hidden_tiers() {
+        let full_ctx = RecordRankContext::full_path();
+        let default_ctx = RecordRankContext::default();
+
+        // 默认模式浮点位模式保持不变
+        let vis_default = RankScore::assemble_with_ctx(MatchTier::Substring, 0, 0, false, &default_ctx);
+        let vis_standalone = RankScore::assemble(MatchTier::Substring, 0, 0, false);
+        assert_eq!(vis_default.to_f64().to_bits(), vis_standalone.to_f64().to_bits());
+
+        let ordered = [
+            RankScore::assemble_with_ctx(MatchTier::FullExact, 0, 10_000, false, &full_ctx),
+            RankScore::assemble_with_ctx(MatchTier::Substring, 0, 0, false, &full_ctx),
+            RankScore::assemble_with_ctx(MatchTier::Fuzzy, 2, 0, false, &full_ctx),
+            score_path_only_record(true, true, 0, false, false, true, &full_ctx),
+            score_path_only_record(false, false, 16, false, false, false, &full_ctx),
+            RankScore::assemble_with_ctx(MatchTier::FullExact, 0, 10_000, true, &full_ctx),
+            RankScore::assemble_with_ctx(MatchTier::Prefix, 0, 0, true, &full_ctx),
+            RankScore::assemble_with_ctx(MatchTier::WordBoundary, 0, 0, true, &full_ctx),
+            RankScore::assemble_with_ctx(MatchTier::Substring, 0, 0, true, &full_ctx),
+            RankScore::assemble_with_ctx(MatchTier::Fuzzy, 2, 0, true, &full_ctx),
+            score_path_only_record(true, true, 0, true, false, true, &full_ctx),
+            score_path_only_record(false, false, 32, true, false, false, &full_ctx),
+        ];
+        for pair in ordered.windows(2) {
+            assert!(pair[0] > pair[1], "{:?} should > {:?}", pair[0], pair[1]);
+            assert!(
+                pair[0].to_f64() > pair[1].to_f64(),
+                "{} should > {} in f64",
+                pair[0].to_f64(),
+                pair[1].to_f64()
+            );
+            assert!(pair[0].to_f64() > 0.0 && pair[0].to_f64() <= 1.0);
+            assert!(pair[1].to_f64() > 0.0 && pair[1].to_f64() <= 1.0);
+        }
     }
 }

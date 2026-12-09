@@ -17,6 +17,10 @@
 "menu.paste" = "粘贴";
 "menu.selectAll" = "全选";
 
+/* AppDelegate - main menu: search */
+"menu.search" = "搜索";
+"menu.matchPath" = "匹配完整路径";
+
 /* AppDelegate - main menu: window */
 "menu.window" = "窗口";
 "menu.close" = "关闭";
@@ -167,6 +171,9 @@
 "search.empty.action.tryFuzzy.title" = "尝试模糊匹配";
 "search.empty.action.tryFuzzy.subtitle" = "允许跳字容错匹配";
 "search.empty.action.tryFuzzy.activeSubtitle" = "已开启模糊匹配模式";
+"search.empty.action.tryMatchPath.title" = "开启匹配完整路径";
+"search.empty.action.tryMatchPath.subtitle" = "连同目录路径一起检索（⌥P），支持跨目录与文件名联合匹配";
+"search.empty.action.tryMatchPath.activeSubtitle" = "已开启完整路径匹配";
 "search.empty.action.checkFilters.title" = "检查过滤条件";
 "search.empty.action.checkFilters.subtitle" = "调整文件类型、大小或修改时间筛选";
 "search.empty.action.checkScope.title" = "确认索引范围";
@@ -201,6 +208,10 @@
 "search.regex.locked" = "正则表达式模式已锁定（所有输入均按正则匹配）";
 "search.fuzzy.inactive" = "模糊匹配（未开启，点击额外显示跳字命中的结果）";
 "search.fuzzy.locked" = "模糊匹配已开启（跳字命中的结果排在常规结果之后）";
+"search.matchPath.inactive" = "匹配完整路径（⌥P，默认仅搜文件名）";
+"search.matchPath.pausedInFuzzy" = "匹配完整路径（模糊搜索下已暂停，点击或按 ⌥P 切回并开启）";
+"search.matchPath.autoActive" = "匹配完整路径（已由路径语法自动激活，按 ⌥P 锁定）";
+"search.matchPath.locked" = "匹配完整路径（已锁定，搜索包含目录名，按 ⌥P 关闭）";
 "search.history.title" = "最近搜索";
 "search.history.empty" = "暂无搜索历史";
 "search.history.clear" = "清除搜索历史";
@@ -547,9 +558,12 @@
 "floatingBar.clear" = "清空搜索";
 "floatingBar.noMatches" = "没有找到匹配项";
 "floatingBar.enableFuzzy" = "尝试模糊搜索";
+"floatingBar.enableMatchPath" = "开启路径匹配";
 "floatingBar.clearFilters" = "清除筛选条件";
 "floatingBar.noMatches.filteredHint" = "当前搜索条件没有匹配的文件，试试调整关键词或筛选条件。";
 "floatingBar.noMatches.fuzzyHint" = "当前搜索条件没有匹配的文件，试试调整关键词或启用模糊搜索。";
+"floatingBar.noMatches.multiWordHint" = "当前仅检索文件名，可开启路径匹配连同目录名一起搜索，或尝试模糊搜索。";
+"floatingBar.noMatches.pathHint" = "已开启完整路径匹配但仍无结果，可尝试模糊搜索或调整关键词。";
 "floatingBar.noMatches.genericHint" = "当前搜索条件没有匹配的文件，试试调整关键词或筛选条件。";
 "floatingBar.filter.size" = "大小";
 "floatingBar.filter.sizeAny" = "不限大小";
