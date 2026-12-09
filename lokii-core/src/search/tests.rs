@@ -1143,7 +1143,7 @@ fn test_server_sort_top_k_across_engines_and_multi_shard() {
         vec!["older_huge.bin", "newer_small.bin"]
     );
 
-    // 3 词及以上混合多计划查询在自定义排序下跨计划去重与 Top-K 淘汰正确性
+    // 3 词及以上跨父路径+文件名查询在完整路径模式下的自定义排序 Top-K 淘汰，以及关闭路径匹配时的纯文件名隔离
     let multi_plan_store = IndexStore::new();
     multi_plan_store.replace(vec![
         make("alpha_gamma.bin", "/alpha/beta/alpha_gamma.bin", 1_000, 100, 100, "bin"),
@@ -1151,7 +1151,7 @@ fn test_server_sort_top_k_across_engines_and_multi_shard() {
         make("gamma.bin", "/alpha/beta/gamma.bin", 5_000, 300, 300, "bin"),
         make("delta.bin", "/alpha/beta/delta.bin", 20_000, 400, 400, "bin"),
     ]);
-    let (hybrid3, _, _, _) = dispatch_with_filter_and_sort(
+    let (off_multi, _, _, _) = dispatch_with_filter_and_sort(
         &multi_plan_store,
         "alpha beta gamma",
         SearchMode::Auto,
@@ -1160,8 +1160,22 @@ fn test_server_sort_top_k_across_engines_and_multi_shard() {
         2,
         SearchSort::SizeDesc,
     );
+    assert!(
+        off_multi.is_empty(),
+        "关闭 match_path 时不得把父目录段拼入多词文件名匹配"
+    );
+    let on_req = SearchRequest {
+        query: "alpha beta gamma",
+        mode: SearchMode::Auto,
+        filter: QueryFilter::default(),
+        case_sensitivity: CaseSensitivity::Auto,
+        max_results: 2,
+        sort: SearchSort::SizeDesc,
+        match_path: true,
+    };
+    let on_multi = search_store(&multi_plan_store, &on_req).results;
     assert_eq!(
-        hybrid3.iter().map(|r| r.entry.name.as_str()).collect::<Vec<_>>(),
+        on_multi.iter().map(|r| r.entry.name.as_str()).collect::<Vec<_>>(),
         vec!["beta_gamma.bin", "gamma.bin"]
     );
 }

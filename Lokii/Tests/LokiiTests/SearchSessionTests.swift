@@ -58,9 +58,16 @@ final class SearchSessionTests: XCTestCase {
 
     private func makeSession(
         clock: ManualClock,
+        notificationCenter: NotificationCenter = NotificationCenter(),
         onSearch: @escaping (SearchSession.Request) -> FfiSearchResponse
     ) -> SearchSession {
-        SearchSession(search: onSearch, history: RecentSearchHistory(defaults: defaults), scheduler: clock.scheduler)
+        SearchSession(
+            search: onSearch,
+            history: RecentSearchHistory(defaults: defaults),
+            scheduler: clock.scheduler,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
     }
 
     func testDebouncedKeystrokesCollapseIntoLatestQuery() {
@@ -170,10 +177,11 @@ final class SearchSessionTests: XCTestCase {
         let session = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
         session.toggleMode(.fuzzy)
         session.cycleCaseSensitivity()
+        session.toggleMatchPath()
         session.sort = .sizeDesc
         XCTAssertEqual(
             session.request(for: "x"),
-            SearchSession.Request(query: "x", mode: .fuzzy, caseSensitivity: .sensitive, sort: .sizeDesc)
+            SearchSession.Request(query: "x", mode: .fuzzy, caseSensitivity: .sensitive, sort: .sizeDesc, matchPath: true)
         )
     }
 
@@ -181,15 +189,60 @@ final class SearchSessionTests: XCTestCase {
         let source = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
         source.toggleMode(.regex)
         source.cycleCaseSensitivity()
+        source.setMatchPath(true)
         let state = source.handoffState(query: "foo")
 
         let target = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        target.setMatchPath(false)
         target.sort = .modifiedAsc
         target.apply(state)
         XCTAssertEqual(target.mode, .regex)
         XCTAssertEqual(target.caseSensitivity, .sensitive)
+        XCTAssertTrue(target.matchPath)
         XCTAssertEqual(target.sort, .relevance)
         XCTAssertFalse(target.noteQuery("foo"), "移交写入的查询不应再次触发检索")
+    }
+
+    func testMatchPathPersistsSyncsAndDrivesIndicators() {
+        let nc = NotificationCenter()
+        var notifiedCount = 0
+        let token = nc.addObserver(
+            forName: SearchSession.matchPathDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            notifiedCount += 1
+        }
+        defer { nc.removeObserver(token) }
+
+        let first = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        XCTAssertFalse(first.matchPath, "默认应关闭匹配完整路径")
+        XCTAssertEqual(first.matchPathIndicator(query: "report"), .inactive)
+        XCTAssertEqual(first.matchPathIndicator(query: "src/main"), .autoActive)
+        XCTAssertEqual(first.matchPathIndicator(query: "in:docs report"), .autoActive)
+        XCTAssertEqual(first.matchPathIndicator(query: "/docs\\/main/"), .inactive)
+
+        // 锁定模糊或正则时，未开启匹配路径不显示路径自动激活微光
+        first.toggleMode(.fuzzy)
+        XCTAssertEqual(first.matchPathIndicator(query: "src/main"), .inactive)
+        first.toggleMode(.regex)
+        XCTAssertEqual(first.matchPathIndicator(query: "src/main"), .inactive)
+        first.toggleMode(.regex)
+
+        // 切换开启后应持久化，并让新实例自动恢复，同时支持外部同步
+        first.toggleMatchPath()
+        XCTAssertTrue(first.matchPath)
+        XCTAssertEqual(first.matchPathIndicator(query: "report"), .locked)
+        XCTAssertEqual(notifiedCount, 1)
+
+        let second = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        XCTAssertTrue(second.matchPath, "重启或新建会话应从 UserDefaults 恢复匹配完整路径开关")
+
+        first.setMatchPath(false)
+        XCTAssertEqual(notifiedCount, 2)
+        XCTAssertTrue(second.syncMatchPathFromStore())
+        XCTAssertFalse(second.matchPath)
+        XCTAssertFalse(second.syncMatchPathFromStore(), "状态一致时同步返回 false")
     }
 
     func testRecentHistoryPrefixMergeAndGuards() {

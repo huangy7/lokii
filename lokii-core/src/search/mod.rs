@@ -1,5 +1,6 @@
 pub mod disjunction;
 pub mod filter;
+pub mod full_path;
 pub mod fuzzy;
 pub mod path_query;
 pub mod path_search;

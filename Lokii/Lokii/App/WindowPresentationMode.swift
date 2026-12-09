@@ -7,11 +7,24 @@ enum WindowPresentationMode: String, CaseIterable, Equatable {
     case floatingBar = "floating_bar"
 }
 
-/// 两种窗口形态之间热切换时透传的检索上下文，确保查询词、匹配模式与大小写策略无缝延续
+/// 两种窗口形态之间热切换时透传的检索上下文，确保查询词、匹配模式、大小写与路径匹配策略无缝延续
 struct SearchHandoffState: Equatable {
     let query: String
     let mode: FfiSearchMode
     let caseSensitivity: FfiCaseSensitivity
+    let matchPath: Bool
+
+    init(
+        query: String,
+        mode: FfiSearchMode,
+        caseSensitivity: FfiCaseSensitivity,
+        matchPath: Bool = false
+    ) {
+        self.query = query
+        self.mode = mode
+        self.caseSensitivity = caseSensitivity
+        self.matchPath = matchPath
+    }
 }
 
 /// 窗口呈现模式持久化存储与变更广播中心

@@ -316,6 +316,7 @@ fn assert_stores_equivalent(heap_store: &IndexStore, mmap_store: &IndexStore) {
                     case_sensitivity,
                     max_results: limit,
                     sort,
+                    match_path: false,
                 };
                 let expected = snapshot_results(heap_store, &req);
                 let actual = snapshot_results(mmap_store, &req);
@@ -466,6 +467,7 @@ fn v7_delta_layer_mutations_and_rematerialize_match_heap() {
                 case_sensitivity: CaseSensitivity::Auto,
                 max_results: 20,
                 sort: SearchSort::Relevance,
+                match_path: false,
             }
         ),
         snapshot_results(
@@ -477,6 +479,7 @@ fn v7_delta_layer_mutations_and_rematerialize_match_heap() {
                 case_sensitivity: CaseSensitivity::Auto,
                 max_results: 20,
                 sort: SearchSort::Relevance,
+                match_path: false,
             }
         ),
     );

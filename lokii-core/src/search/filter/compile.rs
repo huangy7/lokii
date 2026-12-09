@@ -256,6 +256,30 @@ impl CompiledRecordFilter {
         self.dirs_only
     }
 
+    /// 判断父目录槽位 `pid` 是否通过 `in:` 作用域与否定父目录掩码（用于父目录驱动扫描前 O(1) 剪枝）。
+    #[inline]
+    pub(crate) fn allows_parent_id(&self, pid: u32) -> bool {
+        if self.has_scope_filter
+            && !self
+                .scope_parent_mask
+                .get(pid as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        if self.has_negative_filter
+            && self
+                .exclude_parent_mask
+                .get(pid as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        true
+    }
+
     /// 针对特定紧凑索引将 `QueryFilter` 编译为位掩码与标量过滤器（默认大小写不敏感排除）。
     pub fn compile(index: &CompactIndex, filter: &QueryFilter) -> Self {
         Self::compile_with_case(index, filter, false)

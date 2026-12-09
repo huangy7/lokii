@@ -369,6 +369,7 @@ fn unpruned_brute_force_and_prefix_equivalence_matrix() {
                     case_sensitivity: cs,
                     max_results: limit,
                     sort: SearchSort::Relevance,
+                    match_path: false,
                 };
                 let actual: Vec<(String, u64)> = search_store(&store, &req)
                     .results
@@ -390,6 +391,7 @@ fn unpruned_brute_force_and_prefix_equivalence_matrix() {
                 case_sensitivity: CaseSensitivity::Auto,
                 max_results: limit,
                 sort: SearchSort::Relevance,
+                match_path: false,
             };
             let actual: Vec<(String, u64)> = search_store(&store, &req)
                 .results
@@ -420,6 +422,7 @@ fn unpruned_brute_force_and_prefix_equivalence_matrix() {
                     case_sensitivity: cs,
                     max_results: limit,
                     sort: SearchSort::Relevance,
+                    match_path: false,
                 };
                 let actual: Vec<(String, u64)> = search_store(&store, &req)
                     .results
@@ -494,6 +497,7 @@ fn unpruned_brute_force_and_prefix_equivalence_matrix() {
                     case_sensitivity: cs,
                     max_results: full_limit,
                     sort,
+                    match_path: false,
                 };
                 let full: Vec<ResultSig> = search_store(&store, &full_req)
                     .results
@@ -508,6 +512,7 @@ fn unpruned_brute_force_and_prefix_equivalence_matrix() {
                         case_sensitivity: cs,
                         max_results: limit,
                         sort,
+                        match_path: false,
                     };
                     let sliced: Vec<ResultSig> = search_store(&store, &req)
                         .results
@@ -540,6 +545,7 @@ fn unpruned_brute_force_and_prefix_equivalence_matrix() {
                 case_sensitivity: CaseSensitivity::Auto,
                 max_results: full_limit,
                 sort: SearchSort::Relevance,
+                match_path: false,
             };
             let full: Vec<ResultSig> = search_store(&store, &full_req)
                 .results
@@ -554,6 +560,7 @@ fn unpruned_brute_force_and_prefix_equivalence_matrix() {
                     case_sensitivity: CaseSensitivity::Auto,
                     max_results: limit,
                     sort: SearchSort::Relevance,
+                    match_path: false,
                 };
                 let sliced: Vec<ResultSig> = search_store(&store, &req)
                     .results
@@ -627,6 +634,7 @@ fn parallel_threshold_prefix_equivalence() {
                 case_sensitivity: CaseSensitivity::Auto,
                 max_results: full_limit,
                 sort,
+                match_path: false,
             };
             let full: Vec<ResultSig> = search_store(&store, &full_req)
                 .results
@@ -641,6 +649,7 @@ fn parallel_threshold_prefix_equivalence() {
                     case_sensitivity: CaseSensitivity::Auto,
                     max_results: limit,
                     sort,
+                    match_path: false,
                 };
                 let got: Vec<ResultSig> = search_store(&store, &req)
                     .results
@@ -859,6 +868,7 @@ fn incremental_mutations_preserve_exact_equivalence() {
                         case_sensitivity: cs,
                         max_results: limit,
                         sort,
+                        match_path: false,
                     };
                     let actual: Vec<ResultSig> = search_store(&store_mut, &req)
                         .results
@@ -1111,6 +1121,7 @@ fn large_index_tombstone_overlay_exact_equivalence() {
                         case_sensitivity: cs,
                         max_results: limit,
                         sort,
+                        match_path: false,
                     };
                     let actual: Vec<ResultSig> = search_store(&store_mut, &req)
                         .results

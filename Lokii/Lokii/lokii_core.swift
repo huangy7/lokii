@@ -1004,6 +1004,11 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func searchWithOptions(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool)  -> FfiSearchResponse
     
     /**
+     * Search across primary and mounted volume shards using a structured request (supports full-path matching).
+     */
+    func searchWithRequest(request: FfiSearchRequest)  -> FfiSearchResponse
+    
+    /**
      * Search across primary and mounted volume shards with explicit offline cache control and server-side Top-K sort.
      */
     func searchWithSort(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool, sort: FfiSearchSort)  -> FfiSearchResponse
@@ -1383,6 +1388,17 @@ open func searchWithOptions(query: String, mode: FfiSearchMode, caseSensitivity:
         FfiConverterTypeFfiSearchMode_lower(mode),
         FfiConverterTypeFfiCaseSensitivity_lower(caseSensitivity),
         FfiConverterBool.lower(includeOffline),$0
+    )
+})
+}
+    
+    /**
+     * Search across primary and mounted volume shards using a structured request (supports full-path matching).
+     */
+open func searchWithRequest(request: FfiSearchRequest) -> FfiSearchResponse  {
+    return try!  FfiConverterTypeFfiSearchResponse_lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_search_with_request(self.uniffiClonePointer(),
+        FfiConverterTypeFfiSearchRequest_lower(request),$0
     )
 })
 }
@@ -2711,12 +2727,14 @@ public func FfiConverterTypeFfiPathDiagnosis_lower(_ value: FfiPathDiagnosis) ->
 public struct FfiQueryPreview {
     public var hasEffectiveUppercase: Bool
     public var hasRegexSugar: Bool
+    public var hasPathSyntax: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hasEffectiveUppercase: Bool, hasRegexSugar: Bool) {
+    public init(hasEffectiveUppercase: Bool, hasRegexSugar: Bool, hasPathSyntax: Bool) {
         self.hasEffectiveUppercase = hasEffectiveUppercase
         self.hasRegexSugar = hasRegexSugar
+        self.hasPathSyntax = hasPathSyntax
     }
 }
 
@@ -2733,12 +2751,16 @@ extension FfiQueryPreview: Equatable, Hashable {
         if lhs.hasRegexSugar != rhs.hasRegexSugar {
             return false
         }
+        if lhs.hasPathSyntax != rhs.hasPathSyntax {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(hasEffectiveUppercase)
         hasher.combine(hasRegexSugar)
+        hasher.combine(hasPathSyntax)
     }
 }
 
@@ -2752,13 +2774,15 @@ public struct FfiConverterTypeFfiQueryPreview: FfiConverterRustBuffer {
         return
             try FfiQueryPreview(
                 hasEffectiveUppercase: FfiConverterBool.read(from: &buf), 
-                hasRegexSugar: FfiConverterBool.read(from: &buf)
+                hasRegexSugar: FfiConverterBool.read(from: &buf), 
+                hasPathSyntax: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiQueryPreview, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.hasEffectiveUppercase, into: &buf)
         FfiConverterBool.write(value.hasRegexSugar, into: &buf)
+        FfiConverterBool.write(value.hasPathSyntax, into: &buf)
     }
 }
 
@@ -2775,6 +2799,111 @@ public func FfiConverterTypeFfiQueryPreview_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiQueryPreview_lower(_ value: FfiQueryPreview) -> RustBuffer {
     return FfiConverterTypeFfiQueryPreview.lower(value)
+}
+
+
+/**
+ * Structured search request exposed to Swift via UniFFI.
+ */
+public struct FfiSearchRequest {
+    public var query: String
+    public var mode: FfiSearchMode
+    public var caseSensitivity: FfiCaseSensitivity
+    public var includeOffline: Bool
+    public var sort: FfiSearchSort
+    public var matchPath: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool, sort: FfiSearchSort, matchPath: Bool) {
+        self.query = query
+        self.mode = mode
+        self.caseSensitivity = caseSensitivity
+        self.includeOffline = includeOffline
+        self.sort = sort
+        self.matchPath = matchPath
+    }
+}
+
+#if compiler(>=6)
+extension FfiSearchRequest: Sendable {}
+#endif
+
+
+extension FfiSearchRequest: Equatable, Hashable {
+    public static func ==(lhs: FfiSearchRequest, rhs: FfiSearchRequest) -> Bool {
+        if lhs.query != rhs.query {
+            return false
+        }
+        if lhs.mode != rhs.mode {
+            return false
+        }
+        if lhs.caseSensitivity != rhs.caseSensitivity {
+            return false
+        }
+        if lhs.includeOffline != rhs.includeOffline {
+            return false
+        }
+        if lhs.sort != rhs.sort {
+            return false
+        }
+        if lhs.matchPath != rhs.matchPath {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(query)
+        hasher.combine(mode)
+        hasher.combine(caseSensitivity)
+        hasher.combine(includeOffline)
+        hasher.combine(sort)
+        hasher.combine(matchPath)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSearchRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSearchRequest {
+        return
+            try FfiSearchRequest(
+                query: FfiConverterString.read(from: &buf), 
+                mode: FfiConverterTypeFfiSearchMode.read(from: &buf), 
+                caseSensitivity: FfiConverterTypeFfiCaseSensitivity.read(from: &buf), 
+                includeOffline: FfiConverterBool.read(from: &buf), 
+                sort: FfiConverterTypeFfiSearchSort.read(from: &buf), 
+                matchPath: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSearchRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.query, into: &buf)
+        FfiConverterTypeFfiSearchMode.write(value.mode, into: &buf)
+        FfiConverterTypeFfiCaseSensitivity.write(value.caseSensitivity, into: &buf)
+        FfiConverterBool.write(value.includeOffline, into: &buf)
+        FfiConverterTypeFfiSearchSort.write(value.sort, into: &buf)
+        FfiConverterBool.write(value.matchPath, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSearchRequest_lift(_ buf: RustBuffer) throws -> FfiSearchRequest {
+    return try FfiConverterTypeFfiSearchRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSearchRequest_lower(_ value: FfiSearchRequest) -> RustBuffer {
+    return FfiConverterTypeFfiSearchRequest.lower(value)
 }
 
 
@@ -4959,6 +5088,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_search_with_options() != 35406) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_lokiicore_search_with_request() != 12680) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_search_with_sort() != 49413) {

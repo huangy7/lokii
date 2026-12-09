@@ -201,6 +201,9 @@
 "search.regex.locked" = "正则表达式模式已锁定（所有输入均按正则匹配）";
 "search.fuzzy.inactive" = "模糊匹配（未开启，点击额外显示跳字命中的结果）";
 "search.fuzzy.locked" = "模糊匹配已开启（跳字命中的结果排在常规结果之后）";
+"search.matchPath.inactive" = "匹配完整路径（未激活）";
+"search.matchPath.autoActive" = "路径匹配自动激活（已识别 / 或 in: 语法）";
+"search.matchPath.locked" = "匹配完整路径已开启（同时匹配父目录与文件名）";
 "search.history.title" = "最近搜索";
 "search.history.empty" = "暂无搜索历史";
 "search.history.clear" = "清除搜索历史";

@@ -201,6 +201,9 @@
 "search.regex.locked" = "Regular Expression Mode Locked (All text treated as regex)";
 "search.fuzzy.inactive" = "Fuzzy Match (Off, click to also show subsequence matches)";
 "search.fuzzy.locked" = "Fuzzy Match On (Subsequence matches shown after regular results)";
+"search.matchPath.inactive" = "Match Path (Inactive)";
+"search.matchPath.autoActive" = "Match Path Auto-detected (/ or in: path syntax)";
+"search.matchPath.locked" = "Match Path On (Matching full path including parent folders)";
 "search.history.title" = "Recent Searches";
 "search.history.empty" = "No Recent Searches";
 "search.history.clear" = "Clear Search History";
