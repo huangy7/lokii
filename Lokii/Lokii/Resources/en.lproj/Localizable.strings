@@ -17,6 +17,10 @@
 "menu.paste" = "Paste";
 "menu.selectAll" = "Select All";
 
+/* AppDelegate - main menu: search */
+"menu.search" = "Search";
+"menu.matchPath" = "Match Path";
+
 /* AppDelegate - main menu: window */
 "menu.window" = "Window";
 "menu.close" = "Close";
@@ -167,6 +171,9 @@
 "search.empty.action.tryFuzzy.title" = "Try fuzzy match";
 "search.empty.action.tryFuzzy.subtitle" = "Allow flexible typo-tolerant hits";
 "search.empty.action.tryFuzzy.activeSubtitle" = "Fuzzy match is already active";
+"search.empty.action.tryMatchPath.title" = "Enable Match Path";
+"search.empty.action.tryMatchPath.subtitle" = "Search across folder and file names together (⌥P)";
+"search.empty.action.tryMatchPath.activeSubtitle" = "Match Path is already active";
 "search.empty.action.checkFilters.title" = "Check filters";
 "search.empty.action.checkFilters.subtitle" = "Adjust file type, size, or modified date limits";
 "search.empty.action.checkScope.title" = "Verify index scope";
@@ -201,6 +208,10 @@
 "search.regex.locked" = "Regular Expression Mode Locked (All text treated as regex)";
 "search.fuzzy.inactive" = "Fuzzy Match (Off, click to also show subsequence matches)";
 "search.fuzzy.locked" = "Fuzzy Match On (Subsequence matches shown after regular results)";
+"search.matchPath.inactive" = "Match Full Path (⌥P, filename only by default)";
+"search.matchPath.pausedInFuzzy" = "Match Full Path (paused in Fuzzy mode; click or press ⌥P to switch and enable)";
+"search.matchPath.autoActive" = "Match Full Path (auto-active via path syntax, press ⌥P to lock)";
+"search.matchPath.locked" = "Match Full Path (locked, includes folder names, press ⌥P to turn off)";
 "search.history.title" = "Recent Searches";
 "search.history.empty" = "No Recent Searches";
 "search.history.clear" = "Clear Search History";
@@ -547,9 +558,12 @@
 "floatingBar.clear" = "Clear search";
 "floatingBar.noMatches" = "No Matching Files";
 "floatingBar.enableFuzzy" = "Try Fuzzy Search";
+"floatingBar.enableMatchPath" = "Match Path";
 "floatingBar.clearFilters" = "Clear Filters";
 "floatingBar.noMatches.filteredHint" = "No files match the current criteria. Try adjusting keywords or filters.";
 "floatingBar.noMatches.fuzzyHint" = "No files match the current criteria. Try adjusting keywords or enabling fuzzy search.";
+"floatingBar.noMatches.multiWordHint" = "Only file names are searched by default. Enable Match Path to include folder names, or try Fuzzy Search.";
+"floatingBar.noMatches.pathHint" = "No matches even with Match Path enabled. Try Fuzzy Search or adjust your query.";
 "floatingBar.noMatches.genericHint" = "No files match the current criteria. Try adjusting keywords or filters.";
 "floatingBar.filter.size" = "Size";
 "floatingBar.filter.sizeAny" = "Any Size";

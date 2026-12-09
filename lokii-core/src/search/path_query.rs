@@ -376,7 +376,7 @@ fn format_segments_prefix(clean: &str, segments: &[&str]) -> String {
     }
 }
 
-fn lookup_dir_alias(seg_folded: &str) -> Option<&'static str> {
+pub(crate) fn lookup_dir_alias(seg_folded: &str) -> Option<&'static str> {
     if seg_folded == "应用程式" {
         return Some("applications");
     }
@@ -451,7 +451,7 @@ fn expand_dir_segment_aliases(folded_dir: &str, is_absolute: bool) -> Vec<PathCa
 /// 构建路径或 `in:` 目录候选列表：
 /// 1) 识别路径首部 `个人 <-> ~`（同时产出 `$HOME` 绝对候选与相对 `个人/` 候选）；
 /// 2) 为每个基础候选展开标准系统目录中英双向别名。
-fn build_dir_candidates(raw_dir: &str, ensure_trailing_slash: bool) -> Vec<PathCandidate> {
+pub(crate) fn build_dir_candidates(raw_dir: &str, ensure_trailing_slash: bool) -> Vec<PathCandidate> {
     let normalized_raw = collapse_consecutive_slashes(raw_dir);
     let ensure_slash = |mut s: String| {
         if ensure_trailing_slash && !s.ends_with('/') {

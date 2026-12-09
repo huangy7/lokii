@@ -256,6 +256,77 @@ impl CompiledRecordFilter {
         self.dirs_only
     }
 
+    /// 返回编译期解析得到的 `in:<scope>` 作用域候选列表。
+    #[inline]
+    pub(crate) fn scope_candidates(&self) -> &[crate::search::path_query::PathCandidate] {
+        &self.scope_candidates
+    }
+
+    /// 收集当前 `in:<scope>` 作用域覆盖的非空且未受排除父目录 ID（`(pid, is_direct)`）。
+    ///
+    /// 绝对路径作用域直接通过目录树 DFS 连续子树区间定位，避免在局部 `in:` 查询中扫描全盘父目录或唯一名表。
+    pub(crate) fn collect_scope_parent_ids(&self, index: &CompactIndex) -> Option<Vec<(u32, bool)>> {
+        if !self.has_scope_filter {
+            return None;
+        }
+        let mut out = Vec::new();
+        if self.scope_candidates.iter().all(|c| c.is_absolute) {
+            for cand in &self.scope_candidates {
+                index.for_each_subtree_parent_folded(&cand.pattern, |pid, is_direct| {
+                    if self.allows_parent_id(pid) && index.parent_ref_count(pid) > 0 {
+                        out.push((pid, is_direct));
+                    }
+                });
+            }
+            if out.len() > 1 {
+                out.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+                out.dedup_by(|b, a| {
+                    if a.0 == b.0 {
+                        a.1 |= b.1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        } else {
+            for (idx, &ok) in self.scope_parent_mask.iter().enumerate() {
+                if !ok {
+                    continue;
+                }
+                let pid = idx as u32;
+                if self.allows_parent_id(pid) && index.parent_ref_count(pid) > 0 {
+                    out.push((pid, false));
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// 判断父目录槽位 `pid` 是否通过 `in:` 作用域与否定父目录掩码（用于父目录驱动扫描前 O(1) 剪枝）。
+    #[inline]
+    pub(crate) fn allows_parent_id(&self, pid: u32) -> bool {
+        if self.has_scope_filter
+            && !self
+                .scope_parent_mask
+                .get(pid as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        if self.has_negative_filter
+            && self
+                .exclude_parent_mask
+                .get(pid as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        true
+    }
+
     /// 针对特定紧凑索引将 `QueryFilter` 编译为位掩码与标量过滤器（默认大小写不敏感排除）。
     pub fn compile(index: &CompactIndex, filter: &QueryFilter) -> Self {
         Self::compile_with_case(index, filter, false)

@@ -490,6 +490,29 @@ final class FloatingSearchBarTests: XCTestCase {
         emptyView.triggerActionForTesting()
         XCTAssertTrue(actionFired)
 
+        // 双动作胶囊布局：主动作靠右、次动作居左不重叠且皆可独立触发
+        var primaryFired = false
+        var secondaryFired = false
+        emptyView.apply(.init(
+            symbolName: "magnifyingglass",
+            title: "没有找到匹配项",
+            subtitle: "当前仅检索文件名，可开启路径匹配连同目录名一起搜索。",
+            actionTitle: "开启路径匹配",
+            onAction: { primaryFired = true },
+            secondaryActionTitle: "尝试模糊搜索",
+            onSecondaryAction: { secondaryFired = true }
+        ))
+        emptyView.layoutSubtreeIfNeeded()
+        XCTAssertFalse(emptyView.actionButton.isHidden)
+        XCTAssertFalse(emptyView.secondaryActionButton.isHidden)
+        let primaryFrameDual = emptyView.actionButton.convert(emptyView.actionButton.bounds, to: emptyView)
+        let secondaryFrameDual = emptyView.secondaryActionButton.convert(emptyView.secondaryActionButton.bounds, to: emptyView)
+        XCTAssertLessThan(secondaryFrameDual.maxX, primaryFrameDual.minX)
+        emptyView.triggerActionForTesting()
+        emptyView.triggerSecondaryActionForTesting()
+        XCTAssertTrue(primaryFired)
+        XCTAssertTrue(secondaryFired)
+
         emptyView.apply(.init(
             symbolName: "magnifyingglass",
             title: "没有找到匹配项",
@@ -499,8 +522,63 @@ final class FloatingSearchBarTests: XCTestCase {
         ))
         emptyView.layoutSubtreeIfNeeded()
         XCTAssertTrue(emptyView.actionButton.isHidden)
+        XCTAssertTrue(emptyView.secondaryActionButton.isHidden)
         let expandedSubtitleFrame = emptyView.subtitleLabel.convert(emptyView.subtitleLabel.bounds, to: emptyView)
         XCTAssertGreaterThan(expandedSubtitleFrame.maxX, actionFrame.minX)
+    }
+
+    func testFloatingBarNoMatchActionsAdaptToQueryShapeAndMode() {
+        let defaults = UserDefaults.standard
+        let hadPrevious = defaults.object(forKey: SearchSession.matchPathDefaultsKey) != nil
+        let previousValue = defaults.bool(forKey: SearchSession.matchPathDefaultsKey)
+        defaults.set(false, forKey: SearchSession.matchPathDefaultsKey)
+        defer {
+            if hadPrevious {
+                defaults.set(previousValue, forKey: SearchSession.matchPathDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: SearchSession.matchPathDefaultsKey)
+            }
+        }
+
+        let controller = FloatingSearchWindowController(engine: SearchEngine())
+        _ = controller.window
+        let emptyResponse = FfiSearchResponse(
+            results: [],
+            error: nil,
+            isCaseSensitive: false,
+            effectiveMode: .auto,
+            hint: nil
+        )
+
+        // 1. 多词非斜杠查询：主动作优先推荐「开启路径匹配」，次动作「尝试模糊搜索」，点击主动作应激活 Match Path
+        controller.searchField.stringValue = "docs report"
+        controller.configureMessageView(for: emptyResponse)
+        XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("floatingBar.enableMatchPath"))
+        XCTAssertEqual(controller.emptyStateViewForTesting.secondaryActionButton.title, L("floatingBar.enableFuzzy"))
+        XCTAssertFalse(controller.session.matchPath)
+        controller.emptyStateViewForTesting.triggerActionForTesting()
+        XCTAssertTrue(controller.session.matchPath)
+
+        // 2. 已激活 Match Path 后再无结果：提示 pathHint 并推荐唯一动作「尝试模糊搜索」
+        controller.configureMessageView(for: emptyResponse)
+        XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("floatingBar.enableFuzzy"))
+        XCTAssertTrue(controller.emptyStateViewForTesting.secondaryActionButton.isHidden)
+
+        // 3. 单词查询且未开启 Match Path：主动作优先「尝试模糊搜索」，次动作「开启路径匹配」
+        controller.session.setMatchPath(false)
+        controller.searchField.stringValue = "nonexistent"
+        controller.configureMessageView(for: emptyResponse)
+        XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("floatingBar.enableFuzzy"))
+        XCTAssertEqual(controller.emptyStateViewForTesting.secondaryActionButton.title, L("floatingBar.enableMatchPath"))
+
+        // 4. 模糊模式下无结果：提供「开启路径匹配」，点击后自动退出模糊并激活 Match Path
+        controller.emptyStateViewForTesting.triggerActionForTesting()
+        XCTAssertEqual(controller.session.mode, .fuzzy)
+        controller.configureMessageView(for: emptyResponse)
+        XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("floatingBar.enableMatchPath"))
+        controller.emptyStateViewForTesting.triggerActionForTesting()
+        XCTAssertEqual(controller.session.mode, .auto)
+        XCTAssertTrue(controller.session.matchPath)
     }
 
     func testFloatingBarLocalizationKeysParity() throws {
@@ -523,9 +601,12 @@ final class FloatingSearchBarTests: XCTestCase {
             "floatingBar.clear",
             "floatingBar.noMatches",
             "floatingBar.enableFuzzy",
+            "floatingBar.enableMatchPath",
             "floatingBar.clearFilters",
             "floatingBar.noMatches.filteredHint",
             "floatingBar.noMatches.fuzzyHint",
+            "floatingBar.noMatches.multiWordHint",
+            "floatingBar.noMatches.pathHint",
             "floatingBar.noMatches.genericHint",
             "floatingBar.filter.size",
             "floatingBar.filter.sizeAny",

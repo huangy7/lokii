@@ -243,7 +243,7 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(swSource.contains("NSTrackingSeparatorToolbarItem"))
         XCTAssertTrue(swSource.contains("dividerIndex: 0"))
         XCTAssertTrue(swSource.contains("item.isNavigational = true"))
-        XCTAssertTrue(swSource.contains("greaterThanOrEqualToConstant: 320"))
+        XCTAssertTrue(swSource.contains("greaterThanOrEqualToConstant: 240"))
         XCTAssertTrue(swSource.contains("equalToConstant: 28"))
         XCTAssertFalse(swSource.contains("lessThanOrEqualToConstant"))
         XCTAssertFalse(swSource.contains(".flexibleSpace"))

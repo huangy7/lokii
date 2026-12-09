@@ -62,10 +62,16 @@ final class CaseSensitivityTests: XCTestCase {
         let regexButton: InlinePillButton = RegexModeButton()
         XCTAssertFalse(regexButton.acceptsFirstResponder)
 
+        let matchPathButton = MatchPathButton()
+        XCTAssertFalse(matchPathButton.acceptsFirstResponder)
+        XCTAssertEqual(matchPathButton.buttonText, "/")
+        XCTAssertEqual(matchPathButton.tooltipText(for: .inactiveSlashed), L("search.matchPath.pausedInFuzzy"))
+
         let swSrc = try TestFixture.readRepoFiles([
             "Lokii/Lokii/SearchWindow/SearchWindow.swift",
             "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
         ])
+        let fbSrc = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift")
         let btnSrc = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
         let zhSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
         let enSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
@@ -77,6 +83,13 @@ final class CaseSensitivityTests: XCTestCase {
         XCTAssertTrue(swSrc.contains("regexModeButtonClicked"))
         XCTAssertTrue(swSrc.contains("updateRegexModeButtonState"))
         XCTAssertTrue(swSrc.contains("session.regexIndicator"))
+        XCTAssertTrue(swSrc.contains("matchPathButton = MatchPathButton()"))
+        XCTAssertTrue(swSrc.contains("matchPathButtonClicked"))
+        XCTAssertTrue(swSrc.contains("updateMatchPathButtonState"))
+        XCTAssertTrue(swSrc.contains("session.matchPathIndicator"))
+        XCTAssertTrue(fbSrc.contains("matchPathButton = MatchPathButton()"))
+        XCTAssertTrue(fbSrc.contains("matchPathButtonClicked"))
+        XCTAssertTrue(fbSrc.contains("updateMatchPathButtonState"))
         XCTAssertTrue(btnSrc.contains("func pulse()"))
 
         for key in [
@@ -85,9 +98,73 @@ final class CaseSensitivityTests: XCTestCase {
             "search.regex.inactive",
             "search.regex.autoActive",
             "search.regex.locked",
+            "search.matchPath.inactive",
+            "search.matchPath.pausedInFuzzy",
+            "search.matchPath.autoActive",
+            "search.matchPath.locked",
+            "search.empty.action.tryMatchPath.title",
+            "search.empty.action.tryMatchPath.subtitle",
+            "search.empty.action.tryMatchPath.activeSubtitle",
+            "menu.search",
+            "menu.matchPath",
         ] {
             XCTAssertTrue(zhSrc.contains(key), "zh-Hans 缺少 \(key)")
             XCTAssertTrue(enSrc.contains(key), "en 缺少 \(key)")
         }
+
+        // Option+P 快捷键在标准窗口与悬浮搜索条中的等效拦截
+        let lokiiWindow = LokiiWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        var stdOptionPCalled = false
+        var stdCommandPCalled = false
+        lokiiWindow.onOptionP = { stdOptionPCalled = true }
+        lokiiWindow.onCommandP = { stdCommandPCalled = true }
+
+        let optPEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.option],
+            timestamp: 0,
+            windowNumber: lokiiWindow.windowNumber,
+            context: nil,
+            characters: "π",
+            charactersIgnoringModifiers: "p",
+            isARepeat: false,
+            keyCode: 35
+        ))
+        XCTAssertTrue(lokiiWindow.performKeyEquivalent(with: optPEvent))
+        XCTAssertTrue(stdOptionPCalled)
+        XCTAssertFalse(stdCommandPCalled)
+
+        let floatingPanel = FloatingSearchPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 58))
+        var panelOptionPCalled = false
+        floatingPanel.onOptionP = { panelOptionPCalled = true }
+        XCTAssertTrue(floatingPanel.performKeyEquivalent(with: optPEvent))
+        XCTAssertTrue(panelOptionPCalled)
+
+        // 主菜单搜索项：⌥P 快捷键、本地化标记与初始勾选状态同步
+        let (searchMenuItem, matchPathItem) = AppDelegate.makeSearchMenuItem(
+            target: nil,
+            action: #selector(AppDelegate.toggleMatchPathFromMenu),
+            isMatchPathEnabled: true
+        )
+        XCTAssertEqual(searchMenuItem.representedObject as? String, "menu.search")
+        XCTAssertEqual(matchPathItem.representedObject as? String, "menu.matchPath")
+        XCTAssertEqual(matchPathItem.keyEquivalent, "p")
+        XCTAssertEqual(matchPathItem.keyEquivalentModifierMask, [.option])
+        XCTAssertEqual(matchPathItem.state, .on)
+    }
+
+    func testPathSyntaxDetection() {
+        XCTAssertFalse(SearchSession.hasPathSyntax(query: ""))
+        XCTAssertFalse(SearchSession.hasPathSyntax(query: "report"))
+        XCTAssertTrue(SearchSession.hasPathSyntax(query: "src/main"))
+        XCTAssertTrue(SearchSession.hasPathSyntax(query: "in:docs report"))
+        XCTAssertFalse(SearchSession.hasPathSyntax(query: "/src\\/main/"))
+        XCTAssertTrue(SearchSession.hasPathSyntax(query: "foo | src/main"))
     }
 }

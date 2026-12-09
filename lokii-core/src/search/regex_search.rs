@@ -105,6 +105,27 @@ pub(crate) fn search_index_with_sort(
     case_sensitive: bool,
     sort: super::SearchSort,
 ) -> (Vec<AdvancedSearchResult>, Option<String>) {
+    search_index_with_sort_and_ctx(
+        read,
+        query,
+        filter,
+        max_results,
+        case_sensitive,
+        sort,
+        RecordRankContext::default(),
+    )
+}
+
+/// 允许注入 `RecordRankContext` 的纯文件名正则检索入口（供完整路径模式统一隐藏项降权尺度）。
+pub(crate) fn search_index_with_sort_and_ctx(
+    read: &CompactIndex,
+    query: &str,
+    filter: &CompiledRecordFilter,
+    max_results: usize,
+    case_sensitive: bool,
+    sort: super::SearchSort,
+    rank_ctx: RecordRankContext,
+) -> (Vec<AdvancedSearchResult>, Option<String>) {
     let raw_pattern = query.trim().strip_prefix("regex:").unwrap_or(query.trim());
     if raw_pattern.is_empty() {
         return (Vec::new(), None);
@@ -126,7 +147,6 @@ pub(crate) fn search_index_with_sort(
     };
     let req = required_signature_for_regex(&pattern_nfc);
     let targets_hidden = raw_pattern.starts_with(r"\.") || raw_pattern.starts_with(r"^\.");
-    let rank_ctx = RecordRankContext::default();
     let ranked_entries: Vec<(usize, f64)> = if sort != super::SearchSort::Relevance {
         super::rank_unique_names_sorted(read, filter, max_results, req, sort, |name, _folded| {
             let name_nfc = crate::cjk::normalize_nfc_cow(name);

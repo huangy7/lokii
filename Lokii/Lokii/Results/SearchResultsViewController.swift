@@ -391,6 +391,7 @@ final class SearchResultsViewController: NSViewController {
     var onRemoveRecentSearch: ((String) -> Void)?
     var onClearRecentSearches: (() -> Void)?
     var onFocusSearchField: (() -> Void)?
+    var onEnableMatchPath: (() -> Void)?
     var onEnableFuzzyMode: (() -> Void)?
     var onOpenFilterPopover: (() -> Void)?
 
@@ -423,6 +424,7 @@ final class SearchResultsViewController: NSViewController {
     private(set) var noMatchActionCards: [EmptyActionCardView] = []
     private var emptyContextQuery: String = ""
     private var isFuzzyModeActive: Bool = false
+    private var isMatchPathModeActive: Bool = false
 
     private static let idleSyntaxExamples: [(example: String, descKey: String)] = [
         ("*.pdf", "search.empty.idle.tip.wildcard"),
@@ -489,12 +491,18 @@ final class SearchResultsViewController: NSViewController {
         }
     }
 
-    /// 同步无结果态的当前搜索词与模糊匹配激活状态，动态刷新副标题回显与“尝试模糊匹配”卡片可用态
-    func updateEmptyContext(query: String, isFuzzyActive: Bool) {
+    /// 同步无结果态的当前搜索词与完整路径/模糊匹配激活状态，动态刷新副标题回显与引导卡片可用态
+    func updateEmptyContext(query: String, isFuzzyActive: Bool, isMatchPathActive: Bool = false) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != emptyContextQuery || isFuzzyActive != isFuzzyModeActive else { return }
+        guard trimmed != emptyContextQuery
+            || isFuzzyActive != isFuzzyModeActive
+            || isMatchPathActive != isMatchPathModeActive else { return }
         emptyContextQuery = trimmed
         isFuzzyModeActive = isFuzzyActive
+        isMatchPathModeActive = isMatchPathActive
+        if !noMatchActionCards.isEmpty {
+            noMatchActionCards[0].isCardEnabled = !(isMatchPathActive && !isFuzzyActive)
+        }
         if noMatchActionCards.count > 1 {
             noMatchActionCards[1].isCardEnabled = !isFuzzyActive
         }
@@ -563,7 +571,9 @@ final class SearchResultsViewController: NSViewController {
             }
             emptyIconImageView.image = Self.noMatchSymbolImage
             for (index, card) in noMatchActionCards.enumerated() {
-                if index == 1 {
+                if index == 0 {
+                    card.isCardEnabled = !(isMatchPathModeActive && !isFuzzyModeActive)
+                } else if index == 1 {
                     card.isCardEnabled = !isFuzzyModeActive
                 }
                 card.refreshContent()
@@ -925,13 +935,15 @@ final class SearchResultsViewController: NSViewController {
         emptyNoMatchActionsGrid.alignment = .centerX
         emptyNoMatchActionsGrid.spacing = 10
 
-        let editQueryCard = EmptyActionCardView(
-            symbol: "textformat.abc",
-            titleKey: "search.empty.action.checkKeyword.title",
-            subtitleKey: "search.empty.action.checkKeyword.subtitle"
+        let matchPathCard = EmptyActionCardView(
+            symbol: "folder.badge.magnifyingglass",
+            disabledSymbol: "checkmark.circle",
+            titleKey: "search.empty.action.tryMatchPath.title",
+            subtitleKey: "search.empty.action.tryMatchPath.subtitle",
+            disabledSubtitleKey: "search.empty.action.tryMatchPath.activeSubtitle"
         )
-        editQueryCard.onAction = { [weak self] in
-            self?.onFocusSearchField?()
+        matchPathCard.onAction = { [weak self] in
+            self?.onEnableMatchPath?()
         }
 
         let fuzzyCard = EmptyActionCardView(
@@ -963,7 +975,7 @@ final class SearchResultsViewController: NSViewController {
             self?.onManageIndexRules?()
         }
 
-        noMatchActionCards = [editQueryCard, fuzzyCard, filterCard, scopeCard]
+        noMatchActionCards = [matchPathCard, fuzzyCard, filterCard, scopeCard]
         for rowIndex in stride(from: 0, to: noMatchActionCards.count, by: 2) {
             let rowStack = NSStackView()
             rowStack.translatesAutoresizingMaskIntoConstraints = false

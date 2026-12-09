@@ -274,6 +274,27 @@ pub(crate) fn search_index_tokens_with_sort(
     case_sensitive: bool,
     sort: super::SearchSort,
 ) -> Vec<AdvancedSearchResult> {
+    search_index_tokens_with_sort_and_ctx(
+        read,
+        positive_tokens,
+        filter,
+        max_results,
+        case_sensitive,
+        sort,
+        RecordRankContext::default(),
+    )
+}
+
+/// 允许注入 `RecordRankContext` 的纯文件名通配符检索入口（供完整路径模式统一隐藏项降权尺度）。
+pub(crate) fn search_index_tokens_with_sort_and_ctx(
+    read: &CompactIndex,
+    positive_tokens: &[QueryToken],
+    filter: &CompiledRecordFilter,
+    max_results: usize,
+    case_sensitive: bool,
+    sort: super::SearchSort,
+    rank_ctx: RecordRankContext,
+) -> Vec<AdvancedSearchResult> {
     if positive_tokens.is_empty() || max_results == 0 {
         return Vec::new();
     }
@@ -440,7 +461,6 @@ pub(crate) fn search_index_tokens_with_sort(
     };
 
     let targets_hidden = active_tokens.iter().any(|t| t.text.trim().starts_with('.'));
-    let rank_ctx = RecordRankContext::default();
     let ranked = read.ranked_handle();
     let store = read.record_store();
     let passthrough = filter.is_passthrough();
@@ -629,7 +649,13 @@ pub(crate) fn search_index_tokens_with_sort(
         } else {
             meta.static_exact_key()
         };
-        super::ranking::RankScore::assemble(MatchTier::Prefix, 0, adj + dyn_bonus, hidden_demoted)
+        super::ranking::RankScore::assemble_with_ctx(
+            MatchTier::Prefix,
+            0,
+            adj + dyn_bonus,
+            hidden_demoted,
+            &rank_ctx,
+        )
     };
     let mut init_top = super::top_k::TopK::new(max_results);
     super::eval_overlay_relevance(

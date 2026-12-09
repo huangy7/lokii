@@ -169,6 +169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var preferencesController: PreferencesWindowController?
     private var toolkitController: ToolkitWindowController?
     private var dockCoordinator: DockVisibilityCoordinator?
+    private weak var matchPathMenuItem: NSMenuItem?
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let config = engine.getConfig()
@@ -200,6 +205,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                name: SearchEngine.configReloadedNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onPresentationModeChanged),
                                                name: WindowPresentationModeStore.didChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onMatchPathDidChange),
+                                               name: SearchSession.matchPathDidChangeNotification, object: nil)
         registerGlobalShortcut()
 
         let mainWindow = SearchWindow(engine: engine)
@@ -331,6 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         func makeItem(key: String, symbol: String, action: Selector) -> NSMenuItem {
             let item = NSMenuItem(title: L(key), action: action, keyEquivalent: "")
+            item.representedObject = key
             item.target = self
             if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
                 .withSymbolConfiguration(iconConfig) {
@@ -344,6 +352,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let modeKey = isFloating ? "tray.switchToStandardWindow" : "tray.switchToFloatingBar"
         let modeSymbol = isFloating ? "macwindow" : "rectangle.topthird.inset.filled"
         menu.addItem(makeItem(key: modeKey, symbol: modeSymbol, action: #selector(togglePresentationMode)))
+
+        let trayMatchPathItem = makeItem(
+            key: "menu.matchPath",
+            symbol: "folder.badge.magnifyingglass",
+            action: #selector(toggleMatchPathFromMenu)
+        )
+        trayMatchPathItem.state = UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey) ? .on : .off
+        menu.addItem(trayMatchPathItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -453,6 +469,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        // Search menu (Match Path toggle ⌥P)
+        let isMatchPathEnabled = UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey)
+        let (searchMenuItem, matchPathItem) = Self.makeSearchMenuItem(
+            target: self,
+            action: #selector(toggleMatchPathFromMenu),
+            isMatchPathEnabled: isMatchPathEnabled
+        )
+        self.matchPathMenuItem = matchPathItem
+        mainMenu.addItem(searchMenuItem)
+
         // Window menu
         let windowMenuItem = NSMenuItem()
         windowMenuItem.representedObject = "menu.window"
@@ -489,6 +515,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onPresentationModeChanged() {
         presentation?.modeStoreDidChange()
+    }
+
+    static func makeSearchMenuItem(
+        target: AnyObject?,
+        action: Selector,
+        isMatchPathEnabled: Bool
+    ) -> (menuItem: NSMenuItem, matchPathItem: NSMenuItem) {
+        let searchMenuItem = NSMenuItem()
+        searchMenuItem.representedObject = "menu.search"
+        searchMenuItem.title = L("menu.search")
+        let searchMenu = NSMenu(title: L("menu.search"))
+        let matchPathItem = NSMenuItem(localizedKey: "menu.matchPath", action: action, keyEquivalent: "p")
+        matchPathItem.keyEquivalentModifierMask = [.option]
+        matchPathItem.target = target
+        matchPathItem.state = isMatchPathEnabled ? .on : .off
+        searchMenu.addItem(matchPathItem)
+        searchMenuItem.submenu = searchMenu
+        return (searchMenuItem, matchPathItem)
+    }
+
+    @objc func toggleMatchPathFromMenu() {
+        let next = !UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey)
+        UserDefaults.standard.set(next, forKey: SearchSession.matchPathDefaultsKey)
+        syncMatchPathMenuState(enabled: next)
+        NotificationCenter.default.post(name: SearchSession.matchPathDidChangeNotification, object: nil)
+    }
+
+    @objc private func onMatchPathDidChange() {
+        syncMatchPathMenuState(enabled: UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey))
+    }
+
+    private func syncMatchPathMenuState(enabled: Bool) {
+        matchPathMenuItem?.state = enabled ? .on : .off
     }
 
     @objc private func showAboutPanel() {
@@ -581,6 +640,10 @@ extension AppDelegate: NSMenuItemValidation {
                 : "menu.switchToFloatingBar"
             menuItem.title = L(key)
             menuItem.representedObject = key
+            return true
+        }
+        if menuItem.action == #selector(toggleMatchPathFromMenu) {
+            menuItem.state = UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey) ? .on : .off
             return true
         }
         return true

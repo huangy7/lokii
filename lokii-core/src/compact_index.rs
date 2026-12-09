@@ -6220,6 +6220,21 @@ impl CompactIndex {
         }
     }
 
+    #[inline]
+    pub(crate) fn parent_meta(&self, pid: u32) -> (usize, bool) {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.parents.meta(pid).unwrap_or((0, false)),
+            IndexBacking::MmapV7(s) => {
+                let d0 = s.base.dir_count() as u32;
+                if pid < d0 {
+                    s.base.dir_meta(pid).unwrap_or((0, false))
+                } else {
+                    s.delta_parents.meta(pid - d0).unwrap_or((0, false))
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn query_index(&self) -> &QueryIndex {

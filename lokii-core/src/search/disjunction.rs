@@ -20,6 +20,8 @@ pub struct OrClause {
     pub(crate) raw_keywords: Vec<String>,
     /// 基于子句关键词计算出的 128 位超集必需签名掩码，用于索引预筛选
     pub(crate) required_sig: NameSignature,
+    /// 经过隐式扩展名裁决后的正向检索词元列表（避免二次词法重解析丢失已还原词元）
+    pub(crate) positive_tokens: Vec<super::filter::QueryToken>,
     /// 该子句作用域内的内联过滤条件与否定排除约束（如 `type:` / `!term` / `!.ext` / `!dir/`）
     pub filter: QueryFilter,
     /// 该子句内的 `in:<scope>` 目录作用域候选列表
@@ -123,6 +125,7 @@ impl DisjunctionQuery {
             keywords,
             raw_keywords,
             required_sig,
+            positive_tokens: parsed.positive_tokens,
             filter: parsed.filter,
             scope_candidates,
         }

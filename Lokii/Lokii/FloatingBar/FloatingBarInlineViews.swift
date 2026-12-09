@@ -510,16 +510,39 @@ final class FloatingGlassEmptyStateView: NSView {
         let subtitle: String
         let actionTitle: String?
         let onAction: (() -> Void)?
+        let secondaryActionTitle: String?
+        let onSecondaryAction: (() -> Void)?
+
+        init(
+            symbolName: String,
+            title: String,
+            subtitle: String,
+            actionTitle: String?,
+            onAction: (() -> Void)?,
+            secondaryActionTitle: String? = nil,
+            onSecondaryAction: (() -> Void)? = nil
+        ) {
+            self.symbolName = symbolName
+            self.title = title
+            self.subtitle = subtitle
+            self.actionTitle = actionTitle
+            self.onAction = onAction
+            self.secondaryActionTitle = secondaryActionTitle
+            self.onSecondaryAction = onSecondaryAction
+        }
     }
 
     let iconView = NSImageView()
     let titleLabel = NSTextField(labelWithString: "")
     let subtitleLabel = NSTextField(labelWithString: "")
     let actionButton = FloatingGlassPillButton()
+    let secondaryActionButton = FloatingGlassPillButton()
     private let textStack = NSStackView()
+    private let actionsStack = NSStackView()
     private var textTrailingToActionConstraint: NSLayoutConstraint!
     private var textTrailingToEdgeConstraint: NSLayoutConstraint!
     private var actionHandler: (() -> Void)?
+    private var secondaryActionHandler: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -540,15 +563,31 @@ final class FloatingGlassEmptyStateView: NSView {
         subtitleLabel.isHidden = model.subtitle.isEmpty
 
         actionHandler = model.onAction
-        let hasAction = (model.actionTitle?.isEmpty == false)
-        if let actionTitle = model.actionTitle, hasAction {
+        let hasPrimary = (model.actionTitle?.isEmpty == false) && (model.onAction != nil)
+        if let actionTitle = model.actionTitle, hasPrimary {
             actionButton.title = actionTitle
             actionButton.isHidden = false
-            textTrailingToEdgeConstraint.isActive = false
-            textTrailingToActionConstraint.isActive = true
         } else {
             actionButton.title = ""
             actionButton.isHidden = true
+        }
+
+        secondaryActionHandler = model.onSecondaryAction
+        let hasSecondary = (model.secondaryActionTitle?.isEmpty == false) && (model.onSecondaryAction != nil)
+        if let secondaryTitle = model.secondaryActionTitle, hasSecondary {
+            secondaryActionButton.title = secondaryTitle
+            secondaryActionButton.isHidden = false
+        } else {
+            secondaryActionButton.title = ""
+            secondaryActionButton.isHidden = true
+        }
+
+        let hasAnyAction = hasPrimary || hasSecondary
+        actionsStack.isHidden = !hasAnyAction
+        if hasAnyAction {
+            textTrailingToEdgeConstraint.isActive = false
+            textTrailingToActionConstraint.isActive = true
+        } else {
             textTrailingToActionConstraint.isActive = false
             textTrailingToEdgeConstraint.isActive = true
         }
@@ -556,6 +595,10 @@ final class FloatingGlassEmptyStateView: NSView {
 
     func triggerActionForTesting() {
         actionHandler?()
+    }
+
+    func triggerSecondaryActionForTesting() {
+        secondaryActionHandler?()
     }
 
     private func setupViews() {
@@ -592,6 +635,14 @@ final class FloatingGlassEmptyStateView: NSView {
         textStack.addArrangedSubview(subtitleLabel)
         addSubview(textStack)
 
+        secondaryActionButton.translatesAutoresizingMaskIntoConstraints = false
+        secondaryActionButton.visualStyle = .inactive
+        secondaryActionButton.setContentHuggingPriority(.required, for: .horizontal)
+        secondaryActionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        secondaryActionButton.target = self
+        secondaryActionButton.action = #selector(secondaryActionButtonClicked)
+        secondaryActionButton.isHidden = true
+
         actionButton.translatesAutoresizingMaskIntoConstraints = false
         actionButton.visualStyle = .prominentAction
         actionButton.setContentHuggingPriority(.required, for: .horizontal)
@@ -599,9 +650,20 @@ final class FloatingGlassEmptyStateView: NSView {
         actionButton.target = self
         actionButton.action = #selector(actionButtonClicked)
         actionButton.isHidden = true
-        addSubview(actionButton)
 
-        textTrailingToActionConstraint = textStack.trailingAnchor.constraint(equalTo: actionButton.leadingAnchor, constant: -16)
+        actionsStack.translatesAutoresizingMaskIntoConstraints = false
+        actionsStack.orientation = .horizontal
+        actionsStack.alignment = .centerY
+        actionsStack.spacing = 6
+        actionsStack.detachesHiddenViews = true
+        actionsStack.setHuggingPriority(.required, for: .horizontal)
+        actionsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        actionsStack.addArrangedSubview(secondaryActionButton)
+        actionsStack.addArrangedSubview(actionButton)
+        actionsStack.isHidden = true
+        addSubview(actionsStack)
+
+        textTrailingToActionConstraint = textStack.trailingAnchor.constraint(equalTo: actionsStack.leadingAnchor, constant: -16)
         textTrailingToEdgeConstraint = textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20)
 
         NSLayoutConstraint.activate([
@@ -614,12 +676,16 @@ final class FloatingGlassEmptyStateView: NSView {
             textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             textTrailingToEdgeConstraint,
 
-            actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            actionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            actionsStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            actionsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     @objc private func actionButtonClicked() {
         actionHandler?()
+    }
+
+    @objc private func secondaryActionButtonClicked() {
+        secondaryActionHandler?()
     }
 }

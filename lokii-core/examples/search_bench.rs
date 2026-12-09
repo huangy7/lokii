@@ -852,6 +852,7 @@ fn run_bench_cases(
     specs: &[BenchCaseSpec],
     warmup_iters: usize,
     bench_iters: usize,
+    match_path: bool,
 ) -> Vec<CaseReport> {
     let mut reports = Vec::with_capacity(specs.len() * 2);
     for spec in specs {
@@ -863,6 +864,7 @@ fn run_bench_cases(
                 case_sensitivity: spec.case_sensitivity,
                 max_results: limit,
                 sort: spec.sort,
+                match_path,
             };
 
             let mut baseline_fp = 0u64;
@@ -1057,6 +1059,7 @@ fn main() {
         .unwrap_or(15)
         .max(1);
     let use_mmap_v7 = args.iter().any(|a| a == "--mmap-v7");
+    let match_path = args.iter().any(|a| a == "--match-path");
     let v7_cache_arg = flag_val("--v7-cache");
     let v7_out_arg = flag_val("--v7-out");
 
@@ -1195,6 +1198,7 @@ fn main() {
             case_sensitivity: spec0.case_sensitivity,
             max_results: 50,
             sort: spec0.sort,
+            match_path,
         };
         let fq_t0 = Instant::now();
         let out0 = search_store(&store, &req0);
@@ -1202,7 +1206,7 @@ fn main() {
         fq_t0.elapsed().as_secs_f64() * 1000.0
     });
 
-    let cases = run_bench_cases(&store, &specs, warmup_iters, bench_iters);
+    let cases = run_bench_cases(&store, &specs, warmup_iters, bench_iters, match_path);
     let post_bench_rss_mb = current_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
 
     let read = store.read();

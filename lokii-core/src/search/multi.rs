@@ -138,6 +138,7 @@ pub fn dispatch_multi_with_sort(
             case_sensitivity,
             max_results,
             sort,
+            match_path: false,
         },
         include_offline,
     )
@@ -166,6 +167,7 @@ pub(super) fn search_shards_parts(
         case_sensitivity,
         max_results,
         sort,
+        match_path,
     } = request;
     let active_shards: Vec<_> = shards
         .iter()
@@ -189,6 +191,7 @@ pub(super) fn search_shards_parts(
             None,
             FuzzyPass::Precise,
             effective_sort,
+            match_path,
         );
         return (Vec::new(), is_case_sensitive, None, effective_mode);
     }
@@ -204,6 +207,7 @@ pub(super) fn search_shards_parts(
             Some((shard, shards)),
             FuzzyPass::Precise,
             effective_sort,
+            match_path,
         );
         (
             wrap_shard_results(results, shard),
@@ -249,6 +253,7 @@ pub(super) fn search_shards_parts(
                     output: &mut raw,
                 },
                 effective_sort,
+                match_path,
             );
             raw.into_iter()
                 .map(|(result, score)| {

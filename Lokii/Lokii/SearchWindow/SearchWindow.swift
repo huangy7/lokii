@@ -98,6 +98,7 @@ final class SearchWindow: NSWindowController {
     private let caseSensitivityButton = CaseSensitivityButton()
     private let fuzzyModeButton = FuzzyModeButton()
     private let regexModeButton = RegexModeButton()
+    private let matchPathButton = MatchPathButton()
     private let filterButton = FilterTriggerButton()
     private let filterPopoverController = FilterPopoverController()
     private let recentSearchDropdownController = RecentSearchDropdownController()
@@ -175,6 +176,9 @@ final class SearchWindow: NSWindowController {
             }
             self.filterPopoverController.toggle(relativeTo: self.filterButton)
         }
+        window.onOptionP = { [weak self] in
+            self?.toggleMatchPath()
+        }
         window.onCommandP = { [weak self] in
             self?.togglePin()
         }
@@ -243,6 +247,9 @@ final class SearchWindow: NSWindowController {
         searchResultsViewController.onFocusSearchField = { [weak self] in
             self?.focusSearchField()
         }
+        searchResultsViewController.onEnableMatchPath = { [weak self] in
+            self?.enableMatchPathFromEmptyState()
+        }
         searchResultsViewController.onEnableFuzzyMode = { [weak self] in
             guard let self, self.session.mode != .fuzzy else { return }
             self.toggleMode(.fuzzy)
@@ -310,6 +317,7 @@ final class SearchWindow: NSWindowController {
         updateCaseSensitivityButtonState()
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         updateFilterButtonState(forQuery: state.query)
         applyQuerySyntaxHighlighting()
         updateEmptyState()
@@ -542,6 +550,12 @@ final class SearchWindow: NSWindowController {
         regexModeButton.setContentHuggingPriority(.required, for: .horizontal)
         regexModeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        matchPathButton.translatesAutoresizingMaskIntoConstraints = false
+        matchPathButton.target = self
+        matchPathButton.action = #selector(matchPathButtonClicked(_:))
+        matchPathButton.setContentHuggingPriority(.required, for: .horizontal)
+        matchPathButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         filterButton.translatesAutoresizingMaskIntoConstraints = false
         filterButton.isBordered = false
         filterButton.focusRingType = .none
@@ -556,6 +570,7 @@ final class SearchWindow: NSWindowController {
         searchContainer.addSubview(caseSensitivityButton)
         searchContainer.addSubview(fuzzyModeButton)
         searchContainer.addSubview(regexModeButton)
+        searchContainer.addSubview(matchPathButton)
         searchContainer.addSubview(searchDivider)
         searchContainer.addSubview(filterButton)
 
@@ -563,7 +578,7 @@ final class SearchWindow: NSWindowController {
             searchContainer.heightAnchor.constraint(equalToConstant: 28),
             searchContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 360),
 
-            searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 320),
+            searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
             searchField.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor),
             searchField.trailingAnchor.constraint(equalTo: caseSensitivityButton.leadingAnchor, constant: -6),
             searchField.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
@@ -579,10 +594,15 @@ final class SearchWindow: NSWindowController {
             fuzzyModeButton.widthAnchor.constraint(equalToConstant: 28),
             fuzzyModeButton.heightAnchor.constraint(equalToConstant: 20),
 
-            regexModeButton.trailingAnchor.constraint(equalTo: searchDivider.leadingAnchor, constant: -5),
+            regexModeButton.trailingAnchor.constraint(equalTo: matchPathButton.leadingAnchor, constant: -4),
             regexModeButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             regexModeButton.widthAnchor.constraint(equalToConstant: 28),
             regexModeButton.heightAnchor.constraint(equalToConstant: 20),
+
+            matchPathButton.trailingAnchor.constraint(equalTo: searchDivider.leadingAnchor, constant: -5),
+            matchPathButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
+            matchPathButton.widthAnchor.constraint(equalToConstant: 28),
+            matchPathButton.heightAnchor.constraint(equalToConstant: 20),
 
             searchDivider.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -5),
             searchDivider.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
@@ -652,6 +672,7 @@ final class SearchWindow: NSWindowController {
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         focusSearchField()
         performSearch(query: query)
     }
@@ -727,6 +748,9 @@ final class SearchWindow: NSWindowController {
                        name: NSApplication.didBecomeActiveNotification, object: nil)
         nc.addObserver(self, selector: #selector(resetToDefaultWindowFrame),
                        name: .lokiiResetWindowSize, object: nil)
+        nc.addObserver(self, selector: #selector(onMatchPathDidChange(_:)),
+                       name: SearchSession.matchPathDidChangeNotification, object: nil)
+        updateMatchPathButtonState()
     }
 
     @objc private func onAppDidBecomeActive() {
@@ -775,6 +799,7 @@ final class SearchWindow: NSWindowController {
         caseSensitivityButton.updateTooltipAndAccessibility()
         fuzzyModeButton.updateTooltipAndAccessibility()
         regexModeButton.updateTooltipAndAccessibility()
+        matchPathButton.updateTooltipAndAccessibility()
         overlayState?.headingText = L("search.buildingIndex")
         overlayState?.statusText = L("search.scanningFiles")
     }
@@ -1239,6 +1264,7 @@ final class SearchWindow: NSWindowController {
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         searchChanged()
     }
 
@@ -1362,6 +1388,7 @@ final class SearchWindow: NSWindowController {
             self.updateFilterButtonState(forQuery: self.searchField.stringValue)
             self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
             self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
+            self.updateMatchPathButtonState()
 
             if let error = response.error {
                 self.searchMatchText = .verbatim(error)
@@ -1455,9 +1482,11 @@ final class SearchWindow: NSWindowController {
         session.toggleMode(mode)
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         searchResultsViewController.updateEmptyContext(
             query: searchField?.stringValue ?? "",
-            isFuzzyActive: session.mode == .fuzzy
+            isFuzzyActive: session.mode == .fuzzy,
+            isMatchPathActive: session.matchPath
         )
         if let query = searchField?.stringValue, !query.isEmpty {
             performSearch(query: query)
@@ -1472,6 +1501,68 @@ final class SearchWindow: NSWindowController {
         regexModeButton.visualState = session.regexIndicator(
             query: searchField?.stringValue ?? "",
             effectiveMode: effectiveMode
+        )
+    }
+
+    // MARK: - Match Path Actions & State
+
+    @objc private func matchPathButtonClicked(_ sender: NSButton) {
+        toggleMatchPath()
+    }
+
+    @objc func toggleMatchPath() {
+        session.toggleMatchPath()
+        updateFuzzyModeButtonState()
+        updateRegexModeButtonState()
+        updateMatchPathButtonState()
+        searchResultsViewController.updateEmptyContext(
+            query: searchField?.stringValue ?? "",
+            isFuzzyActive: session.mode == .fuzzy,
+            isMatchPathActive: session.matchPath
+        )
+        if let query = searchField?.stringValue,
+           !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            performSearch(query: query)
+        }
+    }
+
+    private func enableMatchPathFromEmptyState() {
+        session.enableMatchPathForSearch()
+        updateFuzzyModeButtonState()
+        updateRegexModeButtonState()
+        updateMatchPathButtonState()
+        searchResultsViewController.updateEmptyContext(
+            query: searchField?.stringValue ?? "",
+            isFuzzyActive: session.mode == .fuzzy,
+            isMatchPathActive: session.matchPath
+        )
+        if let query = searchField?.stringValue,
+           !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            performSearch(query: query)
+        }
+    }
+
+    @objc private func onMatchPathDidChange(_ notification: Notification) {
+        guard notification.object as AnyObject !== session else { return }
+        session.syncMatchPathFromStore()
+        updateFuzzyModeButtonState()
+        updateRegexModeButtonState()
+        updateMatchPathButtonState()
+        searchResultsViewController.updateEmptyContext(
+            query: searchField?.stringValue ?? "",
+            isFuzzyActive: session.mode == .fuzzy,
+            isMatchPathActive: session.matchPath
+        )
+        if window?.isVisible == true,
+           let query = searchField?.stringValue,
+           !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            performSearch(query: query)
+        }
+    }
+
+    private func updateMatchPathButtonState() {
+        matchPathButton.visualState = session.matchPathIndicator(
+            query: searchField?.stringValue ?? ""
         )
     }
 
@@ -1523,7 +1614,8 @@ final class SearchWindow: NSWindowController {
     private func updateEmptyState() {
         searchResultsViewController.updateEmptyContext(
             query: searchField?.stringValue ?? "",
-            isFuzzyActive: session.mode == .fuzzy
+            isFuzzyActive: session.mode == .fuzzy,
+            isMatchPathActive: session.matchPath
         )
         switch indexingState {
         case .initializing, .rebuilding:
@@ -1732,6 +1824,7 @@ extension SearchWindow: NSSearchFieldDelegate {
         applyQuerySyntaxHighlighting()
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
+        updateMatchPathButtonState()
         searchChanged()
     }
 
