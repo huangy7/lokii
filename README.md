@@ -67,7 +67,7 @@ Open the downloaded `.dmg` and drag `Lokii.app` into your `Applications` folder.
 
 | Feature | Description |
 | :--- | :--- |
-| **Instant As-You-Type Search** | Sub-millisecond to single-digit-ms response across millions of files via a v7 segmented read-only mmap index, static upper-bound pruning, and parallel search pipeline — keeping idle memory ultra-low (~6 MB RSS on 4M entries) with fast warm-start queries. |
+| **Instant As-You-Type Search** | Sub-millisecond to single-digit-ms response across millions of files via a v7 segmented read-only mmap index, static upper-bound pruning, and parallel search pipeline — the pure Rust index core takes ~6 MB idle mmap RSS even on 4M entries, keeping the full desktop app lightweight (typically tens to ~100 MB without growing linearly with file count). |
 | **Dual Window Modes (`⌘⇧M`)** | Hot-switch with preserved query context between the borderless **Liquid Glass Floating Search Bar** (auto-collapses when empty, inline filter pills) and the **Standard Window** (directory distribution tree sidebar, customizable columns, clickable bottom breadcrumb bar), both sharing a **Liquid Glass Search History** dropdown with keyboard recall. |
 | **Multi-Mode Engine, Match Path & CJK/Pinyin** | Substring, wildcard (`*`, `?`), inline/locked regex (`/.../`), jump-character fuzzy matching, smart case sensitivity (`Aa` Auto/On/Off), toggleable **Match Path** (`/` pill or `⌥P`, with `~` home expansion and system folder aliases), OR (`\|`), exact phrases (`"..."`), exclusion (`!`), mixed Chinese Pinyin, and bidirectional Simplified/Traditional CJK matching. |
 | **Storage Toolbox, Filters & Large File Cleanup** | Built-in **Storage Toolbox** featuring a zero-disk-read **Large File Cleanup** panel (8-category size breakdown, per-volume & min-size filters, persistent cross-category selection, bidirectional sorting, Quick Look), plus visual filter popover (`⌥F`), inline syntax (`ext:`, `type:`, `size:`, `mtime:`, `in:`), global Top-K sorting, and cloud-only (`SF_DATALESS`) deletion warnings. |
@@ -127,7 +127,7 @@ macOS comes with powerful system search tools, yet developers and power users co
 ### Lokii vs. Raycast & Alfred
 
 - **Dedicated High-Performance Architecture**: While Raycast and Alfred are versatile productivity launchers, their file search commands rely under the hood on macOS's built-in Spotlight metadata service. When Spotlight has not indexed a file or is struggling with load, launcher file search inherits the exact same delay.
-- **Dual-Mode Ergonomics & Ultra-Lightweight Footprint**: Lokii's Rust v7 mmap index keeps idle RAM down to single-digit to tens of megabytes even across millions of files. Use the **Liquid Glass Floating Search Bar** for quick launch-and-dismiss lookups, or press `⌘⇧M` to expand into the **Standard Window** for directory tree filtering and Storage Toolbox cleanup.
+- **Dual-Mode Ergonomics & Ultra-Lightweight Footprint**: Lokii's Rust v7 mmap index core holds 4M entries in ~6 MB idle mmap RSS so the index itself adds almost no heap overhead, keeping the full macOS app lightweight (typically tens to ~100 MB even across millions of files). Use the **Liquid Glass Floating Search Bar** for quick launch-and-dismiss lookups, or press `⌘⇧M` to expand into the **Standard Window** for directory tree filtering and Storage Toolbox cleanup.
 
 ## Privacy
 
