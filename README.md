@@ -29,7 +29,7 @@
   <img src="assets/screenshot-main.png" alt="Lokii instant search window" width="880">
 </p>
 
-Lokii is a native macOS instant file search tool engineered for developer-grade speed and desktop ergonomics — bringing the lightning-fast "Everything" file search experience to macOS. Powered by a high-performance in-memory inverted index in Rust (`lokii-core`) bridged to a native Swift/AppKit dual-mode UI via UniFFI (Standard Window and Liquid Glass Floating Search Bar), Lokii delivers sub-millisecond search across local disks, external drives, and network shares with real-time FSEvents synchronization.
+Lokii is a native macOS instant file search tool engineered for developer-grade speed and desktop ergonomics — bringing the lightning-fast "Everything" file search experience to macOS. Powered by a Rust v7 memory-mapped (`mmap`) index core (`lokii-core`) bridged to a native Swift/AppKit dual-mode UI via UniFFI (Standard Window and Liquid Glass Floating Search Bar), Lokii delivers sub-millisecond search across millions of files on local disks, external drives, and network shares with ultra-low idle memory and real-time FSEvents synchronization.
 
 ## Demo
 
@@ -67,21 +67,21 @@ Open the downloaded `.dmg` and drag `Lokii.app` into your `Applications` folder.
 
 | Feature | Description |
 | :--- | :--- |
-| **Instant As-You-Type Search** | Sub-millisecond response latency across 500,000+ files using a compact shared string pool and low memory footprint (under 100 MB). |
-| **Dual Window Modes (`⌘⇧M`)** | Hot-switch with preserved query context between the borderless **Liquid Glass Floating Search Bar** (auto-collapses when empty, inline filter pills) and the **Standard Window** (directory distribution tree sidebar, customizable columns, clickable bottom breadcrumb bar). |
-| **Multi-Mode Engine & CJK/Pinyin** | Substring, wildcard (`*`, `?`), inline/locked regex (`/.../`), jump-character fuzzy matching, smart case sensitivity (`Aa` Auto/On/Off), OR (`\|`), exact phrases (`"..."`), exclusion (`!`), mixed Chinese Pinyin (initials/full/polyphonic), and bidirectional Simplified/Traditional CJK matching. |
-| **Size, Modified Time & Disk Cleanup** | Visual filter popover (`⌥F`) and inline syntax (`ext:`, `type:`, `size:`, `mtime:`, `in:`) with global Top-K sorting across all shards; multi-select results to see total file size in the status bar with cloud-only (`SF_DATALESS`) deletion warnings. |
-| **External Drives, NAS & Offline Search** | Per-volume sharded indexing for external drives and SMB/network shares with offline cached search when disconnected, per-volume scheduled rescanning, confirmation banners before large rescans, and `getattrlistbulk` batch scan acceleration. |
-| **FSEvents Replay & Incremental Scope (Cache v6)** | Native file-level FSEvents stream with checkpointed offline delta replay on launch, inode-based directory rename tracking, and incremental index scope diff updates without full disk rescans. |
+| **Instant As-You-Type Search** | Sub-millisecond to single-digit-ms response across millions of files via a v7 segmented read-only mmap index, static upper-bound pruning, and parallel search pipeline — keeping idle memory ultra-low (~6 MB RSS on 4M entries) with fast warm-start queries. |
+| **Dual Window Modes (`⌘⇧M`)** | Hot-switch with preserved query context between the borderless **Liquid Glass Floating Search Bar** (auto-collapses when empty, inline filter pills) and the **Standard Window** (directory distribution tree sidebar, customizable columns, clickable bottom breadcrumb bar), both sharing a **Liquid Glass Search History** dropdown with keyboard recall. |
+| **Multi-Mode Engine, Match Path & CJK/Pinyin** | Substring, wildcard (`*`, `?`), inline/locked regex (`/.../`), jump-character fuzzy matching, smart case sensitivity (`Aa` Auto/On/Off), toggleable **Match Path** (`/` pill or `⌥P`, with `~` home expansion and system folder aliases), OR (`\|`), exact phrases (`"..."`), exclusion (`!`), mixed Chinese Pinyin, and bidirectional Simplified/Traditional CJK matching. |
+| **Storage Toolbox, Filters & Large File Cleanup** | Built-in **Storage Toolbox** featuring a zero-disk-read **Large File Cleanup** panel (8-category size breakdown, per-volume & min-size filters, persistent cross-category selection, bidirectional sorting, Quick Look), plus visual filter popover (`⌥F`), inline syntax (`ext:`, `type:`, `size:`, `mtime:`, `in:`), global Top-K sorting, and cloud-only (`SF_DATALESS`) deletion warnings. |
+| **External Drives, NAS & Offline Search** | Per-volume sharded indexing for external drives and SMB/network shares with offline cached search when disconnected, per-volume update policies (follow default, off, or custom scheduled rescan interval), unified status banners, confirmation prompts before large rescans, and `getattrlistbulk` batch scan acceleration. |
+| **FSEvents, Incremental Overlay & Adaptive Debounce (Cache v7)** | Native file-level FSEvents stream with checkpointed offline delta replay, inode-based directory rename tracking, zero-overhead incremental overlay on top of read-only v7 mmap snapshots (no full index rebuild on routine edits), 3-tier adaptive debounce (15ms fast lane / 500ms burst / noisy-dir backoff), and incremental scope diff updates. |
 | **Cloud Drives & Path Inspector** | Opt-in toggles for iCloud Drive and `~/Library/CloudStorage` with zero-download `SF_DATALESS` protection, shallow `.app` and document/media package indexing, plus a drag-and-drop **Path Inspector** in Settings to diagnose excluded paths with one-click fixes. |
-| **Keyboard-First Workflow & CLI** | Global shortcut (`⌘⇧Space`), Quick Look (`Space`), `Enter` to reveal in Finder, `⌘C` to copy path, custom default terminal, dynamic Dock icon policy (`When Open` / `Always` / `Never`), and the standalone `lokii` CLI. |
+| **Keyboard-First Workflow, CLI & Auto-Updates** | Global shortcut (`⌘⇧Space`), Match Path (`⌥P`), Quick Look (`Space`), `Enter` to reveal in Finder, `⌘C` to copy path, custom default terminal, dynamic Dock icon policy (`When Open` / `Always` / `Never`), signed in-app auto-updates, and the standalone `lokii` CLI. |
 
 ## Search Syntax
 
 | Query Example | Behavior |
 | :--- | :--- |
 | `cpfa` / `项目方案` | Chinese Pinyin (initials, full, or mixed) and bidirectional Simplified/Traditional CJK matching |
-| `src/main.rs` / `Desktop/` | Path segment matching and directory-only filtering (trailing `/`) |
+| `src/main.rs` / `~/Desktop/` | Full-path matching and directory browsing with **Match Path** (`/` or `⌥P`) enabled (supports `~` home expansion and system folder aliases) |
 | `in:Downloads` | Restrict results to a directory scope |
 | `ext:pdf,png` / `type:code` | Filter by extension(s) or preset category (`doc`, `code`, `image`, `media`, `archive`, `folder`) |
 | `size:>100m` / `size:10m..500m` | File size filter (pure `size:` queries auto-sort largest first) |
@@ -100,8 +100,8 @@ Install it with one click from **Settings → General → Terminal & Integration
 lokii search "documentation"
 lokii search "kfgf"
 
-# 2. Path, extension, size, and modified-time filters
-lokii search "src/main.rs"
+# 2. Full-path matching (-p / --match-path) and extension/size/mtime filters
+lokii search -p "src/main.rs"
 lokii search "ext:pdf,md size:>1m mtime:<30d"
 
 # 3. Exclude offline external/network volume results and limit output count
@@ -127,7 +127,7 @@ macOS comes with powerful system search tools, yet developers and power users co
 ### Lokii vs. Raycast & Alfred
 
 - **Dedicated High-Performance Architecture**: While Raycast and Alfred are versatile productivity launchers, their file search commands rely under the hood on macOS's built-in Spotlight metadata service. When Spotlight has not indexed a file or is struggling with load, launcher file search inherits the exact same delay.
-- **Dual-Mode Ergonomics & Ultra-Lightweight Footprint**: Lokii's Rust in-memory inverted index consumes under 100 MB of RAM across 500,000+ files. Use the **Liquid Glass Floating Search Bar** for quick launch-and-dismiss lookups, or press `⌘⇧M` to expand into the **Standard Window** for directory tree filtering and bulk cleanup.
+- **Dual-Mode Ergonomics & Ultra-Lightweight Footprint**: Lokii's Rust v7 mmap index keeps idle RAM down to single-digit to tens of megabytes even across millions of files. Use the **Liquid Glass Floating Search Bar** for quick launch-and-dismiss lookups, or press `⌘⇧M` to expand into the **Standard Window** for directory tree filtering and Storage Toolbox cleanup.
 
 ## Privacy
 
@@ -152,7 +152,7 @@ cd lokii
 make
 
 # 3. Launch debug app
-cd Lokii && .build/debug/Lokii
+open output/Lokii.app
 ```
 
 ### Packaging DMG
