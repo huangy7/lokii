@@ -323,6 +323,7 @@ impl IndexStore {
         path: &std::path::Path,
         remmap_min_entries: usize,
         can_commit: impl Fn() -> bool,
+        seq_guard: &mut u64,
     ) -> Result<Option<(u64, Arc<crate::v7_format::MmapV7Base>)>, crate::cache::CacheError> {
         let (epoch, should_remmap, staged, file) = {
             let guard = self.entries.read();
@@ -342,6 +343,9 @@ impl IndexStore {
             return Ok(None);
         }
         let base_opt = staged.commit_and_open_v7_unlocked(should_remmap)?;
+        // Bump sequence unconditionally after atomic rename, even when remmap is skipped,
+        // so stale rebuilds cannot pass the path_commit_seq check afterwards.
+        *seq_guard = seq_guard.wrapping_add(1);
         Ok(base_opt.map(|base| (epoch, base)))
     }
 
@@ -355,13 +359,14 @@ impl IndexStore {
     ) -> Result<(), crate::cache::CacheError> {
         let remmap_info = {
             let lock = crate::cache::path_write_lock(path);
-            let _path_guard = lock.lock();
+            let mut path_guard = lock.lock();
             self.persist_v7_stage_and_commit_unlocked(
                 checkpoint,
                 snapshot,
                 path,
                 remmap_min_entries,
                 can_commit,
+                &mut path_guard,
             )?
         };
         if let Some((epoch, base)) = remmap_info {
@@ -915,7 +920,7 @@ mod tests {
             crate::cache::write_v7_temp_unsynced(&store.read(), None, None, &path).unwrap();
         file.sync_data().unwrap();
         drop(file);
-        let base = staged.commit_and_open_v7(true).unwrap().unwrap();
+        let base = staged.commit_and_open_v7_unlocked(true).unwrap().unwrap();
         assert!(!store.try_remmap_if_epoch_matches(mut_epoch_before, base));
         assert_eq!(store.len(), 33);
     }

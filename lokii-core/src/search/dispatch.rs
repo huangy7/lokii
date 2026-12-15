@@ -519,7 +519,7 @@ pub(super) fn prepare_search(
                     raw,
                     clause,
                     global_case,
-                    |ext| !across_shards || has_extension(ext),
+                    &has_extension,
                 )
             })
             .collect();

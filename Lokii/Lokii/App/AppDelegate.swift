@@ -355,10 +355,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let trayMatchPathItem = makeItem(
             key: "menu.matchPath",
-            symbol: "folder.badge.magnifyingglass",
+            symbol: "doc.text.magnifyingglass",
             action: #selector(toggleMatchPathFromMenu)
         )
-        trayMatchPathItem.state = UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey) ? .on : .off
+        trayMatchPathItem.state = activeMatchPathEffectivelyEnabled ? .on : .off
         menu.addItem(trayMatchPathItem)
 
         menu.addItem(NSMenuItem.separator())
@@ -535,7 +535,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (searchMenuItem, matchPathItem)
     }
 
+    private var activeMatchPathEffectivelyEnabled: Bool {
+        if presentationModeStore.currentMode == .floatingBar, let floatingSearchWindow {
+            return floatingSearchWindow.isMatchPathEffectivelyActive
+        }
+        if let mainWindow {
+            return mainWindow.isMatchPathEffectivelyActive
+        }
+        return UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey)
+    }
+
     @objc func toggleMatchPathFromMenu() {
+        if presentationModeStore.currentMode == .floatingBar, let floatingSearchWindow {
+            floatingSearchWindow.toggleMatchPathFromExternalMenu()
+            syncMatchPathMenuState(enabled: floatingSearchWindow.isMatchPathEffectivelyActive)
+            return
+        }
+        if let mainWindow {
+            mainWindow.toggleMatchPathFromExternalMenu()
+            syncMatchPathMenuState(enabled: mainWindow.isMatchPathEffectivelyActive)
+            return
+        }
         let next = !UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey)
         UserDefaults.standard.set(next, forKey: SearchSession.matchPathDefaultsKey)
         syncMatchPathMenuState(enabled: next)
@@ -543,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onMatchPathDidChange() {
-        syncMatchPathMenuState(enabled: UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey))
+        syncMatchPathMenuState(enabled: activeMatchPathEffectivelyEnabled)
     }
 
     private func syncMatchPathMenuState(enabled: Bool) {
@@ -643,7 +663,7 @@ extension AppDelegate: NSMenuItemValidation {
             return true
         }
         if menuItem.action == #selector(toggleMatchPathFromMenu) {
-            menuItem.state = UserDefaults.standard.bool(forKey: SearchSession.matchPathDefaultsKey) ? .on : .off
+            menuItem.state = activeMatchPathEffectivelyEnabled ? .on : .off
             return true
         }
         return true

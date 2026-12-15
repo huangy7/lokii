@@ -160,14 +160,16 @@ impl DisjunctionQuery {
 pub fn parse_clause_extension(term: &str) -> (bool, Option<String>) {
     let trimmed = term.trim();
     if let Some(ext) = trimmed.strip_prefix("*.") {
-        if !ext.contains(' ') && !ext.contains('/') {
+        // 含额外 `.`（如 *.tar.gz）或通配元字符（如 *.{rs,md}、*.jp?）的语法交由通配符引擎处理；
+        // 保留裸 "*." 返回 (true, Some("")) 的现有契约。
+        if !ext.contains(['.', ' ', '/', '*', '?', '[', ']', '{', '}', '\\']) {
             return (true, Some(crate::cjk::fold_str(ext)));
         }
     }
     if trimmed.starts_with('.')
         && !is_dotfile_query(trimmed)
-        && !trimmed.contains(' ')
-        && !trimmed.contains('/')
+        && trimmed.len() > 1
+        && !trimmed[1..].contains([' ', '/', '*', '?', '[', ']', '{', '}', '\\'])
     {
         return (true, Some(crate::cjk::fold_str(&trimmed[1..])));
     }

@@ -142,9 +142,61 @@ final class CaseSensitivityTests: XCTestCase {
 
         let floatingPanel = FloatingSearchPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 58))
         var panelOptionPCalled = false
+        var panelOptionFCalled = false
         floatingPanel.onOptionP = { panelOptionPCalled = true }
+        floatingPanel.onOptionF = { panelOptionFCalled = true }
         XCTAssertTrue(floatingPanel.performKeyEquivalent(with: optPEvent))
         XCTAssertTrue(panelOptionPCalled)
+
+        // AppKit routes bare Option+letter via sendEvent to NSTextView instead of performKeyEquivalent.
+        let searchField = NSSearchField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        lokiiWindow.contentView?.addSubview(searchField)
+        lokiiWindow.makeKeyAndOrderFront(nil)
+        lokiiWindow.makeFirstResponder(searchField)
+        var sendEventOptionPCount = 0
+        lokiiWindow.onOptionP = { sendEventOptionPCount += 1 }
+        lokiiWindow.sendEvent(optPEvent)
+        XCTAssertEqual(sendEventOptionPCount, 1)
+        XCTAssertEqual(searchField.stringValue, "")
+
+        let optPRepeat = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.option],
+            timestamp: 0,
+            windowNumber: lokiiWindow.windowNumber,
+            context: nil,
+            characters: "π",
+            charactersIgnoringModifiers: "p",
+            isARepeat: true,
+            keyCode: 35
+        ))
+        lokiiWindow.sendEvent(optPRepeat)
+        XCTAssertEqual(sendEventOptionPCount, 1)
+        XCTAssertEqual(searchField.stringValue, "")
+
+        let panelField = NSSearchField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        floatingPanel.contentView?.addSubview(panelField)
+        floatingPanel.makeKeyAndOrderFront(nil)
+        floatingPanel.makeFirstResponder(panelField)
+        let optFEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.option],
+            timestamp: 0,
+            windowNumber: floatingPanel.windowNumber,
+            context: nil,
+            characters: "ƒ",
+            charactersIgnoringModifiers: "f",
+            isARepeat: false,
+            keyCode: 3
+        ))
+        floatingPanel.sendEvent(optFEvent)
+        XCTAssertTrue(panelOptionFCalled)
+        XCTAssertEqual(panelField.stringValue, "")
+
+        XCTAssertTrue(MatchPathButton().slashReversed)
+        XCTAssertNotNil(NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil))
 
         // 主菜单搜索项：⌥P 快捷键、本地化标记与初始勾选状态同步
         let (searchMenuItem, matchPathItem) = AppDelegate.makeSearchMenuItem(

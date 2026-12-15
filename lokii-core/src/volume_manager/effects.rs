@@ -29,7 +29,7 @@ pub(in crate::volume_manager) fn save_caches(inner: &Arc<RwLock<CoordinatorInner
         .into_iter()
         .map(|save| {
             let path_lock = cache::path_write_lock(&save.cache_path);
-            let path_guard = path_lock.lock();
+            let mut path_guard = path_lock.lock();
             let snapshot_meta = {
                 let guard = inner.read();
                 guard
@@ -54,6 +54,7 @@ pub(in crate::volume_manager) fn save_caches(inner: &Arc<RwLock<CoordinatorInner
                         &save.cache_path,
                         crate::indexer::REMMAP_MIN_ENTRIES,
                         || true,
+                        &mut path_guard,
                     ) {
                         Ok(remmap) => (SaveOutcome::Saved { cache_seq: target_seq }, remmap),
                         Err(_) => (SaveOutcome::Failed, None),

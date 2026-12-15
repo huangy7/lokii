@@ -556,8 +556,25 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("floatingBar.enableMatchPath"))
         XCTAssertEqual(controller.emptyStateViewForTesting.secondaryActionButton.title, L("floatingBar.enableFuzzy"))
         XCTAssertFalse(controller.session.matchPath)
+
+        // 1b. 含 `in:` 路径作用域语法但未开启 Match Path 时，仍应推荐「开启路径匹配」而非误报已开启
+        controller.searchField.stringValue = "in:Desktop docs report"
+        controller.configureMessageView(for: emptyResponse)
+        XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("floatingBar.enableMatchPath"))
+        XCTAssertEqual(controller.emptyStateViewForTesting.secondaryActionButton.title, L("floatingBar.enableFuzzy"))
+
+        // 点击主动作应激活 Match Path
         controller.emptyStateViewForTesting.triggerActionForTesting()
         XCTAssertTrue(controller.session.matchPath)
+
+        // 隐藏窗口时外部菜单切换应同步状态与有效状态属性
+        XCTAssertTrue(controller.isMatchPathEffectivelyActive)
+        controller.toggleMatchPathFromExternalMenu()
+        XCTAssertFalse(controller.session.matchPath)
+        XCTAssertFalse(controller.isMatchPathEffectivelyActive)
+        controller.toggleMatchPathFromExternalMenu()
+        XCTAssertTrue(controller.session.matchPath)
+        XCTAssertTrue(controller.isMatchPathEffectivelyActive)
 
         // 2. 已激活 Match Path 后再无结果：提示 pathHint 并推荐唯一动作「尝试模糊搜索」
         controller.configureMessageView(for: emptyResponse)

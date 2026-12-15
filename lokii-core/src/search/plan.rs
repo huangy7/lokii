@@ -377,7 +377,7 @@ pub fn preview_query_flags(query: &str, mode: SearchMode) -> QueryPreview {
     };
 
     let has_path_syntax = !is_regex
-        && (if routes_to_disjunction(query, tokens, SearchMode::Auto) {
+        && (if routes_to_disjunction(query, tokens, mode) {
             split_query_pipes(query).into_iter().any(|raw| {
                 let clause = parse_query_structured(&raw);
                 path_query::PathQuery::is_path_query_tokens(&clause.positive_tokens)

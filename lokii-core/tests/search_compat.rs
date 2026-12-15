@@ -343,3 +343,95 @@ fn all_modes_match_frozen_legacy() {
         }
     }
 }
+
+#[test]
+fn search_unicode_fuzzy_wildcard_and_regex_regressions() {
+    let mk = |name: &str| FileEntry {
+        name: name.to_string(),
+        path: format!("/tmp/{name}"),
+        is_dir: false,
+        size: 100,
+        modified: 100,
+        created_at: 100,
+        extension: name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+            .unwrap_or_default(),
+    };
+    let entries = vec![
+        mk("readme.md"),
+        mk("notes.txt"),
+        mk("my_foo[1].txt"),
+        mk("Ốc.txt"),
+        mk("Łódź.txt"),
+        mk("aJ\u{030C}est.txt"),
+        mk("ſample.txt"),
+    ];
+    let store = IndexStore::new();
+    store.replace(entries);
+
+    // 1. Leading `!` negated glob in wildcard mode must not pre-prune via `.txt` signature.
+    let (neg_glob, _, _) = dispatch_with_options(
+        &store,
+        "\\!*.txt",
+        SearchMode::Wildcard,
+        CaseSensitivity::Auto,
+        20,
+    );
+    assert!(neg_glob.iter().any(|r| r.entry.name == "readme.md"));
+    assert!(!neg_glob.iter().any(|r| r.entry.name == "notes.txt"));
+
+    // 2. Quoted glob metacharacters stay literal substring in multi-AND wildcard queries.
+    let (quoted_wc, _, _) = dispatch_with_options(
+        &store,
+        "\"foo[1]\" *.txt",
+        SearchMode::Wildcard,
+        CaseSensitivity::Auto,
+        20,
+    );
+    assert_eq!(quoted_wc.len(), 1);
+    assert_eq!(quoted_wc[0].entry.name, "my_foo[1].txt");
+
+    // 3. Vietnamese uppercase fuzzy query matches folded signature bits.
+    let (vn_fuzzy, _, _) = dispatch_with_options(
+        &store,
+        "Ốt",
+        SearchMode::Fuzzy,
+        CaseSensitivity::Insensitive,
+        20,
+    );
+    assert!(vn_fuzzy.iter().any(|r| r.entry.name == "Ốc.txt"));
+
+    // 4. Multi-atom fuzzy highlight on uppercase accented Latin preserves all matched atom spans safely.
+    let (lodz_fuzzy, _, _) = dispatch_with_options(
+        &store,
+        "odz l",
+        SearchMode::Fuzzy,
+        CaseSensitivity::Insensitive,
+        20,
+    );
+    let lodz = lodz_fuzzy.iter().find(|r| r.entry.name == "Łódź.txt").unwrap();
+    assert!(lodz.match_positions.windows(2).all(|w| w[0].1 <= w[1].0));
+    assert!(lodz.match_positions.iter().any(|&(s, _)| s == 0));
+
+    // 5. Case-sensitive Smart Case matches NFC-stable uppercase+combining sequence (`J\u{030C}`).
+    let (comb_cs, _, _) = dispatch_with_options(
+        &store,
+        "aJ",
+        SearchMode::Auto,
+        CaseSensitivity::Auto,
+        20,
+    );
+    assert!(comb_cs.iter().any(|r| r.entry.name == "aJ\u{030C}est.txt"));
+
+    // 6. Case-insensitive regex matches Unicode simple case-folding long-s (`ſ` <-> `s`).
+    let (long_s_re, _, err) = dispatch_with_options(
+        &store,
+        "regex:sample",
+        SearchMode::Regex,
+        CaseSensitivity::Insensitive,
+        20,
+    );
+    assert!(err.is_none());
+    assert!(long_s_re.iter().any(|r| r.entry.name == "ſample.txt"));
+}

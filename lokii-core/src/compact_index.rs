@@ -39,6 +39,14 @@ fn rewrite_rename(entry: &mut FileEntry, old: &str, new: &str, prefix: &str) {
         if let Some(name) = std::path::Path::new(new).file_name() {
             entry.name = name.to_string_lossy().into_owned();
         }
+        entry.extension = if entry.is_dir {
+            String::new()
+        } else {
+            std::path::Path::new(&entry.name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
     } else if let Some(suffix) = entry.path.strip_prefix(prefix) {
         entry.path = format!("{new}/{suffix}");
     }
@@ -4171,6 +4179,7 @@ impl HeapIndex {
             &self.raw_paths,
         );
         if self.tombstone_count > 0
+            || qi.has_overlay()
             || csr.has_base_mutations
             || !csr.overflow_entries.is_empty()
             || csr.base_records_len != self.records.len()
@@ -4581,6 +4590,8 @@ pub(crate) struct MmapV7State {
     delta_extensions: StringPool,
     delta_raw_paths: StringPool,
     delta_dir_ref_adj: HashMap<u32, i32>,
+    tombstoned_base_exts: HashSet<u32>,
+    dead_base_exts: parking_lot::RwLock<HashSet<u32>>,
     pub(crate) overlay_names: Vec<u32>,
     pub(crate) overlay_name_set: HashSet<u32>,
     overlay_entries: HashMap<u32, Vec<u32>>,
@@ -4602,6 +4613,8 @@ impl MmapV7State {
             delta_extensions: StringPool::default(),
             delta_raw_paths: StringPool::default(),
             delta_dir_ref_adj: HashMap::new(),
+            tombstoned_base_exts: HashSet::new(),
+            dead_base_exts: parking_lot::RwLock::new(HashSet::new()),
             overlay_names: Vec::new(),
             overlay_name_set: HashSet::new(),
             overlay_entries: HashMap::new(),
@@ -5011,9 +5024,55 @@ impl MmapV7State {
         })
     }
 
+    fn base_ext_has_live(&self, base_id: u32, ext_text: &str) -> bool {
+        if self.tombstone_count == 0 || !self.tombstoned_base_exts.contains(&base_id) {
+            return true;
+        }
+        if self
+            .delta_records
+            .iter()
+            .any(|r| !r.is_tombstone() && r.extension == base_id)
+        {
+            return true;
+        }
+        if self.dead_base_exts.read().contains(&base_id) {
+            return false;
+        }
+        let probe_names = if ext_text.is_empty() {
+            self.base.empty_ext_names()
+        } else {
+            let folded = crate::cjk::fold_cow(ext_text);
+            self.base
+                .ext_bucket(crate::string_pool::hash_str_64(folded.as_ref()))
+        };
+        for &name_id in probe_names {
+            for &ord in self.entries_for_name(name_id) {
+                if self
+                    .get_hot(ord as usize)
+                    .is_some_and(|h| h.extension == base_id)
+                {
+                    return true;
+                }
+            }
+        }
+        let base_live = (0..self.base.record_count()).any(|ord| {
+            !self.base_is_tombstoned(ord)
+                && self
+                    .base
+                    .hot_record(ord)
+                    .is_some_and(|h| h.extension == base_id)
+        });
+        if !base_live {
+            self.dead_base_exts.write().insert(base_id);
+        }
+        base_live
+    }
+
     fn extension_id(&self, ext: &str) -> Option<u32> {
         if let Some(id) = self.base.lookup_extension(ext) {
-            return Some(id);
+            if self.base_ext_has_live(id, ext) {
+                return Some(id);
+            }
         }
         let e0 = self.base.ext_count() as u32;
         if let Some(local) = self.delta_extensions.find(ext) {
@@ -5025,7 +5084,10 @@ impl MmapV7State {
         let target = crate::cjk::fold_cow(ext);
         for id in 0..self.base.ext_count() as u32 {
             if let Some(slot) = self.base.ext_text(id) {
-                if !slot.is_ascii() && crate::cjk::fold_cow(slot) == target {
+                if !slot.is_ascii()
+                    && crate::cjk::fold_cow(slot) == target
+                    && self.base_ext_has_live(id, slot)
+                {
                     return Some(id);
                 }
             }
@@ -5090,7 +5152,14 @@ impl MmapV7State {
     ) -> Vec<T> {
         let d0 = self.base.dir_count();
         let d_delta = self.delta_parents.slot_len();
-        let mut out = self.base.dir_eval_dfs(default, &mut eval);
+        let mut out = if self.delta_dir_ref_adj.is_empty() {
+            self.base.dir_eval_dfs(default, &mut eval)
+        } else {
+            self.base.dir_eval_dfs_with(default, &mut eval, |dir_id, base_refs| {
+                let adj = self.delta_dir_ref_adj.get(&dir_id).copied().unwrap_or(0) as i64;
+                (base_refs as i64 + adj) > 0
+            })
+        };
         if d_delta > 0 {
             let delta_out = self.delta_parents.eval_dfs(default, eval);
             out.extend_from_slice(&delta_out);
@@ -5160,8 +5229,22 @@ impl MmapV7State {
     ) {
         let d0 = self.base.dir_count();
         if start_dfs < d0 {
-            self.base
-                .dir_eval_dfs_collect(start_dfs, end_dfs.min(d0), keep, eval, hits);
+            if self.delta_dir_ref_adj.is_empty() {
+                self.base
+                    .dir_eval_dfs_collect(start_dfs, end_dfs.min(d0), keep, eval, hits);
+            } else {
+                self.base.dir_eval_dfs_collect_with(
+                    start_dfs,
+                    end_dfs.min(d0),
+                    keep,
+                    eval,
+                    &|dir_id, base_refs| {
+                        let adj = self.delta_dir_ref_adj.get(&dir_id).copied().unwrap_or(0) as i64;
+                        (base_refs as i64 + adj) > 0
+                    },
+                    hits,
+                );
+            }
         } else if self.delta_parents.slot_len() > 0 {
             let d0_u32 = d0 as u32;
             let dfs = self.delta_parents.dfs_index();
@@ -5246,6 +5329,10 @@ impl MmapV7State {
                 }
                 continue;
             }
+            let hot = self.get_hot(ord).ok_or(IndexError::InvalidReference)?;
+            if !self.is_name_ready(hot.name) {
+                return Err(IndexError::InvalidReference);
+            }
             self.view(ord).ok_or(IndexError::InvalidReference)?;
         }
         if live_tombstones != self.tombstone_count {
@@ -5289,6 +5376,7 @@ impl MmapV7State {
                 if !hot.raw_path {
                     *self.delta_dir_ref_adj.entry(hot.path).or_insert(0) -= 1;
                 }
+                self.tombstoned_base_exts.insert(hot.extension);
                 self.ensure_overlay_for_base_name(hot.name);
                 if let Some(list) = self.overlay_entries.get_mut(&hot.name) {
                     if let Some(pos) = list.iter().position(|&o| o == ordinal as u32) {
@@ -5482,18 +5570,29 @@ impl MmapV7State {
             }
             if rec.name < n0 {
                 self.ensure_overlay_for_base_name(rec.name);
-            } else if self.overlay_name_set.insert(rec.name) {
-                self.overlay_names.push(rec.name);
-                if let Some(name_str) = self.delta_names.get(rec.name - n0) {
-                    let folded = (!name_str.is_ascii() && crate::cjk::needs_fold(name_str))
-                        .then(|| crate::cjk::fold_str(name_str).into_boxed_str());
-                    let sig = crate::string_pool::NameSignature::from_name(
-                        name_str,
-                        folded.as_deref(),
-                    );
-                    self.delta_sigs.insert(rec.name, sig);
-                    if let Some(f) = folded {
-                        self.delta_folded.insert(rec.name, f);
+            } else {
+                if self.overlay_name_set.insert(rec.name) {
+                    self.overlay_names.push(rec.name);
+                }
+                // 增量名槽位在旧文件删除释放后可能经空闲栈复用到新文件名，
+                // 此时 `overlay_name_set` 仍含该 ID，须按 `delta_sigs` 缺失独立补算签名与折叠串。
+                if !self.delta_sigs.contains_key(&rec.name) {
+                    if let Some(name_str) = self.delta_names.get(rec.name - n0) {
+                        let folded = (!name_str.is_ascii() && crate::cjk::needs_fold(name_str))
+                            .then(|| crate::cjk::fold_str(name_str).into_boxed_str());
+                        let sig = crate::string_pool::NameSignature::from_name(
+                            name_str,
+                            folded.as_deref(),
+                        );
+                        self.delta_sigs.insert(rec.name, sig);
+                        match folded {
+                            Some(f) => {
+                                self.delta_folded.insert(rec.name, f);
+                            }
+                            None => {
+                                self.delta_folded.remove(&rec.name);
+                            }
+                        }
                     }
                 }
             }
@@ -5604,6 +5703,9 @@ impl MmapV7State {
     }
 
     fn rename_prefix(&mut self, old: &str, new: &str) -> Result<Option<usize>, IndexError> {
+        if !old.starts_with('/') {
+            return Ok(None);
+        }
         let prefix = format!("{old}/");
         let (old_parent, old_name) = split_path(old);
         let fold_prefix = crate::cjk::fold_cow(&prefix);

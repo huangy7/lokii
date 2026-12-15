@@ -162,8 +162,9 @@ fn canonical_lock_key(path: &Path) -> PathBuf {
 
 /// Serialize concurrent saves targeting the exact same cache path while allowing
 /// distinct shard files to flush and `sync_data()` in parallel.
-pub(crate) fn path_write_lock(path: &Path) -> Arc<Mutex<()>> {
-    static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+/// 锁内附带单调递增的路径提交序号，用于防止异步落盘任务在释放扫描锁后覆盖更新的缓存快照。
+pub(crate) fn path_write_lock(path: &Path) -> Arc<Mutex<u64>> {
+    static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<u64>>>>> = OnceLock::new();
 
     let key = canonical_lock_key(path);
 
@@ -175,8 +176,14 @@ pub(crate) fn path_write_lock(path: &Path) -> Arc<Mutex<()>> {
     Arc::clone(
         guard
             .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
+            .or_insert_with(|| Arc::new(Mutex::new(0))),
     )
+}
+
+pub(crate) fn path_commit_seq(path: &Path) -> u64 {
+    let lock = path_write_lock(path);
+    let seq = *lock.lock();
+    seq
 }
 
 pub(crate) fn save_encoded_compact_unlocked(
@@ -207,8 +214,10 @@ pub fn save_encoded_compact(
     path: &Path,
 ) -> Result<(), CacheError> {
     let lock = path_write_lock(path);
-    let _guard = lock.lock();
-    save_encoded_compact_unlocked(encoded, checkpoint, path)
+    let mut guard = lock.lock();
+    save_encoded_compact_unlocked(encoded, checkpoint, path)?;
+    *guard = guard.wrapping_add(1);
+    Ok(())
 }
 
 pub fn save_compact(
@@ -219,8 +228,10 @@ pub fn save_compact(
     // Hold the per-path lock across streaming and atomic rename so concurrent callers
     // saving the same cache file cannot commit snapshots out of order.
     let lock = path_write_lock(path);
-    let _guard = lock.lock();
-    write_v7_unlocked(index, checkpoint, None, path)
+    let mut guard = lock.lock();
+    write_v7_unlocked(index, checkpoint, None, path)?;
+    *guard = guard.wrapping_add(1);
+    Ok(())
 }
 
 /// 将已编码的主索引字节流、回放检查点与结构化 `PrimaryScopeSnapshot` 以 v6 格式单次原子落盘，
@@ -237,7 +248,7 @@ pub fn save_encoded_compact_with_snapshot(
         .map_err(|_| CacheError::InvalidSnapshot("scope snapshot exceeds u32 length".into()))?;
 
     let lock = path_write_lock(path);
-    let _guard = lock.lock();
+    let mut guard = lock.lock();
     write_cache_unlocked(
         CACHE_VERSION_SCOPE_SNAPSHOT,
         &[
@@ -248,7 +259,9 @@ pub fn save_encoded_compact_with_snapshot(
             encoded,
         ],
         path,
-    )
+    )?;
+    *guard = guard.wrapping_add(1);
+    Ok(())
 }
 
 /// 将紧凑索引连同检查点与结构化主范围快照流式原子写入 v7 缓存文件。
@@ -259,8 +272,10 @@ pub fn save_compact_with_snapshot(
     path: &Path,
 ) -> Result<(), CacheError> {
     let lock = path_write_lock(path);
-    let _guard = lock.lock();
-    write_v7_unlocked(index, Some(checkpoint), Some(snapshot), path)
+    let mut guard = lock.lock();
+    write_v7_unlocked(index, Some(checkpoint), Some(snapshot), path)?;
+    *guard = guard.wrapping_add(1);
+    Ok(())
 }
 
 pub fn load_compact(
@@ -461,8 +476,10 @@ fn temporary_cache_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 fn write_cache(version: u32, payload: &[&[u8]], path: &Path) -> Result<(), CacheError> {
     let lock = path_write_lock(path);
-    let _guard = lock.lock();
-    write_cache_unlocked(version, payload, path)
+    let mut guard = lock.lock();
+    write_cache_unlocked(version, payload, path)?;
+    *guard = guard.wrapping_add(1);
+    Ok(())
 }
 
 fn write_cache_unlocked(version: u32, payload: &[&[u8]], path: &Path) -> Result<(), CacheError> {
@@ -541,13 +558,20 @@ impl StagedV7File {
         Ok(Some(base))
     }
 
-    pub(crate) fn commit_and_open_v7(
+    pub(crate) fn commit_and_open_v7_if(
         self,
         open_mmap: bool,
+        expected_seq: u64,
+        can_commit: impl FnOnce() -> bool,
     ) -> Result<Option<Arc<crate::v7_format::MmapV7Base>>, CacheError> {
         let lock = path_write_lock(&self.target);
-        let _guard = lock.lock();
-        self.commit_and_open_v7_unlocked(open_mmap)
+        let mut guard = lock.lock();
+        if *guard != expected_seq || !can_commit() {
+            return Ok(None);
+        }
+        let res = self.commit_and_open_v7_unlocked(open_mmap)?;
+        *guard = guard.wrapping_add(1);
+        Ok(res)
     }
 }
 
@@ -993,15 +1017,28 @@ mod tests {
         assert!(leftovers.is_empty(), "aborted stage must remove temp files");
 
         // 2. Committing publishes v7 target and opens valid mmap base.
+        let seq = path_commit_seq(&target);
         let (staged2, file2) = write_v7_temp_unsynced(&compact, Some(cp), None, &target).unwrap();
         file2.sync_data().unwrap();
         drop(file2);
-        let base2 = staged2.commit_and_open_v7(true).unwrap().unwrap();
+        let base2 = staged2.commit_and_open_v7_if(true, seq, || true).unwrap().unwrap();
         assert_eq!(base2.record_count(), 8);
         drop(base2);
         let (loaded, loaded_cp, loaded_snap) = load_compact_with_snapshot(&target).unwrap();
         assert_eq!(loaded.len(), 8);
         assert_eq!(loaded_cp, Some(cp));
         assert_eq!(loaded_snap, None);
+
+        // 3. Stale expected_seq is rejected even when a prior commit skipped mmap remapping.
+        let newer_seq = path_commit_seq(&target);
+        let (staged3, file3) = write_v7_temp_unsynced(&compact, Some(cp), None, &target).unwrap();
+        file3.sync_data().unwrap();
+        drop(file3);
+        let (staged4, file4) = write_v7_temp_unsynced(&compact, Some(cp), None, &target).unwrap();
+        file4.sync_data().unwrap();
+        drop(file4);
+        assert!(staged3.commit_and_open_v7_if(false, newer_seq, || true).unwrap().is_none());
+        assert_ne!(path_commit_seq(&target), newer_seq);
+        assert!(staged4.commit_and_open_v7_if(true, newer_seq, || true).unwrap().is_none());
     }
 }

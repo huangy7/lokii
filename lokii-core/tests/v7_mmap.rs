@@ -707,3 +707,272 @@ fn v7_apply_event_batch_handles_subtree_removes_excludes_and_dir_renames_without
     mmap_store.replace_compact(mmap);
     assert_stores_equivalent(&heap_store, &mmap_store);
 }
+
+#[test]
+fn v7_delta_name_slot_reuse_recomputes_signature_and_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let v7_path = dir.path().join("delta_slot_reuse.cache");
+
+    let mut base_entries = corpus_for_equivalence();
+    base_entries.push(make_entry(
+        "existing.md",
+        "/Users/dev/codes/workspace/flystone-slim/docs/design/existing.md",
+        false,
+        128,
+        1800_000_000,
+        1000,
+    ));
+
+    let mut heap = CompactIndex::from_entries(base_entries).unwrap();
+    save_compact(&heap, None, &v7_path).unwrap();
+    let (mut mmap, _) = load_compact(&v7_path).unwrap();
+    assert!(mmap.v7_section_sizes().is_some(), "must start as MmapV7");
+
+    // 周期 1：释放含繁体折叠缓存的增量名槽位，再由新创建的中文+ASCII 文件名复用该槽位。
+    let temp_folded_path = "/Users/dev/tmp/Temp_繁體_ABC.tmp";
+    let temp_folded_entry = make_entry("Temp_繁體_ABC.tmp", temp_folded_path, false, 64, 1800_000_001, 1001);
+    heap.apply_event_batch(&[], &[], &[], vec![temp_folded_entry.clone()])
+        .unwrap();
+    mmap.apply_event_batch(&[], &[], &[], vec![temp_folded_entry])
+        .unwrap();
+    assert!(mmap.v7_section_sizes().is_some());
+
+    let remove_temp = vec![temp_folded_path.to_string()];
+    heap.apply_event_batch(&[], &[], &remove_temp, Vec::new())
+        .unwrap();
+    mmap.apply_event_batch(&[], &[], &remove_temp, Vec::new())
+        .unwrap();
+    assert!(mmap.v7_section_sizes().is_some());
+
+    let report_path = "/Users/dev/codes/workspace/flystone-slim/docs/design/2026-12-14-nft流控策略压测报告.html";
+    let report_entry = make_entry(
+        "2026-12-14-nft流控策略压测报告.html",
+        report_path,
+        false,
+        39_000,
+        1800_000_002,
+        1002,
+    );
+    heap.apply_event_batch(&[], &[], &[], vec![report_entry.clone()])
+        .unwrap();
+    mmap.apply_event_batch(&[], &[], &[], vec![report_entry])
+        .unwrap();
+    assert!(mmap.v7_section_sizes().is_some(), "cycle 1 must stay on MmapV7");
+    mmap.validate().expect("cycle 1 mmap validate must pass");
+
+    let verify_queries = |heap_store: &IndexStore,
+                          mmap_store: &IndexStore,
+                          expected_path: &str,
+                          cases: &[(&str, SearchMode, CaseSensitivity, SearchSort, bool)]| {
+        for &(query, mode, case_sensitivity, sort, match_path) in cases {
+            let req = SearchRequest {
+                query,
+                mode,
+                filter: QueryFilter::default(),
+                case_sensitivity,
+                max_results: 50,
+                sort,
+                match_path,
+            };
+            let expected = snapshot_results(heap_store, &req);
+            let actual = snapshot_results(mmap_store, &req);
+            assert_eq!(
+                actual, expected,
+                "parity mismatch for query={query:?} mode={mode:?} sort={sort:?} match_path={match_path}"
+            );
+            assert!(
+                actual.iter().any(|r| r.0 == expected_path),
+                "expected {expected_path:?} in results for query={query:?} mode={mode:?} sort={sort:?} match_path={match_path}, got {:?}",
+                actual.iter().map(|r| &r.0).collect::<Vec<_>>()
+            );
+        }
+    };
+
+    let heap_store = IndexStore::new();
+    heap_store.replace_compact(heap);
+    let mmap_store = IndexStore::new();
+    mmap_store.replace_compact(mmap);
+
+    verify_queries(
+        &heap_store,
+        &mmap_store,
+        report_path,
+        &[
+            ("2026-12-14-nft流控策略压测报告.html", SearchMode::Auto, CaseSensitivity::Auto, SearchSort::Relevance, false),
+            ("flystone-slim/docs/design/2026-12-14-nft流控策略压测报告.html", SearchMode::Auto, CaseSensitivity::Auto, SearchSort::Relevance, false),
+            ("flystone-slim/docs/design/2026-12-14-nft流控策略压测报告.html", SearchMode::Auto, CaseSensitivity::Auto, SearchSort::Relevance, true),
+            ("流控策略", SearchMode::Auto, CaseSensitivity::Auto, SearchSort::Relevance, false),
+            ("liukong", SearchMode::Auto, CaseSensitivity::Auto, SearchSort::Relevance, false),
+            ("*流控*.html", SearchMode::Wildcard, CaseSensitivity::Auto, SearchSort::Relevance, false),
+            ("nft.*压测报告\\.html$", SearchMode::Regex, CaseSensitivity::Auto, SearchSort::Relevance, false),
+            ("2026nfthtml", SearchMode::Fuzzy, CaseSensitivity::Auto, SearchSort::Relevance, false),
+            ("2026-12-14-nft流控策略压测报告.html", SearchMode::Auto, CaseSensitivity::Auto, SearchSort::ModifiedDesc, false),
+        ],
+    );
+
+    // 周期 2：释放纯 ASCII 增量名槽位，再由需要繁简与大小写折叠的新文件名复用，确认 delta_folded 同步重建。
+    let ascii_tmp = "/Users/dev/tmp/ephemeral_slot.tmp";
+    let ascii_entry = make_entry("ephemeral_slot.tmp", ascii_tmp, false, 16, 1800_000_003, 1003);
+    heap_store.add_entries(vec![ascii_entry.clone()]);
+    mmap_store.add_entries(vec![ascii_entry]);
+    let mut rm2 = HashSet::new();
+    rm2.insert(ascii_tmp.to_string());
+    heap_store.remove_paths(&rm2);
+    mmap_store.remove_paths(&rm2);
+
+    let trad_path = "/Users/dev/codes/workspace/flystone-slim/docs/design/2026-12-14-壓測報告_UPPER.html";
+    let trad_entry = make_entry(
+        "2026-12-14-壓測報告_UPPER.html",
+        trad_path,
+        false,
+        512,
+        1800_000_004,
+        1004,
+    );
+    heap_store.add_entries(vec![trad_entry.clone()]);
+    mmap_store.add_entries(vec![trad_entry]);
+    assert!(mmap_store.read().v7_section_sizes().is_some(), "cycle 2 must stay on MmapV7");
+    mmap_store.read().validate().expect("cycle 2 mmap validate must pass");
+
+    verify_queries(
+        &heap_store,
+        &mmap_store,
+        trad_path,
+        &[("压测报告_upper", SearchMode::Auto, CaseSensitivity::Insensitive, SearchSort::Relevance, false)],
+    );
+
+    // 周期 3：释放带折叠缓存的增量名槽位，再由纯 ASCII 文件名复用，确认不会残留旧折叠串或缺失签名。
+    let mut rm3 = HashSet::new();
+    rm3.insert(trad_path.to_string());
+    heap_store.remove_paths(&rm3);
+    mmap_store.remove_paths(&rm3);
+
+    let plain_path = "/Users/dev/codes/workspace/flystone-slim/docs/design/plain_reused.rs";
+    let plain_entry = make_entry("plain_reused.rs", plain_path, false, 256, 1800_000_005, 1005);
+    heap_store.add_entries(vec![plain_entry.clone()]);
+    mmap_store.add_entries(vec![plain_entry]);
+    assert!(mmap_store.read().v7_section_sizes().is_some(), "cycle 3 must stay on MmapV7");
+    mmap_store.read().validate().expect("cycle 3 mmap validate must pass");
+
+    verify_queries(
+        &heap_store,
+        &mmap_store,
+        plain_path,
+        &[("plain_reused.rs", SearchMode::Auto, CaseSensitivity::Auto, SearchSort::Relevance, false)],
+    );
+    assert_stores_equivalent(&heap_store, &mmap_store);
+}
+
+#[test]
+fn v7_delta_zero_direct_ref_dir_and_tombstoned_ext_parity() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_entries = vec![
+        make_entry("main.rs", "/Users/alice/projects/app/main.rs", false, 200, 1_700_000_010, 1_600_000_010),
+        make_entry("a.myse", "/Users/alice/projects/app/a.myse", false, 50, 1_700_000_011, 1_600_000_011),
+        make_entry(".mysecret", "/Users/alice/projects/app/.mysecret", false, 60, 1_700_000_012, 1_600_000_012),
+    ];
+
+    let cache_path = temp.path().join("delta_dir_ext.v7");
+    let mmap_store = IndexStore::new();
+    mmap_store.replace_compact(roundtrip_via_v7(base_entries.clone(), None, None, &cache_path));
+    let heap_store = IndexStore::new();
+    heap_store.replace(base_entries);
+
+    // 1. Add a direct child under `/Users/alice/projects/` (whose base `dir_direct_refs == 0`).
+    let added = make_entry(
+        "README.md",
+        "/Users/alice/projects/README.md",
+        false,
+        120,
+        1_700_000_020,
+        1_600_000_020,
+    );
+    heap_store.add_entries(vec![added.clone()]);
+    mmap_store.add_entries(vec![added]);
+
+    // Also tombstone all records with extension `.myse` so dotfile `.myse` fallback must trigger.
+    let mut rm = HashSet::new();
+    rm.insert("/Users/alice/projects/app/a.myse".to_string());
+    heap_store.remove_paths(&rm);
+    mmap_store.remove_paths(&rm);
+
+    assert!(mmap_store.read().v7_section_sizes().is_some(), "must remain MmapV7");
+    mmap_store.read().validate().expect("v7 validate must pass");
+
+    let run = |store: &IndexStore, q: &str, match_path: bool| -> Vec<String> {
+        search_store(
+            store,
+            &SearchRequest {
+                query: q,
+                filter: QueryFilter::default(),
+                max_results: 50,
+                mode: SearchMode::Auto,
+                case_sensitivity: CaseSensitivity::Auto,
+                sort: SearchSort::Relevance,
+                match_path,
+            },
+        )
+        .results
+        .into_iter()
+        .map(|r| r.entry.path)
+        .collect()
+    };
+
+    // Relative path, `in:` scope, negation path filter, and tombstoned ext fallback must match Heap.
+    for (q, mp, expected_present, expected_absent) in [
+        ("projects/README.md", true, Some("/Users/alice/projects/README.md"), None),
+        ("in:projects README", false, Some("/Users/alice/projects/README.md"), None),
+        ("README !projects/", false, None, Some("/Users/alice/projects/README.md")),
+        ("README !alice", false, None, Some("/Users/alice/projects/README.md")),
+        (".myse", false, Some("/Users/alice/projects/app/.mysecret"), None),
+    ] {
+        let h = run(&heap_store, q, mp);
+        let m = run(&mmap_store, q, mp);
+        assert_eq!(h, m, "Heap vs MmapV7 mismatch for {q:?}");
+        if let Some(p) = expected_present {
+            assert!(m.iter().any(|x| x == p), "expected {p} for {q:?}, got {m:?}");
+        }
+        if let Some(p) = expected_absent {
+            assert!(!m.iter().any(|x| x == p), "expected {p} excluded for {q:?}, got {m:?}");
+        }
+    }
+
+    // 1b. Re-adding a delta file with a previously cached dead base extension resurrects `.myse`.
+    let resurrected = make_entry(
+        "b.myse",
+        "/Users/alice/projects/app/b.myse",
+        false,
+        75,
+        1_700_000_025,
+        1_600_000_025,
+    );
+    heap_store.add_entries(vec![resurrected.clone()]);
+    mmap_store.add_entries(vec![resurrected]);
+    assert_eq!(run(&heap_store, ".myse", false), run(&mmap_store, ".myse", false));
+    assert_eq!(
+        run(&mmap_store, ".myse", false),
+        vec!["/Users/alice/projects/app/b.myse".to_string()]
+    );
+
+    // 2. Rename prefix rejects non-rooted prefix cleanly and updates extension on file rename.
+    let cache_path2 = temp.path().join("delta_repersist.v7");
+    save_compact(&mmap_store.read(), None, &cache_path2).unwrap();
+    let (mut mmap_idx, _) = load_compact(&cache_path2).unwrap();
+    assert_eq!(mmap_idx.rename_prefix("relative/old", "relative/new"), Ok(0));
+    assert_eq!(
+        mmap_idx.rename_prefix(
+            "/Users/alice/projects/README.md",
+            "/Users/alice/projects/README.markdown"
+        ),
+        Ok(1)
+    );
+    let cache_path3 = temp.path().join("delta_repersist_after_rename.v7");
+    save_compact(&mmap_idx, None, &cache_path3).unwrap();
+    let (reloaded, _) = load_compact(&cache_path3).unwrap();
+    let reloaded_store = IndexStore::new();
+    reloaded_store.replace_compact(reloaded);
+    assert_eq!(
+        run(&reloaded_store, ".markdown", false),
+        vec!["/Users/alice/projects/README.markdown".to_string()]
+    );
+}

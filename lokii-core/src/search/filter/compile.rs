@@ -238,6 +238,15 @@ impl CompiledRecordFilter {
         self.has_explicit_type_all
     }
 
+    #[inline]
+    pub(crate) fn targets_hidden_scope(&self) -> bool {
+        self.scope_candidates.iter().any(|c| {
+            c.pattern
+                .split(['/', '\\'])
+                .any(|seg| seg.starts_with('.'))
+        })
+    }
+
     /// 是否指定了自定义扩展名。
     #[inline]
     pub fn has_custom_ext(&self) -> bool {

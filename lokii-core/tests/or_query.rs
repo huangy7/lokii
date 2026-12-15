@@ -204,9 +204,15 @@ fn test_dispatch_or_integration_and_wildcard_priority() {
     let (res3, _, _) = dispatch_with_options(&store, "||", SearchMode::Auto, CaseSensitivity::Auto, 10);
     assert!(res3.is_empty());
 
-    // 4. 类型过滤与纯管道符组合守卫：输入 "type:code |" 返回空列表，阻断全量直通
+    // 4. 悬空管道符与纯过滤条件并集：输入 "type:code |" 按单侧过滤子句召回代码文件，而 "type:all |" 仍阻断全量直通
     let (res4, _, _) = dispatch_with_options(&store, "type:code |", SearchMode::Auto, CaseSensitivity::Auto, 10);
-    assert!(res4.is_empty());
+    let names4: Vec<_> = res4.iter().map(|r| r.entry.name.as_str()).collect();
+    assert_eq!(names4.len(), 2);
+    assert!(names4.contains(&"main.rs"));
+    assert!(names4.contains(&"lib.rs"));
+
+    let (res5, _, _) = dispatch_with_options(&store, "type:all |", SearchMode::Auto, CaseSensitivity::Auto, 10);
+    assert!(res5.is_empty());
 }
 
 #[test]
@@ -327,4 +333,71 @@ fn test_or_query_with_wildcard_and_in_scope_clauses() {
     assert!(scope_paths.contains(&"/repo/src/main.rs"));
     assert!(scope_paths.contains(&"/repo/docs/readme.md"));
     assert!(scope_or.iter().all(|r| !r.parent_match_positions.is_empty()));
+}
+
+#[test]
+fn test_disjunction_glob_compound_ext_unknown_dot_and_filter_only_clauses() {
+    let store = IndexStore::new();
+    store.replace(vec![
+        make_entry("lib.rs", "/repo/src/lib.rs", false),
+        make_entry("Cargo.toml", "/repo/Cargo.toml", false),
+        make_entry("bundle.tar.gz", "/repo/dist/bundle.tar.gz", false),
+        make_entry("archive.zip", "/repo/dist/archive.zip", false),
+        make_entry(".mysecret", "/repo/.mysecret", false),
+        make_entry("foo.txt", "/repo/docs/foo.txt", false),
+        make_entry("photo.png", "/repo/media/photo.png", false),
+        make_entry("clip.mp4", "/repo/media/clip.mp4", false),
+    ]);
+
+    // 1. Compound extension and brace/glob extension in OR clauses.
+    let (ext_glob_or, _, err) = dispatch_with_options(
+        &store,
+        "*.{rs,toml} | *.tar.gz",
+        SearchMode::Auto,
+        CaseSensitivity::Auto,
+        20,
+    );
+    assert!(err.is_none());
+    let paths1: Vec<_> = ext_glob_or.iter().map(|r| r.entry.path.as_str()).collect();
+    assert!(paths1.contains(&"/repo/src/lib.rs"));
+    assert!(paths1.contains(&"/repo/Cargo.toml"));
+    assert!(paths1.contains(&"/repo/dist/bundle.tar.gz"));
+
+    // 2. Unknown `.myse` falls back to keyword substring on single-store OR queries too.
+    let (dot_or, _, err2) = dispatch_with_options(
+        &store,
+        ".myse | archive.zip",
+        SearchMode::Auto,
+        CaseSensitivity::Auto,
+        20,
+    );
+    assert!(err2.is_none());
+    let paths2: Vec<_> = dot_or.iter().map(|r| r.entry.path.as_str()).collect();
+    assert!(paths2.contains(&"/repo/.mysecret"));
+    assert!(paths2.contains(&"/repo/dist/archive.zip"));
+
+    // 3. Filter-only and scope-only OR clauses execute instead of being skipped.
+    let (filter_or, _, err3) = dispatch_with_options(
+        &store,
+        "type:img | type:video",
+        SearchMode::Auto,
+        CaseSensitivity::Auto,
+        20,
+    );
+    assert!(err3.is_none());
+    let paths3: Vec<_> = filter_or.iter().map(|r| r.entry.path.as_str()).collect();
+    assert!(paths3.contains(&"/repo/media/photo.png"));
+    assert!(paths3.contains(&"/repo/media/clip.mp4"));
+
+    let (mixed_or, _, err4) = dispatch_with_options(
+        &store,
+        "foo | type:video",
+        SearchMode::Auto,
+        CaseSensitivity::Auto,
+        20,
+    );
+    assert!(err4.is_none());
+    let paths4: Vec<_> = mixed_or.iter().map(|r| r.entry.path.as_str()).collect();
+    assert!(paths4.contains(&"/repo/docs/foo.txt"));
+    assert!(paths4.contains(&"/repo/media/clip.mp4"));
 }

@@ -986,6 +986,7 @@ fn search_index_tokens_with_ordinals(
 struct PreparedDisjunctionClause<'a> {
     clause_idx: usize,
     is_extension: bool,
+    is_filter_only: bool,
     is_wildcard: bool,
     multi_and_wildcard: bool,
     simple_suffix: Option<String>,
@@ -1076,6 +1077,9 @@ fn eval_disjunction_name<'idx, 'q>(
     }
     if !skip_overlay {
         let signature_matched = prepared_clauses.iter().any(|c| {
+            if c.is_filter_only {
+                return true;
+            }
             if c.keywords.is_empty() && !c.is_extension {
                 return false;
             }
@@ -1104,7 +1108,13 @@ fn eval_disjunction_name<'idx, 'q>(
 
     matched_clauses.clear();
     for (prep_idx, clause) in prepared_clauses.iter().enumerate() {
-        if clause.is_extension {
+        if clause.is_filter_only {
+            matched_clauses.push((
+                prep_idx,
+                Some(BaseNameScore::for_exact_fast_path(name)),
+                None,
+            ));
+        } else if clause.is_extension {
             if let (Some(ext), Some(ref matcher)) = (clause.extension, &clause.ext_matcher) {
                 if extension_matches(name, folded, ext, clause.ext_ascii) {
                     matched_clauses.push((prep_idx, None, Some(matcher)));
@@ -1115,6 +1125,7 @@ fn eval_disjunction_name<'idx, 'q>(
                 name,
                 folded,
                 &clause.keywords,
+                None,
                 clause.multi_and_wildcard,
                 clause.simple_suffix.as_deref(),
                 clause.case_sensitive,
@@ -1327,7 +1338,11 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
     let mut prepared_clauses = Vec::with_capacity(query.clauses.len());
     for (clause_idx, clause) in query.clauses.iter().enumerate() {
         let is_extension = clause.extension.is_some();
-        if clause.keywords.is_empty() && !is_extension {
+        let is_filter_only = !is_extension && clause.keywords.is_empty();
+        let cf = clause_filters
+            .and_then(|fs| fs.get(clause_idx))
+            .unwrap_or(filter);
+        if is_filter_only && cf.is_passthrough() && clause.scope_candidates.is_empty() {
             continue;
         }
 
@@ -1339,7 +1354,8 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
         let keywords = clause.keywords.clone();
         let raw_keywords = clause.raw_keywords.clone();
         let all_ascii = keywords.iter().all(|k| k.is_ascii());
-        let targets_hidden = keywords_target_hidden(is_extension, &keywords);
+        let targets_hidden =
+            keywords_target_hidden(is_extension, &keywords) || cf.targets_hidden_scope();
         let is_wildcard = clause.is_wildcard;
         let multi_and_wildcard = is_wildcard && keywords.len() > 1;
         let simple_suffix = if is_wildcard && !multi_and_wildcard {
@@ -1367,6 +1383,7 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
         prepared_clauses.push(PreparedDisjunctionClause {
             clause_idx,
             is_extension,
+            is_filter_only,
             is_wildcard,
             multi_and_wildcard,
             simple_suffix,
@@ -1429,7 +1446,7 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
                 };
                 let mut word_mask = 0u64;
                 for c in &prepared_clauses {
-                    if (c.keywords.is_empty() && !c.is_extension)
+                    if (c.keywords.is_empty() && !c.is_extension && !c.is_filter_only)
                         || (c.is_extension && c.ext_matcher.is_none())
                     {
                         continue;
@@ -1574,10 +1591,10 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
         let mut all_spans = Vec::new();
         let mut parent_spans = Vec::new();
         for clause in &prepared_clauses {
-            if clause.is_extension && clause.scope_candidates.is_empty() {
+            if (clause.is_extension || clause.is_filter_only) && clause.scope_candidates.is_empty() {
                 continue;
             }
-            if !clause.is_extension && clause.keywords.is_empty() {
+            if !clause.is_extension && !clause.is_filter_only && clause.keywords.is_empty() {
                 continue;
             }
             let cf = clause_filters
@@ -1586,7 +1603,9 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
             if !cf.is_passthrough() && !cf.matches_hot_in(read, store, ordinal, hot, Some(name)) {
                 continue;
             }
-            let matched = if clause.is_extension {
+            let matched = if clause.is_filter_only {
+                true
+            } else if clause.is_extension {
                 clause.ext_matcher.as_ref().is_some_and(|m| !hot.is_dir && m.matches(hot.extension))
             } else if clause.is_wildcard {
                 super::pool::with_ascii_buf(|ascii_buf| {
@@ -1594,6 +1613,7 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
                         name,
                         folded,
                         &clause.keywords,
+                        None,
                         clause.multi_and_wildcard,
                         clause.simple_suffix.as_deref(),
                         clause.case_sensitive,
@@ -1618,9 +1638,10 @@ pub(crate) fn search_disjunction_with_filters_sort_and_ctx(
                     all_spans.extend(super::wildcard::find_wildcard_positions(
                         name,
                         &clause.keywords,
+                        None,
                         clause.case_sensitive,
                     ));
-                } else if !clause.is_extension {
+                } else if !clause.is_extension && !clause.is_filter_only {
                     let kw_refs: Vec<(&str, &str)> = clause
                         .kw_prepared
                         .iter()

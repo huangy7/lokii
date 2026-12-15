@@ -27,7 +27,7 @@ pub(crate) fn has_glob_meta(s: &str) -> bool {
 /// 进入提取前先执行 Unicode NFC 与繁简/大小写折叠，避免 NFD 字符先入签名造成假阴性剪枝。
 pub(crate) fn required_signature_for_glob(pattern: &str) -> NameSignature {
     let folded = crate::cjk::fold_cow(pattern);
-    if folded.contains('[') || folded.contains('{') || folded.contains('\\') {
+    if folded.starts_with('!') || folded.contains('[') || folded.contains('{') || folded.contains('\\') {
         return NameSignature::default();
     }
     let mut sig = NameSignature::default();
@@ -49,6 +49,7 @@ pub(crate) fn matches_wildcard_terms(
     name: &str,
     folded: Option<&str>,
     patterns: &[String],
+    quoted: Option<&[bool]>,
     multi_and_mode: bool,
     simple_suffix: Option<&str>,
     case_sensitive: bool,
@@ -109,8 +110,9 @@ pub(crate) fn matches_wildcard_terms(
         std::borrow::Cow::Borrowed(std::str::from_utf8(ascii_buf).unwrap_or(name))
     };
     let target_str = target.as_ref();
-    patterns.iter().all(|pat| {
-        if has_glob_meta(pat) {
+    patterns.iter().enumerate().all(|(idx, pat)| {
+        let is_quoted = quoted.and_then(|q| q.get(idx).copied()).unwrap_or(false);
+        if !is_quoted && has_glob_meta(pat) {
             glob_match(pat, target_str)
         } else {
             target_str.contains(pat.as_str())
@@ -123,6 +125,7 @@ pub(crate) fn matches_wildcard_terms(
 pub(crate) fn find_wildcard_positions(
     orig_name: &str,
     patterns: &[String],
+    quoted: Option<&[bool]>,
     case_sensitive: bool,
 ) -> Vec<(usize, usize)> {
     if orig_name.is_empty() || patterns.is_empty() {
@@ -136,11 +139,12 @@ pub(crate) fn find_wildcard_positions(
     let norm = norm_cow.as_ref();
     let mut spans = Vec::new();
 
-    for pat in patterns {
+    for (idx, pat) in patterns.iter().enumerate() {
         if pat.is_empty() {
             continue;
         }
-        if !has_glob_meta(pat) {
+        let is_quoted = quoted.and_then(|q| q.get(idx).copied()).unwrap_or(false);
+        if is_quoted || !has_glob_meta(pat) {
             if let Some(pos) = norm.find(pat.as_str()) {
                 if let Some(orig_span) =
                     super::map_norm_span_to_orig(orig_name, norm, pos, pos + pat.len())
@@ -418,38 +422,44 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
         .any(|t| !t.quoted && has_glob_meta(t.text.trim()));
     let multi_and_mode = active_tokens.len() > 1 && has_any_glob;
 
-    let patterns: Vec<String> = if multi_and_mode {
+    let (patterns, quoted_flags): (Vec<String>, Vec<bool>) = if multi_and_mode {
         active_tokens
             .iter()
             .map(|t| {
                 let raw = t.text.trim();
-                if case_sensitive {
+                let pat = if case_sensitive {
                     crate::cjk::normalize_and_simplify_cow(raw).into_owned()
                 } else {
                     crate::cjk::fold_str(raw)
-                }
+                };
+                (pat, t.quoted)
             })
-            .collect()
+            .unzip()
     } else {
         let joined = active_tokens
             .iter()
             .map(|t| t.text.trim())
             .collect::<Vec<_>>()
             .join(" ");
-        vec![if case_sensitive {
+        let pat = if case_sensitive {
             crate::cjk::normalize_and_simplify_cow(&joined).into_owned()
         } else {
             crate::cjk::fold_str(&joined)
-        }]
+        };
+        (vec![pat], vec![false])
     };
 
-    let req = patterns.iter().fold(NameSignature::default(), |sig, pat| {
-        sig.union(if multi_and_mode && !has_glob_meta(pat) {
-            NameSignature::from_substring_query(pat)
-        } else {
-            required_signature_for_glob(pat)
-        })
-    });
+    let req = patterns
+        .iter()
+        .enumerate()
+        .fold(NameSignature::default(), |sig, (idx, pat)| {
+            let is_quoted = quoted_flags.get(idx).copied().unwrap_or(false);
+            sig.union(if multi_and_mode && (is_quoted || !has_glob_meta(pat)) {
+                NameSignature::from_substring_query(pat)
+            } else {
+                required_signature_for_glob(pat)
+            })
+        });
 
     // 针对单一纯 `*.ext` 模式（无其他通配符），跳过 `glob_match` 自动机直接做后缀比对（兼容 *.tar.gz 与非 ASCII）
     let simple_suffix = if !multi_and_mode {
@@ -488,8 +498,9 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
         )
     } else {
         let mut best_head: Option<(u8, usize)> = None;
-        for pat in &patterns {
-            if multi_and_mode && !has_glob_meta(pat) {
+        for (idx, pat) in patterns.iter().enumerate() {
+            let is_quoted = quoted_flags.get(idx).copied().unwrap_or(false);
+            if multi_and_mode && (is_quoted || !has_glob_meta(pat)) {
                 continue;
             }
             let Some(first_ch) = pat.chars().next() else {
@@ -533,6 +544,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                         name,
                         folded,
                         &patterns,
+                        Some(&quoted_flags),
                         multi_and_mode,
                         simple_suffix,
                         case_sensitive,
@@ -553,6 +565,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                             name,
                             folded,
                             &patterns,
+                            Some(&quoted_flags),
                             multi_and_mode,
                             simple_suffix,
                             case_sensitive,
@@ -576,6 +589,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                             name,
                             folded,
                             &patterns,
+                            Some(&quoted_flags),
                             multi_and_mode,
                             simple_suffix,
                             case_sensitive,
@@ -602,6 +616,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                             name,
                             folded,
                             &patterns,
+                            Some(&quoted_flags),
                             multi_and_mode,
                             simple_suffix,
                             case_sensitive,
@@ -630,7 +645,8 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                 let view = read
                     .view(crate::compact_index::EntryId(candidate.ordinal))
                     .unwrap();
-                let match_positions = find_wildcard_positions(view.name, &patterns, case_sensitive);
+                let match_positions =
+                    find_wildcard_positions(view.name, &patterns, Some(&quoted_flags), case_sensitive);
                 AdvancedSearchResult {
                     entry: view.materialize(),
                     score: 1.0,
@@ -671,6 +687,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                     name,
                     folded,
                     &patterns,
+                    Some(&quoted_flags),
                     multi_and_mode,
                     simple_suffix,
                     case_sensitive,
@@ -699,6 +716,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                         name,
                         folded,
                         &patterns,
+                        Some(&quoted_flags),
                         multi_and_mode,
                         simple_suffix,
                         case_sensitive,
@@ -728,6 +746,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                         name,
                         folded,
                         &patterns,
+                        Some(&quoted_flags),
                         multi_and_mode,
                         simple_suffix,
                         case_sensitive,
@@ -762,6 +781,7 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
                         name,
                         folded,
                         &patterns,
+                        Some(&quoted_flags),
                         multi_and_mode,
                         simple_suffix,
                         case_sensitive,
@@ -781,7 +801,8 @@ pub(crate) fn search_index_tokens_with_sort_and_ctx(
             let view = read
                 .view(crate::compact_index::EntryId(candidate.ordinal))
                 .unwrap();
-            let match_positions = find_wildcard_positions(view.name, &patterns, case_sensitive);
+            let match_positions =
+                find_wildcard_positions(view.name, &patterns, Some(&quoted_flags), case_sensitive);
             AdvancedSearchResult {
                 entry: view.materialize(),
                 score: candidate.score.to_f64(),

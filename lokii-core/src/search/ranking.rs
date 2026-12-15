@@ -218,6 +218,18 @@ impl BaseNameScore {
         }
     }
 
+    /// 供完整路径通道 2b 目录上界估算使用：涵盖 `.app` 包加分与最小长度惩罚，避免目录剪枝提前截断深层 `.app`。
+    #[inline]
+    pub fn for_hybrid_parent_name_upper(parent_word_boundary: bool, name_bonus: i64) -> Self {
+        Self {
+            tier: MatchTier::Fuzzy,
+            sub_tier: if parent_word_boundary { 2 } else { 1 },
+            name_sub: name_bonus.clamp(-5_000, 30_000),
+            is_app_bundle_name: true,
+            is_name_hidden: false,
+        }
+    }
+
     /// 计算该唯一名在当前筛选条件下的全局最高可能分（上界），用于扫描记录桶前安全跳过。
     ///
     /// 上界条件证明：

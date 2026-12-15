@@ -5,6 +5,7 @@ import AppKit
 final class MatchPathButton: InlinePillButton {
     override var buttonText: String { "/" }
     override var labelFont: NSFont { .monospacedSystemFont(ofSize: 11, weight: .semibold) }
+    override var slashReversed: Bool { true }
 
     override func tooltipText(for state: VisualState) -> String {
         switch state {
