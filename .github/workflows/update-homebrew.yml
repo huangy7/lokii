@@ -19,7 +19,8 @@ on:
 
 jobs:
   update-cask:
-    runs-on: macos-latest
+    # 更新 Cask 只需要下载、计算校验值与提交文本，可避开 macOS runner 的容量限制。
+    runs-on: ubuntu-latest
     steps:
       - name: Extract version
         id: get_version
@@ -44,8 +45,8 @@ jobs:
       - name: Calculate SHA256 checksums
         id: calc_sha
         run: |
-          ARM_SHA=$(shasum -a 256 "Lokii-arm64.dmg" | awk '{print $1}')
-          INTEL_SHA=$(shasum -a 256 "Lokii-x86_64.dmg" | awk '{print $1}')
+          ARM_SHA=$(sha256sum "Lokii-arm64.dmg" | awk '{print $1}')
+          INTEL_SHA=$(sha256sum "Lokii-x86_64.dmg" | awk '{print $1}')
           echo "arm_sha=$ARM_SHA" >> $GITHUB_OUTPUT
           echo "intel_sha=$INTEL_SHA" >> $GITHUB_OUTPUT
 
