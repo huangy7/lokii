@@ -951,4 +951,61 @@ mod tests {
             PrimaryScopeAction::PruneOnly
         );
     }
+
+    #[test]
+    fn test_primary_and_volume_scope_diff_on_wildcard_exclude_changes() {
+        let old = PrimaryScopeSnapshot {
+            schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
+            primary_roots: vec!["/Users/dev/Documents".into()],
+            shallow_app_roots: vec![],
+            exclude_paths: vec![],
+            excluded_mount_roots: vec![],
+            exclude: vec!["node_modules".into()],
+            include_hidden: false,
+            exclude_sensitive: true,
+            sensitive_names: vec![],
+            has_fda: true,
+        };
+
+        let mut added_glob = old.clone();
+        added_glob.exclude.push("~$*".into());
+        assert_eq!(
+            diff_primary_scope_with(&old, &added_glob, &[], |_| true),
+            PrimaryScopeAction::PruneOnly
+        );
+        assert_eq!(
+            diff_primary_scope_with(&added_glob, &old, &[], |_| true),
+            PrimaryScopeAction::FullRebuild
+        );
+
+        let policy = crate::filter::CompiledFilter::from_primary_snapshot(&added_glob);
+        assert_eq!(
+            policy.evaluate(Path::new("/Users/dev/Documents/~$Budget.xlsx"), false),
+            crate::filter::ScopeDecision::HardDrop,
+            "PruneOnly pass with updated snapshot policy must drop `~$*` entries"
+        );
+        assert_eq!(
+            policy.evaluate(Path::new("/Users/dev/Documents/Budget.xlsx"), false),
+            crate::filter::ScopeDecision::IndexNormally
+        );
+
+        let vol_old = VolumeScopeSnapshot {
+            schema_version: VOLUME_SCOPE_SCHEMA_VERSION,
+            exclude_subpaths: vec![],
+            exclude: vec!["node_modules".into()],
+            include_hidden: false,
+            exclude_sensitive: true,
+            sensitive_names: vec![],
+        };
+        let mut vol_added = vol_old.clone();
+        vol_added.exclude.push("~$*".into());
+        assert_eq!(
+            diff_volume_scope(&vol_old, &vol_added, false),
+            VolumeScopeAction::PruneOnly
+        );
+        assert!(matches!(
+            diff_volume_scope(&vol_added, &vol_old, false),
+            VolumeScopeAction::FullRebuild { .. }
+        ));
+    }
 }
