@@ -56,6 +56,7 @@ final class FloatingSearchWindowController: NSWindowController {
     private let filterCoordinator = FilterQuerySyncCoordinator()
     let recentSearchDropdownController = RecentSearchDropdownController()
     private var isFilterBarExpanded = false
+    private var needsSearchRefreshOnShow = false
 
     private let topDivider = FloatingBarHairlineDividerView()
     private let inlineFilterBar = FloatingInlineFilterBarView()
@@ -181,6 +182,13 @@ final class FloatingSearchWindowController: NSWindowController {
         }
 
         super.showWindow(nil)
+        if needsSearchRefreshOnShow {
+            needsSearchRefreshOnShow = false
+            let query = searchField.stringValue
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                performSearch(query: query)
+            }
+        }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         focusSearchField(selectAll: !searchField.stringValue.isEmpty)
@@ -283,6 +291,7 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     private func resetToCollapsedIdleState(animate: Bool) {
+        needsSearchRefreshOnShow = false
         session.invalidate()
         scrollSnapWorkItem?.cancel()
         session.adoptQuery("")
@@ -1044,6 +1053,7 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     private func performSearch(query: String, debounce: Bool = false) {
+        needsSearchRefreshOnShow = false
         session.run(session.request(for: query), debounce: debounce) { [weak self] response in
             guard let self else { return }
             self.results = response.results
@@ -1162,8 +1172,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
         let rawQuery = searchField.stringValue
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasPathSyntax = SearchSession.hasPathSyntax(query: rawQuery, mode: session.mode)
-        let isMultiWordNonSlash = !hasPathSyntax && trimmed.split(whereSeparator: \.isWhitespace).count >= 2
+        let isMultiWord = trimmed.split(whereSeparator: \.isWhitespace).count >= 2
 
         if session.mode == .fuzzy {
             emptyStateView.apply(.init(
@@ -1179,7 +1188,7 @@ final class FloatingSearchWindowController: NSWindowController {
             return
         }
 
-        if session.matchPath || hasPathSyntax {
+        if session.matchPath {
             emptyStateView.apply(.init(
                 symbolName: "magnifyingglass",
                 title: L("floatingBar.noMatches"),
@@ -1193,7 +1202,7 @@ final class FloatingSearchWindowController: NSWindowController {
             return
         }
 
-        if isMultiWordNonSlash {
+        if isMultiWord {
             emptyStateView.apply(.init(
                 symbolName: "magnifyingglass",
                 title: L("floatingBar.noMatches"),
@@ -1423,17 +1432,47 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    @objc private func onMatchPathDidChange(_ notification: Notification) {
-        guard notification.object as AnyObject !== session else { return }
-        session.syncMatchPathFromStore()
+    var isMatchPathEffectivelyActive: Bool {
+        session.matchPath && session.mode != .fuzzy
+    }
+
+    func toggleMatchPathFromExternalMenu() {
+        session.toggleMatchPath()
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
         updateMatchPathButtonState()
+        let query = searchField.stringValue
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
         if window?.isVisible == true {
-            let query = searchField.stringValue
-            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                performSearch(query: query)
-            }
+            needsSearchRefreshOnShow = false
+            performSearch(query: query)
+        } else {
+            needsSearchRefreshOnShow = true
+        }
+    }
+
+    @objc private func onMatchPathDidChange(_ notification: Notification) {
+        guard notification.object as AnyObject !== session else { return }
+        let prevMode = session.mode
+        let changed = session.syncMatchPathFromStore()
+        updateFuzzyModeButtonState()
+        updateRegexModeButtonState()
+        updateMatchPathButtonState()
+        guard (changed || prevMode != session.mode),
+              (session.mode != .fuzzy || prevMode == .fuzzy) else {
+            return
+        }
+        let query = searchField.stringValue
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        if window?.isVisible == true {
+            needsSearchRefreshOnShow = false
+            performSearch(query: query)
+        } else {
+            needsSearchRefreshOnShow = true
         }
     }
 

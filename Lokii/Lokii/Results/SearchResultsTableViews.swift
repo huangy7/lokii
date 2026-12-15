@@ -146,10 +146,23 @@ struct AbbreviatedHomePath {
     /// 将原绝对路径上的 UTF-8 字节区间重映射到展示串上；若区间起点落在被缩写的前缀内则返回 nil。
     func displayRange(for range: FfiMatchRange) -> (start: Int, end: Int)? {
         let start = Int(range.start)
-        guard start >= prefixBytes else { return nil }
-        // '~' 占 1 字节，故整体前移 (prefixBytes - 1)；prefixBytes 为 0 时位移取 0
-        let shift = max(prefixBytes - 1, 0)
-        return (start - shift, Int(range.end) - shift)
+        let end = Int(range.end)
+        guard end > start else { return nil }
+        let maxBytes = display.utf8.count
+        if prefixBytes == 0 {
+            let clampedStart = min(start, maxBytes)
+            let clampedEnd = min(end, maxBytes)
+            return clampedEnd > clampedStart ? (clampedStart, clampedEnd) : nil
+        }
+        let shift = prefixBytes - 1
+        if start >= prefixBytes {
+            let mappedStart = min(start - shift, maxBytes)
+            let mappedEnd = min(end - shift, maxBytes)
+            return mappedEnd > mappedStart ? (mappedStart, mappedEnd) : nil
+        }
+        // Highlight "~" whenever the match overlaps the abbreviated home prefix and extend into the suffix if spanned.
+        let mappedEnd = end <= prefixBytes ? min(1, maxBytes) : min(end - shift, maxBytes)
+        return mappedEnd > 0 ? (0, mappedEnd) : nil
     }
 }
 

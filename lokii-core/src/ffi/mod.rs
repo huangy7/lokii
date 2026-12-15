@@ -436,6 +436,7 @@ impl LokiiCore {
         };
 
         let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let watcher_for_commit = watcher.clone();
         let (post_epoch, unswapped) = match watcher {
             Some(watcher) => match watcher.replace_with_epoch(fresh, checkpoint, snapshot.clone()) {
                 Ok(epoch) => (Some(epoch), None),
@@ -457,6 +458,7 @@ impl LokiiCore {
             post_epoch.unwrap_or_else(|| self.store.mutation_epoch())
         };
 
+        let expected_commit_seq = cache::path_commit_seq(&cache_path);
         drop(guard);
         event_handler.on_index_ready(self.volumes.total_entry_count(&self.store));
         if let Some((staged, file)) = staged {
@@ -464,7 +466,9 @@ impl LokiiCore {
                 eprintln!("[Lokii] index cache save failed: {error}");
             } else {
                 drop(file);
-                match staged.commit_and_open_v7(open_mmap) {
+                match staged.commit_and_open_v7_if(open_mmap, expected_commit_seq, || {
+                    watcher_for_commit.as_ref().is_none_or(|w| w.is_persist_safe())
+                }) {
                     Ok(Some(base)) => {
                         self.store.try_remmap_if_epoch_matches(post_epoch, base);
                     }

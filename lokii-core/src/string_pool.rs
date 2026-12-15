@@ -87,13 +87,61 @@ impl NameSignature {
         }
 
         if (lo & (1u64 << 51)) != 0 {
+            let mut has_ascii_equiv = false;
             for ch in target.chars() {
                 if !ch.is_ascii() {
                     apply_non_ascii_signature_bits(ch, true, &mut lo, &mut hi);
+                    if matches!(ch, 'ſ' | 'ẖ' | 'ǰ' | 'ẗ' | 'ẘ' | 'ẙ') {
+                        has_ascii_equiv = true;
+                    }
+                }
+            }
+            // NFC-stable uppercase+combining sequences (H\u{0331}..Y\u{030A}) compose on lowercasing,
+            // and Unicode simple case-folding maps 'ſ' to 's'. Mirror their ASCII bigram and bit-55
+            // repeat bits here so case-sensitive and regex signature prefiltering stay a true superset.
+            if has_ascii_equiv {
+                let mut eq_prev_folded = 0u8;
+                let mut eq_prev_is_alnum = false;
+                for ch in target.chars() {
+                    let mapped = if ch.is_ascii() {
+                        let lower = (ch as u8).to_ascii_lowercase();
+                        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+                            Some(lower)
+                        } else {
+                            None
+                        }
+                    } else {
+                        match ch {
+                            'ſ' => Some(b's'),
+                            'ẖ' => Some(b'h'),
+                            'ǰ' => Some(b'j'),
+                            'ẗ' => Some(b't'),
+                            'ẘ' => Some(b'w'),
+                            'ẙ' => Some(b'y'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(folded) = mapped {
+                        if folded.is_ascii_lowercase() && eq_prev_is_alnum && eq_prev_folded == folded
+                        {
+                            lo |= 1u64 << 55;
+                        }
+                        if eq_prev_is_alnum {
+                            let bucket = bigram_bucket(eq_prev_folded, folded);
+                            if bucket < 8 {
+                                lo |= 1u64 << (56 + bucket);
+                            } else {
+                                hi |= 1u64 << (26 + (bucket - 8));
+                            }
+                        }
+                        eq_prev_folded = folded;
+                        eq_prev_is_alnum = true;
+                    } else {
+                        eq_prev_is_alnum = false;
+                    }
                 }
             }
         }
-
         Self { lo, hi }
     }
 
@@ -105,7 +153,7 @@ impl NameSignature {
     /// 因此这里只要求字符出现位，不要求符号位、相邻二元组与词首位。
     #[inline]
     pub fn from_fuzzy_query(query: &str) -> Self {
-        let norm = crate::cjk::normalize_and_simplify_cow(query);
+        let norm = crate::cjk::fold_cow(query);
         let mut lo = 0u64;
         let mut unused_hi = 0u64;
         for ch in norm.chars() {
@@ -176,7 +224,6 @@ impl NameSignature {
                 }
             }
         }
-
         Self { lo, hi }
     }
 

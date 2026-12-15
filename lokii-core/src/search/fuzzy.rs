@@ -669,15 +669,19 @@ fn search_index_tokens_inner(
                 let name_norm = crate::cjk::normalize_and_simplify_cow(view.name);
                 let haystack = Utf32Str::new(&name_norm, buffer);
                 indices.clear();
-                pattern.indices(haystack, matcher, &mut indices);
-                let positions = if !indices.is_empty() || case_sensitive {
+                let matched_norm = pattern.indices(haystack, matcher, &mut indices).is_some();
+                let positions = if matched_norm || case_sensitive {
+                    indices.sort_unstable();
+                    indices.dedup();
                     map_fuzzy_indices_to_orig(view.name, &name_norm, haystack, &indices)
                 } else {
-                    // 极少数特殊大小写折叠字符（如 'İ'）在折叠串命中后回退至折叠串反投影高亮
+                    // 极少数特殊大小写折叠字符（如 'İ'、'Ł'）在折叠串命中后回退至折叠串反投影高亮
                     let name_folded = crate::cjk::fold_cow(view.name);
                     let folded_haystack = Utf32Str::new(&name_folded, buffer);
                     indices.clear();
                     pattern.indices(folded_haystack, matcher, &mut indices);
+                    indices.sort_unstable();
+                    indices.dedup();
                     map_fuzzy_indices_to_orig(view.name, &name_folded, folded_haystack, &indices)
                 };
                 let result = AdvancedSearchResult {

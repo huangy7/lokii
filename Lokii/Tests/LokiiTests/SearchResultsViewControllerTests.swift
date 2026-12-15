@@ -1300,4 +1300,17 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeHide + 1)
         XCTAssertEqual(mockDelegate.serverSortCalls.last, .relevance)
     }
+
+    func testAbbreviatedHomePathDisplayRangeSpansPrefixAndSuffix() {
+        let abbr = AbbreviatedHomePath(display: "~/Desktop", prefixBytes: 12)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 0, end: 12))?.start, 0)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 0, end: 12))?.end, 1)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 0, end: 20))?.start, 0)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 0, end: 20))?.end, 9)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 7, end: 20))?.start, 0)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 7, end: 20))?.end, 9)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 13, end: 20))?.start, 2)
+        XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 13, end: 20))?.end, 9)
+        XCTAssertNil(abbr.displayRange(for: FfiMatchRange(start: 12, end: 12)))
+    }
 }

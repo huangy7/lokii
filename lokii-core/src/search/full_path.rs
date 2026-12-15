@@ -81,10 +81,17 @@ impl SlashVariant {
         name_cs: bool,
         exact_name_alias: bool,
     ) -> Self {
-        let full_needle = if name_prefix.is_empty() {
+        // `full_needle` 在父路径上按 `parent_cs` 校验，因此其名片段必须依 `parent_cs` 折叠，
+        // 避免 Smart Case 下 `name_cs = true` 保留的大写字母在与非 ASCII 父路径小写折叠比较时恒不匹配。
+        let full_name_part = if parent_cs {
+            name_prefix.clone()
+        } else {
+            crate::cjk::fold_cow(&name_prefix).into_owned()
+        };
+        let full_needle = if full_name_part.is_empty() {
             dir_suffix.clone()
         } else {
-            format!("{dir_suffix}{name_prefix}")
+            format!("{dir_suffix}{full_name_part}")
         };
         let slashed_full = if !is_absolute && require_segment_boundary {
             format!("/{full_needle}")
@@ -502,7 +509,11 @@ fn text_equals_needle(text: &str, needle: &str, needle_ascii: bool, case_sensiti
 
 /// 区分“显式瞄准隐藏点文件/隐藏目录”与“仅查询 `.ext` 或复合后缀”的词元，避免 `.rs`/`.tar.gz` 意外豁免隐藏降权。
 #[inline]
-fn is_effective_dot_target(text: &str, read: &CompactIndex) -> bool {
+fn is_effective_dot_target(token: &QueryToken, read: &CompactIndex) -> bool {
+    let text = token.text.as_str();
+    if token.quoted && text.starts_with('.') {
+        return true;
+    }
     if text.contains("/.") {
         return true;
     }
@@ -754,7 +765,7 @@ fn eval_dirs_parallel<T: Copy + Send>(
 fn eval_parent_against_terms(
     parent: &str,
     terms: &[TermSpec],
-    all_mask: u64,
+    _all_mask: u64,
     case_sensitive: bool,
 ) -> (DirTermEval, bool) {
     let mut matched_mask = 0u64;
@@ -784,7 +795,8 @@ fn eval_parent_against_terms(
                     if v.is_direct_in_parent(parent) {
                         full_direct = true;
                     }
-                } else if v.matches_parent_boundary(parent) {
+                }
+                if v.matches_parent_boundary(parent) {
                     boundary_matched = true;
                 }
             }
@@ -793,23 +805,22 @@ fn eval_parent_against_terms(
                 if full_direct {
                     direct_hit = true;
                 }
-            } else if boundary_matched {
+            }
+            if boundary_matched {
                 boundary_mask |= bit;
                 direct_hit = true;
             }
         }
     }
 
-    let full_hit = matched_mask == all_mask && all_mask != 0;
-    // 全词元已在祖先段命中且当前末段未再直接命中时，所有更深后代均为祖先命中，可直接整棵子树 O(1) 继承。
-    let inherit_subtree = full_hit && !direct_hit && parent.len() > 1;
+    // 不对命中的父目录整棵子树做静态继承，确保同名嵌套目录与嵌套跨斜杠边界均按真实末段独立给分。
     (
         DirTermEval {
             matched_mask,
             boundary_mask,
             is_direct: direct_hit,
         },
-        inherit_subtree,
+        false,
     )
 }
 
@@ -1491,7 +1502,8 @@ fn search_scoped_tokens_full_path<'a>(
         .map(|t| crate::cjk::normalize_nfc_cow(&t.text).into_owned())
         .collect();
     let ch1_all_ascii = ch1_keywords.iter().all(|k| k.is_ascii());
-    let ch1_targets_hidden = ranking::keywords_target_hidden(false, &ch1_keywords);
+    let ch1_targets_hidden =
+        ranking::keywords_target_hidden(false, &ch1_keywords) || filter.targets_hidden_scope();
 
     let ch1_kw_folded: Vec<String> = ch1_keywords
         .iter()
@@ -1867,9 +1879,12 @@ pub(super) fn search_substring_full_path<'a>(
     }
 
     // 单纯扩展名查询（如 `.rs`）语义已等价于完整路径，直接走亚毫秒扩展名快路径并维持严格隐藏降权。
-    let is_single_ext = single_extension_exists != Some(false)
-        && super::substring::single_inferred_extension(&content_tokens)
-            .is_some_and(|ext| read.extension_id(&ext).is_some());
+    let single_ext_opt = super::substring::single_inferred_extension(&content_tokens);
+    let is_single_ext = match single_extension_exists {
+        Some(true) => single_ext_opt.is_some(),
+        Some(false) => false,
+        None => single_ext_opt.is_some_and(|ext| read.extension_id(&ext).is_some()),
+    };
     if is_single_ext {
         return super::substring::search_index_tokens_with_sort_and_ctx(
             read,
@@ -1895,7 +1910,8 @@ pub(super) fn search_substring_full_path<'a>(
     let has_any_slash = terms.iter().any(|t| t.has_slash);
     let targets_hidden = content_tokens
         .iter()
-        .any(|t| is_effective_dot_target(&t.text, read));
+        .any(|t| is_effective_dot_target(t, read))
+        || filter.targets_hidden_scope();
 
     // 当存在 `in:<scope>` 作用域且子树记录数可控时，直接沿作用域父目录子树一次完成通道 1 与通道 2，
     // 免除全盘 16 万唯一名表与全盘目录树遍历。
@@ -1998,7 +2014,7 @@ pub(super) fn search_substring_full_path<'a>(
         |parent| eval_parent_against_terms(parent, &terms, all_mask, is_case_sensitive),
     );
 
-    let mut full_dirs: Vec<(u32, bool, usize, bool)> = Vec::new();
+    let mut full_dirs: Vec<(u32, bool, u64, usize, bool)> = Vec::new();
     let mut partial_dirs: Vec<(u32, DirTermEval, usize, bool)> = Vec::new();
     for (pid, ev) in dir_hits {
         if !filter.allows_parent_id(pid) || read.parent_ref_count(pid) == 0 {
@@ -2006,7 +2022,7 @@ pub(super) fn search_substring_full_path<'a>(
         }
         let (depth, is_hidden_parent) = read.parent_meta(pid);
         if ev.matched_mask == all_mask {
-            full_dirs.push((pid, ev.is_direct, depth, is_hidden_parent));
+            full_dirs.push((pid, ev.is_direct, ev.boundary_mask, depth, is_hidden_parent));
         } else if (ev.matched_mask | ev.boundary_mask) != 0 {
             let missing_mask = all_mask & !ev.matched_mask;
             let unresolvable_slash = (missing_mask & slash_mask & !ev.boundary_mask) != 0;
@@ -2160,17 +2176,32 @@ pub(super) fn search_substring_full_path<'a>(
 
     // 3b. 通道 2b：全词元已在父路径命中的目录展开（按目录理论分上界单调降序排列，严格支持早停）。
     let multi_term = terms.len() > 1;
-    let mut full_dirs_ranked: Vec<(RankScore, u32, bool, usize, bool)> = full_dirs
+    let mut full_dirs_ranked: Vec<(RankScore, u32, bool, u64, usize, bool)> = full_dirs
         .into_iter()
-        .map(|(pid, is_direct, depth, is_hidden_parent)| {
-            let dir_upper = if multi_term {
+        .map(|(pid, is_direct, boundary_mask, depth, is_hidden_parent)| {
+            let dir_upper = if boundary_mask != 0 {
+                let base_ub = if !multi_term {
+                    BaseNameScore::for_tier_only("a.app", MatchTier::FullExact, 0)
+                } else {
+                    BaseNameScore::for_hybrid_parent_name_upper(true, 64 * 120)
+                };
+                ranking::score_record_with_meta(
+                    base_ub,
+                    true,
+                    depth,
+                    is_hidden_parent,
+                    &rank_ctx,
+                    targets_hidden,
+                    PATH_BONUS_DIRECT,
+                )
+            } else if multi_term {
                 let extra = if is_direct {
                     PATH_BONUS_DIRECT
                 } else {
                     PATH_BONUS_ANCESTOR
                 };
                 ranking::score_record_with_meta(
-                    BaseNameScore::for_hybrid_parent_name("a", is_direct, 64 * 120),
+                    BaseNameScore::for_hybrid_parent_name_upper(is_direct, 64 * 120),
                     true,
                     depth,
                     is_hidden_parent,
@@ -2189,7 +2220,7 @@ pub(super) fn search_substring_full_path<'a>(
                     &rank_ctx,
                 )
             };
-            (dir_upper, pid, is_direct, depth, is_hidden_parent)
+            (dir_upper, pid, is_direct, boundary_mask, depth, is_hidden_parent)
         })
         .collect();
     if sort == SearchSort::Relevance {
@@ -2287,7 +2318,7 @@ pub(super) fn search_substring_full_path<'a>(
             }
         }
     } else {
-        for &(dir_upper, pid, is_direct, depth, is_hidden_parent) in &full_dirs_ranked {
+        for &(dir_upper, pid, is_direct, boundary_mask, depth, is_hidden_parent) in &full_dirs_ranked {
             if ch1_worst_score_f64.is_some_and(|w| dir_upper.to_f64() < w) {
                 break;
             }
@@ -2317,7 +2348,33 @@ pub(super) fn search_substring_full_path<'a>(
                         }
                     }
                 }
-                let score = if partial_name_match_len > 0 {
+                let boundary_hit = if boundary_mask != 0 {
+                    check_missing_terms_in_name(
+                        read,
+                        hot,
+                        name,
+                        &terms,
+                        boundary_mask,
+                        boundary_mask,
+                        is_case_sensitive,
+                    )
+                } else {
+                    None
+                };
+                let score = if let Some((b_len, single_slash_exact)) = boundary_hit {
+                    score_channel2a_hit(
+                        &terms,
+                        name,
+                        hot,
+                        depth,
+                        is_hidden_parent,
+                        true,
+                        b_len + partial_name_match_len,
+                        single_slash_exact,
+                        targets_hidden,
+                        &rank_ctx,
+                    )
+                } else if partial_name_match_len > 0 {
                     let coverage_bonus = (partial_name_match_len.min(64) as i64) * 120;
                     let extra = if is_direct {
                         PATH_BONUS_DIRECT
@@ -2657,6 +2714,72 @@ fn compile_path_glob_regex(pat: &str, case_sensitive: bool) -> Option<regex::Reg
         .ok()
 }
 
+/// 分别为父目录段与文件名段应用独立大小写策略编译完整路径通配符正则，
+/// 避免 Smart Case 下目录段小写展开后被文件名敏感标志连带锁死。
+fn compile_split_path_glob_regex(
+    dir_glob: &str,
+    name_glob: &str,
+    dir_cs: bool,
+    name_cs: bool,
+) -> Option<(regex::Regex, bool)> {
+    if dir_cs == name_cs {
+        let joined = if dir_glob == "/" {
+            format!("/{name_glob}")
+        } else {
+            format!("{dir_glob}/{name_glob}")
+        };
+        return compile_path_glob_regex(&joined, dir_cs).map(|re| (re, false));
+    }
+    let mut name_body = String::with_capacity(name_glob.len() * 2);
+    glob_body_to_regex(name_glob, &mut name_body);
+    let mut re_str = String::with_capacity(dir_glob.len() * 2 + name_body.len() + 24);
+    re_str.push('^');
+    if dir_glob == "/" {
+        re_str.push('/');
+    } else {
+        // Translate the trailing `/` together with `dir_glob` so `**/src/**` compiles to `(?:.*/)?src/(?:.*/)?`
+        // rather than `**/` followed by a mandatory literal `/`.
+        let dir_with_slash = format!("{dir_glob}/");
+        let mut dir_body = String::with_capacity(dir_with_slash.len() * 2);
+        glob_body_to_regex(&dir_with_slash, &mut dir_body);
+        if dir_cs {
+            re_str.push_str(&dir_body);
+        } else {
+            re_str.push_str("(?i:");
+            re_str.push_str(&dir_body);
+            re_str.push(')');
+        }
+    }
+    if name_cs {
+        re_str.push_str(&name_body);
+    } else {
+        re_str.push_str("(?i:");
+        re_str.push_str(&name_body);
+        re_str.push(')');
+    }
+    re_str.push('$');
+    RegexBuilder::new(&re_str)
+        .case_insensitive(false)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+        .map(|re| (re, true))
+}
+
+fn compile_dir_subtree_glob_regex(dir_pat: &str, case_sensitive: bool) -> Option<regex::Regex> {
+    if dir_pat == "/" {
+        return compile_path_glob_regex("/**", case_sensitive);
+    }
+    let mut dir_body = String::with_capacity(dir_pat.len() * 2);
+    glob_body_to_regex(dir_pat, &mut dir_body);
+    let re_str = format!("^(?:{dir_body})(?:/.*)?$");
+    RegexBuilder::new(&re_str)
+        .case_insensitive(!case_sensitive)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
+}
+
 #[inline]
 fn regex_glob_matches_text(re: &regex::Regex, text: &str, case_sensitive: bool) -> bool {
     if text.is_ascii() {
@@ -2756,8 +2879,10 @@ fn expand_wildcard_token_patterns(
 }
 
 struct WildTerm {
-    /// `(full_glob_re, dir_glob_re, name_glob, dir_cs, full_pat)`，支持单通配符的多别名展开变体。
+    /// `(full_glob_re, dir_glob_re, name_glob, dir_cs, full_re_exact_text)`，支持单通配符的多别名展开变体。
     variants: Vec<WildVariant>,
+    /// 不含通配元字符或被引号保护的含 `/` 词元直接复用 `TermSpec` 语义。
+    slash_spec: Option<TermSpec>,
     pat: String,
     has_glob: bool,
     has_slash: bool,
@@ -2769,6 +2894,7 @@ struct WildVariant {
     dir_glob_re: Option<regex::Regex>,
     name_glob: Option<String>,
     dir_cs: bool,
+    full_re_exact_text: bool,
 }
 
 impl WildTerm {
@@ -2778,10 +2904,27 @@ impl WildTerm {
         explicit_lock: bool,
         shard_drift: Option<(&str, &str)>,
     ) -> Option<Self> {
+        let raw_trimmed = token.text.trim();
+        if raw_trimmed.is_empty() {
+            return None;
+        }
+        if raw_trimmed.contains('/') && (token.quoted || !super::wildcard::has_glob_meta(raw_trimmed)) {
+            let spec = TermSpec::from_token(token, is_case_sensitive, explicit_lock, shard_drift)?;
+            return Some(Self {
+                variants: Vec::new(),
+                slash_spec: Some(spec),
+                pat: raw_trimmed.to_string(),
+                has_glob: false,
+                has_slash: true,
+                required_lit: None,
+            });
+        }
+
         let expanded = expand_wildcard_token_patterns(token, is_case_sensitive, explicit_lock, shard_drift);
         let (first_pat, _) = expanded.first()?.clone();
         let has_slash = first_pat.contains('/');
         let has_glob = super::wildcard::has_glob_meta(&first_pat);
+        let user_has_double_star = !token.quoted && raw_trimmed.contains("**");
         let required_lit = if !has_slash && has_glob && !first_pat.contains(['[', '{', '\\']) {
             first_pat
                 .split(['*', '?'])
@@ -2794,38 +2937,105 @@ impl WildTerm {
 
         let mut variants = Vec::with_capacity(expanded.len());
         for (p, dir_cs) in expanded {
-            let full_glob = if has_slash {
-                to_full_path_slash_glob(&p)
-            } else {
-                p
-            };
-            let full_glob_re = if has_slash {
-                compile_path_glob_regex(&full_glob, if dir_cs { true } else { is_case_sensitive })
-            } else {
-                None
-            };
-            let (dir_glob_re, name_glob) =
-                if has_slash && !full_glob.contains("**") && !full_glob.ends_with('/') {
-                    if let Some((d, n)) = full_glob.rsplit_once('/') {
-                        // 根级单斜杠通配符（如 `/*.md`、`/*`）：`d == ""` 应匹配根目录 `"/"`，而非 `""`
-                        let dir_pat = if d.is_empty() { "/" } else { d };
-                        (compile_path_glob_regex(dir_pat, dir_cs), Some(n.to_string()))
+            if !has_slash {
+                variants.push(WildVariant {
+                    full_glob_re: None,
+                    dir_glob_re: None,
+                    name_glob: None,
+                    dir_cs,
+                    full_re_exact_text: false,
+                });
+                continue;
+            }
+            if !user_has_double_star && p.ends_with('/') {
+                let dir_trimmed = p.trim_end_matches('/');
+                let dir_pat = if dir_trimmed.is_empty() {
+                    "/".to_string()
+                } else if dir_trimmed.starts_with('/') || dir_trimmed.starts_with("**/") {
+                    dir_trimmed.to_string()
+                } else {
+                    format!("**/{dir_trimmed}")
+                };
+                let full_glob = to_full_path_slash_glob(&p);
+                let full_glob_re = compile_path_glob_regex(&full_glob, dir_cs);
+                let dir_glob_re = compile_dir_subtree_glob_regex(&dir_pat, dir_cs);
+                variants.push(WildVariant {
+                    full_glob_re,
+                    dir_glob_re,
+                    name_glob: None,
+                    dir_cs,
+                    full_re_exact_text: false,
+                });
+            } else if !user_has_double_star {
+                if let Some((d, n)) = p.rsplit_once('/') {
+                    let dir_pat = if d.is_empty() {
+                        "/".to_string()
+                    } else if d.starts_with('/') || d.starts_with("**/") {
+                        d.to_string()
                     } else {
-                        (None, None)
+                        format!("**/{d}")
+                    };
+                    let dir_glob_re = compile_path_glob_regex(&dir_pat, dir_cs);
+                    let (full_glob_re, full_re_exact_text) =
+                        match compile_split_path_glob_regex(&dir_pat, n, dir_cs, is_case_sensitive) {
+                            Some((re, exact_text)) => (Some(re), exact_text),
+                            None => (None, false),
+                        };
+                    variants.push(WildVariant {
+                        full_glob_re,
+                        dir_glob_re,
+                        name_glob: Some(n.to_string()),
+                        dir_cs,
+                        full_re_exact_text,
+                    });
+                } else {
+                    let full_glob = to_full_path_slash_glob(&p);
+                    let full_glob_re = compile_path_glob_regex(
+                        &full_glob,
+                        if dir_cs { true } else { is_case_sensitive },
+                    );
+                    variants.push(WildVariant {
+                        full_glob_re,
+                        dir_glob_re: None,
+                        name_glob: None,
+                        dir_cs,
+                        full_re_exact_text: false,
+                    });
+                }
+            } else {
+                let full_glob = to_full_path_slash_glob(&p);
+                let (full_glob_re, full_re_exact_text) = if !full_glob.ends_with('/') {
+                    if let Some((d, n)) = full_glob.rsplit_once('/') {
+                        let dir_pat = if d.is_empty() { "/" } else { d };
+                        match compile_split_path_glob_regex(dir_pat, n, dir_cs, is_case_sensitive) {
+                            Some((re, exact_text)) => (Some(re), exact_text),
+                            None => (None, false),
+                        }
+                    } else {
+                        (
+                            compile_path_glob_regex(
+                                &full_glob,
+                                if dir_cs { true } else { is_case_sensitive },
+                            ),
+                            false,
+                        )
                     }
                 } else {
-                    (None, None)
+                    (compile_path_glob_regex(&full_glob, dir_cs), false)
                 };
-            variants.push(WildVariant {
-                full_glob_re,
-                dir_glob_re,
-                name_glob,
-                dir_cs,
-            });
+                variants.push(WildVariant {
+                    full_glob_re,
+                    dir_glob_re: None,
+                    name_glob: None,
+                    dir_cs,
+                    full_re_exact_text,
+                });
+            }
         }
 
         Some(Self {
             variants,
+            slash_spec: None,
             pat: first_pat,
             has_glob,
             has_slash,
@@ -2835,16 +3045,28 @@ impl WildTerm {
 
     #[inline]
     fn can_prune_by_dir(&self) -> bool {
-        !self.has_slash || self.variants.iter().all(|v| v.dir_glob_re.is_some())
+        !self.has_slash
+            || self.slash_spec.is_some()
+            || self.variants.iter().all(|v| v.dir_glob_re.is_some())
     }
 
     #[inline]
     fn matches_full_path(&self, full_path: &str, name: &str, parent: &str, is_case_sensitive: bool) -> bool {
+        if let Some(ref spec) = self.slash_spec {
+            return spec.slash_variants.iter().any(|v| {
+                v.matches_parent_full(parent)
+                    || (v.matches_parent_boundary(parent) && v.matches_name_boundary(name))
+            });
+        }
         if self.has_slash {
             self.variants.iter().any(|v| {
-                v.full_glob_re
-                    .as_ref()
-                    .is_some_and(|re| regex_glob_matches_text(re, full_path, v.dir_cs || is_case_sensitive))
+                v.full_glob_re.as_ref().is_some_and(|re| {
+                    regex_glob_matches_text(
+                        re,
+                        full_path,
+                        v.full_re_exact_text || v.dir_cs || is_case_sensitive,
+                    )
+                })
             })
         } else if self.has_glob {
             glob_matches_text(&self.pat, name, is_case_sensitive)
@@ -2900,9 +3122,13 @@ pub(super) fn search_wildcard_full_path<'a>(
     }
 
     let has_slash_pat = patterns.iter().any(|p| p.contains('/'));
-    let targets_hidden = patterns
-        .iter()
-        .any(|p| is_effective_wildcard_dot_target(p, read));
+    let targets_hidden = content_tokens.iter().any(|t| {
+        (t.quoted && t.text.starts_with('.'))
+            || is_effective_wildcard_dot_target(
+                &prepare_wildcard_pattern(&t.text, is_case_sensitive),
+                read,
+            )
+    }) || filter.targets_hidden_scope();
 
     let wild_terms: Vec<WildTerm> = content_tokens
         .iter()
@@ -2990,7 +3216,30 @@ pub(super) fn search_wildcard_full_path<'a>(
                 let disp = parent_display(parent);
                 for (i, w) in wild_terms.iter().enumerate() {
                     let bit = 1u64 << i;
-                    if !w.has_slash {
+                    if let Some(ref spec) = w.slash_spec {
+                        let mut full_matched = false;
+                        let mut full_direct = false;
+                        let mut boundary_matched = false;
+                        for v in &spec.slash_variants {
+                            if v.matches_parent_full(parent) {
+                                full_matched = true;
+                                if v.is_direct_in_parent(parent) {
+                                    full_direct = true;
+                                }
+                            }
+                            if v.matches_parent_boundary(parent) {
+                                boundary_matched = true;
+                            }
+                        }
+                        if full_matched {
+                            matched_mask |= bit;
+                            direct |= full_direct;
+                        }
+                        if boundary_matched {
+                            boundary_mask |= bit;
+                            direct = true;
+                        }
+                    } else if !w.has_slash {
                         let (m, d) = if w.has_glob {
                             if let Some(ref lit) = w.required_lit {
                                 if !text_contains_needle(
@@ -3031,19 +3280,22 @@ pub(super) fn search_wildcard_full_path<'a>(
                             .as_ref()
                             .is_some_and(|d_re| regex_glob_matches_text(d_re, disp, v.dir_cs))
                     }) {
-                        boundary_mask |= bit;
-                        direct = true;
+                        if w.variants.iter().any(|v| v.name_glob.is_none()) {
+                            matched_mask |= bit;
+                            direct = true;
+                        } else {
+                            boundary_mask |= bit;
+                            direct = true;
+                        }
                     }
                 }
-                let full_hit = matched_mask == all_mask && all_mask != 0;
-                let inherit = full_hit && !direct && parent.len() > 1 && !has_slash_pat;
                 (
                     DirTermEval {
                         matched_mask,
                         boundary_mask,
                         is_direct: direct,
                     },
-                    inherit,
+                    false,
                 )
             },
         );
@@ -3093,7 +3345,15 @@ pub(super) fn search_wildcard_full_path<'a>(
                         if (missing & bit) == 0 {
                             continue;
                         }
-                        let ok = if w.has_slash {
+                        let ok = if let Some(ref spec) = w.slash_spec {
+                            (ev.boundary_mask & bit) != 0 && {
+                                let p_cow = read.record_parent_cow_hot(hot);
+                                spec.slash_variants.iter().any(|v| {
+                                    v.matches_parent_boundary(p_cow.as_ref())
+                                        && v.matches_name_boundary(name)
+                                })
+                            }
+                        } else if w.has_slash {
                             let disp = if w.variants.len() > 1 {
                                 Some(read.record_parent_cow_hot(hot))
                             } else {
@@ -3370,10 +3630,32 @@ pub(super) fn search_wildcard_full_path<'a>(
                             };
                             view.path_into(&mut full_buf);
                             let (r_parent, r_name) = split_path(&full_buf);
-                            if !wild_terms
-                                .iter()
-                                .all(|w| w.matches_full_path(&full_buf, r_name, r_parent, is_case_sensitive))
-                            {
+                            let mut alias_full_buf: Option<String> = None;
+                            if !wild_terms.iter().all(|w| {
+                                if w.matches_full_path(&full_buf, r_name, r_parent, is_case_sensitive)
+                                {
+                                    return true;
+                                }
+                                if view.name != r_name {
+                                    if !w.has_slash {
+                                        return w.matches_full_path(
+                                            &full_buf,
+                                            view.name,
+                                            r_parent,
+                                            is_case_sensitive,
+                                        );
+                                    }
+                                    let alt = alias_full_buf
+                                        .get_or_insert_with(|| format!("{r_parent}{}", view.name));
+                                    return w.matches_full_path(
+                                        alt,
+                                        view.name,
+                                        r_parent,
+                                        is_case_sensitive,
+                                    );
+                                }
+                                false
+                            }) {
                                 continue;
                             }
                             if !seen_paths.is_empty() && seen_paths.contains(full_buf.as_str()) {
@@ -3465,10 +3747,19 @@ fn regex_spans_in_text(re: &regex::Regex, text: &str) -> Vec<(usize, usize)> {
     if text.is_empty() {
         return Vec::new();
     }
+    if text.is_ascii() {
+        let spans: Vec<(usize, usize)> = re
+            .find_iter(text)
+            .filter(|m| m.start() < m.end())
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        return merge_highlight_spans(spans, text.len());
+    }
+    let norm = crate::cjk::normalize_nfc_cow(text);
     let spans: Vec<(usize, usize)> = re
-        .find_iter(text)
+        .find_iter(&norm)
         .filter(|m| m.start() < m.end())
-        .map(|m| (m.start(), m.end()))
+        .filter_map(|m| map_norm_span_to_orig(text, &norm, m.start(), m.end()))
         .collect();
     merge_highlight_spans(spans, text.len())
 }
@@ -3630,16 +3921,26 @@ fn parent_can_match_anchor_prefix(
     ci: bool,
 ) -> bool {
     if !ci {
-        if parent.len() >= pref.len() {
-            parent.starts_with(pref)
+        let p_norm = crate::cjk::normalize_nfc_cow(parent);
+        if p_norm.len() >= pref.len() {
+            p_norm.starts_with(pref)
         } else {
-            pref.starts_with(parent)
+            pref.starts_with(p_norm.as_ref())
         }
-    } else if parent.len() >= pref.len() {
-        text_starts_with_needle(parent, pref_folded, pref_ascii, false)
+    } else if parent.is_ascii() && pref_ascii {
+        if parent.len() >= pref.len() {
+            text_starts_with_needle(parent, pref_folded, true, false)
+        } else {
+            let p_fold = crate::cjk::fold_cow(parent);
+            pref_folded.starts_with(p_fold.as_ref())
+        }
     } else {
         let p_fold = crate::cjk::fold_cow(parent);
-        pref_folded.starts_with(p_fold.as_ref())
+        if p_fold.len() >= pref_folded.len() {
+            p_fold.starts_with(pref_folded)
+        } else {
+            pref_folded.starts_with(p_fold.as_ref())
+        }
     }
 }
 
@@ -3652,6 +3953,7 @@ fn eval_regex_raw_paths<'a>(
     seen_paths: &HashSet<String>,
     sort: SearchSort,
     targets_hidden: bool,
+    skip_channel1: bool,
     rank_ctx: &RecordRankContext,
     top_rel: &mut TopK<'a, RankScore>,
     top_sort: &mut TopK<'a, u64>,
@@ -3672,8 +3974,14 @@ fn eval_regex_raw_paths<'a>(
         let Some(raw_path) = view.raw_path() else {
             continue;
         };
-        let matched_raw = re.is_match(raw_path);
-        let matched_name = !matched_raw && re.is_match(view.name);
+        let raw_nfc = crate::cjk::normalize_nfc_cow(raw_path);
+        let matched_raw = re.is_match(&raw_nfc);
+        let matched_name = if matched_raw {
+            false
+        } else {
+            let name_nfc = crate::cjk::normalize_nfc_cow(view.name);
+            re.is_match(&name_nfc)
+        };
         if !matched_raw && !matched_name {
             continue;
         }
@@ -3682,13 +3990,19 @@ fn eval_regex_raw_paths<'a>(
         }
         if sort == SearchSort::Relevance {
             let (depth, is_hidden_parent) = read.record_parent_meta_hot(hot);
-            let overlaps_name = matched_name
-                || re
-                    .find_iter(raw_path)
-                    .any(|m| m.end() > split_path(raw_path).0.len());
+            let overlaps_name = matched_name || {
+                let raw_parent = split_path(raw_path).0;
+                let parent_nfc_len = crate::cjk::normalize_nfc_cow(raw_parent).len();
+                re.find_iter(&raw_nfc).any(|m| m.end() > parent_nfc_len)
+            };
             let score = if overlaps_name {
+                let base = if skip_channel1 {
+                    BaseNameScore::for_tier_only(view.name, MatchTier::Substring, 0)
+                } else {
+                    BaseNameScore::for_hybrid_parent_name(view.name, true, 0)
+                };
                 ranking::score_record_with_meta(
-                    BaseNameScore::for_tier_only(view.name, MatchTier::Substring, 0),
+                    base,
                     hot.is_dir,
                     depth,
                     is_hidden_parent,
@@ -3723,7 +4037,10 @@ pub(super) fn search_regex_full_path(
     is_case_sensitive: bool,
     sort: SearchSort,
 ) -> (Vec<AdvancedSearchResult>, Option<String>) {
-    let raw_pat = pattern.strip_prefix("regex:").unwrap_or(pattern).trim();
+    let raw_pat_cow = crate::cjk::normalize_nfc_cow(
+        pattern.strip_prefix("regex:").unwrap_or(pattern).trim(),
+    );
+    let raw_pat = raw_pat_cow.as_ref();
     if raw_pat.is_empty() || max_results == 0 {
         return (Vec::new(), None);
     }
@@ -3764,12 +4081,17 @@ pub(super) fn search_regex_full_path(
     }
 
     let seen_paths: HashSet<String> = channel1.iter().map(|r| r.entry.path.clone()).collect();
-    let targets_hidden = raw_pat.starts_with(r"\.") || raw_pat.contains(r"/\.");
+    let targets_hidden = raw_pat.starts_with(r"\.")
+        || raw_pat.contains(r"/\.")
+        || filter.targets_hidden_scope();
     let store = read.record_store();
     let can_use_dir_dfs = regex_cannot_match_slash(raw_pat);
 
     if can_use_dir_dfs {
-        if sort == SearchSort::Relevance && channel1.len() >= max_results {
+        if sort == SearchSort::Relevance
+            && channel1.len() >= max_results
+            && read.pool_counts().3 == 0
+        {
             let ch1_worst_f64 = channel1.last().map_or(0.0, |r| r.score);
             let ch2_max_score =
                 ranking::score_path_only_record(true, true, 0, false, targets_hidden, true, &rank_ctx)
@@ -3785,11 +4107,15 @@ pub(super) fn search_regex_full_path(
             |parent| {
                 let disp = parent_display(parent);
                 let last = last_segment(parent);
-                if !last.is_empty() && re.is_match(last) {
-                    return (2u8, false);
+                if !last.is_empty() {
+                    let last_nfc = crate::cjk::normalize_nfc_cow(last);
+                    if re.is_match(&last_nfc) {
+                        return (2u8, false);
+                    }
                 }
-                if re.is_match(disp) {
-                    return (1u8, parent.len() > 1);
+                let disp_nfc = crate::cjk::normalize_nfc_cow(disp);
+                if re.is_match(&disp_nfc) {
+                    return (1u8, false);
                 }
                 (0u8, false)
             },
@@ -3905,6 +4231,7 @@ pub(super) fn search_regex_full_path(
             &seen_paths,
             sort,
             targets_hidden,
+            skip_channel1,
             &rank_ctx,
             &mut top_rel,
             &mut top_sort,
@@ -3944,16 +4271,48 @@ pub(super) fn search_regex_full_path(
     let candidate_pids: Vec<u32> = if let Some(scoped) = filter.collect_scope_parent_ids(read) {
         scoped.into_iter().map(|(pid, _)| pid).collect()
     } else if let Some((ref pref, _, _, _)) = anchor_folded {
-        if let Some(last_slash) = pref.rfind('/').filter(|&idx| idx > 0) {
-            let dir_pref_folded = crate::cjk::fold_str(&pref[..=last_slash]);
-            let mut pids = Vec::new();
-            read.for_each_subtree_parent_folded(&dir_pref_folded, |pid, _| {
-                if filter.allows_parent_id(pid) && read.parent_ref_count(pid) > 0 {
-                    pids.push(pid);
-                }
-            });
-            pids
-        } else if !pref.starts_with('/') {
+        if pref.starts_with('/') {
+            if let Some(last_slash) = pref.rfind('/').filter(|&idx| idx > 0) {
+                let dir_pref_folded = crate::cjk::fold_str(&pref[..=last_slash]);
+                let mut pids = Vec::new();
+                read.for_each_subtree_parent_folded(&dir_pref_folded, |pid, _| {
+                    if filter.allows_parent_id(pid) && read.parent_ref_count(pid) > 0 {
+                        pids.push(pid);
+                    }
+                });
+                pids
+            } else {
+                let (ref raw_p, ref pf, p_ascii, ci) = *anchor_folded.as_ref().unwrap();
+                let hits = eval_dirs_parallel(
+                    read,
+                    |keep: u8| keep != 0,
+                    |parent| {
+                        let ok = parent_can_match_anchor_prefix(parent, raw_p, pf, p_ascii, ci);
+                        let longer = if ci {
+                            if parent.is_ascii() && p_ascii {
+                                parent.len() >= pf.len()
+                            } else {
+                                crate::cjk::fold_cow(parent).len() >= pf.len()
+                            }
+                        } else {
+                            crate::cjk::normalize_nfc_cow(parent).len() >= raw_p.len()
+                        };
+                        if !ok && !parent.is_empty() {
+                            (0u8, true)
+                        } else if ok && longer {
+                            (1u8, true)
+                        } else {
+                            (if ok { 1u8 } else { 0u8 }, false)
+                        }
+                    },
+                );
+                hits.into_iter()
+                    .filter_map(|(pid, _)| {
+                        (filter.allows_parent_id(pid) && read.parent_ref_count(pid) > 0).then_some(pid)
+                    })
+                    .collect()
+            }
+        } else {
             let (ref raw_p, ref pf, p_ascii, ci) = *anchor_folded.as_ref().unwrap();
             let hits = eval_dirs_parallel(
                 read,
@@ -3963,33 +4322,21 @@ pub(super) fn search_regex_full_path(
                         return (1u8, false);
                     }
                     let ok = parent_can_match_anchor_prefix(parent, raw_p, pf, p_ascii, ci);
+                    let longer = if ci {
+                        if parent.is_ascii() && p_ascii {
+                            parent.len() >= pf.len()
+                        } else {
+                            crate::cjk::fold_cow(parent).len() >= pf.len()
+                        }
+                    } else {
+                        crate::cjk::normalize_nfc_cow(parent).len() >= raw_p.len()
+                    };
                     if !ok {
                         (0u8, true)
-                    } else if parent.len() >= raw_p.len() {
+                    } else if longer {
                         (1u8, true)
                     } else {
                         (1u8, false)
-                    }
-                },
-            );
-            hits.into_iter()
-                .filter_map(|(pid, _)| {
-                    (filter.allows_parent_id(pid) && read.parent_ref_count(pid) > 0).then_some(pid)
-                })
-                .collect()
-        } else {
-            let (ref raw_p, ref pf, p_ascii, ci) = *anchor_folded.as_ref().unwrap();
-            let hits = eval_dirs_parallel(
-                read,
-                |keep: u8| keep != 0,
-                |parent| {
-                    let ok = parent_can_match_anchor_prefix(parent, raw_p, pf, p_ascii, ci);
-                    if !ok && !parent.is_empty() {
-                        (0u8, true)
-                    } else if ok && parent.len() >= raw_p.len() {
-                        (1u8, true)
-                    } else {
-                        (if ok { 1u8 } else { 0u8 }, false)
                     }
                 },
             );
@@ -4039,6 +4386,11 @@ pub(super) fn search_regex_full_path(
                             }
                         }
                         let p_len = full_buf.len();
+                        let p_nfc_len = if full_buf.is_ascii() {
+                            p_len
+                        } else {
+                            crate::cjk::normalize_nfc_cow(&full_buf).len()
+                        };
                         let (depth, is_hidden_parent) = read.parent_meta(pid);
                         let (base_s, ov_s) = pcsr.parent_slices(pid);
                         for &ord_u32 in base_s.iter().chain(ov_s.iter()) {
@@ -4052,7 +4404,11 @@ pub(super) fn search_regex_full_path(
                             let name = read.record_name_hot(hot);
                             full_buf.truncate(p_len);
                             full_buf.push_str(name);
-                            let Some(first_m) = re.find(&full_buf) else {
+                            let full_is_ascii = full_buf.is_ascii();
+                            let full_norm = (!full_is_ascii)
+                                .then(|| crate::cjk::normalize_nfc_cow(&full_buf));
+                            let match_target = full_norm.as_deref().unwrap_or(full_buf.as_str());
+                            let Some(first_m) = re.find(match_target) else {
                                 continue;
                             };
                             if !seen_paths.is_empty() && seen_paths.contains(full_buf.as_str()) {
@@ -4062,14 +4418,15 @@ pub(super) fn search_regex_full_path(
                                 continue;
                             };
                             if sort == SearchSort::Relevance {
-                                let overlaps_name = first_m.end() > p_len
-                                    || re.find_iter(&full_buf).any(|m| m.end() > p_len);
+                                let name_threshold = if full_is_ascii { p_len } else { p_nfc_len };
+                                let overlaps_name = first_m.end() > name_threshold
+                                    || re.find_iter(match_target).any(|m| m.end() > name_threshold);
                                 let score = if overlaps_name {
-                                    let base = BaseNameScore::for_tier_only(
-                                        name,
-                                        MatchTier::Substring,
-                                        0,
-                                    );
+                                    let base = if skip_channel1 {
+                                        BaseNameScore::for_tier_only(name, MatchTier::Substring, 0)
+                                    } else {
+                                        BaseNameScore::for_hybrid_parent_name(name, true, 0)
+                                    };
                                     ranking::score_record_with_meta(
                                         base,
                                         hot.is_dir,
@@ -4148,6 +4505,7 @@ pub(super) fn search_regex_full_path(
         &seen_paths,
         sort,
         targets_hidden,
+        skip_channel1,
         &rank_ctx,
         &mut top_rel,
         &mut top_sort,
@@ -4165,21 +4523,45 @@ pub(super) fn search_regex_full_path(
         let p_disp_len = parent_display(parent).len();
         let mut match_positions = Vec::new();
         let mut parent_match_positions = Vec::new();
-        for m in re.find_iter(&entry.path) {
-            if m.start() >= m.end() {
-                continue;
-            }
-            if m.start() < p_disp_len {
-                let pe = m.end().min(p_disp_len);
-                if m.start() < pe {
-                    parent_match_positions.push((m.start(), pe));
+        if entry.path.is_ascii() {
+            for m in re.find_iter(&entry.path) {
+                if m.start() >= m.end() {
+                    continue;
+                }
+                if m.start() < p_disp_len {
+                    let pe = m.end().min(p_disp_len);
+                    if m.start() < pe {
+                        parent_match_positions.push((m.start(), pe));
+                    }
+                }
+                if m.end() > p_len {
+                    let ns = m.start().saturating_sub(p_len);
+                    let ne = m.end() - p_len;
+                    if ns < ne && ne <= entry.name.len() && name == entry.name {
+                        match_positions.push((ns, ne));
+                    }
                 }
             }
-            if m.end() > p_len {
-                let ns = m.start().saturating_sub(p_len);
-                let ne = m.end() - p_len;
-                if ns < ne && ne <= entry.name.len() && name == entry.name {
-                    match_positions.push((ns, ne));
+        } else {
+            let path_nfc = crate::cjk::normalize_nfc_cow(&entry.path);
+            for m in re.find_iter(&path_nfc) {
+                if m.start() >= m.end() {
+                    continue;
+                }
+                if let Some((os, oe)) = map_norm_span_to_orig(&entry.path, &path_nfc, m.start(), m.end()) {
+                    if os < p_disp_len {
+                        let pe = oe.min(p_disp_len);
+                        if os < pe {
+                            parent_match_positions.push((os, pe));
+                        }
+                    }
+                    if oe > p_len {
+                        let ns = os.saturating_sub(p_len);
+                        let ne = oe - p_len;
+                        if ns < ne && ne <= entry.name.len() && name == entry.name {
+                            match_positions.push((ns, ne));
+                        }
+                    }
                 }
             }
         }

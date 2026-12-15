@@ -1352,3 +1352,71 @@ fn scoped_in_subtree_and_anchored_regex_pruning_preserve_exact_semantics() {
         vec!["/Users/dev/design/spec.md"]
     );
 }
+
+#[test]
+fn full_path_audit_regressions_nfd_regex_wildcards_case_and_preview() {
+    let mut entries = sample_entries();
+    entries.push(make_entry("Cafe.txt", "/Users/Dev/Cafe\u{0301}Dir/notes.txt", false, 100, 100, 100));
+    entries.push(make_entry("sub.rs", "/Users/dev/repo/src/nested/sub.rs", false, 100, 100, 100));
+    entries.push(make_entry("top.rs", "/Users/dev/repo/src/top.rs", false, 100, 100, 100));
+    entries.push(make_entry("TopApp.rs", "/Users/dev/repo/src/TopApp.rs", false, 100, 100, 100));
+    entries.push(make_entry("topapp.rs", "/Users/dev/repo/src/topapp.rs", false, 100, 100, 100));
+    entries.push(make_entry("SubApp.rs", "/Users/dev/repo/src/nested/SubApp.rs", false, 100, 100, 100));
+    entries.push(make_entry("config", "/Users/dev/repo/.git/config", false, 100, 100, 100));
+    entries.push(make_entry("Report.txt", "/Users/dev/UpperDir/Report.txt", false, 100, 100, 100));
+    let store = build_store(entries);
+
+    // 1. preview_query_flags mirrors dispatch disjunction routing even with `/foo/ | bar`.
+    let flags = preview_query_flags("docs/readme | design/spec", SearchMode::Auto);
+    assert!(flags.has_path_syntax);
+    let slash_disj_flags = preview_query_flags("/foo/ | bar", SearchMode::Auto);
+    assert!(!slash_disj_flags.has_regex_sugar);
+    assert!(slash_disj_flags.has_path_syntax);
+
+    // 2. Wildcard slash glob: `repo/src/*.rs` matches direct child only, `repo/src/**/*.rs` matches nested too.
+    let single_lvl = run_query(&store, "repo/src/*.rs", SearchMode::Wildcard, true, CaseSensitivity::Auto, SearchSort::Relevance, 20);
+    let single_paths: HashSet<_> = single_lvl.iter().map(|r| r.entry.path.as_str()).collect();
+    assert_eq!(
+        single_paths,
+        HashSet::from([
+            "/Users/dev/repo/src/top.rs",
+            "/Users/dev/repo/src/TopApp.rs",
+            "/Users/dev/repo/src/topapp.rs",
+        ])
+    );
+
+    let multi_lvl = run_query(&store, "repo/src/**/*.rs", SearchMode::Wildcard, true, CaseSensitivity::Auto, SearchSort::Relevance, 20);
+    let multi_paths: HashSet<_> = multi_lvl.iter().map(|r| r.entry.path.as_str()).collect();
+    assert!(multi_paths.contains("/Users/dev/repo/src/top.rs"));
+    assert!(multi_paths.contains("/Users/dev/repo/src/nested/sub.rs"));
+
+    // Smart Case `**/` glob (lowercase dir, uppercase name) must match both 0 and 1+ subdir levels while enforcing name case.
+    let smart_app = run_query(&store, "repo/src/**/*App.rs", SearchMode::Wildcard, true, CaseSensitivity::Auto, SearchSort::Relevance, 20);
+    let smart_app_paths: HashSet<_> = smart_app.iter().map(|r| r.entry.path.as_str()).collect();
+    assert_eq!(
+        smart_app_paths,
+        HashSet::from([
+            "/Users/dev/repo/src/TopApp.rs",
+            "/Users/dev/repo/src/nested/SubApp.rs",
+        ])
+    );
+    let smart_top = run_query(&store, "repo/src/**/Top*.rs", SearchMode::Wildcard, true, CaseSensitivity::Auto, SearchSort::Relevance, 20);
+    let smart_top_paths: Vec<_> = smart_top.iter().map(|r| r.entry.path.as_str()).collect();
+    assert_eq!(smart_top_paths, vec!["/Users/dev/repo/src/TopApp.rs"]);
+
+    // 3. NFD parent path matched by NFC regex and projected safely to original UTF-8 spans.
+    let nfd_res = run_query(&store, "regex:CaféDir/notes", SearchMode::Regex, true, CaseSensitivity::Auto, SearchSort::Relevance, 20);
+    assert_eq!(nfd_res.len(), 1);
+    assert_eq!(nfd_res[0].entry.path, "/Users/Dev/Cafe\u{0301}Dir/notes.txt");
+    assert_valid_highlights(&nfd_res);
+
+    // 4. Case-sensitive slash query respects upper-case directory segment.
+    let cs_hit = run_query(&store, "UpperDir/Report.txt", SearchMode::Auto, true, CaseSensitivity::Sensitive, SearchSort::Relevance, 20);
+    assert_eq!(cs_hit.len(), 1);
+    let cs_miss = run_query(&store, "upperdir/Report.txt", SearchMode::Auto, true, CaseSensitivity::Sensitive, SearchSort::Relevance, 20);
+    assert!(cs_miss.is_empty());
+
+    // 5. Hidden `in:.git` scope targets hidden entries without false penalty.
+    let git_res = run_query(&store, "in:.git config", SearchMode::Auto, true, CaseSensitivity::Auto, SearchSort::Relevance, 20);
+    assert!(git_res.iter().any(|r| r.entry.path == "/Users/dev/repo/.git/config"));
+}

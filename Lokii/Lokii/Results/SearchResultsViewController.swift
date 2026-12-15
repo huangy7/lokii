@@ -936,7 +936,7 @@ final class SearchResultsViewController: NSViewController {
         emptyNoMatchActionsGrid.spacing = 10
 
         let matchPathCard = EmptyActionCardView(
-            symbol: "folder.badge.magnifyingglass",
+            symbol: "doc.text.magnifyingglass",
             disabledSymbol: "checkmark.circle",
             titleKey: "search.empty.action.tryMatchPath.title",
             subtitleKey: "search.empty.action.tryMatchPath.subtitle",

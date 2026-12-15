@@ -104,6 +104,7 @@ final class SearchWindow: NSWindowController {
     private let recentSearchDropdownController = RecentSearchDropdownController()
     /// 检索意图、防抖与代际淘汰统一由检索会话持有，本视窗只负责渲染
     let session: SearchSession
+    private var needsSearchRefreshOnShow = false
     private var statusText: LocalizedText = .key("search.indexing") {
         didSet { updateStatusLabel() }
     }
@@ -404,6 +405,13 @@ final class SearchWindow: NSWindowController {
         
         super.showWindow(sender)
         syncRecentSearchesUI()
+        if needsSearchRefreshOnShow {
+            needsSearchRefreshOnShow = false
+            if let query = searchField?.stringValue,
+               !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                performSearch(query: query)
+            }
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeFirstResponder(searchField)
@@ -1232,10 +1240,13 @@ final class SearchWindow: NSWindowController {
         guard session.noteQuery(query) else { return }
 
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            needsSearchRefreshOnShow = false
             filterPopoverController.syncStateFromQuery("")
             lastExclusionHint = nil
             searchResultsViewController.updateBottomPath(for: nil)
             updateCaseSensitivityButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
             loadDefaultResults()
             return
         }
@@ -1363,6 +1374,7 @@ final class SearchWindow: NSWindowController {
 
     private func performSearch(query: String, autoSelectFirstRow: Bool = true, debounce: Bool = false) {
         guard indexingState != .failed else { return }
+        needsSearchRefreshOnShow = false
         let request = session.request(for: query)
         let shouldBuildTree = splitViewController.needsDirectoryTree
 
@@ -1542,9 +1554,12 @@ final class SearchWindow: NSWindowController {
         }
     }
 
-    @objc private func onMatchPathDidChange(_ notification: Notification) {
-        guard notification.object as AnyObject !== session else { return }
-        session.syncMatchPathFromStore()
+    var isMatchPathEffectivelyActive: Bool {
+        session.matchPath && session.mode != .fuzzy
+    }
+
+    func toggleMatchPathFromExternalMenu() {
+        session.toggleMatchPath()
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
         updateMatchPathButtonState()
@@ -1553,10 +1568,41 @@ final class SearchWindow: NSWindowController {
             isFuzzyActive: session.mode == .fuzzy,
             isMatchPathActive: session.matchPath
         )
-        if window?.isVisible == true,
-           let query = searchField?.stringValue,
-           !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard let query = searchField?.stringValue,
+              !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        if window?.isVisible == true {
+            needsSearchRefreshOnShow = false
             performSearch(query: query)
+        } else {
+            needsSearchRefreshOnShow = true
+        }
+    }
+
+    @objc private func onMatchPathDidChange(_ notification: Notification) {
+        guard notification.object as AnyObject !== session else { return }
+        let prevMode = session.mode
+        let changed = session.syncMatchPathFromStore()
+        updateFuzzyModeButtonState()
+        updateRegexModeButtonState()
+        updateMatchPathButtonState()
+        searchResultsViewController.updateEmptyContext(
+            query: searchField?.stringValue ?? "",
+            isFuzzyActive: session.mode == .fuzzy,
+            isMatchPathActive: session.matchPath
+        )
+        guard (changed || prevMode != session.mode),
+              (session.mode != .fuzzy || prevMode == .fuzzy),
+              let query = searchField?.stringValue,
+              !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        if window?.isVisible == true {
+            needsSearchRefreshOnShow = false
+            performSearch(query: query)
+        } else {
+            needsSearchRefreshOnShow = true
         }
     }
 
@@ -1701,6 +1747,8 @@ final class SearchWindow: NSWindowController {
             searchField.stringValue = ""
             applyQuerySyntaxHighlighting()
             updateCaseSensitivityButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
             searchChanged()
             focusSearchField()
             return

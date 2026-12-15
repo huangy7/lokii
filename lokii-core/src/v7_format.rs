@@ -1779,7 +1779,19 @@ impl MmapV7Base {
         eval: &mut impl FnMut(&str) -> (T, bool),
         hits: &mut Vec<(u32, T)>,
     ) {
-        self.dir_eval_dfs_walk(start_dfs, end_dfs, eval, &mut |dir_id, val| {
+        self.dir_eval_dfs_collect_with(start_dfs, end_dfs, keep, eval, &|_, refs| refs > 0, hits);
+    }
+
+    pub(crate) fn dir_eval_dfs_collect_with<T: Copy>(
+        &self,
+        start_dfs: usize,
+        end_dfs: usize,
+        keep: impl Fn(T) -> bool,
+        eval: &mut impl FnMut(&str) -> (T, bool),
+        has_refs: &impl Fn(u32, u32) -> bool,
+        hits: &mut Vec<(u32, T)>,
+    ) {
+        self.dir_eval_dfs_walk(start_dfs, end_dfs, eval, has_refs, &mut |dir_id, val| {
             if keep(val) {
                 hits.push((dir_id, val));
             }
@@ -1789,10 +1801,19 @@ impl MmapV7Base {
     pub(crate) fn dir_eval_dfs<T: Copy>(
         &self,
         default: T,
+        eval: impl FnMut(&str) -> (T, bool),
+    ) -> Vec<T> {
+        self.dir_eval_dfs_with(default, eval, |_, refs| refs > 0)
+    }
+
+    pub(crate) fn dir_eval_dfs_with<T: Copy>(
+        &self,
+        default: T,
         mut eval: impl FnMut(&str) -> (T, bool),
+        has_refs: impl Fn(u32, u32) -> bool,
     ) -> Vec<T> {
         let mut out = vec![default; self.dir_tree.dir_count];
-        self.dir_eval_dfs_walk(0, self.dir_tree.dir_count, &mut eval, &mut |dir_id, val| {
+        self.dir_eval_dfs_walk(0, self.dir_tree.dir_count, &mut eval, &has_refs, &mut |dir_id, val| {
             if let Some(slot) = out.get_mut(dir_id as usize) {
                 *slot = val;
             }
@@ -1805,6 +1826,7 @@ impl MmapV7Base {
         start_dfs: usize,
         end_dfs: usize,
         eval: &mut impl FnMut(&str) -> (T, bool),
+        has_refs: &impl Fn(u32, u32) -> bool,
         emit: &mut impl FnMut(u32, T),
     ) {
         let total = self.dir_tree.dir_count;
@@ -1850,21 +1872,24 @@ impl MmapV7Base {
             }
 
             let node_end = subtree_ends[i] as usize;
-            let eval_this = direct_refs[i] > 0 || parents[i] != DIR_NONE;
+            // 基线直接引用为零但增量层在当前目录（含根目录）新增了记录时，必须触发评估并产出结果。
+            let node_has_refs = has_refs(dir_id, direct_refs[i]);
+            let eval_this = node_has_refs || parents[i] != DIR_NONE;
             if eval_this {
                 let (val, subtree_constant) = eval(&path_buf);
                 if subtree_constant {
                     let fill_end = node_end.min(end_clamped);
                     for (sub_idx, &refs) in direct_refs[i..fill_end].iter().enumerate() {
-                        if refs > 0 {
-                            emit((i + sub_idx) as u32, val);
+                        let sub_id = (i + sub_idx) as u32;
+                        if has_refs(sub_id, refs) {
+                            emit(sub_id, val);
                         }
                     }
                     path_buf.truncate(saved_len);
                     i = fill_end;
                     continue;
                 }
-                if direct_refs[i] > 0 {
+                if node_has_refs {
                     emit(dir_id, val);
                 }
             }

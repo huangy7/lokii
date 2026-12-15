@@ -50,6 +50,41 @@ final class FloatingSearchPanel: NSPanel {
         onEscape?()
     }
 
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown {
+            let hasMarkedText = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+            if !hasMarkedText {
+                // Bare Option+letter routes directly to field-editor keyDown as text input ("π"/"ƒ")
+                // instead of performKeyEquivalent, so intercept before AppKit inserts characters.
+                if matchesOptionShortcut(event, letter: "p", keyCode: 35), let onOptionP = onOptionP {
+                    if !event.isARepeat {
+                        onOptionP()
+                    }
+                    return
+                }
+                if matchesOptionShortcut(event, letter: "f", keyCode: 3), let onOptionF = onOptionF {
+                    if !event.isARepeat {
+                        onOptionF()
+                    }
+                    return
+                }
+            }
+        }
+        super.sendEvent(event)
+    }
+
+    private func matchesOptionShortcut(_ event: NSEvent, letter: String, keyCode: UInt16) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard flags == .option else { return false }
+        if let chars = event.charactersIgnoringModifiers?.lowercased(),
+           chars.count == 1,
+           let scalar = chars.unicodeScalars.first,
+           scalar.isASCII && Character(scalar).isLetter {
+            return chars == letter
+        }
+        return event.keyCode == keyCode
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased()
@@ -58,11 +93,11 @@ final class FloatingSearchPanel: NSPanel {
             onCommandShiftM?()
             return true
         }
-        if flags == .option && key == "f" {
+        if matchesOptionShortcut(event, letter: "f", keyCode: 3) {
             onOptionF?()
             return true
         }
-        if flags == .option && key == "p" {
+        if matchesOptionShortcut(event, letter: "p", keyCode: 35) {
             onOptionP?()
             return true
         }

@@ -1470,6 +1470,20 @@ impl DirTree {
             return Err(IndexError::InvalidReference);
         }
 
+        // 严禁将节点迁入自身或其后代子树，避免父子链成环导致无限循环。
+        let mut check = new_parent_id;
+        while check != DIR_NONE {
+            if check == target_root {
+                self.segments.release(new_seg_id);
+                if new_parent_created {
+                    let _ = self.prune_dead_tail(new_parent_id);
+                    self.invalidate_dfs();
+                }
+                return Err(IndexError::InvalidReference);
+            }
+            check = self.nodes[check as usize].parent;
+        }
+
         let old_node = self.nodes[target_root as usize];
         self.children.remove(&(old_node.parent, old_node.seg_id));
         self.nodes[old_node.parent as usize].child_count =
@@ -1477,13 +1491,14 @@ impl DirTree {
         if old_node.seg_id != DIR_NONE {
             self.segments.release(old_node.seg_id);
         }
-        let _ = self.prune_dead_tail(old_node.parent);
 
+        // 先将节点挂接到新父节点再清理旧父链死尾，防止同父或祖先迁移时误释放仍在使用的 `new_parent_id`。
         self.nodes[target_root as usize].parent = new_parent_id;
         self.nodes[target_root as usize].seg_id = new_seg_id;
         self.children.insert((new_parent_id, new_seg_id), target_root);
         self.nodes[new_parent_id as usize].child_count =
             self.nodes[new_parent_id as usize].child_count.saturating_add(1);
+        let _ = self.prune_dead_tail(old_node.parent);
 
         // 仅重算被迁移子树的 depth 与 is_hidden：单节点直接原地更新，有子树时 O(N) 一次扫描建邻接表。
         if self.nodes[target_root as usize].child_count == 0 {
@@ -1758,5 +1773,26 @@ mod tests {
         assert_eq!(reusable, "/Volumes/Moved/Vol/");
         assert!(tree.format_into(p3, &mut reusable));
         assert_eq!(reusable, "/Volumes/ShareExtra/");
+    }
+
+    #[test]
+    fn dir_tree_remap_prefix_rejects_cycle_and_cleans_old_parent() {
+        let mut tree = DirTree::default();
+        let _ = tree.intern("/Volumes/Share/sub/").unwrap();
+
+        // Moving a directory into its own descendant must be rejected without mutating the tree.
+        let err = tree
+            .remap_prefix("/Volumes/Share/", "/Volumes/Share/sub/nested/", false)
+            .unwrap_err();
+        assert!(matches!(err, crate::compact_index::IndexError::InvalidReference));
+        assert!(tree.find("/Volumes/Share/sub/").is_some());
+
+        // Moving to a sibling under a new root cleans up the now-empty /Volumes/ old parent chain.
+        let moved = tree
+            .remap_prefix("/Volumes/Share/", "/Mounted/Share/", false)
+            .unwrap();
+        assert_eq!(moved, 1);
+        assert!(tree.find("/Volumes/Share/").is_none());
+        assert!(tree.find("/Mounted/Share/sub/").is_some());
     }
 }

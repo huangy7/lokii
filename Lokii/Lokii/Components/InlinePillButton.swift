@@ -13,6 +13,9 @@ private final class PillSlashOverlayView: NSView {
     var targetRect: NSRect = .zero {
         didSet { needsDisplay = true }
     }
+    var reversed: Bool = false {
+        didSet { needsDisplay = true }
+    }
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -21,8 +24,8 @@ private final class PillSlashOverlayView: NSView {
         guard !targetRect.isEmpty else { return }
         let slashPath = NSBezierPath()
         let padding: CGFloat = 1.0
-        let startY = targetRect.maxY - 2
-        let endY = targetRect.minY + 2
+        let startY = reversed ? targetRect.minY + 2 : targetRect.maxY - 2
+        let endY = reversed ? targetRect.maxY - 2 : targetRect.minY + 2
         slashPath.move(to: NSPoint(x: targetRect.minX - padding, y: startY))
         slashPath.line(to: NSPoint(x: targetRect.maxX + padding, y: endY))
         slashPath.lineWidth = 1.3
@@ -61,6 +64,9 @@ class InlinePillButton: NSButton {
 
     /// 胶囊内文本字型。
     var labelFont: NSFont { .systemFont(ofSize: 11, weight: .semibold) }
+
+    /// 禁用态斜杠是否反转方向（供 `/` 字形按钮绘制交叉 `\`）。
+    var slashReversed: Bool { false }
 
     override var acceptsFirstResponder: Bool { false }
     override var canBecomeKeyView: Bool { false }
@@ -118,6 +124,7 @@ class InlinePillButton: NSButton {
         addSubview(titleLabel)
 
         slashOverlay.translatesAutoresizingMaskIntoConstraints = false
+        slashOverlay.reversed = slashReversed
         slashOverlay.isHidden = true
         addSubview(slashOverlay)
 
