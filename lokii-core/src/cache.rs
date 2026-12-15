@@ -956,6 +956,7 @@ mod tests {
             excluded_mount_roots: vec!["/Volumes/Disk".into()],
             exclude_paths: vec!["/System".into()],
             exclude: vec!["node_modules".into()],
+            exclude_globs: vec![],
             include_hidden: false,
             exclude_sensitive: true,
             sensitive_names: vec![".ssh".into()],

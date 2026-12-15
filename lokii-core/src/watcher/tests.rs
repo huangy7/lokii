@@ -1409,7 +1409,7 @@ fn primary_watcher_isolates_volumes_and_forwards_config_updates() {
 
     // Mutate config and wait for poll_scope to forward the update
     let mut next = cfg.clone();
-    next.index.exclude.push("*.tmp".to_string());
+    next.index.exclude_globs.push("*.tmp".to_string());
     config_store.update(next);
 
     let deadline = Instant::now() + Duration::from_secs(3);

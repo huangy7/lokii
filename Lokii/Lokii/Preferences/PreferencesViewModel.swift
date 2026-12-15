@@ -147,6 +147,13 @@ class PreferencesViewModel: ObservableObject {
             refreshDiagnosticIfNeeded()
         }
     }
+    @Published var excludeGlobs: [String] = LokiiConfig.defaultConfig.index.excludeGlobs {
+        didSet {
+            guard !isLoading else { return }
+            recomputePendingSaveRequiresRebuild()
+            refreshDiagnosticIfNeeded()
+        }
+    }
     @Published var excludePaths: [String] = LokiiConfig.IndexConfig.defaultExcludePaths {
         didSet {
             guard !isLoading else { return }
@@ -242,6 +249,7 @@ class PreferencesViewModel: ObservableObject {
             draft.indexPaths = indexPaths
             draft.indexApps = indexApps
             draft.excludePatterns = excludePatterns
+            draft.excludeGlobs = excludeGlobs
             draft.excludePaths = excludePaths
             draft.includeHidden = includeHidden
             draft.excludeSensitive = excludeSensitive
@@ -253,6 +261,7 @@ class PreferencesViewModel: ObservableObject {
             indexPaths = newValue.indexPaths
             indexApps = newValue.indexApps
             excludePatterns = newValue.excludePatterns
+            excludeGlobs = newValue.excludeGlobs
             excludePaths = newValue.excludePaths
             includeHidden = newValue.includeHidden
             excludeSensitive = newValue.excludeSensitive
@@ -1216,12 +1225,15 @@ class PreferencesViewModel: ObservableObject {
             let excludePatternMatches = excludePatterns
                 .filter { $0.lowercased().contains(lower) }
                 .map { MatchedExcludeRule(value: $0, isPreset: presetExPatterns.contains($0)) }
+            let excludeGlobMatches = excludeGlobs
+                .filter { $0.lowercased().contains(lower) }
+                .map { MatchedExcludeRule(value: $0, isPreset: false, isGlob: true) }
             let indexPathMatches = indexPaths.filter { $0.lowercased().contains(lower) }
             diagnosticResult = .keyword(KeywordRuleMatchResult(
                 query: query,
                 matchedCloudDrives: cloudMatches,
                 matchedExcludePaths: excludePathMatches,
-                matchedExcludePatterns: excludePatternMatches,
+                matchedExcludePatterns: excludePatternMatches + excludeGlobMatches,
                 matchedIndexPaths: indexPathMatches
             ))
         case let .path(path):
@@ -1269,6 +1281,10 @@ class PreferencesViewModel: ObservableObject {
 
     func removeExcludePattern(_ pattern: String) {
         excludePatterns.removeAll { $0 == pattern }
+    }
+
+    func removeExcludeGlob(_ pattern: String) {
+        excludeGlobs.removeAll { $0 == pattern }
     }
 
     func removeExcludePath(_ path: String) {
@@ -1335,6 +1351,7 @@ class PreferencesViewModel: ObservableObject {
         return indexPaths == defaults.indexPaths &&
             indexApps == defaults.indexApps &&
             excludePatterns == defaults.exclude &&
+            excludeGlobs == defaults.excludeGlobs &&
             excludePaths == defaults.excludePaths &&
             includeHidden == defaults.includeHidden &&
             excludeSensitive == defaults.excludeSensitive &&

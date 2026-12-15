@@ -101,8 +101,11 @@ pub struct IndexConfig {
     pub index_paths: Vec<String>,
     /// 是否自动索引应用程序目录（/Applications 与系统应用目录）；仅收录应用本身，若目录已在 `index_paths` 中则按常规规则索引。
     pub index_apps: bool,
-    /// Directory names to exclude from traversal (component-level match).
+    /// Exact component names to exclude from the index.
     pub exclude: Vec<String>,
+    /// Opt-in filename and directory-name patterns.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_globs: Vec<String>,
     /// Path prefixes to exclude (supports "~", checked by prefix match).
     pub exclude_paths: Vec<String>,
     /// Whether to include hidden files/directories (starting with ".").
@@ -221,6 +224,7 @@ struct IndexConfigWire {
     index_paths: Vec<String>,
     index_apps: bool,
     exclude: Vec<String>,
+    exclude_globs: Vec<String>,
     exclude_paths: Vec<String>,
     include_hidden: bool,
     exclude_sensitive: bool,
@@ -239,6 +243,7 @@ impl Default for IndexConfigWire {
             index_paths: defaults.index_paths,
             index_apps: defaults.index_apps,
             exclude: defaults.exclude,
+            exclude_globs: defaults.exclude_globs,
             exclude_paths: defaults.exclude_paths,
             include_hidden: defaults.include_hidden,
             exclude_sensitive: defaults.exclude_sensitive,
@@ -275,6 +280,7 @@ impl From<IndexConfigWire> for IndexConfig {
             index_paths: wire.index_paths,
             index_apps: wire.index_apps,
             exclude: wire.exclude,
+            exclude_globs: wire.exclude_globs,
             exclude_paths: wire.exclude_paths,
             include_hidden: wire.include_hidden,
             exclude_sensitive: wire.exclude_sensitive,
@@ -330,6 +336,7 @@ impl Default for IndexConfig {
                 "xcshareddata".to_string(),
                 "xcuserdata".to_string(),
             ],
+            exclude_globs: Vec::new(),
             exclude_paths: vec![
                 "/System".to_string(),
                 "/Library".to_string(),
@@ -598,8 +605,11 @@ index_paths = ["~"]
 # 是否自动索引应用程序目录（/Applications 与系统应用目录，仅收录应用本身；若目录已在 index_paths 中则按常规规则索引）
 index_apps = false
 
-# 排除的目录名（不会索引这些目录及其子目录）
+# 按完整文件名或目录名精确排除；目录命中时也跳过其子树
 exclude = ["node_modules", ".git", ".DS_Store", "target", ".Trash", ".hg", ".svn", "build", "dist", ".next", ".nuxt", ".cache", ".venv", "venv", "__pycache__", "DerivedData", "Pods", "Carthage", "Contents", "logs", "tmp", "temp", "coverage", ".idea", ".vscode", "vendor", "out", "bin", "obj", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "xcshareddata", "xcuserdata"]
+
+# 按单个文件名或目录名匹配通配符，如 ["~$*", "*.tmp", "报告?.pdf"]；支持 *, ?, [], {}
+exclude_globs = []
 
 # 排除的路径前缀（支持 ~，前缀匹配）
 exclude_paths = ["/System", "/Library", "/private", "/bin", "/sbin", "/usr", "/dev", "/Volumes", "/opt", "~/Library", "~/.Trash", "~/.cache", "~/.npm", "~/.pnpm-store", "~/.yarn", "~/.cargo/registry", "~/.cargo/git", "~/.rustup", "~/.gradle/caches", "~/.m2/repository", "~/.bun", "~/.deno", "~/.nvm", "~/.orbstack", "~/.docker"]

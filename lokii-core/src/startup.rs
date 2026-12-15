@@ -283,15 +283,18 @@ pub(crate) fn initialize_primary_index_deferred_persist(
                 } else {
                     Vec::new()
                 };
+                // 旧缓存只应用过精确名称规则。新通配规则交由监听器执行增量裁剪。
+                let mut saved_snapshot = current_snapshot;
+                saved_snapshot.exclude_globs.clear();
                 let claimed_cp = cache::Checkpoint {
                     event_id: cp.event_id,
-                    fingerprint: current_snapshot.fingerprint_fnv1a(),
+                    fingerprint: saved_snapshot.fingerprint_fnv1a(),
                 };
                 Ok((
                     StartupMode::HotStart {
                         cached_count: count,
                         checkpoint: Some(claimed_cp),
-                        saved_snapshot: Some(current_snapshot),
+                        saved_snapshot: Some(saved_snapshot),
                         upgrade_rescans,
                         needs_v6_persist: true,
                     },
@@ -554,6 +557,7 @@ mod tests {
 
         let mut cfg = make_test_config(&root);
         cfg.index.index_apps = true;
+        cfg.index.exclude_globs = vec!["*.tmp".into()];
         let primary_roots = vec![root.clone()];
         let has_fda = crate::permissions::has_full_disk_access();
         let legacy_fp = legacy_primary_scope_fingerprint_with_fda(&cfg, &primary_roots, &[], has_fda);
@@ -603,7 +607,13 @@ mod tests {
             } => {
                 assert_eq!(cached_count, 1);
                 assert_eq!(checkpoint.map(|c| c.event_id), Some(77));
-                assert!(saved_snapshot.is_some());
+                let saved_snapshot = saved_snapshot.expect("legacy scope was claimed");
+                assert!(saved_snapshot.exclude_globs.is_empty());
+                let target = PrimaryScopeSnapshot::from_inputs(&cfg, &primary_roots, &[], has_fda);
+                assert_eq!(
+                    crate::scope_diff::diff_primary_scope_runtime(&saved_snapshot, &target),
+                    crate::scope_diff::PrimaryScopeAction::PruneOnly
+                );
                 assert!(needs_v6_persist);
                 assert_eq!(upgrade_rescans, vec![app_dir]);
             }

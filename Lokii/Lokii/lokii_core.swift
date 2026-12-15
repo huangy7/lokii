@@ -1704,6 +1704,7 @@ public struct FfiIndexConfig {
     public var indexPaths: [String]
     public var indexApps: Bool
     public var exclude: [String]
+    public var excludeGlobs: [String]
     public var excludePaths: [String]
     public var includeHidden: Bool
     public var excludeSensitive: Bool
@@ -1715,10 +1716,11 @@ public struct FfiIndexConfig {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(indexPaths: [String], indexApps: Bool, exclude: [String], excludePaths: [String], includeHidden: Bool, excludeSensitive: Bool, sensitiveNames: [String], maxResults: UInt64, networkRescanEnabled: Bool, networkRescanMinutes: UInt64, serialScanPaths: [String]) {
+    public init(indexPaths: [String], indexApps: Bool, exclude: [String], excludeGlobs: [String], excludePaths: [String], includeHidden: Bool, excludeSensitive: Bool, sensitiveNames: [String], maxResults: UInt64, networkRescanEnabled: Bool, networkRescanMinutes: UInt64, serialScanPaths: [String]) {
         self.indexPaths = indexPaths
         self.indexApps = indexApps
         self.exclude = exclude
+        self.excludeGlobs = excludeGlobs
         self.excludePaths = excludePaths
         self.includeHidden = includeHidden
         self.excludeSensitive = excludeSensitive
@@ -1744,6 +1746,9 @@ extension FfiIndexConfig: Equatable, Hashable {
             return false
         }
         if lhs.exclude != rhs.exclude {
+            return false
+        }
+        if lhs.excludeGlobs != rhs.excludeGlobs {
             return false
         }
         if lhs.excludePaths != rhs.excludePaths {
@@ -1777,6 +1782,7 @@ extension FfiIndexConfig: Equatable, Hashable {
         hasher.combine(indexPaths)
         hasher.combine(indexApps)
         hasher.combine(exclude)
+        hasher.combine(excludeGlobs)
         hasher.combine(excludePaths)
         hasher.combine(includeHidden)
         hasher.combine(excludeSensitive)
@@ -1800,6 +1806,7 @@ public struct FfiConverterTypeFfiIndexConfig: FfiConverterRustBuffer {
                 indexPaths: FfiConverterSequenceString.read(from: &buf), 
                 indexApps: FfiConverterBool.read(from: &buf), 
                 exclude: FfiConverterSequenceString.read(from: &buf), 
+                excludeGlobs: FfiConverterSequenceString.read(from: &buf), 
                 excludePaths: FfiConverterSequenceString.read(from: &buf), 
                 includeHidden: FfiConverterBool.read(from: &buf), 
                 excludeSensitive: FfiConverterBool.read(from: &buf), 
@@ -1815,6 +1822,7 @@ public struct FfiConverterTypeFfiIndexConfig: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.indexPaths, into: &buf)
         FfiConverterBool.write(value.indexApps, into: &buf)
         FfiConverterSequenceString.write(value.exclude, into: &buf)
+        FfiConverterSequenceString.write(value.excludeGlobs, into: &buf)
         FfiConverterSequenceString.write(value.excludePaths, into: &buf)
         FfiConverterBool.write(value.includeHidden, into: &buf)
         FfiConverterBool.write(value.excludeSensitive, into: &buf)
@@ -3838,6 +3846,7 @@ public enum FfiPathDiagnosisStatus {
     case excludedByPackageBundle
     case protectedByFda
     case symlinkNotFollowed
+    case excludedByGlob
 }
 
 
@@ -3874,6 +3883,8 @@ public struct FfiConverterTypeFfiPathDiagnosisStatus: FfiConverterRustBuffer {
         case 9: return .protectedByFda
         
         case 10: return .symlinkNotFollowed
+        
+        case 11: return .excludedByGlob
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -3921,6 +3932,10 @@ public struct FfiConverterTypeFfiPathDiagnosisStatus: FfiConverterRustBuffer {
         
         case .symlinkNotFollowed:
             writeInt(&buf, Int32(10))
+        
+        
+        case .excludedByGlob:
+            writeInt(&buf, Int32(11))
         
         }
     }
@@ -4921,6 +4936,13 @@ public func defaultAppConfig() -> FfiAppConfig  {
     )
 })
 }
+public func isValidExcludeGlob(pattern: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_is_valid_exclude_glob(
+        FfiConverterString.lower(pattern),$0
+    )
+})
+}
 /**
  * 判断 `mtime:` / `modified:` 过滤值是否为有效的相对时长或日历日期表达式。
  */
@@ -4980,6 +5002,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.contractVersionMismatch
     }
     if (uniffi_lokii_core_checksum_func_default_app_config() != 14390) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_is_valid_exclude_glob() != 9947) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_func_is_valid_modified_filter() != 4119) {

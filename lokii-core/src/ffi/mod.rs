@@ -29,6 +29,11 @@ mod volume_e2e;
 pub use types::*;
 use types::convert_multi_results;
 
+#[uniffi::export]
+pub fn is_valid_exclude_glob(pattern: String) -> bool {
+    crate::filter::exclude_glob::is_valid(&pattern)
+}
+
 /// RAII progress polling guard that emits live scan counts every 50ms and cleanly
 /// joins its background thread when the scan completes or unwinds.
 struct ProgressPoller {

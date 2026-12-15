@@ -8,6 +8,7 @@ enum IndexInputSheetMode: String, Identifiable {
     case indexPath
     case excludePath
     case excludePattern
+    case excludeGlob
 
     var id: String { rawValue }
 
@@ -16,6 +17,7 @@ enum IndexInputSheetMode: String, Identifiable {
         case .indexPath: return L("prefs.index.indexPaths.inputTitle")
         case .excludePath: return L("prefs.index.excludePaths.inputTitle")
         case .excludePattern: return L("prefs.excludePatterns.editor.addTitle")
+        case .excludeGlob: return L("prefs.excludeGlobs.editor.addTitle")
         }
     }
 
@@ -24,6 +26,7 @@ enum IndexInputSheetMode: String, Identifiable {
         case .indexPath: return L("prefs.index.indexPaths.inputMessage")
         case .excludePath: return L("prefs.index.excludePaths.inputMessage")
         case .excludePattern: return L("prefs.excludePatterns.editor.message")
+        case .excludeGlob: return L("prefs.excludeGlobs.editor.message")
         }
     }
 
@@ -32,6 +35,7 @@ enum IndexInputSheetMode: String, Identifiable {
         case .indexPath: return L("prefs.index.indexPaths.inputPlaceholder")
         case .excludePath: return L("prefs.index.excludePaths.inputPlaceholder")
         case .excludePattern: return L("prefs.excludePatterns.editor.placeholder")
+        case .excludeGlob: return L("prefs.excludeGlobs.editor.placeholder")
         }
     }
 
@@ -51,6 +55,7 @@ struct PreferencesTextInputSheet: View {
     @State private var unconfirmedMissingPath: String?
     @State private var unconfirmedConflictPath: String?
     @State private var isProbingPath = false
+    @State private var invalidGlob = false
     @State private var probeTask: Task<Void, Never>?
     @FocusState private var isFieldFocused: Bool
 
@@ -69,7 +74,7 @@ struct PreferencesTextInputSheet: View {
         switch mode {
         case .indexPath: return L("prefs.index.pathConfirm.conflictExcluded")
         case .excludePath: return L("prefs.index.pathConfirm.conflictIndexed")
-        case .excludePattern: return nil
+        case .excludePattern, .excludeGlob: return nil
         }
     }
 
@@ -97,7 +102,15 @@ struct PreferencesTextInputSheet: View {
                     isProbingPath = false
                     unconfirmedMissingPath = nil
                     unconfirmedConflictPath = nil
+                    invalidGlob = false
                 }
+
+            if invalidGlob {
+                Text(L("prefs.excludeGlobs.editor.invalid"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let warningMessage {
                 HStack(alignment: .top, spacing: 6) {
@@ -149,6 +162,10 @@ struct PreferencesTextInputSheet: View {
     private func handleSubmit() {
         let value = trimmedValue
         guard !value.isEmpty, !isProbingPath else { return }
+        if mode == .excludeGlob && !isValidExcludeGlob(pattern: value) {
+            invalidGlob = true
+            return
+        }
 
         if mode.validatesDirectoryExistence && unconfirmedMissingPath != value {
             let expanded = SettingsPathStatusResolver.normalizePath(value)

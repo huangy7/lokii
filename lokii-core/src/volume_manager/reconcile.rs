@@ -498,11 +498,13 @@ pub(in crate::volume_manager) fn resolve_record_scope_on_load(
             || saved_legacy_fp.is_some_and(|fp| legacy_fps.contains(&fp)));
 
     if legacy_claimable {
-        let claimed = VolumeScopeSnapshot::from_config(
+        let mut claimed = VolumeScopeSnapshot::from_config(
             config,
             Path::new(&rec.configured_path),
             Path::new(active_configured_path),
         );
+        // 旧指纹只能证明精确名称规则已经应用；新增通配规则仍需裁剪。
+        claimed.exclude_globs.clear();
         (Some(claimed), false, rec.pending_confirm_reason, true)
     } else {
         // 旧 dirty_filter=true 或离线改配置导致旧指纹不匹配：保持 scope_snapshot=None，

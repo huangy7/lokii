@@ -76,8 +76,8 @@ struct PreferencesIndexPane: View {
                     Section {
                         IndexPathDiagnosticSection(
                             viewModel: viewModel,
-                            onLocateExcludeRule: { rule in
-                                locateExcludeRule(rule, scrollProxy: scrollProxy)
+                            onLocateExcludeRule: { rule, mode in
+                                locateExcludeRule(rule, mode: mode, scrollProxy: scrollProxy)
                             },
                             onChooseTarget: {
                                 chooseDiagnosticTarget()
@@ -367,7 +367,7 @@ struct PreferencesIndexPane: View {
 
                     // Section 5: 排除名称规则 (Exclude Patterns - Pill Tags)
                     Section {
-                        if viewModel.customExcludePatterns.isEmpty {
+                        if viewModel.customExcludePatterns.isEmpty && viewModel.excludeGlobs.isEmpty {
                             HStack(spacing: 6) {
                                 Image(systemName: "tag")
                                     .foregroundStyle(.secondary.opacity(0.6))
@@ -376,7 +376,9 @@ struct PreferencesIndexPane: View {
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
                             }
-                        } else {
+                        }
+
+                        if !viewModel.customExcludePatterns.isEmpty {
                             FlowLayout(spacing: 6) {
                                 ForEach(viewModel.customExcludePatterns, id: \.self) { pattern in
                                     PillTagView(
@@ -386,12 +388,30 @@ struct PreferencesIndexPane: View {
                                         viewModel.excludePatterns.removeAll(where: { $0 == pattern })
                                     }
                                 }
-                                AddPillButton(title: L("prefs.index.excludePatterns.add")) {
-                                    activeInputSheet = .excludePattern
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 2)
+                        }
+
+                        if !viewModel.excludeGlobs.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(L("prefs.excludeGlobs.title"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                FlowLayout(spacing: 6) {
+                                    ForEach(viewModel.excludeGlobs, id: \.self) { pattern in
+                                        PillTagView(
+                                            title: pattern,
+                                            isHighlighted: viewModel.highlightedRule == pattern
+                                        ) {
+                                            viewModel.removeExcludeGlob(pattern)
+                                        }
+                                    }
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 2)
+                            .id("excludeGlobsSection")
                         }
 
                         if !viewModel.presetExcludePatterns.isEmpty {
@@ -425,12 +445,18 @@ struct PreferencesIndexPane: View {
                             L("prefs.index.group.excludes"),
                             description: L("prefs.excludePatterns.description")
                         ) {
-                            Button {
-                                activeInputSheet = .excludePattern
+                            Menu {
+                                Button(L("prefs.excludePatterns.editor.addTitle")) {
+                                    activeInputSheet = .excludePattern
+                                }
+                                Button(L("prefs.excludeGlobs.editor.addTitle")) {
+                                    activeInputSheet = .excludeGlob
+                                }
                             } label: {
                                 Label(L("prefs.index.excludePatterns.add"), systemImage: "plus")
                             }
-                            .buttonStyle(.bordered)
+                            .menuStyle(.borderedButton)
+                            .menuIndicator(.hidden)
                             .controlSize(.small)
                         }
                         .id("excludePatternsSection")
@@ -485,7 +511,7 @@ struct PreferencesIndexPane: View {
                         return SettingsPathStatusResolver.containsSamePath(viewModel.excludePaths, value)
                     case .excludePath:
                         return SettingsPathStatusResolver.containsSamePath(viewModel.indexPaths, value)
-                    case .excludePattern:
+                    case .excludePattern, .excludeGlob:
                         return false
                     }
                 }
@@ -504,6 +530,10 @@ struct PreferencesIndexPane: View {
                 case .excludePattern:
                     if !viewModel.excludePatterns.contains(value) {
                         viewModel.excludePatterns.append(value)
+                    }
+                case .excludeGlob:
+                    if !viewModel.excludeGlobs.contains(value) {
+                        viewModel.excludeGlobs.append(value)
                     }
                 }
             }
@@ -607,40 +637,27 @@ struct PreferencesIndexPane: View {
             .caseInsensitiveCompare(SettingsPathStatusResolver.normalizePath(target)) == .orderedSame
     }
 
-    private func locateExcludeRule(_ rule: String, scrollProxy: ScrollViewProxy) {
-        let normRule = SettingsPathStatusResolver.normalizePath(rule)
-        if viewModel.presetExcludePaths.contains(where: {
-            SettingsPathStatusResolver.normalizePath($0).caseInsensitiveCompare(normRule) == .orderedSame
-        }) {
-            isPresetsExpanded = true
-            viewModel.highlightRuleTemporarily(rule)
-            withAnimation(.easeInOut(duration: 0.2)) {
-                scrollProxy.scrollTo("excludePathsSection", anchor: .top)
+    private func locateExcludeRule(_ rule: String, mode: IndexInputSheetMode, scrollProxy: ScrollViewProxy) {
+        let section: String
+        switch mode {
+        case .excludePath:
+            if SettingsPathStatusResolver.containsSamePath(viewModel.presetExcludePaths, rule) {
+                isPresetsExpanded = true
             }
+            section = "excludePathsSection"
+        case .excludePattern:
+            if viewModel.presetExcludePatterns.contains(rule) {
+                isPatternPresetsExpanded = true
+            }
+            section = "excludePatternsSection"
+        case .excludeGlob:
+            section = "excludeGlobsSection"
+        case .indexPath:
             return
         }
-        if viewModel.customExcludePaths.contains(where: {
-            SettingsPathStatusResolver.normalizePath($0).caseInsensitiveCompare(normRule) == .orderedSame
-        }) {
-            viewModel.highlightRuleTemporarily(rule)
-            withAnimation(.easeInOut(duration: 0.2)) {
-                scrollProxy.scrollTo("excludePathsSection", anchor: .top)
-            }
-            return
-        }
-        if viewModel.presetExcludePatterns.contains(rule) {
-            isPatternPresetsExpanded = true
-            viewModel.highlightRuleTemporarily(rule)
-            withAnimation(.easeInOut(duration: 0.2)) {
-                scrollProxy.scrollTo("excludePatternsSection", anchor: .top)
-            }
-            return
-        }
-        if viewModel.customExcludePatterns.contains(rule) {
-            viewModel.highlightRuleTemporarily(rule)
-            withAnimation(.easeInOut(duration: 0.2)) {
-                scrollProxy.scrollTo("excludePatternsSection", anchor: .top)
-            }
+        viewModel.highlightRuleTemporarily(rule)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            scrollProxy.scrollTo(section, anchor: .top)
         }
     }
 

@@ -1668,6 +1668,7 @@ mod tests {
                     excluded_mount_roots: vec![],
                     exclude_paths: vec![],
                     exclude: config.index.exclude.clone(),
+                    exclude_globs: vec![],
                     include_hidden: true,
                     exclude_sensitive: true,
                     sensitive_names: config.index.sensitive_names.clone(),
@@ -2440,8 +2441,8 @@ mod tests {
         let mut config = crate::config::AppConfig::default();
         config.index.index_paths = vec![root.to_string_lossy().into_owned()];
         config.index.exclude_paths = vec![];
-        config.index.exclude = vec![
-            "node_modules".into(),
+        config.index.exclude = vec!["node_modules".into()];
+        config.index.exclude_globs = vec![
             "~$*".into(),
             "*.tmp".into(),
             "*cache*".into(),

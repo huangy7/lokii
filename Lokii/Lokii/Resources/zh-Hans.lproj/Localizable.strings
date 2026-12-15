@@ -75,12 +75,17 @@
 
 /* PreferencesWindowController - Index */
 "prefs.indexPaths.empty" = "暂无索引路径";
-"prefs.excludePatterns.description" = "按名称或通配符排除不想扫描的目录与文件（如 node_modules、~$*、*.tmp），可减少噪音和索引时间。";
-"prefs.excludePatterns.editor.addTitle" = "添加排除规则";
-"prefs.excludePatterns.editor.message" = "输入要按目录或文件名排除的规则（支持 `*`、`?` 通配符），例如 `node_modules`、`~$*` 或 `*.tmp`。";
-"prefs.excludePatterns.editor.placeholder" = "例如：node_modules 或 ~$*";
+"prefs.excludePatterns.description" = "按精确名称或通配符排除文件与目录，例如 *.tmp。";
+"prefs.excludePatterns.editor.addTitle" = "添加精确名称";
+"prefs.excludePatterns.editor.message" = "输入要排除的完整文件名或目录名。";
+"prefs.excludePatterns.editor.placeholder" = "例如 node_modules";
 "prefs.excludePatterns.editor.confirm" = "保存";
 "prefs.excludePatterns.editor.cancel" = "取消";
+"prefs.excludeGlobs.title" = "通配规则";
+"prefs.excludeGlobs.editor.addTitle" = "添加通配规则";
+"prefs.excludeGlobs.editor.message" = "匹配单个文件名或目录名，支持 *、?、字符组 [甲乙] 和备选项 {bak,swp}。";
+"prefs.excludeGlobs.editor.placeholder" = "例如 *.tmp";
+"prefs.excludeGlobs.editor.invalid" = "请输入适用于单个名称的有效通配规则。";
 "prefs.includeHidden" = "索引隐藏文件";
 "prefs.includeHidden.description" = "包含以点开头的文件和目录，例如 .config、.zshrc。";
 "prefs.excludeSensitive" = "保护凭据目录";
@@ -508,7 +513,7 @@
 "prefs.diagnostic.status.outsideSubtitle" = "未落在任何已配置的索引目录下，不会被扫描。";
 "prefs.diagnostic.status.excludedPathTitle" = "被排除路径跳过";
 "prefs.diagnostic.status.excludedPathSubtitle" = "命中排除前缀「%@」，默认跳过以避免扫描系统或应用缓存。";
-"prefs.diagnostic.status.excludedNameTitle" = "被排除目录名跳过";
+"prefs.diagnostic.status.excludedNameTitle" = "命中名称排除规则";
 "prefs.diagnostic.status.excludedNameSubtitle" = "路径包含命中排除规则「%@」的目录或文件名，该分支已被跳过。";
 "prefs.diagnostic.status.excludedHiddenTitle" = "被隐藏文件过滤跳过";
 "prefs.diagnostic.status.excludedHiddenSubtitle" = "包含隐藏段「%@」，而“索引隐藏文件”当前未开启。";

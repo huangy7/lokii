@@ -170,6 +170,7 @@ pub struct FfiIndexConfig {
     pub index_paths: Vec<String>,
     pub index_apps: bool,
     pub exclude: Vec<String>,
+    pub exclude_globs: Vec<String>,
     pub exclude_paths: Vec<String>,
     pub include_hidden: bool,
     pub exclude_sensitive: bool,
@@ -271,6 +272,7 @@ pub enum FfiPathDiagnosisStatus {
     ExcludedByPackageBundle,
     ProtectedByFda,
     SymlinkNotFollowed,
+    ExcludedByGlob,
 }
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
@@ -455,6 +457,7 @@ impl From<crate::filter::PathDiagnosisStatus> for FfiPathDiagnosisStatus {
             crate::filter::PathDiagnosisStatus::OutsideIndexRoots => Self::OutsideIndexRoots,
             crate::filter::PathDiagnosisStatus::ExcludedByPathPrefix => Self::ExcludedByPathPrefix,
             crate::filter::PathDiagnosisStatus::ExcludedByName => Self::ExcludedByName,
+            crate::filter::PathDiagnosisStatus::ExcludedByGlob => Self::ExcludedByGlob,
             crate::filter::PathDiagnosisStatus::ExcludedByHidden => Self::ExcludedByHidden,
             crate::filter::PathDiagnosisStatus::ExcludedBySensitive => Self::ExcludedBySensitive,
             crate::filter::PathDiagnosisStatus::ExcludedByShallowApp => Self::ExcludedByShallowApp,
@@ -607,6 +610,7 @@ impl FfiAppConfig {
         config.index.index_paths = self.index.index_paths;
         config.index.index_apps = self.index.index_apps;
         config.index.exclude = self.index.exclude;
+        config.index.exclude_globs = self.index.exclude_globs;
         config.index.exclude_paths = self.index.exclude_paths;
         config.index.include_hidden = self.index.include_hidden;
         config.index.exclude_sensitive = self.index.exclude_sensitive;
@@ -634,6 +638,7 @@ impl From<AppConfig> for FfiAppConfig {
             index_paths: cfg.index.index_paths,
             index_apps: cfg.index.index_apps,
             exclude: cfg.index.exclude,
+            exclude_globs: cfg.index.exclude_globs,
             exclude_paths: cfg.index.exclude_paths,
             include_hidden: cfg.index.include_hidden,
             exclude_sensitive: cfg.index.exclude_sensitive,

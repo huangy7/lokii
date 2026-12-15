@@ -442,10 +442,11 @@ enum DiagnosticInputKind: Equatable {
 }
 
 /// 关键词反查命中的规则项
-struct MatchedExcludeRule: Equatable, Identifiable {
+struct MatchedExcludeRule: Hashable, Identifiable {
     let value: String
     let isPreset: Bool
-    var id: String { value }
+    var isGlob = false
+    var id: Self { self }
 }
 
 /// 非路径关键词匹配结果
