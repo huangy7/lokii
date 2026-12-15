@@ -75,10 +75,10 @@
 
 /* PreferencesWindowController - Index */
 "prefs.indexPaths.empty" = "No index paths";
-"prefs.excludePatterns.description" = "Exclude directory names you never want to scan to reduce noise and indexing time.";
+"prefs.excludePatterns.description" = "Exclude directory or file names (supports wildcards like ~$* or *.tmp) to reduce noise and indexing time.";
 "prefs.excludePatterns.editor.addTitle" = "Add Exclude Rule";
-"prefs.excludePatterns.editor.message" = "Enter a directory name to exclude from scanning, such as `node_modules` or `.git`.";
-"prefs.excludePatterns.editor.placeholder" = "Example: node_modules";
+"prefs.excludePatterns.editor.message" = "Enter a directory or file name pattern to exclude (supports `*` and `?` wildcards), such as `node_modules`, `~$*`, or `*.tmp`.";
+"prefs.excludePatterns.editor.placeholder" = "Example: node_modules or ~$*";
 "prefs.excludePatterns.editor.confirm" = "Save";
 "prefs.excludePatterns.editor.cancel" = "Cancel";
 "prefs.includeHidden" = "Index hidden files";

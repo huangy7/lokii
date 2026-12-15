@@ -175,6 +175,145 @@ pub(crate) struct DirChildContext {
     shallow_apps: bool,
 }
 
+/// 文件名/目录名通配排除规则的预编译表示。
+/// 常见前后缀及包含型单星号规则走无正则的切片快路径，复杂语法（如 `?`、`[]`、`{}`、多 `*`）交由 `glob_match` 处理。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExcludeGlobKind {
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    Glob(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExcludeGlobRule {
+    /// 保留用户配置的原始规则字符串，确保诊断面板及 `exclusion_hint` 原样回显配置项。
+    raw: String,
+    kind: ExcludeGlobKind,
+}
+
+#[inline]
+fn has_exclude_glob_meta(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '[', '{'])
+}
+
+#[inline]
+fn has_any_glob_syntax(s: &str) -> bool {
+    s.contains(['*', '?', '[', ']', '{', '}', '\\'])
+}
+
+/// 将排除规则或候选文件名做大小写与 Unicode NFC 折叠，以匹配 APFS 大小写不敏感与 NFD/NFC 等价语义。
+fn fold_exclude_text(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s)
+        };
+    }
+    let nfc = crate::cjk::normalize_nfc_cow(s);
+    if nfc
+        .chars()
+        .any(|c| c.to_lowercase().any(|lc| lc != c))
+    {
+        Cow::Owned(nfc.to_lowercase())
+    } else {
+        nfc
+    }
+}
+
+impl ExcludeGlobRule {
+    fn compile(raw: &str) -> Self {
+        let folded_cow = fold_exclude_text(raw);
+        let folded = folded_cow.as_ref();
+
+        let kind = if let Some(prefix) = folded.strip_suffix('*') {
+            if !prefix.is_empty() && !has_any_glob_syntax(prefix) {
+                ExcludeGlobKind::Prefix(prefix.to_string())
+            } else if let Some(mid) = folded.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+                if !mid.is_empty() && !has_any_glob_syntax(mid) {
+                    ExcludeGlobKind::Contains(mid.to_string())
+                } else {
+                    Self::compile_general_glob(folded)
+                }
+            } else {
+                Self::compile_general_glob(folded)
+            }
+        } else if let Some(suffix) = folded.strip_prefix('*') {
+            if !suffix.is_empty() && !has_any_glob_syntax(suffix) {
+                ExcludeGlobKind::Suffix(suffix.to_string())
+            } else {
+                Self::compile_general_glob(folded)
+            }
+        } else {
+            Self::compile_general_glob(folded)
+        };
+
+        Self {
+            raw: raw.to_string(),
+            kind,
+        }
+    }
+
+    fn compile_general_glob(folded: &str) -> ExcludeGlobKind {
+        // `glob_match` 将规则首字符 `!` 解析为取反匹配；排除列表只表达正向屏蔽，因此转义首 `!` 防止误杀全量文件。
+        if let Some(rest) = folded.strip_prefix('!') {
+            ExcludeGlobKind::Glob(format!("\\!{rest}"))
+        } else {
+            ExcludeGlobKind::Glob(folded.to_string())
+        }
+    }
+
+    /// 结合惰性折叠缓存匹配单个文件名或目录名；纯 ASCII 前缀/后缀直接做切片忽略大小写比对，避免百万级扫描热路径堆分配。
+    fn matches_with_lazy_fold<'b>(
+        &self,
+        candidate: &'b str,
+        folded_cache: &mut Option<Cow<'b, str>>,
+    ) -> bool {
+        match &self.kind {
+            ExcludeGlobKind::Prefix(p) if candidate.is_ascii() && p.is_ascii() => {
+                candidate.len() >= p.len()
+                    && candidate.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+            }
+            ExcludeGlobKind::Suffix(s) if candidate.is_ascii() && s.is_ascii() => {
+                let len = s.len();
+                candidate.len() >= len
+                    && candidate.as_bytes()[candidate.len() - len..].eq_ignore_ascii_case(s.as_bytes())
+            }
+            ExcludeGlobKind::Contains(m)
+                if candidate.is_ascii()
+                    && m.is_ascii()
+                    && !candidate.bytes().any(|b| b.is_ascii_uppercase()) =>
+            {
+                candidate.contains(m.as_str())
+            }
+            kind => {
+                let folded = folded_cache.get_or_insert_with(|| fold_exclude_text(candidate));
+                match kind {
+                    ExcludeGlobKind::Prefix(p) => folded.starts_with(p.as_str()),
+                    ExcludeGlobKind::Suffix(s) => folded.ends_with(s.as_str()),
+                    ExcludeGlobKind::Contains(m) => folded.contains(m.as_str()),
+                    ExcludeGlobKind::Glob(g) => glob_match::glob_match(g.as_str(), folded.as_ref()),
+                }
+            }
+        }
+    }
+}
+
+/// 将排除规则列表拆分为 O(1) 精确名集合与组件级通配规则列表，确保无通配配置不引入额外匹配开销。
+fn compile_exclude_rules(rules: &[String]) -> (HashSet<String>, Vec<ExcludeGlobRule>) {
+    let mut exact = HashSet::new();
+    let mut globs = Vec::new();
+    for rule in rules {
+        if has_exclude_glob_meta(rule) {
+            globs.push(ExcludeGlobRule::compile(rule));
+        } else {
+            exact.insert(rule.clone());
+        }
+    }
+    (exact, globs)
+}
+
 /// 统一索引范围策略：按严格优先级裁决显式排除、系统噪声、用户隐藏开关与按根浅层容器目录。
 ///
 /// 构造期完成路径展开与前缀预编译，确保扫描和事件热路径保持零额外字符串规范化开销。
@@ -184,8 +323,10 @@ pub struct IndexScopePolicy {
     include_roots: Vec<NormalizedPrefix>,
     /// Normalized exclude path prefixes from config `exclude_paths`.
     excluded_prefixes: Vec<NormalizedPrefix>,
-    /// Directory names to skip descending into (component-level match).
+    /// Exact directory/file names to skip (component-level O(1) lookup).
     excluded_names: HashSet<String>,
+    /// Precompiled wildcard rules to match against a single path component (directory or file name).
+    excluded_globs: Vec<ExcludeGlobRule>,
     /// Whether user dotfiles (outside system noise) are eligible for indexing.
     include_hidden: bool,
     /// Whether credential directories/files stay out even when hidden files are indexed.
@@ -224,12 +365,13 @@ impl IndexScopePolicy {
             .into_iter()
             .map(NormalizedPrefix::new)
             .collect();
-        let excluded_names: HashSet<String> = config.index.exclude.iter().cloned().collect();
+        let (excluded_names, excluded_globs) = compile_exclude_rules(&config.index.exclude);
 
         Self {
             include_roots,
             excluded_prefixes,
             excluded_names,
+            excluded_globs,
             include_hidden: config.index.include_hidden,
             exclude_sensitive: config.index.exclude_sensitive,
             sensitive_names: config.index.sensitive_names.clone(),
@@ -252,12 +394,13 @@ impl IndexScopePolicy {
             .into_iter()
             .map(NormalizedPrefix::new)
             .collect();
-        let excluded_names: HashSet<String> = config.index.exclude.iter().cloned().collect();
+        let (excluded_names, excluded_globs) = compile_exclude_rules(&config.index.exclude);
 
         Self {
             include_roots,
             excluded_prefixes,
             excluded_names,
+            excluded_globs,
             include_hidden: config.index.include_hidden,
             exclude_sensitive: config.index.exclude_sensitive,
             sensitive_names: config.index.sensitive_names.clone(),
@@ -288,12 +431,13 @@ impl IndexScopePolicy {
         for m in &snapshot.excluded_mount_roots {
             excluded_prefixes.push(NormalizedPrefix::new(PathBuf::from(m)));
         }
-        let excluded_names: HashSet<String> = snapshot.exclude.iter().cloned().collect();
+        let (excluded_names, excluded_globs) = compile_exclude_rules(&snapshot.exclude);
 
         Self {
             include_roots,
             excluded_prefixes,
             excluded_names,
+            excluded_globs,
             include_hidden: snapshot.include_hidden,
             exclude_sensitive: snapshot.exclude_sensitive,
             sensitive_names: snapshot.sensitive_names.clone(),
@@ -338,12 +482,13 @@ impl IndexScopePolicy {
         for m in mounted_exclude_roots {
             excluded_prefixes.push(NormalizedPrefix::new(m.clone()));
         }
-        let excluded_names: HashSet<String> = config.index.exclude.iter().cloned().collect();
+        let (excluded_names, excluded_globs) = compile_exclude_rules(&config.index.exclude);
 
         Self {
             include_roots,
             excluded_prefixes,
             excluded_names,
+            excluded_globs,
             include_hidden: config.index.include_hidden,
             exclude_sensitive: config.index.exclude_sensitive,
             sensitive_names: config.index.sensitive_names.clone(),
@@ -376,12 +521,13 @@ impl IndexScopePolicy {
             .filter(|sub| !sub.is_empty())
             .map(|sub| NormalizedPrefix::new(active_root.join(sub)))
             .collect();
-        let excluded_names: HashSet<String> = snapshot.exclude.iter().cloned().collect();
+        let (excluded_names, excluded_globs) = compile_exclude_rules(&snapshot.exclude);
 
         Self {
             include_roots,
             excluded_prefixes,
             excluded_names,
+            excluded_globs,
             include_hidden: snapshot.include_hidden,
             exclude_sensitive: snapshot.exclude_sensitive,
             sensitive_names: snapshot.sensitive_names.clone(),
@@ -403,18 +549,41 @@ impl IndexScopePolicy {
     /// 返回 `skip_components` 之后首个命中排除目录名的目录/文件组件。
     /// Uses component-level matching: `/foo/node_modules/bar` matches `node_modules`,
     /// but `/foo/mynode_modules/bar` does not.
+    /// 判断单个目录名或文件名是否命中精确排除或通配排除规则，并优先返回命中的规则文本。
+    fn match_excluded_name<'a>(&'a self, name: &str) -> Option<&'a str> {
+        if let Some(exact) = self.excluded_names.get(name) {
+            return Some(exact.as_str());
+        }
+        if self.excluded_globs.is_empty() {
+            return None;
+        }
+        let mut folded: Option<Cow<'_, str>> = None;
+        for rule in &self.excluded_globs {
+            if rule.matches_with_lazy_fold(name, &mut folded) {
+                return Some(rule.raw.as_str());
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn is_excluded_name(&self, name: &str) -> bool {
+        self.match_excluded_name(name).is_some()
+    }
+
+    /// 查找在 `skip_components` 之后首个命中的名称级排除规则（精确名或通配规则），并返回该规则文本。
     fn excluded_component_after<'a>(
         &'a self,
         path: &'a Path,
         skip_components: usize,
     ) -> Option<Cow<'a, str>> {
-        if self.excluded_names.is_empty() {
+        if self.excluded_names.is_empty() && self.excluded_globs.is_empty() {
             return None;
         }
         path.components().skip(skip_components).find_map(|c| match c {
             Component::Normal(name) => {
                 let name = name.to_string_lossy();
-                self.excluded_names.contains(name.as_ref()).then_some(name)
+                self.match_excluded_name(name.as_ref()).map(Cow::Borrowed)
             }
             _ => None,
         })
@@ -479,7 +648,7 @@ impl IndexScopePolicy {
             .peekable();
         while let Some(name) = comps.next() {
             let name = name.to_string_lossy();
-            if self.excluded_names.contains(name.as_ref()) {
+            if self.is_excluded_name(name.as_ref()) {
                 return ScopeDecision::HardDrop;
             }
             if self.exclude_sensitive
@@ -556,7 +725,7 @@ impl IndexScopePolicy {
         if !ctx.include_hidden && child_name.starts_with('.') {
             return ScopeDecision::HardDrop;
         }
-        if self.excluded_names.contains(child_name) {
+        if self.is_excluded_name(child_name) {
             return ScopeDecision::HardDrop;
         }
         if self.exclude_sensitive
@@ -885,8 +1054,8 @@ pub(crate) fn diagnose_path_lexical_with(
         let has_next = idx + 1 < all_comps.len();
         let comp_is_dir = has_next || is_dir;
 
-        if policy.excluded_names.contains(&name) {
-            let is_preset = defaults.index.exclude.iter().any(|e| e == &name);
+        if let Some(matched_rule) = policy.match_excluded_name(&name) {
+            let is_preset = defaults.index.exclude.iter().any(|e| e == matched_rule);
             let suggestion = if comp_is_dir {
                 compute_piercing_suggestion(&comp_path, true, home, &policy.excluded_prefixes, 0)
             } else {
@@ -896,7 +1065,7 @@ pub(crate) fn diagnose_path_lexical_with(
                 normalized_path: normalized_display,
                 status: PathDiagnosisStatus::ExcludedByName,
                 matched_root: Some(matched_root_display),
-                matched_rule: Some(name),
+                matched_rule: Some(matched_rule.to_string()),
                 is_preset_rule: is_preset,
                 pierced_exclude_path,
                 symlink_target: None,
@@ -2150,5 +2319,125 @@ mod tests {
         );
         assert_eq!(diag_inner.matched_rule.as_deref(), Some("~/Documents/Q4.pages"));
         assert_eq!(diag_inner.suggested_index_path, None);
+    }
+
+    #[test]
+    fn test_exclude_glob_prefix_suffix_contains_and_general_patterns() {
+        let home = dirs::home_dir().unwrap();
+        let mut config = AppConfig::default();
+        config.index.index_paths = vec![home.join("Documents").to_string_lossy().into_owned()];
+        config.index.exclude_paths = vec![];
+        config.index.exclude = vec![
+            "node_modules".into(),
+            "~$*".into(),
+            "*.tmp".into(),
+            "*cache*".into(),
+            "*.{bak,swp}".into(),
+            "file?.log".into(),
+            "Café*".into(),
+            "!a?.dat".into(),
+        ];
+
+        let policy = IndexScopePolicy::from_config_lexical(&config);
+        let docs = home.join("Documents");
+        let ctx = policy.dir_child_context(&docs, false);
+
+        // Exact rule non-regression
+        let nm_dir = docs.join("node_modules");
+        assert_eq!(policy.evaluate(&nm_dir, true), ScopeDecision::HardDrop);
+        assert_eq!(
+            policy.evaluate_child(&ctx, &nm_dir, "node_modules", true),
+            ScopeDecision::HardDrop
+        );
+        let my_nm = docs.join("my_node_modules");
+        assert_eq!(policy.evaluate(&my_nm, true), ScopeDecision::IndexNormally);
+
+        // Prefix (`~$*`), suffix (`*.tmp`), contains (`*cache*`), brace/question globs & leading-`!` literal glob
+        for excluded in [
+            "~$Budget.xlsx",
+            "draft.TMP",
+            "BuildCacheDir",
+            "file1.log",
+            "note.SWP",
+            "note.bak",
+            "Cafe\u{0301}_notes.txt",
+            "!a1.dat",
+        ] {
+            let p = docs.join(excluded);
+            assert_eq!(
+                policy.evaluate(&p, false),
+                ScopeDecision::HardDrop,
+                "evaluate should HardDrop {excluded}"
+            );
+            assert_eq!(
+                policy.evaluate_child(&ctx, &p, excluded, false),
+                ScopeDecision::HardDrop,
+                "evaluate_child should HardDrop {excluded}"
+            );
+        }
+
+        // Subtree under wildcard-excluded directory is also HardDrop via ancestor check
+        assert_eq!(
+            policy.evaluate(&docs.join("BuildCacheDir/nested/item.txt"), false),
+            ScopeDecision::HardDrop
+        );
+
+        // Non-matching files stay indexed (leading `!a?.dat` must NOT negate normal files)
+        for kept in [
+            "Budget.xlsx",
+            "file12.log",
+            "draft.tmp.keep",
+            "a1.dat",
+            "normal.dat",
+            "readme.txt",
+        ] {
+            let p = docs.join(kept);
+            assert_eq!(
+                policy.evaluate(&p, false),
+                ScopeDecision::IndexNormally,
+                "evaluate should IndexNormally {kept}"
+            );
+            assert_eq!(
+                policy.evaluate_child(&ctx, &p, kept, false),
+                ScopeDecision::IndexNormally,
+                "evaluate_child should IndexNormally {kept}"
+            );
+        }
+
+        // Preferences path diagnosis and exclusion_hint surface the matched wildcard rule
+        let temp_doc = docs.join("~$Budget.xlsx");
+        let diag = diagnose_path_lexical_with(&temp_doc, false, &config, true, &[], Some(&home));
+        assert_eq!(diag.status, PathDiagnosisStatus::ExcludedByName);
+        assert_eq!(diag.matched_rule.as_deref(), Some("~$*"));
+        assert!(!diag.is_preset_rule);
+
+        let swp_doc = docs.join("note.SWP");
+        let diag_swp = diagnose_path_lexical_with(&swp_doc, false, &config, true, &[], Some(&home));
+        assert_eq!(diag_swp.status, PathDiagnosisStatus::ExcludedByName);
+        assert_eq!(diag_swp.matched_rule.as_deref(), Some("*.{bak,swp}"));
+        assert!(!diag_swp.is_preset_rule);
+
+        let hint = exclusion_hint(&temp_doc.to_string_lossy(), &config).expect("should explain drop");
+        assert!(
+            hint.contains("~$*"),
+            "exclusion_hint should mention matched rule `~$*`, got: {hint}"
+        );
+
+        // Volume snapshot policy honors the same glob rules
+        let vol_root = Path::new("/Volumes/WorkDisk");
+        let vol_snap = crate::scope_diff::VolumeScopeSnapshot::from_config(
+            &config,
+            vol_root,
+            vol_root,
+        );
+        let vol_policy = IndexScopePolicy::for_volume_snapshot(&vol_snap, vol_root);
+        assert_eq!(
+            vol_policy.evaluate(&vol_root.join("~$Report.docx"), false),
+            ScopeDecision::HardDrop
+        );
+        assert_eq!(
+            vol_policy.evaluate(&vol_root.join("Report.docx"), false),
+            ScopeDecision::IndexNormally
+        );
     }
 }

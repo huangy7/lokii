@@ -2419,4 +2419,51 @@ mod tests {
         assert!(!paths.contains_key(&pages_inner.join("Document.iwa").to_string_lossy().into_owned()));
         assert!(!paths.contains_key(&photos_inner.join("photo.jpg").to_string_lossy().into_owned()));
     }
+
+    #[test]
+    fn scan_filters_files_and_dirs_by_exclude_wildcard_rules() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let docs = root.join("Docs");
+        let cache_dir = root.join("app_cache_v2");
+        let keep_dir = root.join("my_node_modules");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&keep_dir).unwrap();
+
+        fs::write(docs.join("~$Budget.xlsx"), b"lock").unwrap();
+        fs::write(docs.join("Budget.xlsx"), b"sheet").unwrap();
+        fs::write(docs.join("Scratch.tmp"), b"tmp").unwrap();
+        fs::write(cache_dir.join("entry.bin"), b"cached").unwrap();
+        fs::write(keep_dir.join("pkg.json"), b"{}").unwrap();
+
+        let mut config = crate::config::AppConfig::default();
+        config.index.index_paths = vec![root.to_string_lossy().into_owned()];
+        config.index.exclude_paths = vec![];
+        config.index.exclude = vec![
+            "node_modules".into(),
+            "~$*".into(),
+            "*.tmp".into(),
+            "*cache*".into(),
+        ];
+        config.index.include_hidden = true;
+        let filter = Arc::new(crate::filter::CompiledFilter::from_config(&config));
+        let entries = scan_directories(
+            &[root.to_path_buf()],
+            filter,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+        );
+
+        let paths: std::collections::HashSet<String> =
+            entries.into_iter().map(|e| e.path).collect();
+
+        assert!(!paths.contains(&docs.join("~$Budget.xlsx").to_string_lossy().into_owned()));
+        assert!(!paths.contains(&docs.join("Scratch.tmp").to_string_lossy().into_owned()));
+        assert!(!paths.contains(&cache_dir.to_string_lossy().into_owned()));
+        assert!(!paths.contains(&cache_dir.join("entry.bin").to_string_lossy().into_owned()));
+
+        assert!(paths.contains(&docs.join("Budget.xlsx").to_string_lossy().into_owned()));
+        assert!(paths.contains(&keep_dir.join("pkg.json").to_string_lossy().into_owned()));
+    }
 }

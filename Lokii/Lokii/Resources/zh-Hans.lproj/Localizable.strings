@@ -75,10 +75,10 @@
 
 /* PreferencesWindowController - Index */
 "prefs.indexPaths.empty" = "暂无索引路径";
-"prefs.excludePatterns.description" = "按目录名排除不需要扫描的内容，可减少噪音和索引时间。";
+"prefs.excludePatterns.description" = "按名称或通配符排除不想扫描的目录与文件（如 node_modules、~$*、*.tmp），可减少噪音和索引时间。";
 "prefs.excludePatterns.editor.addTitle" = "添加排除规则";
-"prefs.excludePatterns.editor.message" = "输入要按目录名排除的规则，例如 `node_modules` 或 `.git`。";
-"prefs.excludePatterns.editor.placeholder" = "例如：node_modules";
+"prefs.excludePatterns.editor.message" = "输入要按目录或文件名排除的规则（支持 `*`、`?` 通配符），例如 `node_modules`、`~$*` 或 `*.tmp`。";
+"prefs.excludePatterns.editor.placeholder" = "例如：node_modules 或 ~$*";
 "prefs.excludePatterns.editor.confirm" = "保存";
 "prefs.excludePatterns.editor.cancel" = "取消";
 "prefs.includeHidden" = "索引隐藏文件";
@@ -533,7 +533,7 @@
 "prefs.diagnostic.keyword.noMatches" = "未匹配到相关规则；可直接输入路径或拖入文件进行排查。";
 "prefs.diagnostic.keyword.cloudDrives" = "匹配的本机云盘（可直接开启）";
 "prefs.diagnostic.keyword.excludePaths" = "匹配的排除路径";
-"prefs.diagnostic.keyword.excludePatterns" = "匹配的排除目录名";
+"prefs.diagnostic.keyword.excludePatterns" = "匹配的排除名称规则";
 "prefs.diagnostic.keyword.indexPaths" = "匹配的索引目录";
 "prefs.index.piercedExclude.badge" = "已穿透 %@";
 "prefs.index.piercedExclude.help" = "此索引目录位于排除前缀“%@”之下，已单独穿透生效并仅增量扫描该目录。";
