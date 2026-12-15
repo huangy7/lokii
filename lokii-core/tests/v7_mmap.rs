@@ -191,6 +191,7 @@ fn v7_roundtrip_edge_cases_and_1024_plus_extensions() {
         excluded_mount_roots: vec!["/Volumes/Backup".into()],
         exclude_paths: vec!["/System".into()],
         exclude: vec!["node_modules".into()],
+        exclude_globs: vec![],
         include_hidden: false,
         exclude_sensitive: true,
         sensitive_names: vec![".ssh".into()],

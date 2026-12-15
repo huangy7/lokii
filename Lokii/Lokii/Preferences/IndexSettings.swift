@@ -9,6 +9,7 @@ struct IndexSettings: Equatable {
     var indexPaths: [String]
     var indexApps: Bool
     var excludePatterns: [String]
+    var excludeGlobs: [String]
     var excludePaths: [String]
     var includeHidden: Bool
     var excludeSensitive: Bool
@@ -19,6 +20,7 @@ struct IndexSettings: Equatable {
         indexPaths = config.indexPaths
         indexApps = config.indexApps
         excludePatterns = config.exclude
+        excludeGlobs = config.excludeGlobs
         excludePaths = config.excludePaths
         includeHidden = config.includeHidden
         excludeSensitive = config.excludeSensitive
@@ -34,6 +36,7 @@ struct IndexSettings: Equatable {
         config.indexPaths = indexPaths
         config.indexApps = indexApps
         config.exclude = excludePatterns
+        config.excludeGlobs = excludeGlobs
         config.excludePaths = excludePaths
         config.includeHidden = includeHidden
         config.excludeSensitive = excludeSensitive

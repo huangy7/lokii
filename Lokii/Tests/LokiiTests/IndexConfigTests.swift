@@ -10,6 +10,7 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertEqual(defaultIndex.indexPaths, ["~"])
         XCTAssertEqual(defaultIndex.exclude, LokiiConfig.IndexConfig.defaultExclude)
         XCTAssertEqual(defaultIndex.exclude.count, 35)
+        XCTAssertTrue(defaultIndex.excludeGlobs.isEmpty)
         XCTAssertEqual(defaultIndex.excludePaths.count, 25)
         XCTAssertEqual(defaultIndex.sensitiveNames.count, 12)
         XCTAssertFalse(defaultIndex.includeHidden)
@@ -22,11 +23,19 @@ final class IndexConfigTests: XCTestCase {
         var custom = LokiiConfig.defaultConfig
         custom.general = LokiiConfig.GeneralConfig(language: "en", dockIconMode: .never, hideResultsWhenEmpty: false)
         custom.index.indexPaths = ["~", "/Volumes/Data"]
+        custom.index.exclude = ["release[1]"]
+        custom.index.excludeGlobs = ["*.tmp", "报告?.pdf"]
         custom.index.networkRescanEnabled = true
         custom.index.networkRescanMinutes = 15
         custom.index.serialScanPaths = ["/Volumes/ArchiveHDD"]
         custom.window.rememberPosition = true
         XCTAssertEqual(LokiiConfig(custom.ffi), custom, "强类型 Record 往返不丢字段")
+        let savedIndex = IndexSettings(custom.index).applied(to: defaultIndex)
+        XCTAssertEqual(savedIndex.exclude, ["release[1]"])
+        XCTAssertEqual(savedIndex.excludeGlobs, ["*.tmp", "报告?.pdf"])
+        XCTAssertTrue(isValidExcludeGlob(pattern: "报告?.pdf"))
+        XCTAssertFalse(isValidExcludeGlob(pattern: "backup{old"))
+        XCTAssertFalse(isValidExcludeGlob(pattern: "**/cache"))
 
         XCTAssertEqual(PreferencesViewModel.defaultIndexPaths, LokiiConfig.IndexConfig.defaultIndexPaths)
         XCTAssertEqual(PreferencesViewModel.defaultExcludePatterns, LokiiConfig.IndexConfig.defaultExclude)

@@ -53,6 +53,7 @@ struct LokiiConfig: Equatable {
             indexPaths: raw.index.indexPaths,
             indexApps: raw.index.indexApps,
             exclude: raw.index.exclude,
+            excludeGlobs: raw.index.excludeGlobs,
             excludePaths: raw.index.excludePaths,
             includeHidden: raw.index.includeHidden,
             excludeSensitive: raw.index.excludeSensitive,
@@ -80,6 +81,7 @@ struct LokiiConfig: Equatable {
                 indexPaths: index.indexPaths,
                 indexApps: index.indexApps,
                 exclude: index.exclude,
+                excludeGlobs: index.excludeGlobs,
                 excludePaths: index.excludePaths,
                 includeHidden: index.includeHidden,
                 excludeSensitive: index.excludeSensitive,
@@ -121,6 +123,7 @@ struct LokiiConfig: Equatable {
         var indexPaths: [String]
         var indexApps: Bool
         var exclude: [String]
+        var excludeGlobs: [String]
         var excludePaths: [String]
         var includeHidden: Bool
         var excludeSensitive: Bool
@@ -144,6 +147,7 @@ struct LokiiConfig: Equatable {
             indexPaths: [String]? = nil,
             indexApps: Bool? = nil,
             exclude: [String]? = nil,
+            excludeGlobs: [String]? = nil,
             excludePaths: [String]? = nil,
             includeHidden: Bool? = nil,
             excludeSensitive: Bool? = nil,
@@ -157,6 +161,7 @@ struct LokiiConfig: Equatable {
             self.indexPaths = indexPaths ?? defaults.indexPaths
             self.indexApps = indexApps ?? defaults.indexApps
             self.exclude = exclude ?? defaults.exclude
+            self.excludeGlobs = excludeGlobs ?? defaults.excludeGlobs
             self.excludePaths = excludePaths ?? defaults.excludePaths
             self.includeHidden = includeHidden ?? defaults.includeHidden
             self.excludeSensitive = excludeSensitive ?? defaults.excludeSensitive

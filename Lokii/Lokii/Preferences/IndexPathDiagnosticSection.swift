@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 // MARK: - Path Diagnostic & Rule Lookup Section
 struct IndexPathDiagnosticSection: View {
     @ObservedObject var viewModel: PreferencesViewModel
-    let onLocateExcludeRule: (String) -> Void
+    let onLocateExcludeRule: (String, IndexInputSheetMode) -> Void
     let onChooseTarget: () -> Void
 
     @State private var isDropTargeted = false
@@ -200,9 +200,10 @@ struct IndexPathDiagnosticSection: View {
 
                     Spacer(minLength: 4)
 
-                    if canLocateRule(for: draft), let rule = draft.matchedRule {
+                    if let rule = draft.matchedRule,
+                       let mode = locateMode(for: draft.status, rule: rule) {
                         Button(L("prefs.diagnostic.locateRule")) {
-                            onLocateExcludeRule(rule)
+                            onLocateExcludeRule(rule, mode)
                         }
                         .buttonStyle(.borderless)
                         .font(.system(size: 11, weight: .medium))
@@ -250,9 +251,14 @@ struct IndexPathDiagnosticSection: View {
                             .help(suggested)
                         }
 
-                        if draft.status == .excludedByName, let rule = draft.matchedRule {
+                        if (draft.status == .excludedByName || draft.status == .excludedByGlob),
+                           let rule = draft.matchedRule {
                             Button(String(format: L("prefs.diagnostic.fix.removeRule"), rule)) {
-                                viewModel.removeExcludePattern(rule)
+                                if draft.status == .excludedByGlob {
+                                    viewModel.removeExcludeGlob(rule)
+                                } else {
+                                    viewModel.removeExcludePattern(rule)
+                                }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -327,7 +333,7 @@ struct IndexPathDiagnosticSection: View {
                         FlowLayout(spacing: 6) {
                             ForEach(match.matchedExcludePaths) { item in
                                 Button {
-                                    onLocateExcludeRule(item.value)
+                                    onLocateExcludeRule(item.value, .excludePath)
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(item.value)
@@ -356,12 +362,13 @@ struct IndexPathDiagnosticSection: View {
                         FlowLayout(spacing: 6) {
                             ForEach(match.matchedExcludePatterns) { item in
                                 Button {
-                                    onLocateExcludeRule(item.value)
+                                    onLocateExcludeRule(item.value, item.isGlob ? .excludeGlob : .excludePattern)
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(item.value)
                                             .font(.system(size: 11, design: .monospaced))
-                                        Text(L(item.isPreset ? "prefs.diagnostic.presetShort" : "prefs.diagnostic.customShort"))
+                                        Text(L(item.isGlob ? "prefs.excludeGlobs.title" :
+                                            item.isPreset ? "prefs.diagnostic.presetShort" : "prefs.diagnostic.customShort"))
                                             .font(.system(size: 9.5))
                                             .foregroundStyle(.secondary)
                                     }
@@ -401,24 +408,23 @@ struct IndexPathDiagnosticSection: View {
 
     private func hasActionButtons(for draft: FfiPathDiagnosis) -> Bool {
         draft.suggestedIndexPath != nil
-            || (draft.status == .excludedByName && draft.matchedRule != nil)
+            || ((draft.status == .excludedByName || draft.status == .excludedByGlob) && draft.matchedRule != nil)
             || (draft.status == .excludedByPathPrefix && draft.suggestedIndexPath == nil && draft.matchedRule != nil)
             || draft.status == .excludedByHidden
             || draft.status == .protectedByFda
             || draft.alsoRequiresFda
     }
 
-    private func canLocateRule(for draft: FfiPathDiagnosis) -> Bool {
-        guard let rule = draft.matchedRule else { return false }
-        switch draft.status {
-        case .excludedByPathPrefix:
-            return viewModel.excludePaths.contains {
-                SettingsPathStatusResolver.normalizePath($0).caseInsensitiveCompare(SettingsPathStatusResolver.normalizePath(rule)) == .orderedSame
-            }
-        case .excludedByName:
-            return viewModel.excludePatterns.contains(rule)
+    private func locateMode(for status: FfiPathDiagnosisStatus, rule: String) -> IndexInputSheetMode? {
+        switch status {
+        case .excludedByPathPrefix where SettingsPathStatusResolver.containsSamePath(viewModel.excludePaths, rule):
+            return .excludePath
+        case .excludedByName where viewModel.excludePatterns.contains(rule):
+            return .excludePattern
+        case .excludedByGlob where viewModel.excludeGlobs.contains(rule):
+            return .excludeGlob
         default:
-            return false
+            return nil
         }
     }
 
@@ -444,7 +450,7 @@ struct IndexPathDiagnosticSection: View {
             return L("prefs.diagnostic.status.outsideTitle")
         case .excludedByPathPrefix:
             return L("prefs.diagnostic.status.excludedPathTitle")
-        case .excludedByName:
+        case .excludedByName, .excludedByGlob:
             return L("prefs.diagnostic.status.excludedNameTitle")
         case .excludedByHidden:
             return L("prefs.diagnostic.status.excludedHiddenTitle")
@@ -476,7 +482,7 @@ struct IndexPathDiagnosticSection: View {
             return L("prefs.diagnostic.status.outsideSubtitle")
         case .excludedByPathPrefix:
             return String(format: L("prefs.diagnostic.status.excludedPathSubtitle"), draft.matchedRule ?? "")
-        case .excludedByName:
+        case .excludedByName, .excludedByGlob:
             return String(format: L("prefs.diagnostic.status.excludedNameSubtitle"), draft.matchedRule ?? "")
         case .excludedByHidden:
             return String(format: L("prefs.diagnostic.status.excludedHiddenSubtitle"), draft.matchedRule ?? "")

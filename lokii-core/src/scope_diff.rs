@@ -200,6 +200,25 @@ fn fnv1a_feed_str_list(hash: &mut u64, items: &[String]) {
     }
 }
 
+fn scope_exclude_globs(config: &AppConfig) -> Vec<String> {
+    dedup_and_sort_exact(
+        config
+            .index
+            .exclude_globs
+            .iter()
+            .filter(|rule| crate::filter::exclude_glob::is_valid(rule))
+            .cloned(),
+    )
+}
+
+fn fnv1a_feed_exclude_globs(hash: &mut u64, globs: &[String]) {
+    // 无通配规则时保留旧快照的指纹，已落盘的检查点可继续回放。
+    if !globs.is_empty() {
+        fnv1a_feed_bytes(hash, b"exclude_globs");
+        fnv1a_feed_str_list(hash, globs);
+    }
+}
+
 /// 主索引结构化范围快照：与 `Checkpoint` 一起原子内嵌进 v6 `index.cache` 头部。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimaryScopeSnapshot {
@@ -209,6 +228,8 @@ pub struct PrimaryScopeSnapshot {
     pub excluded_mount_roots: Vec<String>,
     pub exclude_paths: Vec<String>,
     pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_globs: Vec<String>,
     pub include_hidden: bool,
     pub exclude_sensitive: bool,
     pub sensitive_names: Vec<String>,
@@ -258,6 +279,7 @@ impl PrimaryScopeSnapshot {
             excluded_mount_roots: normalized_mounts,
             exclude_paths: normalized_excludes,
             exclude: dedup_and_sort_exact(config.index.exclude.iter().cloned()),
+            exclude_globs: scope_exclude_globs(config),
             include_hidden: config.index.include_hidden,
             exclude_sensitive: config.index.exclude_sensitive,
             sensitive_names: dedup_and_sort_lowercase(config.index.sensitive_names.iter().cloned()),
@@ -281,6 +303,7 @@ impl PrimaryScopeSnapshot {
             | (u64::from(self.exclude_sensitive) << 1)
             | (u64::from(self.has_fda) << 2);
         fnv1a_feed_u64(&mut hash, flags);
+        fnv1a_feed_exclude_globs(&mut hash, &self.exclude_globs);
         if hash == 0 { 1 } else { hash }
     }
 }
@@ -331,6 +354,8 @@ pub struct VolumeScopeSnapshot {
     pub schema_version: u32,
     pub exclude_subpaths: Vec<String>,
     pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_globs: Vec<String>,
     pub include_hidden: bool,
     pub exclude_sensitive: bool,
     pub sensitive_names: Vec<String>,
@@ -350,6 +375,7 @@ impl VolumeScopeSnapshot {
                 active_configured_path,
             ),
             exclude: dedup_and_sort_exact(config.index.exclude.iter().cloned()),
+            exclude_globs: scope_exclude_globs(config),
             include_hidden: config.index.include_hidden,
             exclude_sensitive: config.index.exclude_sensitive,
             sensitive_names: dedup_and_sort_lowercase(config.index.sensitive_names.iter().cloned()),
@@ -366,6 +392,7 @@ impl VolumeScopeSnapshot {
         fnv1a_feed_str_list(&mut hash, &lower_sensitive);
         let flags = u64::from(self.include_hidden) | (u64::from(self.exclude_sensitive) << 1);
         fnv1a_feed_u64(&mut hash, flags);
+        fnv1a_feed_exclude_globs(&mut hash, &self.exclude_globs);
         if hash == 0 { 1 } else { hash }
     }
 
@@ -374,6 +401,7 @@ impl VolumeScopeSnapshot {
             && self.include_hidden == other.include_hidden
             && self.exclude_sensitive == other.exclude_sensitive
             && self.exclude == other.exclude
+            && self.exclude_globs == other.exclude_globs
             && sensitive_sets_equal(&self.sensitive_names, &other.sensitive_names)
             && path_sets_equal(&self.exclude_subpaths, &other.exclude_subpaths)
     }
@@ -419,7 +447,8 @@ pub fn diff_volume_scope(
                     .iter()
                     .any(|n| n.eq_ignore_ascii_case(s))
             }));
-    let exclude_name_removed = old.exclude.iter().any(|e| !new.exclude.contains(e));
+    let exclude_name_removed = old.exclude.iter().any(|e| !new.exclude.contains(e))
+        || old.exclude_globs.iter().any(|e| !new.exclude_globs.contains(e));
     let exclude_subpath_removed = old.exclude_subpaths.iter().any(|p| {
         let old_p = Path::new(p);
         !new.exclude_subpaths
@@ -517,7 +546,8 @@ pub fn diff_primary_scope_with(
                     .iter()
                     .any(|n| n.eq_ignore_ascii_case(s))
             }));
-    let exclude_name_removed = old.exclude.iter().any(|e| !new.exclude.contains(e));
+    let exclude_name_removed = old.exclude.iter().any(|e| !new.exclude.contains(e))
+        || old.exclude_globs.iter().any(|e| !new.exclude_globs.contains(e));
     let exclude_path_removed = old.exclude_paths.iter().any(|p| {
         let old_p = Path::new(p);
         let still_covered = new
@@ -654,6 +684,7 @@ pub fn diff_primary_scope_with(
     let lost_fda = old.has_fda && !new.has_fda;
     let regular_filter_changed = !path_sets_equal(&old.exclude_paths, &new.exclude_paths)
         || old.exclude != new.exclude
+        || old.exclude_globs != new.exclude_globs
         || old.include_hidden != new.include_hidden
         || old.exclude_sensitive != new.exclude_sensitive
         || !sensitive_sets_equal(&old.sensitive_names, &new.sensitive_names);
@@ -685,6 +716,7 @@ mod tests {
             excluded_mount_roots: vec![],
             exclude_paths: vec!["/System".into(), "/Users/dev/Library".into()],
             exclude: vec!["Contents".into(), "node_modules".into()],
+            exclude_globs: vec![],
             include_hidden: false,
             exclude_sensitive: true,
             sensitive_names: vec![".aws".into(), ".ssh".into()],
@@ -697,6 +729,7 @@ mod tests {
             schema_version: VOLUME_SCOPE_SCHEMA_VERSION,
             exclude_subpaths: vec!["Cache".into()],
             exclude: vec!["Contents".into(), "node_modules".into()],
+            exclude_globs: vec![],
             include_hidden: false,
             exclude_sensitive: true,
             sensitive_names: vec![".aws".into(), ".ssh".into()],
@@ -939,6 +972,7 @@ mod tests {
             exclude_paths: vec!["/Volumes/ExtDisk/Cache".into()],
             excluded_mount_roots: vec!["/Volumes/ExtDisk".into()],
             exclude: vec![],
+            exclude_globs: vec![],
             include_hidden: false,
             exclude_sensitive: true,
             sensitive_names: vec![],
@@ -953,6 +987,65 @@ mod tests {
     }
 
     #[test]
+    fn legacy_exclude_names_keep_scope_fingerprints_and_skip_rebuild() {
+        let legacy_config = AppConfig::from_toml(
+            r#"[index]
+index_paths = ["/Users/dev/Documents"]
+exclude = ["release[1]", "*.tmp"]
+exclude_paths = []
+sensitive_names = []
+"#,
+        )
+        .unwrap();
+        assert!(legacy_config.index.exclude_globs.is_empty());
+
+        let old_primary: PrimaryScopeSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "primary_roots": ["/Users/dev/Documents"],
+            "shallow_app_roots": [],
+            "excluded_mount_roots": [],
+            "exclude_paths": [],
+            "exclude": ["*.tmp", "release[1]"],
+            "include_hidden": false,
+            "exclude_sensitive": true,
+            "sensitive_names": [],
+            "has_fda": true
+        }))
+        .unwrap();
+        let old_volume: VolumeScopeSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "exclude_subpaths": [],
+            "exclude": ["*.tmp", "release[1]"],
+            "include_hidden": false,
+            "exclude_sensitive": true,
+            "sensitive_names": []
+        }))
+        .unwrap();
+        let primary_roots = [PathBuf::from("/Users/dev/Documents")];
+        let volume_root = Path::new("/Volumes/Data");
+        let primary = PrimaryScopeSnapshot::from_inputs(&legacy_config, &primary_roots, &[], true);
+        let volume = VolumeScopeSnapshot::from_config(&legacy_config, volume_root, volume_root);
+        assert_eq!(primary.fingerprint_fnv1a(), 0x3c69_fded_045e_4a59);
+        assert_eq!(volume.fingerprint_fnv1a(), 0x23c0_8dd1_8da6_f5fc);
+        assert_eq!(
+            diff_primary_scope_lexical(&old_primary, &primary),
+            PrimaryScopeAction::NoOp
+        );
+        assert_eq!(diff_volume_scope(&old_volume, &volume, false), VolumeScopeAction::NoOp);
+
+        let mut new_config = legacy_config;
+        new_config.index.exclude_globs = vec!["backup{old".into()];
+        assert_eq!(
+            PrimaryScopeSnapshot::from_inputs(&new_config, &primary_roots, &[], true),
+            primary
+        );
+        assert_eq!(
+            VolumeScopeSnapshot::from_config(&new_config, volume_root, volume_root),
+            volume
+        );
+    }
+
+    #[test]
     fn test_primary_and_volume_scope_diff_on_wildcard_exclude_changes() {
         let old = PrimaryScopeSnapshot {
             schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
@@ -961,6 +1054,7 @@ mod tests {
             exclude_paths: vec![],
             excluded_mount_roots: vec![],
             exclude: vec!["node_modules".into()],
+            exclude_globs: vec![],
             include_hidden: false,
             exclude_sensitive: true,
             sensitive_names: vec![],
@@ -968,7 +1062,7 @@ mod tests {
         };
 
         let mut added_glob = old.clone();
-        added_glob.exclude.push("~$*".into());
+        added_glob.exclude_globs.push("~$*".into());
         assert_eq!(
             diff_primary_scope_with(&old, &added_glob, &[], |_| true),
             PrimaryScopeAction::PruneOnly
@@ -993,12 +1087,13 @@ mod tests {
             schema_version: VOLUME_SCOPE_SCHEMA_VERSION,
             exclude_subpaths: vec![],
             exclude: vec!["node_modules".into()],
+            exclude_globs: vec![],
             include_hidden: false,
             exclude_sensitive: true,
             sensitive_names: vec![],
         };
         let mut vol_added = vol_old.clone();
-        vol_added.exclude.push("~$*".into());
+        vol_added.exclude_globs.push("~$*".into());
         assert_eq!(
             diff_volume_scope(&vol_old, &vol_added, false),
             VolumeScopeAction::PruneOnly

@@ -538,6 +538,11 @@ RustBuffer uniffi_lokii_core_fn_func_default_app_config(RustCallStatus *_Nonnull
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_VALID_EXCLUDE_GLOB
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_VALID_EXCLUDE_GLOB
+int8_t uniffi_lokii_core_fn_func_is_valid_exclude_glob(RustBuffer pattern, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_VALID_MODIFIED_FILTER
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_VALID_MODIFIED_FILTER
 int8_t uniffi_lokii_core_fn_func_is_valid_modified_filter(RustBuffer payload, RustCallStatus *_Nonnull out_status
@@ -841,6 +846,12 @@ void ffi_lokii_core_rust_future_complete_void(uint64_t handle, RustCallStatus *_
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_DEFAULT_APP_CONFIG
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_DEFAULT_APP_CONFIG
 uint16_t uniffi_lokii_core_checksum_func_default_app_config(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_IS_VALID_EXCLUDE_GLOB
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_IS_VALID_EXCLUDE_GLOB
+uint16_t uniffi_lokii_core_checksum_func_is_valid_exclude_glob(void
     
 );
 #endif

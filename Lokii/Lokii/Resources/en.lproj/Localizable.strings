@@ -75,12 +75,17 @@
 
 /* PreferencesWindowController - Index */
 "prefs.indexPaths.empty" = "No index paths";
-"prefs.excludePatterns.description" = "Exclude directory or file names (supports wildcards like ~$* or *.tmp) to reduce noise and indexing time.";
-"prefs.excludePatterns.editor.addTitle" = "Add Exclude Rule";
-"prefs.excludePatterns.editor.message" = "Enter a directory or file name pattern to exclude (supports `*` and `?` wildcards), such as `node_modules`, `~$*`, or `*.tmp`.";
-"prefs.excludePatterns.editor.placeholder" = "Example: node_modules or ~$*";
+"prefs.excludePatterns.description" = "Exclude files and directories by exact name or by a wildcard pattern such as *.tmp.";
+"prefs.excludePatterns.editor.addTitle" = "Add Exact Name";
+"prefs.excludePatterns.editor.message" = "Enter the full name of a directory or file to exclude.";
+"prefs.excludePatterns.editor.placeholder" = "Example: node_modules";
 "prefs.excludePatterns.editor.confirm" = "Save";
 "prefs.excludePatterns.editor.cancel" = "Cancel";
+"prefs.excludeGlobs.title" = "Wildcard Rules";
+"prefs.excludeGlobs.editor.addTitle" = "Add Wildcard Rule";
+"prefs.excludeGlobs.editor.message" = "Match a single file or directory name with *, ?, character sets such as [ab], or alternatives such as {bak,swp}.";
+"prefs.excludeGlobs.editor.placeholder" = "Example: *.tmp";
+"prefs.excludeGlobs.editor.invalid" = "Enter a valid wildcard pattern for a single name.";
 "prefs.includeHidden" = "Index hidden files";
 "prefs.includeHidden.description" = "Include dotfiles and hidden folders such as .config and .zshrc.";
 "prefs.excludeSensitive" = "Protect credentials";
