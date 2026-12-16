@@ -47,7 +47,8 @@ struct LokiiConfig: Equatable {
             language: raw.general.language,
             dockIconMode: DockIconMode(ffi: raw.general.dockIconMode),
             terminalBundleId: raw.general.terminalBundleId,
-            hideResultsWhenEmpty: raw.general.hideResultsWhenEmpty
+            hideResultsWhenEmpty: raw.general.hideResultsWhenEmpty,
+            defaultSort: raw.general.defaultSort
         )
         index = IndexConfig(
             indexPaths: raw.index.indexPaths,
@@ -75,7 +76,8 @@ struct LokiiConfig: Equatable {
                 language: general.language,
                 dockIconMode: general.dockIconMode.ffi,
                 terminalBundleId: general.terminalBundleId,
-                hideResultsWhenEmpty: general.hideResultsWhenEmpty
+                hideResultsWhenEmpty: general.hideResultsWhenEmpty,
+                defaultSort: general.defaultSort
             ),
             index: FfiIndexConfig(
                 indexPaths: index.indexPaths,
@@ -103,19 +105,22 @@ struct LokiiConfig: Equatable {
         var dockIconMode: DockIconMode
         var terminalBundleId: String
         var hideResultsWhenEmpty: Bool
+        var defaultSort: FfiSearchSort
 
         /// 未指定的字段取出厂默认值
         init(
             language: String? = nil,
             dockIconMode: DockIconMode? = nil,
             terminalBundleId: String? = nil,
-            hideResultsWhenEmpty: Bool? = nil
+            hideResultsWhenEmpty: Bool? = nil,
+            defaultSort: FfiSearchSort? = nil
         ) {
             let defaults = LokiiConfig.defaultGeneral
             self.language = language ?? defaults.language
             self.dockIconMode = dockIconMode ?? DockIconMode(ffi: defaults.dockIconMode)
             self.terminalBundleId = terminalBundleId ?? defaults.terminalBundleId
             self.hideResultsWhenEmpty = hideResultsWhenEmpty ?? defaults.hideResultsWhenEmpty
+            self.defaultSort = defaultSort ?? defaults.defaultSort
         }
     }
 
@@ -190,6 +195,35 @@ struct LokiiConfig: Equatable {
     fileprivate static var defaultGeneral: FfiGeneralConfig { rawDefaults.general }
     fileprivate static var defaultIndex: FfiIndexConfig { rawDefaults.index }
     fileprivate static var defaultWindow: FfiWindowConfig { rawDefaults.window }
+}
+
+extension FfiSearchSort {
+    /// 偏好设置下拉菜单中展示的排序选项顺序（与核心全量排序枚举一一对应）。
+    static let displayOrder: [FfiSearchSort] = [
+        .relevance,
+        .modifiedDesc,
+        .modifiedAsc,
+        .createdDesc,
+        .createdAsc,
+        .sizeDesc,
+        .sizeAsc,
+    ]
+
+    var localizationKey: String {
+        switch self {
+        case .relevance: return "prefs.defaultSort.relevance"
+        case .modifiedDesc: return "prefs.defaultSort.modifiedDesc"
+        case .modifiedAsc: return "prefs.defaultSort.modifiedAsc"
+        case .createdDesc: return "prefs.defaultSort.createdDesc"
+        case .createdAsc: return "prefs.defaultSort.createdAsc"
+        case .sizeDesc: return "prefs.defaultSort.sizeDesc"
+        case .sizeAsc: return "prefs.defaultSort.sizeAsc"
+        }
+    }
+
+    var localizedTitle: String {
+        L(localizationKey)
+    }
 }
 
 /// Result of attempting a filesystem action (open / reveal) through the core engine.

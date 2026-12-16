@@ -944,6 +944,18 @@ final class FloatingSearchWindowController: NSWindowController {
         } else if positionStore.savedTopLeft() == nil, let panel = window, panel.isVisible {
             positionStore.saveTopLeft(NSPoint(x: panel.frame.minX, y: panel.frame.maxY))
         }
+        let newDefaultSort = engine.getConfig()?.general.defaultSort ?? .relevance
+        if session.updateDefaultSort(newDefaultSort) {
+            let query = searchField.stringValue
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if window?.isVisible == true {
+                    needsSearchRefreshOnShow = false
+                    performSearch(query: query)
+                } else {
+                    needsSearchRefreshOnShow = true
+                }
+            }
+        }
     }
 
     @objc private func refreshLocalization() {

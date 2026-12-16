@@ -162,6 +162,7 @@ pub struct FfiGeneralConfig {
     pub dock_icon_mode: FfiDockIconMode,
     pub terminal_bundle_id: String,
     pub hide_results_when_empty: bool,
+    pub default_sort: FfiSearchSort,
 }
 
 /// Typed index settings exposed via UniFFI for compile-time safe defaults.
@@ -427,6 +428,20 @@ impl From<FfiSearchSort> for search::SearchSort {
     }
 }
 
+impl From<search::SearchSort> for FfiSearchSort {
+    fn from(sort: search::SearchSort) -> Self {
+        match sort {
+            search::SearchSort::Relevance => FfiSearchSort::Relevance,
+            search::SearchSort::SizeDesc => FfiSearchSort::SizeDesc,
+            search::SearchSort::SizeAsc => FfiSearchSort::SizeAsc,
+            search::SearchSort::ModifiedDesc => FfiSearchSort::ModifiedDesc,
+            search::SearchSort::ModifiedAsc => FfiSearchSort::ModifiedAsc,
+            search::SearchSort::CreatedDesc => FfiSearchSort::CreatedDesc,
+            search::SearchSort::CreatedAsc => FfiSearchSort::CreatedAsc,
+        }
+    }
+}
+
 impl From<FfiCaseSensitivity> for search::CaseSensitivity {
     fn from(mode: FfiCaseSensitivity) -> Self {
         match mode {
@@ -607,6 +622,7 @@ impl FfiAppConfig {
         config.general.dock_icon_mode = self.general.dock_icon_mode.into();
         config.general.terminal_bundle_id = self.general.terminal_bundle_id;
         config.general.hide_results_when_empty = self.general.hide_results_when_empty;
+        config.general.default_sort = self.general.default_sort.into();
         config.index.index_paths = self.index.index_paths;
         config.index.index_apps = self.index.index_apps;
         config.index.exclude = self.index.exclude;
@@ -633,6 +649,7 @@ impl From<AppConfig> for FfiAppConfig {
             dock_icon_mode: cfg.general.dock_icon_mode.into(),
             terminal_bundle_id: cfg.general.terminal_bundle_id,
             hide_results_when_empty: cfg.general.hide_results_when_empty,
+            default_sort: cfg.general.default_sort.into(),
         },
         index: FfiIndexConfig {
             index_paths: cfg.index.index_paths,

@@ -60,7 +60,16 @@
 
 "prefs.section.search" = "搜索";
 "prefs.hideResultsWhenEmpty" = "未输入时隐藏结果列表";
-"prefs.hideResultsWhenEmpty.description" = "打开窗口且搜索框为空时，不展示最近修改文件列表，改为显示常用搜索语法提示。";
+"prefs.hideResultsWhenEmpty.description" = "打开窗口且搜索框为空时，不展示默认文件列表，改为显示常用搜索语法提示。";
+"prefs.defaultSort" = "默认排序";
+"prefs.defaultSort.description" = "每次新搜索默认使用的排序方式；在结果列表中仍可点击列头临时切换排序。";
+"prefs.defaultSort.relevance" = "相关度";
+"prefs.defaultSort.modifiedDesc" = "修改日期（从新到旧）";
+"prefs.defaultSort.modifiedAsc" = "修改日期（从旧到新）";
+"prefs.defaultSort.createdDesc" = "创建日期（从新到旧）";
+"prefs.defaultSort.createdAsc" = "创建日期（从旧到新）";
+"prefs.defaultSort.sizeDesc" = "大小（从大到小）";
+"prefs.defaultSort.sizeAsc" = "大小（从小到大）";
 "prefs.maxResults" = "最大搜索结果数";
 "prefs.maxResults.description" = "结果越多，列表越完整；一般保持默认值即可。";
 

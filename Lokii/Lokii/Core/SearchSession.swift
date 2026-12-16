@@ -53,7 +53,8 @@ final class SearchSession {
     private(set) var mode: FfiSearchMode = .auto
     private(set) var caseSensitivity: FfiCaseSensitivity = .auto
     private(set) var matchPath: Bool
-    var sort: FfiSearchSort = .relevance
+    private(set) var defaultSort: FfiSearchSort
+    var sort: FfiSearchSort
     private(set) var lastQuery: String = ""
 
     let history: RecentSearchHistory
@@ -71,7 +72,8 @@ final class SearchSession {
         history: RecentSearchHistory = RecentSearchHistory(),
         scheduler: Scheduler = .live,
         defaults: UserDefaults = .standard,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        defaultSort: FfiSearchSort = .relevance
     ) {
         self.search = search
         self.history = history
@@ -79,39 +81,59 @@ final class SearchSession {
         self.defaults = defaults
         self.notificationCenter = notificationCenter
         self.matchPath = defaults.bool(forKey: Self.matchPathDefaultsKey)
+        self.defaultSort = defaultSort
+        self.sort = defaultSort
     }
 
     convenience init(engine: SearchEngine) {
-        self.init(search: { [weak engine] request in
-            guard let engine else {
-                return FfiSearchResponse(results: [], error: nil, isCaseSensitive: false, effectiveMode: request.mode, hint: nil)
-            }
-            return engine.search(
-                query: request.query,
-                mode: request.mode,
-                caseSensitivity: request.caseSensitivity,
-                sort: request.sort,
-                matchPath: request.matchPath
-            )
-        })
+        let initialDefaultSort = engine.getConfig()?.general.defaultSort ?? .relevance
+        self.init(
+            search: { [weak engine] request in
+                guard let engine else {
+                    return FfiSearchResponse(results: [], error: nil, isCaseSensitive: false, effectiveMode: request.mode, hint: nil)
+                }
+                return engine.search(
+                    query: request.query,
+                    mode: request.mode,
+                    caseSensitivity: request.caseSensitivity,
+                    sort: request.sort,
+                    matchPath: request.matchPath
+                )
+            },
+            defaultSort: initialDefaultSort
+        )
     }
 
     // MARK: - Query Intent
 
     /// 记录输入框文本；返回 false 表示文本未变化，调用方无需重检索。
-    /// 文本变化时排序回落为相关度，避免旧列排序套用在新结果集上。
+    /// 文本变化时排序回落为默认排序，避免旧列排序套用在新结果集上。
     @discardableResult
     func noteQuery(_ query: String) -> Bool {
         guard query != lastQuery else { return false }
         lastQuery = query
-        sort = .relevance
+        sort = defaultSort
         return true
     }
 
     /// 程序化写入查询（历史回填、移交）时同步基准文本，防止随后的文本变更回调重复触发检索
     func adoptQuery(_ query: String) {
         lastQuery = query
-        sort = .relevance
+        sort = defaultSort
+    }
+
+    /// 将当前会话排序重置为默认排序
+    func resetSortToDefault() {
+        sort = defaultSort
+    }
+
+    /// 更新默认排序策略；仅当默认值发生实际变化时同步更新当前会话排序并返回 true
+    @discardableResult
+    func updateDefaultSort(_ newDefault: FfiSearchSort) -> Bool {
+        guard newDefault != defaultSort else { return false }
+        defaultSort = newDefault
+        sort = newDefault
+        return true
     }
 
     /// 大小写策略循环：自动 → 区分 → 不区分 → 自动

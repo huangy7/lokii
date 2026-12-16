@@ -81,6 +81,26 @@ extension SearchResultsViewController: NSTableViewDataSource {
         }
     }
 
+    /// 将服务端全量排序枚举映射为列排序描述符；`.relevance` 返回 `nil`（不显示列排序箭头）。
+    static func sortDescriptor(for serverSort: FfiSearchSort) -> NSSortDescriptor? {
+        switch serverSort {
+        case .relevance:
+            return nil
+        case .sizeDesc:
+            return NSSortDescriptor(key: "size", ascending: false)
+        case .sizeAsc:
+            return NSSortDescriptor(key: "size", ascending: true)
+        case .modifiedDesc:
+            return NSSortDescriptor(key: "modified", ascending: false)
+        case .modifiedAsc:
+            return NSSortDescriptor(key: "modified", ascending: true)
+        case .createdDesc:
+            return NSSortDescriptor(key: "created", ascending: false)
+        case .createdAsc:
+            return NSSortDescriptor(key: "created", ascending: true)
+        }
+    }
+
     /// 通过 `lstat(2)` 只读标志位检测云端未下载占位文件（`SF_DATALESS = 0x4000_0000`），避免触发系统按需下载
     static func isCloudDatalessFile(atPath path: String) -> Bool {
         SafeTrashService.isCloudDatalessFile(atPath: path)
@@ -92,6 +112,7 @@ extension SearchResultsViewController: NSTableViewDataSource {
               let key = descriptor.key else { return }
 
         if let serverSort = Self.serverSort(forKey: key, ascending: descriptor.ascending) {
+            appliedServerSort = serverSort
             if handlesServerSortRemotely, let delegate = delegate {
                 tableView.deselectAll(nil)
                 notifySelectionChanged()
@@ -106,6 +127,7 @@ extension SearchResultsViewController: NSTableViewDataSource {
             return
         }
 
+        appliedServerSort = .relevance
         delegate?.searchResultsDidSwitchToClientSort()
         sortResults(by: key, ascending: descriptor.ascending)
 

@@ -21,7 +21,12 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertEqual(defaultIndex.serialScanPaths, [])
 
         var custom = LokiiConfig.defaultConfig
-        custom.general = LokiiConfig.GeneralConfig(language: "en", dockIconMode: .never, hideResultsWhenEmpty: false)
+        custom.general = LokiiConfig.GeneralConfig(
+            language: "en",
+            dockIconMode: .never,
+            hideResultsWhenEmpty: false,
+            defaultSort: .modifiedDesc
+        )
         custom.index.indexPaths = ["~", "/Volumes/Data"]
         custom.index.exclude = ["release[1]"]
         custom.index.excludeGlobs = ["*.tmp", "报告?.pdf"]
@@ -80,8 +85,22 @@ final class IndexConfigTests: XCTestCase {
 
         XCTAssertTrue(LokiiConfig.GeneralConfig().hideResultsWhenEmpty)
         XCTAssertEqual(LokiiConfig.GeneralConfig().dockIconMode, .whenOpen)
+        XCTAssertEqual(LokiiConfig.GeneralConfig().defaultSort, .relevance)
         for mode in LokiiConfig.DockIconMode.allCases {
             XCTAssertEqual(LokiiConfig.DockIconMode(ffi: mode.ffi), mode)
+        }
+
+        XCTAssertEqual(FfiSearchSort.displayOrder.count, 7)
+        XCTAssertEqual(Set(FfiSearchSort.displayOrder).count, 7)
+        let zhURL = TestFixture.repoFileURL("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
+        let enURL = TestFixture.repoFileURL("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
+        let zhDict = try XCTUnwrap(NSDictionary(contentsOf: zhURL) as? [String: String])
+        let enDict = try XCTUnwrap(NSDictionary(contentsOf: enURL) as? [String: String])
+        let defaultSortKeys = ["prefs.defaultSort", "prefs.defaultSort.description"]
+            + FfiSearchSort.displayOrder.map(\.localizationKey)
+        for key in defaultSortKeys {
+            XCTAssertNotNil(zhDict[key], "zh-Hans 缺少本地化 key: \(key)")
+            XCTAssertNotNil(enDict[key], "en 缺少本地化 key: \(key)")
         }
     }
 

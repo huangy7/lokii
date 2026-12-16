@@ -39,6 +39,8 @@ pub struct GeneralConfig {
     pub terminal_bundle_id: String,
     /// 搜索框为空且未激活任何过滤条件时，隐藏默认文件列表并展示轻量搜索语法引导。
     pub hide_results_when_empty: bool,
+    /// 搜索结果默认排序方式（默认按相关度排序）。
+    pub default_sort: crate::search::SearchSort,
 }
 
 /// 兼容遗留 `show_in_dock` 布尔键的过渡反序列化视图：
@@ -51,6 +53,7 @@ struct GeneralConfigWire {
     show_in_dock: Option<bool>,
     terminal_bundle_id: String,
     hide_results_when_empty: bool,
+    default_sort: crate::search::SearchSort,
 }
 
 impl Default for GeneralConfigWire {
@@ -62,6 +65,7 @@ impl Default for GeneralConfigWire {
             show_in_dock: None,
             terminal_bundle_id: defaults.terminal_bundle_id,
             hide_results_when_empty: defaults.hide_results_when_empty,
+            default_sort: defaults.default_sort,
         }
     }
 }
@@ -78,6 +82,7 @@ impl From<GeneralConfigWire> for GeneralConfig {
             dock_icon_mode,
             terminal_bundle_id: wire.terminal_bundle_id,
             hide_results_when_empty: wire.hide_results_when_empty,
+            default_sort: wire.default_sort,
         }
     }
 }
@@ -89,6 +94,7 @@ impl Default for GeneralConfig {
             dock_icon_mode: DockIconMode::WhenOpen,
             terminal_bundle_id: "com.apple.Terminal".to_string(),
             hide_results_when_empty: true,
+            default_sort: crate::search::SearchSort::Relevance,
         }
     }
 }
@@ -597,6 +603,10 @@ dock_icon_mode = "when_open"
 
 # 未输入搜索词时是否隐藏默认文件列表
 hide_results_when_empty = true
+
+# 搜索结果默认排序方式: "relevance"（相关度）, "modified_desc"（修改日期从新到旧）, "modified_asc"（修改日期从旧到新）,
+# "created_desc"（创建日期从新到旧）, "created_asc"（创建日期从旧到新）, "size_desc"（大小从大到小）, "size_asc"（大小从小到大）
+default_sort = "relevance"
 
 [index]
 # 索引目录列表（支持 ~ 表示用户主目录）
@@ -1492,6 +1502,47 @@ hide_results_when_empty = false
         let json = serde_json::to_string(&disabled).expect("serialize");
         let roundtrip: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert!(!roundtrip.general.hide_results_when_empty);
+    }
+
+    #[test]
+    fn default_sort_defaults_relevance_and_roundtrips() {
+        use crate::search::SearchSort;
+
+        let default = AppConfig::default();
+        assert_eq!(default.general.default_sort, SearchSort::Relevance);
+        assert!(DEFAULT_CONFIG_TOML.contains("default_sort = \"relevance\""));
+
+        let legacy_toml = r#"
+[general]
+language = "zh-Hans"
+"#;
+        let legacy = AppConfig::from_toml(legacy_toml).expect("legacy toml must parse");
+        assert_eq!(legacy.general.default_sort, SearchSort::Relevance);
+
+        let custom_toml = r#"
+[general]
+language = "en"
+default_sort = "modified_desc"
+"#;
+        let custom = AppConfig::from_toml(custom_toml).expect("custom toml must parse");
+        assert_eq!(custom.general.default_sort, SearchSort::ModifiedDesc);
+
+        let serialized_toml = toml::to_string(&custom).expect("serialize toml");
+        let toml_roundtrip = AppConfig::from_toml(&serialized_toml).expect("deserialize toml");
+        assert_eq!(toml_roundtrip.general.default_sort, SearchSort::ModifiedDesc);
+
+        let json = serde_json::to_string(&custom).expect("serialize json");
+        let json_roundtrip: AppConfig = serde_json::from_str(&json).expect("deserialize json");
+        assert_eq!(json_roundtrip.general.default_sort, SearchSort::ModifiedDesc);
+
+        let invalid_toml = r#"
+[general]
+default_sort = "invalid_sort"
+"#;
+        assert!(
+            AppConfig::from_toml(invalid_toml).is_err(),
+            "invalid default_sort value must return parse error"
+        );
     }
 
     #[test]

@@ -177,14 +177,15 @@ final class SearchMainSplitViewController: NSSplitViewController {
         deferTreeBuild: Bool = false,
         autoSelectFirstRow: Bool = false,
         preserveSortDescriptors: Bool = false,
-        skipLocalSort: Bool = false
+        skipLocalSort: Bool = false,
+        activeServerSort: FfiSearchSort? = nil
     ) {
         isUpdatingSearchResults = true
         defer { isUpdatingSearchResults = false }
 
         self.rawResults = rawResults
         self.autoSelectFirstResult = autoSelectFirstRow
-        self.usesServerSortOrder = skipLocalSort
+        self.usesServerSortOrder = skipLocalSort || (activeServerSort != nil && activeServerSort != .relevance)
 
         if deferTreeBuild && !needsDirectoryTree {
             // 侧边栏折叠且无目录过滤时跳过 OutlineView 刷新，标记脏状态留待展开时补建
@@ -200,7 +201,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
         displayResults(
             byDirectoryPrefix: activePrefix,
             preserveSortDescriptors: preserveSortDescriptors,
-            skipLocalSort: skipLocalSort
+            skipLocalSort: skipLocalSort,
+            activeServerSort: activeServerSort
         )
     }
 
@@ -208,7 +210,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
     private func displayResults(
         byDirectoryPrefix path: String?,
         preserveSortDescriptors: Bool = false,
-        skipLocalSort: Bool = false
+        skipLocalSort: Bool = false,
+        activeServerSort: FfiSearchSort? = nil
     ) {
         let filtered = ResultDirectoryTree.filter(results: rawResults, byDirectoryPrefix: path)
         searchResultsViewController.displayResults(
@@ -216,7 +219,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
             preserveSelection: false,
             autoSelectFirstRow: autoSelectFirstResult,
             preserveSortDescriptors: preserveSortDescriptors,
-            skipLocalSort: skipLocalSort
+            skipLocalSort: skipLocalSort,
+            activeServerSort: activeServerSort
         )
         delegate?.searchMainSplitViewDidFilterResults(
             filteredCount: filtered.count,

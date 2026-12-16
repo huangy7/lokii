@@ -70,6 +70,13 @@ class PreferencesViewModel: ObservableObject {
         }
     }
 
+    @Published var defaultSort: FfiSearchSort = LokiiConfig.defaultConfig.general.defaultSort {
+        didSet {
+            guard defaultSort != oldValue else { return }
+            saveGeneralConfig()
+        }
+    }
+
     @Published var language: String = "zh-Hans" {
         didSet {
             guard language != oldValue else { return }
@@ -1011,6 +1018,7 @@ class PreferencesViewModel: ObservableObject {
         self.rememberPosition = config.window.rememberPosition
         self.dockIconMode = config.general.dockIconMode
         self.hideResultsWhenEmpty = config.general.hideResultsWhenEmpty
+        self.defaultSort = config.general.defaultSort
         self.maxResults = config.index.maxResults
         self.language = config.general.language
         self.terminalBundleId = config.general.terminalBundleId
@@ -1041,7 +1049,8 @@ class PreferencesViewModel: ObservableObject {
                 language: language,
                 dockIconMode: dockIconMode,
                 terminalBundleId: terminalBundleId,
-                hideResultsWhenEmpty: hideResultsWhenEmpty
+                hideResultsWhenEmpty: hideResultsWhenEmpty,
+                defaultSort: defaultSort
             ),
             index: savedIndex.applied(to: nonEditableIndexBase),
             window: .init(
@@ -1058,7 +1067,8 @@ class PreferencesViewModel: ObservableObject {
                 language: language,
                 dockIconMode: dockIconMode,
                 terminalBundleId: terminalBundleId,
-                hideResultsWhenEmpty: hideResultsWhenEmpty
+                hideResultsWhenEmpty: hideResultsWhenEmpty,
+                defaultSort: defaultSort
             ),
             index: nonEditableIndexBase,
             window: .init(
@@ -1261,7 +1271,8 @@ class PreferencesViewModel: ObservableObject {
                 language: language,
                 dockIconMode: dockIconMode,
                 terminalBundleId: terminalBundleId,
-                hideResultsWhenEmpty: hideResultsWhenEmpty
+                hideResultsWhenEmpty: hideResultsWhenEmpty,
+                defaultSort: defaultSort
             ),
             index: savedIndex.applied(to: nonEditableIndexBase),
             window: .init(
