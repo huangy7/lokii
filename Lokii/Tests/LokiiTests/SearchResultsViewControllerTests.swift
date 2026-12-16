@@ -1301,6 +1301,172 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(mockDelegate.serverSortCalls.last, .relevance)
     }
 
+    @MainActor
+    func testProgrammaticDefaultServerSortAndHiddenColumnInteraction() throws {
+        XCTAssertNil(SearchResultsViewController.sortDescriptor(for: .relevance))
+        let sortVariants: [(FfiSearchSort, String, Bool)] = [
+            (.sizeDesc, "size", false),
+            (.sizeAsc, "size", true),
+            (.modifiedDesc, "modified", false),
+            (.modifiedAsc, "modified", true),
+            (.createdDesc, "created", false),
+            (.createdAsc, "created", true),
+        ]
+        for (variant, expectedKey, expectedAsc) in sortVariants {
+            let descriptor = try XCTUnwrap(SearchResultsViewController.sortDescriptor(for: variant))
+            XCTAssertEqual(descriptor.key, expectedKey)
+            XCTAssertEqual(descriptor.ascending, expectedAsc)
+            XCTAssertEqual(
+                SearchResultsViewController.serverSort(forKey: expectedKey, ascending: expectedAsc),
+                variant
+            )
+        }
+
+        let controller = SearchResultsViewController()
+        let mockDelegate = MockDelegate()
+        controller.delegate = mockDelegate
+        controller.handlesServerSortRemotely = true
+        _ = controller.view
+
+        let olderBig = TestFixture.searchResult(name: "older_big.bin", path: "/tmp/older_big.bin", size: 9_000, created: 100, modified: 100)
+        let newerSmall = TestFixture.searchResult(name: "newer_small.txt", path: "/tmp/newer_small.txt", size: 10, created: 200, modified: 500)
+
+        // 显式注入服务端排序时同步表头箭头、保持后端顺序且不触发 delegate 回环
+        controller.defaultServerSort = .modifiedDesc
+        controller.displayResults(
+            [newerSmall, olderBig],
+            preserveSelection: false,
+            preserveSortDescriptors: true,
+            skipLocalSort: true,
+            activeServerSort: .modifiedDesc
+        )
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "modified")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        XCTAssertEqual(controller.results.map(\.name), ["newer_small.txt", "older_big.bin"])
+        XCTAssertTrue(mockDelegate.serverSortCalls.isEmpty)
+
+        // 切回相关度排序时清空表头箭头
+        controller.displayResults(
+            [olderBig, newerSmall],
+            preserveSelection: false,
+            preserveSortDescriptors: false,
+            skipLocalSort: false,
+            activeServerSort: .relevance
+        )
+        XCTAssertTrue(controller.tableView.sortDescriptors.isEmpty)
+        XCTAssertEqual(controller.results.map(\.name), ["older_big.bin", "newer_small.txt"])
+        XCTAssertTrue(mockDelegate.serverSortCalls.isEmpty)
+
+        // 默认排序列被隐藏时，不挂不可见箭头；随后显示该列时自动恢复箭头
+        controller.defaultServerSort = .createdDesc
+        controller.displayResults(
+            [newerSmall, olderBig],
+            preserveSelection: false,
+            preserveSortDescriptors: true,
+            skipLocalSort: true,
+            activeServerSort: .createdDesc
+        )
+        XCTAssertTrue(controller.tableView.sortDescriptors.isEmpty)
+        XCTAssertEqual(controller.appliedServerSort, .createdDesc)
+        XCTAssertEqual(controller.results.map(\.name), ["newer_small.txt", "older_big.bin"])
+
+        controller.setColumnHidden(false, for: .columnCreated)
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "created")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        XCTAssertTrue(mockDelegate.serverSortCalls.isEmpty)
+
+        // 临时切换到大小排序后隐藏大小列，应回落到 defaultServerSort 并恢复对应表头箭头
+        controller.defaultServerSort = .modifiedDesc
+        controller.tableView.sortDescriptors = [NSSortDescriptor(key: "size", ascending: false)]
+        XCTAssertEqual(mockDelegate.serverSortCalls.last, .sizeDesc)
+        let callsBeforeHideSize = mockDelegate.serverSortCalls.count
+        controller.setColumnHidden(true, for: .columnSize)
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "modified")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeHideSize + 1)
+        XCTAssertEqual(mockDelegate.serverSortCalls.last, .modifiedDesc)
+
+        // resetColumnsToDefault() 隐藏临时排序列（创建日期）时也回落到 defaultServerSort
+        controller.setColumnHidden(false, for: .columnCreated)
+        controller.tableView.sortDescriptors = [NSSortDescriptor(key: "created", ascending: true)]
+        let callsBeforeReset = mockDelegate.serverSortCalls.count
+        controller.resetColumnsToDefault()
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "modified")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeReset + 1)
+        XCTAssertEqual(mockDelegate.serverSortCalls.last, .modifiedDesc)
+
+        // 验证 1：隐藏当前默认排序列（同列同方向）时不触发冗余重搜且保留行选区
+        controller.displayResults(
+            [newerSmall, olderBig],
+            preserveSelection: false,
+            preserveSortDescriptors: true,
+            skipLocalSort: true,
+            activeServerSort: .modifiedDesc
+        )
+        controller.tableView.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        let callsBeforeHideSameDefault = mockDelegate.serverSortCalls.count
+        controller.setColumnHidden(true, for: .columnModified)
+        XCTAssertTrue(controller.tableView.sortDescriptors.isEmpty)
+        XCTAssertEqual(controller.appliedServerSort, .modifiedDesc)
+        XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeHideSameDefault)
+        XCTAssertEqual(controller.tableView.selectedRow, 1)
+
+        // 验证 2：隐藏当前默认排序列但方向相反（modifiedAsc vs default modifiedDesc）时正常通知恢复默认排序
+        controller.setColumnHidden(false, for: .columnModified)
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "modified")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        controller.tableView.sortDescriptors = [NSSortDescriptor(key: "modified", ascending: true)]
+        let callsBeforeHideReversed = mockDelegate.serverSortCalls.count
+        controller.setColumnHidden(true, for: .columnModified)
+        XCTAssertTrue(controller.tableView.sortDescriptors.isEmpty)
+        XCTAssertEqual(controller.appliedServerSort, .modifiedDesc)
+        XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeHideReversed + 1)
+        XCTAssertEqual(mockDelegate.serverSortCalls.last, .modifiedDesc)
+        controller.setColumnHidden(false, for: .columnModified)
+
+        // 验证 3：按客户端排序列（path）排序后隐藏该列，应恢复默认排序箭头并回调代理
+        controller.tableView.sortDescriptors = [NSSortDescriptor(key: "path", ascending: true)]
+        let callsBeforeHideClientPath = mockDelegate.serverSortCalls.count
+        controller.setColumnHidden(true, for: .columnPath)
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "modified")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        XCTAssertEqual(controller.appliedServerSort, .modifiedDesc)
+        XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeHideClientPath + 1)
+        XCTAssertEqual(mockDelegate.serverSortCalls.last, .modifiedDesc)
+        controller.setColumnHidden(false, for: .columnPath)
+
+        // 验证 4：显示并按客户端扩展名列排序后 resetColumnsToDefault()，应恢复默认排序箭头并回调代理
+        controller.setColumnHidden(false, for: .columnExtension)
+        controller.tableView.sortDescriptors = [NSSortDescriptor(key: "extension", ascending: true)]
+        let callsBeforeResetClientExt = mockDelegate.serverSortCalls.count
+        controller.resetColumnsToDefault()
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "modified")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        XCTAssertEqual(controller.appliedServerSort, .modifiedDesc)
+        XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeResetClientExt + 1)
+        XCTAssertEqual(mockDelegate.serverSortCalls.last, .modifiedDesc)
+
+        // 验证 5：默认排序为 createdDesc、显示并已按 createdDesc 排序后执行 resetColumnsToDefault()，
+        // 应清空不可见箭头、保持 appliedServerSort == .createdDesc 且不触发冗余代理回调
+        controller.defaultServerSort = .createdDesc
+        controller.setColumnHidden(false, for: .columnCreated)
+        controller.displayResults(
+            [newerSmall, olderBig],
+            preserveSelection: false,
+            preserveSortDescriptors: true,
+            skipLocalSort: true,
+            activeServerSort: .createdDesc
+        )
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.key, "created")
+        XCTAssertEqual(controller.tableView.sortDescriptors.first?.ascending, false)
+        let callsBeforeResetSameHiddenDefault = mockDelegate.serverSortCalls.count
+        controller.resetColumnsToDefault()
+        XCTAssertTrue(controller.tableView.sortDescriptors.isEmpty)
+        XCTAssertEqual(controller.appliedServerSort, .createdDesc)
+        XCTAssertEqual(mockDelegate.serverSortCalls.count, callsBeforeResetSameHiddenDefault)
+    }
+
     func testAbbreviatedHomePathDisplayRangeSpansPrefixAndSuffix() {
         let abbr = AbbreviatedHomePath(display: "~/Desktop", prefixBytes: 12)
         XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 0, end: 12))?.start, 0)

@@ -123,6 +123,30 @@ struct PreferencesGeneralPane: View {
 
                 HStack(alignment: .center, spacing: 14) {
                     SettingsRowLabel(
+                        L("prefs.defaultSort"),
+                        description: L("prefs.defaultSort.description")
+                    )
+                    Spacer(minLength: 12)
+                    Picker("", selection: $viewModel.defaultSort) {
+                        Text(FfiSearchSort.relevance.localizedTitle).tag(FfiSearchSort.relevance)
+                        Divider()
+                        Text(FfiSearchSort.modifiedDesc.localizedTitle).tag(FfiSearchSort.modifiedDesc)
+                        Text(FfiSearchSort.modifiedAsc.localizedTitle).tag(FfiSearchSort.modifiedAsc)
+                        Divider()
+                        Text(FfiSearchSort.createdDesc.localizedTitle).tag(FfiSearchSort.createdDesc)
+                        Text(FfiSearchSort.createdAsc.localizedTitle).tag(FfiSearchSort.createdAsc)
+                        Divider()
+                        Text(FfiSearchSort.sizeDesc.localizedTitle).tag(FfiSearchSort.sizeDesc)
+                        Text(FfiSearchSort.sizeAsc.localizedTitle).tag(FfiSearchSort.sizeAsc)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .padding(.vertical, 2)
+
+                HStack(alignment: .center, spacing: 14) {
+                    SettingsRowLabel(
                         L("prefs.maxResults"),
                         description: L("prefs.maxResults.description")
                     )

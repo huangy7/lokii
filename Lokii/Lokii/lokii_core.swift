@@ -1616,14 +1616,16 @@ public struct FfiGeneralConfig {
     public var dockIconMode: FfiDockIconMode
     public var terminalBundleId: String
     public var hideResultsWhenEmpty: Bool
+    public var defaultSort: FfiSearchSort
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(language: String, dockIconMode: FfiDockIconMode, terminalBundleId: String, hideResultsWhenEmpty: Bool) {
+    public init(language: String, dockIconMode: FfiDockIconMode, terminalBundleId: String, hideResultsWhenEmpty: Bool, defaultSort: FfiSearchSort) {
         self.language = language
         self.dockIconMode = dockIconMode
         self.terminalBundleId = terminalBundleId
         self.hideResultsWhenEmpty = hideResultsWhenEmpty
+        self.defaultSort = defaultSort
     }
 }
 
@@ -1646,6 +1648,9 @@ extension FfiGeneralConfig: Equatable, Hashable {
         if lhs.hideResultsWhenEmpty != rhs.hideResultsWhenEmpty {
             return false
         }
+        if lhs.defaultSort != rhs.defaultSort {
+            return false
+        }
         return true
     }
 
@@ -1654,6 +1659,7 @@ extension FfiGeneralConfig: Equatable, Hashable {
         hasher.combine(dockIconMode)
         hasher.combine(terminalBundleId)
         hasher.combine(hideResultsWhenEmpty)
+        hasher.combine(defaultSort)
     }
 }
 
@@ -1669,7 +1675,8 @@ public struct FfiConverterTypeFfiGeneralConfig: FfiConverterRustBuffer {
                 language: FfiConverterString.read(from: &buf), 
                 dockIconMode: FfiConverterTypeFfiDockIconMode.read(from: &buf), 
                 terminalBundleId: FfiConverterString.read(from: &buf), 
-                hideResultsWhenEmpty: FfiConverterBool.read(from: &buf)
+                hideResultsWhenEmpty: FfiConverterBool.read(from: &buf), 
+                defaultSort: FfiConverterTypeFfiSearchSort.read(from: &buf)
         )
     }
 
@@ -1678,6 +1685,7 @@ public struct FfiConverterTypeFfiGeneralConfig: FfiConverterRustBuffer {
         FfiConverterTypeFfiDockIconMode.write(value.dockIconMode, into: &buf)
         FfiConverterString.write(value.terminalBundleId, into: &buf)
         FfiConverterBool.write(value.hideResultsWhenEmpty, into: &buf)
+        FfiConverterTypeFfiSearchSort.write(value.defaultSort, into: &buf)
     }
 }
 

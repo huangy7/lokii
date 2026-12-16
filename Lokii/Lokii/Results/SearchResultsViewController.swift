@@ -247,6 +247,12 @@ final class SearchResultsViewController: NSViewController {
     /// 程序化同步表头排序标记，避免内部清理/同步触发冗余后端重查
     var isApplyingProgrammaticSort: Bool = false
 
+    /// 偏好设置中的默认全量排序策略，隐藏当前服务端排序列时回落到此策略
+    var defaultServerSort: FfiSearchSort = .relevance
+
+    /// 当前列表最近一次应用的服务端全量排序策略（即使对应列被隐藏也保持记录，以便取消隐藏时恢复箭头）
+    var appliedServerSort: FfiSearchSort = .relevance
+
     /// 标识当前是否接入了全量索引服务端排序协作者；开启后点击服务端排序列直接等待后端 Top-K 下发，规避局部重排闪烁
     var handlesServerSortRemotely: Bool = false
 
@@ -1339,29 +1345,66 @@ final class SearchResultsViewController: NSViewController {
         isApplyingProgrammaticSort = false
     }
 
+    private func reloadDataPreservingSelection(_ selection: IndexSet) {
+        tableView.reloadData()
+        guard !selection.isEmpty else { return }
+        let valid = IndexSet(selection.filter { $0 >= 0 && $0 < results.count })
+        if !valid.isEmpty && tableView.selectedRowIndexes != valid {
+            tableView.selectRowIndexes(valid, byExtendingSelection: false)
+        }
+    }
+
+    private func applyProgrammaticSort(_ sort: FfiSearchSort) {
+        appliedServerSort = sort
+        let targetDescriptors: [NSSortDescriptor]
+        if let descriptor = Self.sortDescriptor(for: sort),
+           let key = descriptor.key,
+           tableView.tableColumns.contains(where: { !$0.isHidden && $0.sortDescriptorPrototype?.key == key }) {
+            targetDescriptors = [descriptor]
+        } else {
+            targetDescriptors = []
+        }
+        if tableView.sortDescriptors != targetDescriptors {
+            isApplyingProgrammaticSort = true
+            tableView.sortDescriptors = targetDescriptors
+            isApplyingProgrammaticSort = false
+        }
+    }
+
     /// 切换指定结果列表列的可见性，并同步持久化、清理失效排序与刷新末列对齐
     func setColumnHidden(_ hidden: Bool, for identifier: NSUserInterfaceItemIdentifier) {
         guard identifier != .columnName,
               let col = tableView.tableColumn(withIdentifier: identifier) else { return }
+        let previousSelection = tableView.selectedRowIndexes
         col.isHidden = hidden
-        var clearedServerSort = false
+        var shouldNotifySortReset = false
         if hidden,
-           let activeSortKey = tableView.sortDescriptors.first?.key,
+           let activeDescriptor = tableView.sortDescriptors.first,
+           let activeSortKey = activeDescriptor.key,
            let colSortKey = col.sortDescriptorPrototype?.key,
            activeSortKey == colSortKey {
-            clearSortDescriptorsProgrammatically()
-            clearedServerSort = Self.serverSort(forKey: activeSortKey, ascending: true) != nil
+            let previousServerSort = Self.serverSort(forKey: activeSortKey, ascending: activeDescriptor.ascending)
+            applyProgrammaticSort(defaultServerSort)
+            shouldNotifySortReset = (previousServerSort != defaultServerSort)
+        } else if !hidden,
+                  tableView.sortDescriptors.isEmpty,
+                  appliedServerSort != .relevance,
+                  Self.sortDescriptor(for: appliedServerSort)?.key == col.sortDescriptorPrototype?.key {
+            applyProgrammaticSort(appliedServerSort)
         }
         persistHiddenColumnIdentifiers()
         updateColumnAlignments()
-        tableView.reloadData()
-        if clearedServerSort {
-            delegate?.searchResultsDidChangeServerSort(.relevance)
+        if shouldNotifySortReset {
+            tableView.reloadData()
+            delegate?.searchResultsDidChangeServerSort(defaultServerSort)
+        } else {
+            reloadDataPreservingSelection(previousSelection)
         }
     }
 
     /// 恢复结果列表默认列序、默认宽度与默认可见状态（显示名称/路径/修改日期/大小，隐藏创建日期/扩展名）
     func resetColumnsToDefault() {
+        let previousSelection = tableView.selectedRowIndexes
         UserDefaults.standard.removeObject(forKey: Self.hiddenColumnsDefaultsKey)
         UserDefaults.standard.removeObject(forKey: "NSTableView Columns SearchResultsTable")
         for (targetIndex, def) in Self.canonicalColumnDefinitions.enumerated() {
@@ -1374,17 +1417,24 @@ final class SearchResultsViewController: NSViewController {
                 col.isHidden = Self.defaultHiddenColumnIdentifiers.contains(def.id)
             }
         }
-        var clearedServerSort = false
-        if let activeSortKey = tableView.sortDescriptors.first?.key,
+        var shouldNotifySortReset = false
+        if let activeDescriptor = tableView.sortDescriptors.first,
+           let activeSortKey = activeDescriptor.key,
            let hiddenDef = Self.canonicalColumnDefinitions.first(where: { $0.sortKey == activeSortKey }),
            Self.defaultHiddenColumnIdentifiers.contains(hiddenDef.id) {
-            clearSortDescriptorsProgrammatically()
-            clearedServerSort = Self.serverSort(forKey: activeSortKey, ascending: true) != nil
+            let previousServerSort = Self.serverSort(forKey: activeSortKey, ascending: activeDescriptor.ascending)
+            applyProgrammaticSort(defaultServerSort)
+            shouldNotifySortReset = (previousServerSort != defaultServerSort)
+        } else if tableView.sortDescriptors.isEmpty,
+                  appliedServerSort != .relevance {
+            applyProgrammaticSort(appliedServerSort)
         }
         updateColumnAlignments()
-        tableView.reloadData()
-        if clearedServerSort {
-            delegate?.searchResultsDidChangeServerSort(.relevance)
+        if shouldNotifySortReset {
+            tableView.reloadData()
+            delegate?.searchResultsDidChangeServerSort(defaultServerSort)
+        } else {
+            reloadDataPreservingSelection(previousSelection)
         }
     }
 
@@ -1595,7 +1645,8 @@ final class SearchResultsViewController: NSViewController {
         preserveSelection: Bool,
         autoSelectFirstRow: Bool = false,
         preserveSortDescriptors: Bool = false,
-        skipLocalSort: Bool = false
+        skipLocalSort: Bool = false,
+        activeServerSort: FfiSearchSort? = nil
     ) {
         let previousPath = preserveSelection ? selectedResult?.path : nil
         self.results = results
@@ -1604,7 +1655,10 @@ final class SearchResultsViewController: NSViewController {
         dateTextCache.removeAll()
         sizeTextCache.removeAll()
 
-        if !preserveSelection && !preserveSortDescriptors {
+        if let activeServerSort {
+            applyProgrammaticSort(activeServerSort)
+        } else if !preserveSelection && !preserveSortDescriptors {
+            appliedServerSort = .relevance
             clearSortDescriptorsProgrammatically()
         } else if let descriptor = tableView.sortDescriptors.first, let key = descriptor.key {
             let activeIsServerSort = Self.serverSort(forKey: key, ascending: descriptor.ascending) != nil

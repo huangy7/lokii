@@ -10,6 +10,7 @@ fn typed_config_update_keeps_unmodelled_fields_and_normalizes_rescan() {
     base.shortcut.toggle_window = "cmd+shift+k".to_string();
     let mut edit = FfiAppConfig::from(base.clone());
     edit.general.dock_icon_mode = FfiDockIconMode::Never;
+    edit.general.default_sort = FfiSearchSort::ModifiedDesc;
     edit.index.index_paths = vec!["/tmp/a".into()];
     edit.index.network_rescan_enabled = true;
     edit.index.network_rescan_minutes = 0;
@@ -17,6 +18,7 @@ fn typed_config_update_keeps_unmodelled_fields_and_normalizes_rescan() {
     let applied = edit.applied_to(&base);
     assert_eq!(applied.shortcut.toggle_window, "cmd+shift+k", "前端未建模字段沿用当前值");
     assert_eq!(applied.general.dock_icon_mode, config::DockIconMode::Never);
+    assert_eq!(applied.general.default_sort, search::SearchSort::ModifiedDesc);
     assert_eq!(applied.index.index_paths, vec!["/tmp/a".to_string()]);
     assert!(!applied.index.network_rescan_enabled, "0 分钟间隔规约为关闭");
     assert_eq!(
@@ -113,6 +115,10 @@ fn default_app_config_matches_app_config_default() {
     );
     assert_eq!(ffi_cfg.general.terminal_bundle_id, expected.general.terminal_bundle_id);
     assert_eq!(ffi_cfg.general.hide_results_when_empty, expected.general.hide_results_when_empty);
+    assert_eq!(
+        ffi_cfg.general.default_sort,
+        FfiSearchSort::from(expected.general.default_sort)
+    );
     assert_eq!(ffi_cfg.index.index_paths, expected.index.index_paths);
     assert_eq!(ffi_cfg.index.index_apps, expected.index.index_apps);
     assert_eq!(ffi_cfg.index.exclude, expected.index.exclude);

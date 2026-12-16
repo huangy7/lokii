@@ -61,6 +61,15 @@
 "prefs.section.search" = "Search";
 "prefs.hideResultsWhenEmpty" = "Hide results when search is empty";
 "prefs.hideResultsWhenEmpty.description" = "Keep the results list hidden when the search field is empty and show quick syntax tips instead.";
+"prefs.defaultSort" = "Default sort order";
+"prefs.defaultSort.description" = "Sort order applied to each new search; you can still click column headers to temporarily re-sort.";
+"prefs.defaultSort.relevance" = "Relevance";
+"prefs.defaultSort.modifiedDesc" = "Date Modified (Newest First)";
+"prefs.defaultSort.modifiedAsc" = "Date Modified (Oldest First)";
+"prefs.defaultSort.createdDesc" = "Date Created (Newest First)";
+"prefs.defaultSort.createdAsc" = "Date Created (Oldest First)";
+"prefs.defaultSort.sizeDesc" = "Size (Largest First)";
+"prefs.defaultSort.sizeAsc" = "Size (Smallest First)";
 "prefs.maxResults" = "Maximum search results";
 "prefs.maxResults.description" = "Higher values show more matches, but the default is usually enough.";
 

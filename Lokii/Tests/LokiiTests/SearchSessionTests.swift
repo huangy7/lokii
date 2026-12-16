@@ -59,6 +59,7 @@ final class SearchSessionTests: XCTestCase {
     private func makeSession(
         clock: ManualClock,
         notificationCenter: NotificationCenter = NotificationCenter(),
+        defaultSort: FfiSearchSort = .relevance,
         onSearch: @escaping (SearchSession.Request) -> FfiSearchResponse
     ) -> SearchSession {
         SearchSession(
@@ -66,7 +67,8 @@ final class SearchSessionTests: XCTestCase {
             history: RecentSearchHistory(defaults: defaults),
             scheduler: clock.scheduler,
             defaults: defaults,
-            notificationCenter: notificationCenter
+            notificationCenter: notificationCenter,
+            defaultSort: defaultSort
         )
     }
 
@@ -139,6 +141,45 @@ final class SearchSessionTests: XCTestCase {
         XCTAssertEqual(session.sort, .modifiedAsc, "文本未变化时保留用户选择的排序")
         XCTAssertTrue(session.noteQuery("ab"))
         XCTAssertEqual(session.sort, .relevance)
+    }
+
+    func testDefaultSortAppliesOnInitQueryChangeHandoffAndConfigUpdate() {
+        let session = makeSession(clock: ManualClock(), defaultSort: .modifiedDesc) { [unowned self] _ in self.response([]) }
+        XCTAssertEqual(session.defaultSort, .modifiedDesc)
+        XCTAssertEqual(session.sort, .modifiedDesc)
+        XCTAssertEqual(session.request(for: "foo").sort, .modifiedDesc)
+
+        // 临时切换列排序后，查询未变化保留临时排序；查询变化或移交回填恢复默认排序
+        XCTAssertTrue(session.noteQuery("foo"))
+        session.sort = .sizeDesc
+        XCTAssertFalse(session.noteQuery("foo"))
+        XCTAssertEqual(session.sort, .sizeDesc)
+        XCTAssertTrue(session.noteQuery("foobar"))
+        XCTAssertEqual(session.sort, .modifiedDesc)
+
+        session.sort = .createdAsc
+        session.adoptQuery("baz")
+        XCTAssertEqual(session.sort, .modifiedDesc)
+
+        let source = makeSession(clock: ManualClock(), defaultSort: .relevance) { [unowned self] _ in self.response([]) }
+        let handoff = source.handoffState(query: "handoff")
+        session.sort = .sizeAsc
+        session.apply(handoff)
+        XCTAssertEqual(session.sort, .modifiedDesc)
+
+        // 默认排序未发生变化时返回 false，不打断当前临时列排序
+        session.sort = .sizeAsc
+        XCTAssertFalse(session.updateDefaultSort(.modifiedDesc))
+        XCTAssertEqual(session.sort, .sizeAsc)
+
+        // 默认排序发生变化时返回 true，并同步更新 defaultSort 与当前排序
+        XCTAssertTrue(session.updateDefaultSort(.createdDesc))
+        XCTAssertEqual(session.defaultSort, .createdDesc)
+        XCTAssertEqual(session.sort, .createdDesc)
+
+        session.sort = .modifiedAsc
+        session.resetSortToDefault()
+        XCTAssertEqual(session.sort, .createdDesc)
     }
 
     func testCaseCycleAndIndicators() {

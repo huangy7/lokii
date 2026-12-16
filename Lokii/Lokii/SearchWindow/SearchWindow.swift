@@ -980,6 +980,9 @@ final class SearchWindow: NSWindowController {
         let cfg = engine.getConfig()
         shouldRememberWindowPosition = cfg?.window.rememberPosition ?? false
         hideResultsWhenEmpty = cfg?.general.hideResultsWhenEmpty ?? true
+        let newDefaultSort = cfg?.general.defaultSort ?? .relevance
+        _ = session.updateDefaultSort(newDefaultSort)
+        searchResultsViewController.defaultServerSort = newDefaultSort
     }
 
     private func saveWindowSizeIfNeeded() {
@@ -1293,7 +1296,13 @@ final class SearchWindow: NSWindowController {
             searchMatchText = nil
             // 必须在派发空结果前先将空态置为 .idleEmpty，防止同步回调期间因状态未切换而重入
             searchResultsViewController.emptyState = .idleEmpty
-            splitViewController.updateSearchResults(rawResults: [], tree: nil, deferTreeBuild: false, autoSelectFirstRow: false)
+            splitViewController.updateSearchResults(
+                rawResults: [],
+                tree: nil,
+                deferTreeBuild: false,
+                autoSelectFirstRow: false,
+                activeServerSort: session.sort
+            )
             searchResultsViewController.updateBottomPath(for: nil)
             return
         }
@@ -1363,7 +1372,8 @@ final class SearchWindow: NSWindowController {
                 deferTreeBuild: !shouldBuildTree,
                 autoSelectFirstRow: false,
                 preserveSortDescriptors: sort != .relevance,
-                skipLocalSort: sort != .relevance
+                skipLocalSort: sort != .relevance,
+                activeServerSort: sort
             )
             if self.sidebarTreeViewController.selectedPath == nil {
                 self.searchMatchText = nil
@@ -1395,7 +1405,8 @@ final class SearchWindow: NSWindowController {
                 deferTreeBuild: !shouldBuildTree,
                 autoSelectFirstRow: autoSelectFirstRow,
                 preserveSortDescriptors: request.sort != .relevance,
-                skipLocalSort: request.sort != .relevance
+                skipLocalSort: request.sort != .relevance,
+                activeServerSort: request.sort
             )
             self.updateFilterButtonState(forQuery: self.searchField.stringValue)
             self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
@@ -1827,7 +1838,7 @@ extension SearchWindow: SearchMainSplitViewControllerDelegate {
     }
 
     func searchMainSplitViewDidSwitchToClientSort() {
-        session.sort = .relevance
+        session.resetSortToDefault()
     }
 }
 
