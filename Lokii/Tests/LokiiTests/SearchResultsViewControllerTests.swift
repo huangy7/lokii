@@ -1518,8 +1518,6 @@ final class SearchResultsViewControllerTests: XCTestCase {
         var trashCalls = 0
         var permanentConfirmCalls = 0
         var fallbackConfirmCalls = 0
-        var shouldConfirmPermanent = false
-        var shouldConfirmFallback = false
 
         controller.datalessCheckHandler = { _ in 0 }
         controller.trashItemHandler = { url in
@@ -1535,16 +1533,6 @@ final class SearchResultsViewControllerTests: XCTestCase {
         controller.confirmTrashHandler = { _, completion in
             trashCalls += 1
             completion(true)
-        }
-        controller.confirmPermanentDeleteHandler = { targets, _, completion in
-            permanentConfirmCalls += 1
-            XCTAssertEqual(targets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
-            completion(shouldConfirmPermanent)
-        }
-        controller.confirmTrashFallbackDeleteHandler = { _, fallbackTargets, proceed in
-            fallbackConfirmCalls += 1
-            XCTAssertEqual(fallbackTargets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
-            proceed(shouldConfirmFallback)
         }
 
         // 1) ⌘⇧⌫ 与 ⌘⌃⌫ 不误触发废纸篓或立即删除
@@ -1564,62 +1552,67 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(permanentConfirmCalls, 0)
 
         // 2) ⌘⌥⌫ 在非文本焦点下通过 performKeyEquivalent 被右键菜单匹配，并通过 keyDown 路由至 deleteImmediatelySelected（取消时不删）
+        let cancelPermanentExp = expectation(description: "permanent-delete-cancel")
+        controller.confirmPermanentDeleteHandler = { targets, _, completion in
+            permanentConfirmCalls += 1
+            XCTAssertEqual(targets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
+            completion(false)
+            cancelPermanentExp.fulfill()
+        }
         let cmdOptDelete = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [.command, .option], timestamp: 0, windowNumber: 0,
             context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51
         ))
         XCTAssertTrue(controller.tableView.performKeyEquivalent(with: cmdOptDelete))
         controller.tableView.keyDown(with: cmdOptDelete)
-        waitMainUntil { permanentConfirmCalls == 1 }
+        wait(for: [cancelPermanentExp], timeout: 5.0)
         XCTAssertEqual(permanentConfirmCalls, 1)
         XCTAssertEqual(trashCalls, 0)
         XCTAssertTrue(deletedByRemoveHandler.items.isEmpty)
 
         // 3) ⌘⌥⌫ 确认后立即永久删除并乐观移除行
-        shouldConfirmPermanent = true
+        controller.confirmPermanentDeleteHandler = { targets, _, completion in
+            permanentConfirmCalls += 1
+            XCTAssertEqual(targets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
+            completion(true)
+        }
         controller.tableView.keyDown(with: cmdOptDelete)
-        waitMainUntil { mockDelegate.trashCallCount == 1 }
+        waitMainUntil(timeout: 5.0) { mockDelegate.trashCallCount == 1 }
+        XCTAssertEqual(mockDelegate.trashCallCount, 1)
         XCTAssertEqual(permanentConfirmCalls, 2)
         XCTAssertEqual(trashCalls, 0)
         XCTAssertEqual(deletedByRemoveHandler.items, ["/Volumes/WorkNAS/archive.zip"])
         XCTAssertEqual(controller.results.map(\.path), ["/Volumes/WorkNAS/notes.md"])
 
-        // 4) 焦点在 NSTextView（搜索框）时，⌘⌥⌫ 返回 false 不拦截文本编辑
-        let hostWin = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
-            styleMask: [.titled],
-            backing: .buffered,
-            defer: false
-        )
-        hostWin.isReleasedWhenClosed = false
-        let textEditor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
-        hostWin.contentView?.addSubview(controller.view)
-        hostWin.contentView?.addSubview(textEditor)
-        hostWin.makeFirstResponder(textEditor)
-        XCTAssertFalse(controller.tableView.performKeyEquivalent(with: cmdOptDelete))
-        hostWin.close()
-
-        // 5) 模拟网络卷移入废纸篓失败 -> 回退弹窗 -> 取消不删 / 确认删除
+        // 4) 模拟网络卷移入废纸篓失败 -> 回退弹窗 -> 取消不删 / 确认删除
         controller.displayResults([remoteArchive], preserveSelection: false)
         controller.selectFirstRow()
+        let cancelFallbackExp = expectation(description: "fallback-delete-cancel")
         controller.confirmTrashFallbackDeleteHandler = { _, fallbackTargets, proceed in
             fallbackConfirmCalls += 1
             XCTAssertEqual(fallbackTargets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
-            proceed(shouldConfirmFallback)
+            proceed(false)
+            cancelFallbackExp.fulfill()
         }
         controller.moveToTrashSelected()
-        waitMainUntil { fallbackConfirmCalls == 1 }
+        wait(for: [cancelFallbackExp], timeout: 5.0)
+        XCTAssertEqual(fallbackConfirmCalls, 1)
         XCTAssertEqual(controller.results.count, 1)
         XCTAssertEqual(deletedByRemoveHandler.items.count, 1)
 
-        shouldConfirmFallback = true
+        controller.confirmTrashFallbackDeleteHandler = { _, fallbackTargets, proceed in
+            fallbackConfirmCalls += 1
+            XCTAssertEqual(fallbackTargets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
+            proceed(true)
+        }
         controller.moveToTrashSelected()
-        waitMainUntil { mockDelegate.trashCallCount == 2 }
+        waitMainUntil(timeout: 5.0) { mockDelegate.trashCallCount == 2 }
+        XCTAssertEqual(mockDelegate.trashCallCount, 2)
         XCTAssertEqual(fallbackConfirmCalls, 2)
         XCTAssertEqual(deletedByRemoveHandler.items, ["/Volumes/WorkNAS/archive.zip", "/Volumes/WorkNAS/archive.zip"])
         XCTAssertTrue(controller.results.isEmpty)
 
-        // 6) 离线条目拦截与菜单校验
+        // 5) 离线条目拦截与菜单校验
         let offlineItem = TestFixture.searchResult(
             name: "offline.zip",
             path: "/Volumes/OfflineNAS/offline.zip",
@@ -1637,6 +1630,25 @@ final class SearchResultsViewControllerTests: XCTestCase {
         controller.deleteImmediatelySelected()
         XCTAssertEqual(permanentConfirmCalls, 2)
         XCTAssertEqual(controller.statusLabel.stringValue, L("search.offline.actionBlocked"))
+
+        // 6) 焦点在 NSTextView（搜索框）时，⌘⌥⌫ 返回 false 不拦截文本编辑（独立控制器避免污染后续异步状态）
+        let textHostController = SearchResultsViewController()
+        _ = textHostController.view
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.isReleasedWhenClosed = false
+        let textEditor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+        hostWin.contentView?.addSubview(textHostController.view)
+        hostWin.contentView?.addSubview(textEditor)
+        hostWin.makeFirstResponder(textEditor)
+        XCTAssertFalse(textHostController.tableView.performKeyEquivalent(with: cmdOptDelete))
+        textHostController.view.removeFromSuperview()
+        textEditor.removeFromSuperview()
+        hostWin.close()
 
         // 7) 校验新增中英文本地化键完整存在
         let zhContent = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
