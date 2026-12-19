@@ -374,6 +374,7 @@ extension SearchResultsViewController: NSMenuItemValidation {
              #selector(showInfoSelected),
              #selector(copyFile),
              #selector(moveToTrashSelected),
+             #selector(deleteImmediatelySelected),
              #selector(openWithApp(_:)),
              #selector(chooseOtherAppToOpen(_:)):
             return areAllContextualTargetsOnline

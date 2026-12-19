@@ -1296,19 +1296,38 @@ struct LargeFilesPane: View {
             alwaysConfirmMessage: confirmMessage
         ) { [weak viewModel] outcome in
             isTrashing = false
-            if !outcome.trashedPaths.isEmpty {
-                SafeTrashService.playTrashSound()
-                if let quickLookURL, outcome.trashedPaths.contains(quickLookURL.path) {
-                    dismissQuickLook()
-                }
-                if let focusedItemPath, outcome.trashedPaths.contains(focusedItemPath) {
-                    self.focusedItemPath = nil
-                }
-                viewModel?.removeTrashedPaths(outcome.trashedPaths)
-            }
+            applyRemovedLargeFiles(outcome.trashedPaths, viewModel: viewModel)
             if !outcome.failures.isEmpty {
-                SafeTrashService.showTrashErrors(outcome.failures, in: hostWindowProvider())
+                SafeTrashService.handleTrashFailures(
+                    outcome.failures,
+                    in: hostWindowProvider(),
+                    onPermanentDeleteStarted: {
+                        isTrashing = true
+                    },
+                    onPermanentDeleteCompleted: { [weak viewModel] fallbackOutcome in
+                        isTrashing = false
+                        applyRemovedLargeFiles(fallbackOutcome.trashedPaths, viewModel: viewModel)
+                        if !fallbackOutcome.failures.isEmpty {
+                            SafeTrashService.showPermanentDeleteErrors(
+                                fallbackOutcome.failures,
+                                in: hostWindowProvider()
+                            )
+                        }
+                    }
+                )
             }
         }
+    }
+
+    private func applyRemovedLargeFiles(_ removedPaths: Set<String>, viewModel: LargeFilesViewModel?) {
+        guard !removedPaths.isEmpty else { return }
+        SafeTrashService.playTrashSound()
+        if let quickLookURL, removedPaths.contains(quickLookURL.path) {
+            dismissQuickLook()
+        }
+        if let focusedItemPath, removedPaths.contains(focusedItemPath) {
+            self.focusedItemPath = nil
+        }
+        viewModel?.removeTrashedPaths(removedPaths)
     }
 }

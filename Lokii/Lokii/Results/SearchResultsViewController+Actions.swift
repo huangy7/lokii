@@ -293,10 +293,7 @@ extension SearchResultsViewController {
 
     /// 判定路径是否位于 `/Volumes/<entry>` 挂载卷命名空间内，供主线程免磁盘探测守卫使用
     static func isUnderVolumesNamespace(_ path: String) -> Bool {
-        let lower = path.lowercased()
-        guard lower.hasPrefix("/volumes/") else { return false }
-        let remainder = lower.dropFirst("/volumes/".count)
-        return !remainder.isEmpty && !remainder.allSatisfy { $0 == "/" }
+        SafeTrashService.isUnderVolumesNamespace(path)
     }
 
     /// Resolve target directory vs parent folder without probing disconnected or mounted `/Volumes/*` paths on disk.
@@ -333,9 +330,11 @@ extension SearchResultsViewController {
 
         let targets = selected.map { SafeTrashTarget(path: $0.path, name: $0.name, isDir: $0.isDir) }
         let datalessChecker = self.datalessCheckHandler
-        let trashHandler = self.trashItemHandler
+        let trashHandler: @Sendable (URL) throws -> URL = self.trashItemHandler
+        let removeHandler: @Sendable (URL) throws -> Void = self.removeItemHandler
         let customConfirmTrash = self.confirmTrashHandler
         let customConfirmDataless = self.confirmDatalessTrashHandler
+        let customConfirmFallback = self.confirmTrashFallbackDeleteHandler
 
         isTrashPreflightInFlight = true
         SafeTrashService.executeTrashBatch(
@@ -367,10 +366,56 @@ extension SearchResultsViewController {
                     SafeTrashService.playTrashSound()
                 }
                 if !outcome.failures.isEmpty {
-                    SafeTrashService.showTrashErrors(outcome.failures, in: self.view.window)
+                    SafeTrashService.handleTrashFailures(
+                        outcome.failures,
+                        in: self.view.window,
+                        removeHandler: removeHandler,
+                        confirmFallback: customConfirmFallback,
+                        onPermanentDeleteCompleted: { [weak self] fallbackOutcome in
+                            self?.handlePermanentDeleteOutcome(fallbackOutcome)
+                        }
+                    )
                 }
             }
         )
+    }
+
+    @objc func deleteImmediatelySelected(_ sender: Any? = nil) {
+        guard !isTrashPreflightInFlight else { return }
+        let selected = selectedResults
+        guard requireAllOnline(selected) else { return }
+
+        let targets = selected.map { SafeTrashTarget(path: $0.path, name: $0.name, isDir: $0.isDir) }
+        let datalessChecker = self.datalessCheckHandler
+        let removeHandler: @Sendable (URL) throws -> Void = self.removeItemHandler
+        let customConfirmPermanentDelete = self.confirmPermanentDeleteHandler
+
+        isTrashPreflightInFlight = true
+        SafeTrashService.executePermanentDeleteBatch(
+            targets: targets,
+            in: view.window,
+            datalessCounter: { _ in
+                datalessChecker(selected)
+            },
+            removeHandler: removeHandler,
+            confirmPermanentDelete: customConfirmPermanentDelete,
+            onPreflightCompleted: { [weak self] in
+                self?.isTrashPreflightInFlight = false
+            },
+            completion: { [weak self] outcome in
+                self?.handlePermanentDeleteOutcome(outcome)
+            }
+        )
+    }
+
+    private func handlePermanentDeleteOutcome(_ outcome: SafeTrashOutcome) {
+        if !outcome.trashedPaths.isEmpty {
+            applyTrashedItems(outcome.trashedPaths)
+            SafeTrashService.playTrashSound()
+        }
+        if !outcome.failures.isEmpty {
+            SafeTrashService.showPermanentDeleteErrors(outcome.failures, in: view.window)
+        }
     }
 
     /// 乐观更新：在主列表内使用原生行滑动与淡出动画即时剔除已移入废纸篓的项目，并自动维护选区顺延

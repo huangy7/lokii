@@ -84,10 +84,16 @@ final class SearchTableView: NSTableView {
             return
         }
 
-        // ⌘⌫ (Command + Delete，keyCode 51)：当焦点处于列表且存在选区时，触发移到废纸篓动作
-        if event.keyCode == 51 && event.modifierFlags.contains(.command) {
-            if let targetController = delegate as? SearchResultsViewController,
-               !targetController.selectedResults.isEmpty {
+        // ⌘⌫ 移到废纸篓；⌘⌥⌫ 立即永久删除（不经过废纸篓）
+        let deleteModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 51,
+           let targetController = delegate as? SearchResultsViewController,
+           !targetController.selectedResults.isEmpty {
+            if deleteModifiers == [.command, .option] {
+                targetController.deleteImmediatelySelected()
+                return
+            }
+            if deleteModifiers == [.command] {
                 targetController.moveToTrashSelected()
                 return
             }
@@ -97,10 +103,16 @@ final class SearchTableView: NSTableView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // 焦点位于文本编辑器（如搜索输入框）时，将 ⌘⌫ 交还给文本编辑器的整行删除语义，防止误将预选首行移入废纸篓
-        if event.keyCode == 51 && event.modifierFlags.contains(.command),
-           window?.firstResponder is NSTextView {
-            return false
+        if event.keyCode == 51 && event.modifierFlags.contains(.command) {
+            // 焦点位于文本编辑器（如搜索输入框）时，将 ⌘⌫ / ⌘⌥⌫ 交还给文本编辑器，防止误删预选首行
+            if window?.firstResponder is NSTextView {
+                return false
+            }
+            // 仅放行精确的 ⌘⌫ 与 ⌘⌥⌫，防止 ⌘⇧⌫ / ⌘⌃⌫ 等无关组合被 NSMenu 宽松匹配到废纸篓动作
+            let deleteModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard deleteModifiers == [.command] || deleteModifiers == [.command, .option] else {
+                return false
+            }
         }
         if let menu = self.menu, menu.performKeyEquivalent(with: event) {
             return true
