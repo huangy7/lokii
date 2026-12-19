@@ -1614,15 +1614,17 @@ public func FfiConverterTypeFfiAppConfig_lower(_ value: FfiAppConfig) -> RustBuf
 public struct FfiGeneralConfig {
     public var language: String
     public var dockIconMode: FfiDockIconMode
+    public var showMenuBarIcon: Bool
     public var terminalBundleId: String
     public var hideResultsWhenEmpty: Bool
     public var defaultSort: FfiSearchSort
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(language: String, dockIconMode: FfiDockIconMode, terminalBundleId: String, hideResultsWhenEmpty: Bool, defaultSort: FfiSearchSort) {
+    public init(language: String, dockIconMode: FfiDockIconMode, showMenuBarIcon: Bool, terminalBundleId: String, hideResultsWhenEmpty: Bool, defaultSort: FfiSearchSort) {
         self.language = language
         self.dockIconMode = dockIconMode
+        self.showMenuBarIcon = showMenuBarIcon
         self.terminalBundleId = terminalBundleId
         self.hideResultsWhenEmpty = hideResultsWhenEmpty
         self.defaultSort = defaultSort
@@ -1642,6 +1644,9 @@ extension FfiGeneralConfig: Equatable, Hashable {
         if lhs.dockIconMode != rhs.dockIconMode {
             return false
         }
+        if lhs.showMenuBarIcon != rhs.showMenuBarIcon {
+            return false
+        }
         if lhs.terminalBundleId != rhs.terminalBundleId {
             return false
         }
@@ -1657,6 +1662,7 @@ extension FfiGeneralConfig: Equatable, Hashable {
     public func hash(into hasher: inout Hasher) {
         hasher.combine(language)
         hasher.combine(dockIconMode)
+        hasher.combine(showMenuBarIcon)
         hasher.combine(terminalBundleId)
         hasher.combine(hideResultsWhenEmpty)
         hasher.combine(defaultSort)
@@ -1674,6 +1680,7 @@ public struct FfiConverterTypeFfiGeneralConfig: FfiConverterRustBuffer {
             try FfiGeneralConfig(
                 language: FfiConverterString.read(from: &buf), 
                 dockIconMode: FfiConverterTypeFfiDockIconMode.read(from: &buf), 
+                showMenuBarIcon: FfiConverterBool.read(from: &buf), 
                 terminalBundleId: FfiConverterString.read(from: &buf), 
                 hideResultsWhenEmpty: FfiConverterBool.read(from: &buf), 
                 defaultSort: FfiConverterTypeFfiSearchSort.read(from: &buf)
@@ -1683,6 +1690,7 @@ public struct FfiConverterTypeFfiGeneralConfig: FfiConverterRustBuffer {
     public static func write(_ value: FfiGeneralConfig, into buf: inout [UInt8]) {
         FfiConverterString.write(value.language, into: &buf)
         FfiConverterTypeFfiDockIconMode.write(value.dockIconMode, into: &buf)
+        FfiConverterBool.write(value.showMenuBarIcon, into: &buf)
         FfiConverterString.write(value.terminalBundleId, into: &buf)
         FfiConverterBool.write(value.hideResultsWhenEmpty, into: &buf)
         FfiConverterTypeFfiSearchSort.write(value.defaultSort, into: &buf)

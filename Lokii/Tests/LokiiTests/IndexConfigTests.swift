@@ -24,6 +24,7 @@ final class IndexConfigTests: XCTestCase {
         custom.general = LokiiConfig.GeneralConfig(
             language: "en",
             dockIconMode: .never,
+            showMenuBarIcon: false,
             hideResultsWhenEmpty: false,
             defaultSort: .modifiedDesc
         )
@@ -85,6 +86,8 @@ final class IndexConfigTests: XCTestCase {
 
         XCTAssertTrue(LokiiConfig.GeneralConfig().hideResultsWhenEmpty)
         XCTAssertEqual(LokiiConfig.GeneralConfig().dockIconMode, .whenOpen)
+        XCTAssertTrue(LokiiConfig.GeneralConfig().showMenuBarIcon)
+        XCTAssertTrue(LokiiConfig.defaultConfig.general.showMenuBarIcon)
         XCTAssertEqual(LokiiConfig.GeneralConfig().defaultSort, .relevance)
         for mode in LokiiConfig.DockIconMode.allCases {
             XCTAssertEqual(LokiiConfig.DockIconMode(ffi: mode.ffi), mode)
@@ -96,9 +99,16 @@ final class IndexConfigTests: XCTestCase {
         let enURL = TestFixture.repoFileURL("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
         let zhDict = try XCTUnwrap(NSDictionary(contentsOf: zhURL) as? [String: String])
         let enDict = try XCTUnwrap(NSDictionary(contentsOf: enURL) as? [String: String])
-        let defaultSortKeys = ["prefs.defaultSort", "prefs.defaultSort.description"]
+        let requiredGeneralKeys = [
+            "prefs.defaultSort",
+            "prefs.defaultSort.description",
+            "prefs.showMenuBarIcon",
+            "prefs.showMenuBarIcon.description.shown",
+            "prefs.showMenuBarIcon.description.hidden",
+            "prefs.dockIconMode.description.neverWithoutMenuBar",
+        ]
             + FfiSearchSort.displayOrder.map(\.localizationKey)
-        for key in defaultSortKeys {
+        for key in requiredGeneralKeys {
             XCTAssertNotNil(zhDict[key], "zh-Hans 缺少本地化 key: \(key)")
             XCTAssertNotNil(enDict[key], "en 缺少本地化 key: \(key)")
         }

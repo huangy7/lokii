@@ -159,12 +159,39 @@ final class SingleInstanceGuard {
     }
 }
 
+/// 管理顶部菜单栏图标的按需创建与移除，确保配置切换即时生效且多次同步保持幂等。
+final class StatusItemVisibilityController<Item: AnyObject> {
+    private(set) var currentItem: Item?
+    private let createItem: () -> Item?
+    private let removeItem: (Item) -> Void
+
+    init(
+        createItem: @escaping () -> Item?,
+        removeItem: @escaping (Item) -> Void
+    ) {
+        self.createItem = createItem
+        self.removeItem = removeItem
+    }
+
+    func setVisible(_ visible: Bool) {
+        if visible {
+            guard currentItem == nil else { return }
+            currentItem = createItem()
+        } else if let existing = currentItem {
+            // 先置空引用再销毁系统状态项，避免移除回调重入期间读到已退出的旧实例。
+            currentItem = nil
+            removeItem(existing)
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindow: SearchWindow?
     private var floatingSearchWindow: FloatingSearchWindowController?
     private let presentationModeStore = WindowPresentationModeStore.shared
     private var presentation: PresentationController?
-    private var statusItem: NSStatusItem?
+    private var statusItemController: StatusItemVisibilityController<NSStatusItem>?
+    private var statusItem: NSStatusItem? { statusItemController?.currentItem }
     private lazy var engine = SearchEngine()
     private var preferencesController: PreferencesWindowController?
     private var toolkitController: ToolkitWindowController?
@@ -197,7 +224,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 注册应用支持向系统“服务（Services）”导出的数据类型
         NSApp.registerServicesMenuSendTypes(Array(ServicesPasteboard.allTypes), returnTypes: [])
 
-        setupStatusItem()
+        let statusController = StatusItemVisibilityController<NSStatusItem>(
+            createItem: { [weak self] in
+                self?.makeConfiguredStatusItem()
+            },
+            removeItem: { item in
+                item.menu?.cancelTrackingWithoutAnimation()
+                item.menu?.delegate = nil
+                item.menu = nil
+                NSStatusBar.system.removeStatusItem(item)
+            }
+        )
+        self.statusItemController = statusController
+        statusController.setVisible(config?.general.showMenuBarIcon ?? true)
         setupMainMenu()
         NotificationCenter.default.addObserver(self, selector: #selector(onLanguageChanged),
                                                name: L10n.languageChangedNotification, object: nil)
@@ -268,8 +307,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onConfigReloaded() {
-        let latestMode = engine.getConfig()?.general.dockIconMode ?? .whenOpen
+        let config = engine.getConfig()
+        let latestMode = config?.general.dockIconMode ?? .whenOpen
         dockCoordinator?.updateMode(latestMode)
+        statusItemController?.setVisible(config?.general.showMenuBarIcon ?? true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -295,16 +336,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Status Item (Tray Icon)
 
-    private func setupStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = statusItem?.button {
+    private func makeConfiguredStatusItem() -> NSStatusItem {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
             button.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Lokii")
             button.action = #selector(statusItemClicked)
             button.target = self
             // Use leftMouseDown (not leftMouseUp) to avoid highlight stuck bug (Pitfall #2)
             button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
-        // Do NOT set statusItem?.menu here — it would block left-click action
+        // Do NOT set item.menu here — it would block left-click action
+        return item
     }
 
     @objc private func statusItemClicked() {

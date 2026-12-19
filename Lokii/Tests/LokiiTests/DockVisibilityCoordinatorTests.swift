@@ -423,4 +423,67 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         XCTAssertFalse(started)
         XCTAssertFalse(beforePresentingCalled)
     }
+
+    func testStatusItemVisibilityControllerStartsHiddenWithoutCreating() {
+        var createCount = 0
+        var removeCount = 0
+
+        let controller = StatusItemVisibilityController<NSObject>(
+            createItem: {
+                createCount += 1
+                return NSObject()
+            },
+            removeItem: { _ in
+                removeCount += 1
+            }
+        )
+
+        controller.setVisible(false)
+
+        XCTAssertEqual(createCount, 0)
+        XCTAssertEqual(removeCount, 0)
+        XCTAssertNil(controller.currentItem)
+    }
+
+    func testStatusItemVisibilityControllerTogglesIdempotently() {
+        var createCount = 0
+        var removedItems: [NSObject] = []
+        var currentItemDuringRemove: NSObject?
+
+        var controller: StatusItemVisibilityController<NSObject>!
+        controller = StatusItemVisibilityController<NSObject>(
+            createItem: {
+                createCount += 1
+                return NSObject()
+            },
+            removeItem: { item in
+                currentItemDuringRemove = controller.currentItem
+                removedItems.append(item)
+            }
+        )
+
+        controller.setVisible(true)
+        let firstItem = controller.currentItem
+        XCTAssertNotNil(firstItem)
+        XCTAssertEqual(createCount, 1)
+
+        controller.setVisible(true)
+        XCTAssertTrue(controller.currentItem === firstItem)
+        XCTAssertEqual(createCount, 1)
+
+        controller.setVisible(false)
+        XCTAssertNil(controller.currentItem)
+        XCTAssertNil(currentItemDuringRemove, "移除回调执行前必须先清空当前状态栏句柄")
+        XCTAssertEqual(removedItems.count, 1)
+        XCTAssertTrue(removedItems.first === firstItem)
+
+        controller.setVisible(false)
+        XCTAssertEqual(removedItems.count, 1)
+
+        controller.setVisible(true)
+        let secondItem = controller.currentItem
+        XCTAssertNotNil(secondItem)
+        XCTAssertFalse(secondItem === firstItem)
+        XCTAssertEqual(createCount, 2)
+    }
 }

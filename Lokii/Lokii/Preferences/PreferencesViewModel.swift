@@ -23,8 +23,23 @@ class PreferencesViewModel: ObservableObject {
         case .whenOpen:
             return L("prefs.dockIconMode.description.whenOpen")
         case .never:
-            return L("prefs.dockIconMode.description.never")
+            return showMenuBarIcon
+                ? L("prefs.dockIconMode.description.never")
+                : L("prefs.dockIconMode.description.neverWithoutMenuBar")
         }
+    }
+
+    @Published var showMenuBarIcon: Bool = LokiiConfig.defaultConfig.general.showMenuBarIcon {
+        didSet {
+            guard showMenuBarIcon != oldValue else { return }
+            saveGeneralConfig()
+        }
+    }
+
+    var showMenuBarIconDescription: String {
+        showMenuBarIcon
+            ? L("prefs.showMenuBarIcon.description.shown")
+            : L("prefs.showMenuBarIcon.description.hidden")
     }
 
     @Published var hideOnBlur: Bool = true {
@@ -1017,6 +1032,7 @@ class PreferencesViewModel: ObservableObject {
         self.hideOnBlur = config.window.hideOnBlur
         self.rememberPosition = config.window.rememberPosition
         self.dockIconMode = config.general.dockIconMode
+        self.showMenuBarIcon = config.general.showMenuBarIcon
         self.hideResultsWhenEmpty = config.general.hideResultsWhenEmpty
         self.defaultSort = config.general.defaultSort
         self.maxResults = config.index.maxResults
@@ -1048,6 +1064,7 @@ class PreferencesViewModel: ObservableObject {
             general: .init(
                 language: language,
                 dockIconMode: dockIconMode,
+                showMenuBarIcon: showMenuBarIcon,
                 terminalBundleId: terminalBundleId,
                 hideResultsWhenEmpty: hideResultsWhenEmpty,
                 defaultSort: defaultSort
@@ -1066,6 +1083,7 @@ class PreferencesViewModel: ObservableObject {
             general: .init(
                 language: language,
                 dockIconMode: dockIconMode,
+                showMenuBarIcon: showMenuBarIcon,
                 terminalBundleId: terminalBundleId,
                 hideResultsWhenEmpty: hideResultsWhenEmpty,
                 defaultSort: defaultSort
@@ -1270,6 +1288,7 @@ class PreferencesViewModel: ObservableObject {
             general: .init(
                 language: language,
                 dockIconMode: dockIconMode,
+                showMenuBarIcon: showMenuBarIcon,
                 terminalBundleId: terminalBundleId,
                 hideResultsWhenEmpty: hideResultsWhenEmpty,
                 defaultSort: defaultSort
