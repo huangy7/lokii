@@ -34,6 +34,8 @@ pub struct GeneralConfig {
     pub language: String,
     /// macOS Dock icon visibility policy.
     pub dock_icon_mode: DockIconMode,
+    /// 是否在顶部菜单栏显示常驻图标（默认开启）。
+    pub show_menu_bar_icon: bool,
     /// Preferred terminal application bundle identifier (e.g. "com.googlecode.iterm2")
     /// or absolute application bundle path. Defaults to "com.apple.Terminal".
     pub terminal_bundle_id: String,
@@ -51,6 +53,7 @@ struct GeneralConfigWire {
     language: String,
     dock_icon_mode: Option<DockIconMode>,
     show_in_dock: Option<bool>,
+    show_menu_bar_icon: bool,
     terminal_bundle_id: String,
     hide_results_when_empty: bool,
     default_sort: crate::search::SearchSort,
@@ -63,6 +66,7 @@ impl Default for GeneralConfigWire {
             language: defaults.language,
             dock_icon_mode: None,
             show_in_dock: None,
+            show_menu_bar_icon: defaults.show_menu_bar_icon,
             terminal_bundle_id: defaults.terminal_bundle_id,
             hide_results_when_empty: defaults.hide_results_when_empty,
             default_sort: defaults.default_sort,
@@ -80,6 +84,7 @@ impl From<GeneralConfigWire> for GeneralConfig {
         Self {
             language: wire.language,
             dock_icon_mode,
+            show_menu_bar_icon: wire.show_menu_bar_icon,
             terminal_bundle_id: wire.terminal_bundle_id,
             hide_results_when_empty: wire.hide_results_when_empty,
             default_sort: wire.default_sort,
@@ -92,6 +97,7 @@ impl Default for GeneralConfig {
         Self {
             language: "zh-Hans".to_string(),
             dock_icon_mode: DockIconMode::WhenOpen,
+            show_menu_bar_icon: true,
             terminal_bundle_id: "com.apple.Terminal".to_string(),
             hide_results_when_empty: true,
             default_sort: crate::search::SearchSort::Relevance,
@@ -600,6 +606,9 @@ language = "zh-Hans"
 
 # 程序坞图标显示策略: "always"（始终）, "when_open"（仅窗口打开时）, "never"（从不）
 dock_icon_mode = "when_open"
+
+# 是否在顶部菜单栏显示常驻图标（关闭后仍可通过全局快捷键或重新打开 Lokii 唤起）
+show_menu_bar_icon = true
 
 # 未输入搜索词时是否隐藏默认文件列表
 hide_results_when_empty = true
@@ -1346,6 +1355,7 @@ max_results = 200
         assert!(DEFAULT_CONFIG_TOML.contains("[shortcut]"));
         assert!(DEFAULT_CONFIG_TOML.contains("[general]"));
         assert!(DEFAULT_CONFIG_TOML.contains(r#"dock_icon_mode = "when_open""#));
+        assert!(DEFAULT_CONFIG_TOML.contains("show_menu_bar_icon = true"));
         assert!(!DEFAULT_CONFIG_TOML.contains("show_in_dock"));
         assert!(DEFAULT_CONFIG_TOML.contains("Cmd+Shift+Space"));
         assert!(DEFAULT_CONFIG_TOML.contains(r#"index_paths = ["~"]"#));
@@ -1414,6 +1424,10 @@ max_results = 200
         let restored: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored.general.language, original.general.language);
         assert_eq!(restored.general.dock_icon_mode, original.general.dock_icon_mode);
+        assert_eq!(
+            restored.general.show_menu_bar_icon,
+            original.general.show_menu_bar_icon
+        );
         assert_eq!(restored.index.max_results, original.index.max_results);
         assert_eq!(restored.index.index_paths, original.index.index_paths);
         assert_eq!(restored.index.include_hidden, original.index.include_hidden);
@@ -1428,6 +1442,7 @@ max_results = 200
     fn test_config_json_custom_values_round_trip() {
         let mut config = AppConfig::default();
         config.general.dock_icon_mode = DockIconMode::Never;
+        config.general.show_menu_bar_icon = false;
         config.index.max_results = 1000;
         config.index.include_hidden = false;
         config.window.hide_on_blur = false;
@@ -1437,6 +1452,7 @@ max_results = 200
         assert!(!restored.index.include_hidden);
         assert!(!restored.window.hide_on_blur);
         assert_eq!(restored.general.dock_icon_mode, DockIconMode::Never);
+        assert!(!restored.general.show_menu_bar_icon);
     }
 
     #[test]
@@ -1502,6 +1518,32 @@ hide_results_when_empty = false
         let json = serde_json::to_string(&disabled).expect("serialize");
         let roundtrip: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert!(!roundtrip.general.hide_results_when_empty);
+    }
+
+    #[test]
+    fn show_menu_bar_icon_defaults_true_and_roundtrips() {
+        let default = AppConfig::default();
+        assert!(default.general.show_menu_bar_icon);
+        assert!(DEFAULT_CONFIG_TOML.contains("show_menu_bar_icon = true"));
+
+        let legacy_toml = r#"
+[general]
+language = "zh-Hans"
+"#;
+        let legacy = AppConfig::from_toml(legacy_toml).expect("legacy toml must parse");
+        assert!(legacy.general.show_menu_bar_icon);
+
+        let hidden_toml = r#"
+[general]
+language = "en"
+show_menu_bar_icon = false
+"#;
+        let hidden = AppConfig::from_toml(hidden_toml).expect("hidden toml must parse");
+        assert!(!hidden.general.show_menu_bar_icon);
+
+        let json = serde_json::to_string(&hidden).expect("serialize");
+        let roundtrip: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(!roundtrip.general.show_menu_bar_icon);
     }
 
     #[test]

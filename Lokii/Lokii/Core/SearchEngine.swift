@@ -46,6 +46,7 @@ struct LokiiConfig: Equatable {
         general = GeneralConfig(
             language: raw.general.language,
             dockIconMode: DockIconMode(ffi: raw.general.dockIconMode),
+            showMenuBarIcon: raw.general.showMenuBarIcon,
             terminalBundleId: raw.general.terminalBundleId,
             hideResultsWhenEmpty: raw.general.hideResultsWhenEmpty,
             defaultSort: raw.general.defaultSort
@@ -75,6 +76,7 @@ struct LokiiConfig: Equatable {
             general: FfiGeneralConfig(
                 language: general.language,
                 dockIconMode: general.dockIconMode.ffi,
+                showMenuBarIcon: general.showMenuBarIcon,
                 terminalBundleId: general.terminalBundleId,
                 hideResultsWhenEmpty: general.hideResultsWhenEmpty,
                 defaultSort: general.defaultSort
@@ -103,6 +105,7 @@ struct LokiiConfig: Equatable {
     struct GeneralConfig: Equatable {
         var language: String
         var dockIconMode: DockIconMode
+        var showMenuBarIcon: Bool
         var terminalBundleId: String
         var hideResultsWhenEmpty: Bool
         var defaultSort: FfiSearchSort
@@ -111,6 +114,7 @@ struct LokiiConfig: Equatable {
         init(
             language: String? = nil,
             dockIconMode: DockIconMode? = nil,
+            showMenuBarIcon: Bool? = nil,
             terminalBundleId: String? = nil,
             hideResultsWhenEmpty: Bool? = nil,
             defaultSort: FfiSearchSort? = nil
@@ -118,6 +122,7 @@ struct LokiiConfig: Equatable {
             let defaults = LokiiConfig.defaultGeneral
             self.language = language ?? defaults.language
             self.dockIconMode = dockIconMode ?? DockIconMode(ffi: defaults.dockIconMode)
+            self.showMenuBarIcon = showMenuBarIcon ?? defaults.showMenuBarIcon
             self.terminalBundleId = terminalBundleId ?? defaults.terminalBundleId
             self.hideResultsWhenEmpty = hideResultsWhenEmpty ?? defaults.hideResultsWhenEmpty
             self.defaultSort = defaultSort ?? defaults.defaultSort

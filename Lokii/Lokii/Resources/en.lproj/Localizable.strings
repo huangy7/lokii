@@ -47,6 +47,10 @@
 "prefs.dockIconMode.description.always" = "Always keep the icon in the Dock for quick access via click or ⌘+Tab.";
 "prefs.dockIconMode.description.whenOpen" = "Show the Dock icon while any window is open, and hide it automatically once all windows are hidden or closed.";
 "prefs.dockIconMode.description.never" = "Never show the icon in the Dock; access Lokii via the menu bar icon and global shortcut.";
+"prefs.dockIconMode.description.neverWithoutMenuBar" = "Never show the icon in the Dock; access Lokii via the global shortcut or by reopening Lokii.";
+"prefs.showMenuBarIcon" = "Show menu bar icon";
+"prefs.showMenuBarIcon.description.shown" = "Keep a persistent icon in the top menu bar for quick access to search, tools, and preferences.";
+"prefs.showMenuBarIcon.description.hidden" = "Menu bar icon is hidden to save top bar space; use the global shortcut or reopen Lokii to show search, and press ⌘, for preferences.";
 "prefs.hideOnBlur" = "Hide on focus lost";
 "prefs.hideOnBlur.description" = "Automatically hide the window when you switch to another app.";
 "prefs.rememberPosition" = "Remember window position";

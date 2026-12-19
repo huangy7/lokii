@@ -29,6 +29,11 @@ struct PreferencesGeneralPane: View {
                 }
                 .padding(.vertical, 2)
                 SettingsToggleRow(
+                    L("prefs.showMenuBarIcon"),
+                    description: viewModel.showMenuBarIconDescription,
+                    isOn: $viewModel.showMenuBarIcon
+                )
+                SettingsToggleRow(
                     L("prefs.hideOnBlur"),
                     description: L("prefs.hideOnBlur.description"),
                     isOn: $viewModel.hideOnBlur

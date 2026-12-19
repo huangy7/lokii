@@ -160,6 +160,7 @@ impl From<config::DockIconMode> for FfiDockIconMode {
 pub struct FfiGeneralConfig {
     pub language: String,
     pub dock_icon_mode: FfiDockIconMode,
+    pub show_menu_bar_icon: bool,
     pub terminal_bundle_id: String,
     pub hide_results_when_empty: bool,
     pub default_sort: FfiSearchSort,
@@ -620,6 +621,7 @@ impl FfiAppConfig {
         let mut config = base.clone();
         config.general.language = self.general.language;
         config.general.dock_icon_mode = self.general.dock_icon_mode.into();
+        config.general.show_menu_bar_icon = self.general.show_menu_bar_icon;
         config.general.terminal_bundle_id = self.general.terminal_bundle_id;
         config.general.hide_results_when_empty = self.general.hide_results_when_empty;
         config.general.default_sort = self.general.default_sort.into();
@@ -647,6 +649,7 @@ impl From<AppConfig> for FfiAppConfig {
         general: FfiGeneralConfig {
             language: cfg.general.language,
             dock_icon_mode: cfg.general.dock_icon_mode.into(),
+            show_menu_bar_icon: cfg.general.show_menu_bar_icon,
             terminal_bundle_id: cfg.general.terminal_bundle_id,
             hide_results_when_empty: cfg.general.hide_results_when_empty,
             default_sort: cfg.general.default_sort.into(),
