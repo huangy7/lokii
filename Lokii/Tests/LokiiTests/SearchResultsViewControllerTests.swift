@@ -290,7 +290,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(NSPasteboard.general.string(forType: .string), "alpha.rs")
 
         let menu = try XCTUnwrap(controller.tableView.menu)
-        XCTAssertEqual(menu.items.count, 16)
+        XCTAssertEqual(menu.items.count, 17)
         XCTAssertEqual(menu.items[0].action, #selector(controller.openSelected))
         XCTAssertTrue(menu.items[1].hasSubmenu)
         XCTAssertNotNil(menu.items[1].submenu?.delegate)
@@ -314,6 +314,10 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(menu.items[15].action, #selector(controller.moveToTrashSelected))
         XCTAssertEqual(menu.items[15].keyEquivalent, String(format: "%c", NSDeleteCharacter))
         XCTAssertEqual(menu.items[15].keyEquivalentModifierMask, [.command])
+        XCTAssertEqual(menu.items[16].action, #selector(controller.deleteImmediatelySelected))
+        XCTAssertEqual(menu.items[16].keyEquivalent, String(format: "%c", NSDeleteCharacter))
+        XCTAssertEqual(menu.items[16].keyEquivalentModifierMask, [.command, .option])
+        XCTAssertFalse(menu.items[16].isAlternate)
         XCTAssertTrue(menu.allowsContextMenuPlugIns)
 
         for item in menu.items where !item.isSeparatorItem && !item.hasSubmenu {
@@ -867,6 +871,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        hostWin.isReleasedWhenClosed = false
         let textEditor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
         hostWin.contentView?.addSubview(controller.view)
         hostWin.contentView?.addSubview(textEditor)
@@ -1478,5 +1483,181 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 13, end: 20))?.start, 2)
         XCTAssertEqual(abbr.displayRange(for: FfiMatchRange(start: 13, end: 20))?.end, 9)
         XCTAssertNil(abbr.displayRange(for: FfiMatchRange(start: 12, end: 12)))
+    }
+
+    @MainActor
+    func testImmediateDeleteShortcutsNetworkFallbackAndLocalization() throws {
+        let controller = SearchResultsViewController()
+        let mockDelegate = MockDelegate()
+        controller.delegate = mockDelegate
+        _ = controller.view
+
+        let remoteArchive = TestFixture.searchResult(
+            name: "archive.zip",
+            path: "/Volumes/WorkNAS/archive.zip",
+            extension: "zip",
+            size: 4096,
+            created: 100,
+            modified: 200,
+            volumeName: "WorkNAS"
+        )
+        let remoteDoc = TestFixture.searchResult(
+            name: "notes.md",
+            path: "/Volumes/WorkNAS/notes.md",
+            extension: "md",
+            size: 512,
+            created: 100,
+            modified: 150,
+            volumeName: "WorkNAS"
+        )
+        controller.displayResults([remoteArchive, remoteDoc], preserveSelection: false)
+        controller.selectFirstRow()
+
+        let trashedByTrashHandler = LockedList<String>()
+        let deletedByRemoveHandler = LockedList<String>()
+        var trashCalls = 0
+        var permanentConfirmCalls = 0
+        var fallbackConfirmCalls = 0
+        var shouldConfirmPermanent = false
+        var shouldConfirmFallback = false
+
+        controller.datalessCheckHandler = { _ in 0 }
+        controller.trashItemHandler = { url in
+            if url.path.hasPrefix("/Volumes/WorkNAS/") {
+                throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+            }
+            trashedByTrashHandler.append(url.path)
+            return url
+        }
+        controller.removeItemHandler = { url in
+            deletedByRemoveHandler.append(url.path)
+        }
+        controller.confirmTrashHandler = { _, completion in
+            trashCalls += 1
+            completion(true)
+        }
+        controller.confirmPermanentDeleteHandler = { targets, _, completion in
+            permanentConfirmCalls += 1
+            XCTAssertEqual(targets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
+            completion(shouldConfirmPermanent)
+        }
+        controller.confirmTrashFallbackDeleteHandler = { _, fallbackTargets, proceed in
+            fallbackConfirmCalls += 1
+            XCTAssertEqual(fallbackTargets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
+            proceed(shouldConfirmFallback)
+        }
+
+        // 1) ⌘⇧⌫ 与 ⌘⌃⌫ 不误触发废纸篓或立即删除
+        let cmdShiftDelete = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51
+        ))
+        XCTAssertFalse(controller.tableView.performKeyEquivalent(with: cmdShiftDelete))
+        controller.tableView.keyDown(with: cmdShiftDelete)
+        let cmdCtrlDelete = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .control], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51
+        ))
+        XCTAssertFalse(controller.tableView.performKeyEquivalent(with: cmdCtrlDelete))
+        controller.tableView.keyDown(with: cmdCtrlDelete)
+        XCTAssertEqual(trashCalls, 0)
+        XCTAssertEqual(permanentConfirmCalls, 0)
+
+        // 2) ⌘⌥⌫ 在非文本焦点下通过 performKeyEquivalent 被右键菜单匹配，并通过 keyDown 路由至 deleteImmediatelySelected（取消时不删）
+        let cmdOptDelete = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .option], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51
+        ))
+        XCTAssertTrue(controller.tableView.performKeyEquivalent(with: cmdOptDelete))
+        controller.tableView.keyDown(with: cmdOptDelete)
+        waitMainUntil { permanentConfirmCalls == 1 }
+        XCTAssertEqual(permanentConfirmCalls, 1)
+        XCTAssertEqual(trashCalls, 0)
+        XCTAssertTrue(deletedByRemoveHandler.items.isEmpty)
+
+        // 3) ⌘⌥⌫ 确认后立即永久删除并乐观移除行
+        shouldConfirmPermanent = true
+        controller.tableView.keyDown(with: cmdOptDelete)
+        waitMainUntil { mockDelegate.trashCallCount == 1 }
+        XCTAssertEqual(permanentConfirmCalls, 2)
+        XCTAssertEqual(trashCalls, 0)
+        XCTAssertEqual(deletedByRemoveHandler.items, ["/Volumes/WorkNAS/archive.zip"])
+        XCTAssertEqual(controller.results.map(\.path), ["/Volumes/WorkNAS/notes.md"])
+
+        // 4) 焦点在 NSTextView（搜索框）时，⌘⌥⌫ 返回 false 不拦截文本编辑
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.isReleasedWhenClosed = false
+        let textEditor = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+        hostWin.contentView?.addSubview(controller.view)
+        hostWin.contentView?.addSubview(textEditor)
+        hostWin.makeFirstResponder(textEditor)
+        XCTAssertFalse(controller.tableView.performKeyEquivalent(with: cmdOptDelete))
+        hostWin.close()
+
+        // 5) 模拟网络卷移入废纸篓失败 -> 回退弹窗 -> 取消不删 / 确认删除
+        controller.displayResults([remoteArchive], preserveSelection: false)
+        controller.selectFirstRow()
+        controller.confirmTrashFallbackDeleteHandler = { _, fallbackTargets, proceed in
+            fallbackConfirmCalls += 1
+            XCTAssertEqual(fallbackTargets.map(\.path), ["/Volumes/WorkNAS/archive.zip"])
+            proceed(shouldConfirmFallback)
+        }
+        controller.moveToTrashSelected()
+        waitMainUntil { fallbackConfirmCalls == 1 }
+        XCTAssertEqual(controller.results.count, 1)
+        XCTAssertEqual(deletedByRemoveHandler.items.count, 1)
+
+        shouldConfirmFallback = true
+        controller.moveToTrashSelected()
+        waitMainUntil { mockDelegate.trashCallCount == 2 }
+        XCTAssertEqual(fallbackConfirmCalls, 2)
+        XCTAssertEqual(deletedByRemoveHandler.items, ["/Volumes/WorkNAS/archive.zip", "/Volumes/WorkNAS/archive.zip"])
+        XCTAssertTrue(controller.results.isEmpty)
+
+        // 6) 离线条目拦截与菜单校验
+        let offlineItem = TestFixture.searchResult(
+            name: "offline.zip",
+            path: "/Volumes/OfflineNAS/offline.zip",
+            extension: "zip",
+            isOffline: true,
+            volumeName: "OfflineNAS"
+        )
+        controller.displayResults([offlineItem], preserveSelection: false)
+        controller.selectFirstRow()
+        XCTAssertFalse(controller.validateMenuItem(NSMenuItem(
+            title: "Delete Immediately",
+            action: #selector(SearchResultsViewController.deleteImmediatelySelected(_:)),
+            keyEquivalent: ""
+        )))
+        controller.deleteImmediatelySelected()
+        XCTAssertEqual(permanentConfirmCalls, 2)
+        XCTAssertEqual(controller.statusLabel.stringValue, L("search.offline.actionBlocked"))
+
+        // 7) 校验新增中英文本地化键完整存在
+        let zhContent = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
+        let enContent = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
+        let requiredKeys = [
+            "search.ctx.deleteImmediately",
+            "search.trash.fallbackDeleteSingleMessage",
+            "search.trash.fallbackDeleteMessage",
+            "search.trash.moreErrors",
+            "search.delete.confirmSingleTitle",
+            "search.delete.confirmMultiTitle",
+            "search.delete.confirmSingleMessage",
+            "search.delete.confirmMultiMessage",
+            "search.delete.datalessWarning",
+            "search.delete.confirmButton",
+            "search.delete.failedTitle",
+            "search.delete.failedMessage",
+        ]
+        for key in requiredKeys {
+            XCTAssertTrue(zhContent.contains("\"\(key)\""), "Missing \(key) in zh-Hans Localizable.strings")
+            XCTAssertTrue(enContent.contains("\"\(key)\""), "Missing \(key) in en Localizable.strings")
+        }
     }
 }

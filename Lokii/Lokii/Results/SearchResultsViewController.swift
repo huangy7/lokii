@@ -212,6 +212,11 @@ final class SearchResultsViewController: NSViewController {
         try SafeTrashService.defaultTrashItem(at: url)
     }
 
+    /// 注入式永久删除操作闭包，默认委托 SafeTrashService 调用 FileManager.removeItem
+    var removeItemHandler: @Sendable (URL) throws -> Void = { url in
+        try SafeTrashService.defaultRemoveItem(at: url)
+    }
+
     /// 注入式访达定位操作闭包，默认调用系统 NSWorkspace 接口在父级视窗选中高亮目标条目
     var revealFilesHandler: ([URL]) -> Void = { urls in
         NSWorkspace.shared.activateFileViewerSelecting(urls)
@@ -240,6 +245,12 @@ final class SearchResultsViewController: NSViewController {
 
     /// 注入式云端占位文件删除确认弹窗闭包（参数：总选中数、云端占位文件数、确认回调）
     var confirmDatalessTrashHandler: (@MainActor (Int, Int, @escaping @MainActor (Bool) -> Void) -> Void)?
+
+    /// 注入式永久删除确认弹窗闭包（参数：待删除目标、云端占位文件数、确认回调）
+    var confirmPermanentDeleteHandler: (@MainActor ([SafeTrashTarget], Int, @escaping @MainActor (Bool) -> Void) -> Void)?
+
+    /// 注入式废纸篓失败后回退永久删除确认弹窗闭包（参数：全部失败项、可回退目标、确认回调）
+    var confirmTrashFallbackDeleteHandler: (@MainActor ([SafeTrashFailure], [SafeTrashTarget], @escaping @MainActor (Bool) -> Void) -> Void)?
 
     /// 废纸篓删除前预检标记，避免连续快捷键重复触发并发弹窗
     var isTrashPreflightInFlight: Bool = false
@@ -1515,6 +1526,13 @@ final class SearchResultsViewController: NSViewController {
             keyEquivalent: String(format: "%c", NSDeleteCharacter)
         )
         trashItem.keyEquivalentModifierMask = [.command]
+
+        let deleteImmediatelyItem = menu.addLocalizedItem(
+            "search.ctx.deleteImmediately",
+            action: #selector(deleteImmediatelySelected),
+            keyEquivalent: String(format: "%c", NSDeleteCharacter)
+        )
+        deleteImmediatelyItem.keyEquivalentModifierMask = [.command, .option]
         menu.allowsContextMenuPlugIns = true
         menu.delegate = tableMenuDelegate
         tableMenuDelegate.onMenuWillOpen = { [weak self] m in

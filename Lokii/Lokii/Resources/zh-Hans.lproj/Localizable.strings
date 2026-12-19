@@ -250,6 +250,7 @@
 "search.ctx.copyPath" = "拷贝路径";
 "search.ctx.copyName" = "拷贝名称";
 "search.ctx.moveToTrash" = "移到废纸篓";
+"search.ctx.deleteImmediately" = "立即删除…";
 "search.ctx.openInTerminal" = "在终端中打开";
 "search.ctx.filterByDirectory" = "以此目录为过滤范围";
 "search.ctx.services" = "服务";
@@ -265,6 +266,17 @@
 "search.trash.dataless.confirmButton" = "仍移到废纸篓";
 "search.trash.failedTitle" = "无法移到废纸篓";
 "search.trash.failedMessage" = "未能将以下 %1$d 个项目移到废纸篓：\n%2$@";
+"search.trash.fallbackDeleteSingleMessage" = "未能将“%1$@”移到废纸篓（%2$@）。\n\n是否立即永久删除？此操作无法撤销。";
+"search.trash.fallbackDeleteMessage" = "未能将以下 %1$d 个项目移到废纸篓（例如位于不支持废纸篓的网络卷上）：\n%2$@\n\n是否立即永久删除这 %3$d 个项目？此操作无法撤销。";
+"search.trash.moreErrors" = "……以及其他 %d 个项目";
+"search.delete.confirmSingleTitle" = "确定要立即删除“%@”吗？";
+"search.delete.confirmMultiTitle" = "确定要立即删除选中的 %d 个项目吗？";
+"search.delete.confirmSingleMessage" = "此项目将被立即永久删除，且无法撤销此操作。";
+"search.delete.confirmMultiMessage" = "这些项目将被立即永久删除，且无法撤销此操作。";
+"search.delete.datalessWarning" = "其中包含 %d 个仅云端占位文件，删除后将从云端永久移除且无法恢复。";
+"search.delete.confirmButton" = "立即删除";
+"search.delete.failedTitle" = "无法删除项目";
+"search.delete.failedMessage" = "未能删除以下 %1$d 个项目：\n%2$@";
 "search.selection.summary" = "已选 %1$d 项 · 共 %2$@";
 "search.selection.summaryWithFolders" = "已选 %1$d 项 · 文件共 %2$@";
 "search.selection.summaryWithFoldersTooltip" = "已选 %1$d 项（含 %2$d 个文件夹），累计体积不含文件夹递归大小";
