@@ -162,6 +162,13 @@ struct ManagedVolumeRow: View {
                             .foregroundStyle(.secondary)
                             .help(L("prefs.volume.nonPersistentJournalHint"))
                     }
+                    if status.kind == "network" && status.networkLiveWatchState == .active {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                            .help(L("prefs.volume.networkLive.active.help"))
+                            .accessibilityLabel(L("prefs.volume.networkLive.active"))
+                    }
                 }
             case .syncing:
                 HStack(spacing: 4) {
@@ -298,7 +305,18 @@ struct ManagedVolumeRow: View {
     /// 「默认」在行内不写明间隔，悬停提示补上它当前实际对应的全局设置。
     private func updateModeHelp(_ mode: FfiVolumeUpdateMode, current: VolumeRescanChoice) -> String {
         let reasonHelp: String
-        if case let .manual(reason, _) = mode {
+        if item.status?.kind == "network",
+           let liveState = item.status?.networkLiveWatchState,
+           liveState != .disabled {
+            switch liveState {
+            case .active:
+                reasonHelp = L("prefs.volume.updateMode.networkLiveActive.help")
+            case .listening:
+                reasonHelp = L("prefs.volume.updateMode.networkLiveListening.help")
+            case .disabled:
+                reasonHelp = L("prefs.volume.updateMode.networkShare.help")
+            }
+        } else if case let .manual(reason, _) = mode {
             switch reason {
             case .networkShare: reasonHelp = L("prefs.volume.updateMode.networkShare.help")
             case .noEventJournal: reasonHelp = L("prefs.volume.updateMode.noEventJournal.help")

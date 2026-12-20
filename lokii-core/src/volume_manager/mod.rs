@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod completion;
 mod effects;
+mod network_stream;
 mod reconcile;
 mod state;
 mod stream;
@@ -44,9 +45,12 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub use state::{ManualUpdateReason, VolumeState, VolumeStatusInfo, VolumeUpdateMode};
+pub use state::{
+    ManualUpdateReason, NetworkLiveWatchState, VolumeState, VolumeStatusInfo, VolumeUpdateMode,
+};
 use completion::*;
 use effects::*;
+use network_stream::*;
 use reconcile::*;
 use state::*;
 use stream::*;
@@ -204,6 +208,7 @@ impl VolumeCoordinator {
             let manifest_save_lock = Arc::clone(&self.manifest_save_lock);
             let queue = Arc::clone(&self.worker_queue);
             let mount_lister = Arc::clone(&self.mount_lister);
+            let fast_mount_lister = Arc::clone(&self.fast_mount_lister);
             let journal_uuid_provider = Arc::clone(&self.journal_uuid_provider);
             let journal_ready_wait = self.journal_ready_wait;
             let volumes_dir = self.volumes_dir();
@@ -215,6 +220,7 @@ impl VolumeCoordinator {
                         manifest_save_lock,
                         queue,
                         mount_lister,
+                        fast_mount_lister,
                         journal_uuid_provider,
                         journal_ready_wait,
                         volumes_dir,
@@ -571,6 +577,10 @@ impl VolumeCoordinator {
 
     pub fn notify_volume_did_unmount(&self, mount_path: &Path) {
         self.handle_event(SlotEvent::DidUnmount { mount_path });
+    }
+
+    pub fn notify_system_did_wake(&self) {
+        self.handle_event(SlotEvent::SystemDidWake);
     }
 
     pub fn on_config_updated(&self, new_config: &AppConfig) {

@@ -16,6 +16,7 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertFalse(defaultIndex.includeHidden)
         XCTAssertTrue(defaultIndex.excludeSensitive)
         XCTAssertEqual(defaultIndex.maxResults, 500)
+        XCTAssertTrue(defaultIndex.networkLiveWatch)
         XCTAssertFalse(defaultIndex.networkRescanEnabled)
         XCTAssertEqual(defaultIndex.networkRescanMinutes, 1440)
         XCTAssertEqual(defaultIndex.serialScanPaths, [])
@@ -31,6 +32,7 @@ final class IndexConfigTests: XCTestCase {
         custom.index.indexPaths = ["~", "/Volumes/Data"]
         custom.index.exclude = ["release[1]"]
         custom.index.excludeGlobs = ["*.tmp", "报告?.pdf"]
+        custom.index.networkLiveWatch = false
         custom.index.networkRescanEnabled = true
         custom.index.networkRescanMinutes = 15
         custom.index.serialScanPaths = ["/Volumes/ArchiveHDD"]
@@ -46,6 +48,7 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertEqual(PreferencesViewModel.defaultIndexPaths, LokiiConfig.IndexConfig.defaultIndexPaths)
         XCTAssertEqual(PreferencesViewModel.defaultExcludePatterns, LokiiConfig.IndexConfig.defaultExclude)
         XCTAssertEqual(PreferencesViewModel.defaultExcludePaths, LokiiConfig.IndexConfig.defaultExcludePaths)
+        XCTAssertEqual(PreferencesViewModel.defaultNetworkLiveWatch, LokiiConfig.IndexConfig.defaultNetworkLiveWatch)
         XCTAssertEqual(PreferencesViewModel.defaultNetworkRescanEnabled, LokiiConfig.IndexConfig.defaultNetworkRescanEnabled)
         XCTAssertEqual(PreferencesViewModel.defaultNetworkRescanMinutes, LokiiConfig.IndexConfig.defaultNetworkRescanMinutes)
         XCTAssertTrue(PreferencesIndexPane.networkRescanPresetMinutes.contains(1440))
@@ -288,6 +291,17 @@ final class IndexConfigTests: XCTestCase {
         updatedStatus.lastSyncAt = 123
         XCTAssertFalse(updatedStatus.hasSameLifecycle(as: disk2Slot))
 
+        let liveListening = TestFixture.volumeStatus(
+            volumeId: "nas",
+            configuredPath: "/Volumes/NAS",
+            kind: "network",
+            state: .online,
+            networkLiveWatchState: .listening
+        )
+        var liveActive = liveListening
+        liveActive.networkLiveWatchState = .active
+        XCTAssertFalse(liveActive.hasSameLifecycle(as: liveListening))
+
         let batchMatcher = SettingsPathStatusResolver.VolumeStatusMatcher(volumeStatuses: allVols)
         XCTAssertEqual(batchMatcher.match(path: "/Volumes/Disk2/file.txt")?.displayName, "Disk2")
         XCTAssertEqual(batchMatcher.match(path: "/volumes/disk/sub/deep.log")?.displayName, "DiskSub")
@@ -302,6 +316,16 @@ final class IndexConfigTests: XCTestCase {
 
         // 1. 未修改时无需重建
         XCTAssertFalse(viewModel.pendingSaveRequiresRebuild)
+
+        // 1a. 切换网络卷实时监听开关：标脏且不触发主索引重建，放弃更改可恢复
+        let initialLiveWatch = viewModel.networkLiveWatch
+        viewModel.networkLiveWatch = !initialLiveWatch
+        XCTAssertTrue(viewModel.isIndexDirty)
+        XCTAssertFalse(viewModel.pendingSaveRequiresRebuild)
+        XCTAssertEqual(viewModel.draftIndexConfig(base: saved).index.networkLiveWatch, !initialLiveWatch)
+        viewModel.discardIndexChanges()
+        XCTAssertFalse(viewModel.isIndexDirty)
+        XCTAssertEqual(viewModel.networkLiveWatch, initialLiveWatch)
 
         // 1b. 切换网络卷定时重扫开关/间隔：标脏且不触发主索引重建，放弃更改可恢复
         let initialEnabled = viewModel.networkRescanEnabled
@@ -571,6 +595,16 @@ final class IndexConfigTests: XCTestCase {
             "prefs.volume.updateMode.periodic.help",
             "prefs.volume.updateMode.networkShare.help",
             "prefs.volume.updateMode.noEventJournal.help",
+            "prefs.networkLiveWatch",
+            "prefs.networkLiveWatch.description",
+            "prefs.networkLiveWatch.tip",
+            "volume.banner.manual.networkShare.liveWatch",
+            "volume.banner.manual.multi.liveWatch",
+            "volume.banner.manual.multi.mixed",
+            "prefs.volume.networkLive.active",
+            "prefs.volume.networkLive.active.help",
+            "prefs.volume.updateMode.networkLiveActive.help",
+            "prefs.volume.updateMode.networkLiveListening.help",
         ] {
             XCTAssertNotNil(zhDict[key], "zh-Hans 缺少本地化 key: \(key)")
             XCTAssertNotNil(enDict[key], "en 缺少本地化 key: \(key)")
@@ -614,12 +648,44 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertEqual(single, .manualUpdate(volumes: [nas]))
         XCTAssertTrue(VolumeBannerResolver.message(for: single, localize: localizeZh).contains("网络共享"))
         XCTAssertTrue(VolumeBannerResolver.message(for: single, localize: localizeEn).contains("\"NAS\""))
+        var nasListening = nas
+        nasListening.networkLiveWatchState = .listening
+        let listeningBanner = VolumeBannerResolver.resolve(statuses: [nasListening], dismissals: none)
+        XCTAssertEqual(listeningBanner, .manualUpdate(volumes: [nasListening]))
+        let listeningZh = VolumeBannerResolver.message(for: listeningBanner, localize: localizeZh)
+        let listeningEn = VolumeBannerResolver.message(for: listeningBanner, localize: localizeEn)
+        XCTAssertTrue(listeningZh.contains("已开启实时监听") && listeningZh.contains("NAS"), listeningZh)
+        XCTAssertTrue(listeningEn.contains("live watching enabled") && listeningEn.contains("\"NAS\""), listeningEn)
         let imageMsg = VolumeBannerResolver.message(for: .manualUpdate(volumes: [image]), localize: localizeZh)
         XCTAssertTrue(imageMsg.contains("Image") && imageMsg.contains("事件日志"), imageMsg)
         let multi = VolumeBannerResolver.resolve(statuses: [nas, image], dismissals: none)
         XCTAssertEqual(multi, .manualUpdate(volumes: [nas, image]))
         let multiMsg = VolumeBannerResolver.message(for: multi, localize: localizeZh)
         XCTAssertTrue(multiMsg.contains("NAS") && multiMsg.contains("2"), multiMsg)
+        var nas2Listening = nasListening
+        nas2Listening.volumeId = "nas2"
+        nas2Listening.configuredPath = "/Volumes/NAS2"
+        nas2Listening.displayName = "NAS2"
+        let multiLiveMsgZh = VolumeBannerResolver.message(
+            for: .manualUpdate(volumes: [nasListening, nas2Listening]),
+            localize: localizeZh
+        )
+        let multiLiveMsgEn = VolumeBannerResolver.message(
+            for: .manualUpdate(volumes: [nasListening, nas2Listening]),
+            localize: localizeEn
+        )
+        XCTAssertTrue(multiLiveMsgZh.contains("已开启实时监听") && multiLiveMsgZh.contains("2"), multiLiveMsgZh)
+        XCTAssertTrue(multiLiveMsgEn.contains("live watching enabled") && multiLiveMsgEn.contains("2"), multiLiveMsgEn)
+        let multiMixedZh = VolumeBannerResolver.message(
+            for: .manualUpdate(volumes: [nasListening, image]),
+            localize: localizeZh
+        )
+        let multiMixedEn = VolumeBannerResolver.message(
+            for: .manualUpdate(volumes: [nasListening, image]),
+            localize: localizeEn
+        )
+        XCTAssertTrue(multiMixedZh.contains("可能无法自动同步全部改动") && multiMixedZh.contains("2"), multiMixedZh)
+        XCTAssertTrue(multiMixedEn.contains("may not sync all changes automatically") && multiMixedEn.contains("2"), multiMixedEn)
 
         // 优先级最低：待确认优先
         let pending = TestFixture.volumeStatus(volumeId: "p", configuredPath: "/Volumes/P", state: .needsConfirmation)

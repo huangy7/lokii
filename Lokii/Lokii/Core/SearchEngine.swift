@@ -61,6 +61,7 @@ struct LokiiConfig: Equatable {
             excludeSensitive: raw.index.excludeSensitive,
             sensitiveNames: raw.index.sensitiveNames,
             maxResults: Int(clamping: raw.index.maxResults),
+            networkLiveWatch: raw.index.networkLiveWatch,
             networkRescanEnabled: raw.index.networkRescanEnabled,
             networkRescanMinutes: Int(clamping: raw.index.networkRescanMinutes),
             serialScanPaths: raw.index.serialScanPaths
@@ -91,6 +92,7 @@ struct LokiiConfig: Equatable {
                 excludeSensitive: index.excludeSensitive,
                 sensitiveNames: index.sensitiveNames,
                 maxResults: UInt64(max(0, index.maxResults)),
+                networkLiveWatch: index.networkLiveWatch,
                 networkRescanEnabled: index.networkRescanEnabled,
                 networkRescanMinutes: UInt64(max(0, index.networkRescanMinutes)),
                 serialScanPaths: index.serialScanPaths
@@ -139,6 +141,7 @@ struct LokiiConfig: Equatable {
         var excludeSensitive: Bool
         var sensitiveNames: [String]
         var maxResults: Int
+        var networkLiveWatch: Bool
         var networkRescanEnabled: Bool
         var networkRescanMinutes: Int
         var serialScanPaths: [String]
@@ -148,6 +151,7 @@ struct LokiiConfig: Equatable {
         static var defaultExcludePaths: [String] { LokiiConfig.defaultConfig.index.excludePaths }
         static var defaultSensitiveNames: [String] { LokiiConfig.defaultConfig.index.sensitiveNames }
         static var defaultMaxResults: Int { LokiiConfig.defaultConfig.index.maxResults }
+        static var defaultNetworkLiveWatch: Bool { LokiiConfig.defaultConfig.index.networkLiveWatch }
         static var defaultNetworkRescanEnabled: Bool { LokiiConfig.defaultConfig.index.networkRescanEnabled }
         static var defaultNetworkRescanMinutes: Int { LokiiConfig.defaultConfig.index.networkRescanMinutes }
         static var defaultSerialScanPaths: [String] { LokiiConfig.defaultConfig.index.serialScanPaths }
@@ -163,6 +167,7 @@ struct LokiiConfig: Equatable {
             excludeSensitive: Bool? = nil,
             sensitiveNames: [String]? = nil,
             maxResults: Int? = nil,
+            networkLiveWatch: Bool? = nil,
             networkRescanEnabled: Bool? = nil,
             networkRescanMinutes: Int? = nil,
             serialScanPaths: [String]? = nil
@@ -177,6 +182,7 @@ struct LokiiConfig: Equatable {
             self.excludeSensitive = excludeSensitive ?? defaults.excludeSensitive
             self.sensitiveNames = sensitiveNames ?? defaults.sensitiveNames
             self.maxResults = maxResults ?? Int(clamping: defaults.maxResults)
+            self.networkLiveWatch = networkLiveWatch ?? defaults.networkLiveWatch
             self.networkRescanEnabled = networkRescanEnabled ?? defaults.networkRescanEnabled
             self.networkRescanMinutes = networkRescanMinutes ?? Int(clamping: defaults.networkRescanMinutes)
             self.serialScanPaths = serialScanPaths ?? defaults.serialScanPaths
@@ -253,6 +259,7 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
     private var pendingLifecycleNotification = false
     private var statusSequence: UInt64 = 0
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var pendingWakeWorkItem: DispatchWorkItem?
 
     private static let includeOfflineDefaultsKey = "lokii.includeOfflineResults"
 
@@ -298,6 +305,10 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
     }
 
     deinit {
+        statusLock.lock()
+        pendingWakeWorkItem?.cancel()
+        pendingWakeWorkItem = nil
+        statusLock.unlock()
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         for observer in workspaceObservers {
             workspaceCenter.removeObserver(observer)
@@ -401,7 +412,25 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
             }
         }
 
-        workspaceObservers = [didMount, willUnmount, didUnmount]
+        let didWake = workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.core.notifySystemDidWake()
+                self.refreshVolumeStatusesSync()
+            }
+            self.statusLock.lock()
+            self.pendingWakeWorkItem?.cancel()
+            self.pendingWakeWorkItem = item
+            self.statusLock.unlock()
+            self.volumeEventQueue.asyncAfter(deadline: .now() + .seconds(3), execute: item)
+        }
+
+        workspaceObservers = [didMount, willUnmount, didUnmount, didWake]
     }
 
     /// Schedule an off-main-thread refresh of the cached volume status snapshot.
@@ -880,11 +909,20 @@ enum VolumeBannerResolver {
             guard let first = volumes.first else { return "" }
             let name = displayName(for: first)
             if volumes.count > 1 {
+                if volumes.allSatisfy({ $0.networkLiveWatchState != .disabled }) {
+                    return String(format: localize("volume.banner.manual.multi.liveWatch"), name, volumes.count)
+                }
+                if volumes.contains(where: { $0.networkLiveWatchState != .disabled }) {
+                    return String(format: localize("volume.banner.manual.multi.mixed"), name, volumes.count)
+                }
                 return String(format: localize("volume.banner.manual.multi"), name, volumes.count)
             }
             guard case let .manual(reason, _) = first.updateMode else { return "" }
             switch reason {
             case .networkShare:
+                if first.networkLiveWatchState != .disabled {
+                    return String(format: localize("volume.banner.manual.networkShare.liveWatch"), name)
+                }
                 return String(format: localize("volume.banner.manual.networkShare"), name)
             case .noEventJournal:
                 return String(format: localize("volume.banner.manual.noEventJournal"), name)

@@ -103,9 +103,12 @@
 "prefs.includeHidden.description" = "包含以点开头的文件和目录，例如 .config、.zshrc。";
 "prefs.excludeSensitive" = "保护凭据目录";
 "prefs.excludeSensitive.description" = "开启隐藏文件索引时，仍排除 .ssh、.gnupg、.aws、.kube 等凭据目录。";
+"prefs.networkLiveWatch" = "自动监听网络卷文件变更";
+"prefs.networkLiveWatch.description" = "即时捕获本机写入及支持变更通知的 NAS 远端改动";
+"prefs.networkLiveWatch.tip" = "通过系统文件事件流实时感知挂载网络卷的改动，无需全量扫描即可增量更新索引。本机写入始终可即时捕获；远端设备改动取决于 NAS 服务端是否支持 SMB 目录变更通知。对于不支持远端通知的服务端或断线期间的改动，可按需配置下方定时重扫或随时手动刷新。";
 "prefs.networkRescan" = "定时重扫无法实时更新的卷";
 "prefs.networkRescan.description" = "可为单个卷单独设置";
-"prefs.networkRescan.tip" = "网络共享与没有文件系统事件日志的卷无法实时感知改动，卷在线时按此间隔在后台重扫，可能会唤醒休眠中的 NAS 硬盘。在上方卷列表里可以为单个卷选择其他间隔或关闭重扫；任何时候都可以手动重新扫描。";
+"prefs.networkRescan.tip" = "适用于没有文件系统事件日志的卷，以及作为网络共享的兜底重扫（覆盖不支持远端变更通知的 NAS 服务端或断线期间的改动）。卷在线时按此间隔在后台重扫，可能会唤醒休眠中的 NAS 硬盘。在上方卷列表里可以为单个卷选择其他间隔或关闭重扫；任何时候都可以手动重新扫描。";
 "prefs.networkRescan.off" = "关闭";
 "prefs.networkRescan.minutes" = "%d 分钟";
 "prefs.networkRescan.hours" = "%d 小时";
@@ -488,8 +491,11 @@
 "volume.banner.confirm.multi" = "「%1$@」等 %2$d 个卷需要重新扫描，当前仍可搜索旧结果";
 "volume.banner.action.updateNow" = "立即扫描";
 "volume.banner.manual.networkShare" = "「%@」是网络共享，其他设备上的改动不会自动出现在搜索结果中";
+"volume.banner.manual.networkShare.liveWatch" = "「%@」已开启实时监听，但部分 NAS 服务端不支持远端变更通知，可开启定时重扫作为兜底";
 "volume.banner.manual.noEventJournal" = "「%@」没有文件系统事件日志，改动不会自动出现在搜索结果中";
 "volume.banner.manual.multi" = "「%1$@」等 %2$d 个卷的改动不会自动出现在搜索结果中";
+"volume.banner.manual.multi.liveWatch" = "「%1$@」等 %2$d 个网络卷已开启实时监听，但部分 NAS 服务端不支持远端变更通知，可开启定时重扫作为兜底";
+"volume.banner.manual.multi.mixed" = "「%1$@」等 %2$d 个卷可能无法自动同步全部改动，可开启定时重扫作为兜底";
 "volume.banner.action.keepManual" = "保持不自动更新";
 "volume.banner.action.configure" = "前往配置";
 "volume.banner.action.close" = "关闭";
@@ -506,6 +512,10 @@
 "prefs.volume.updateMode.periodic.help" = "该卷无法实时更新，按所选间隔在后台重扫";
 "prefs.volume.updateMode.networkShare.help" = "网络共享上其他设备的改动无法实时感知，可设置定时重扫或随时手动重新扫描";
 "prefs.volume.updateMode.noEventJournal.help" = "该卷没有文件系统事件日志，无法实时更新，可设置定时重扫或随时手动重新扫描";
+"prefs.volume.networkLive.active" = "已收到实时事件";
+"prefs.volume.networkLive.active.help" = "当前挂载会话已收到该网络卷的实时变更事件，改动正在增量同步到索引。本机写入会即时捕获；若其他设备上的远端改动未自动出现，请为该卷开启定时重扫或手动重新扫描";
+"prefs.volume.updateMode.networkLiveActive.help" = "当前挂载会话已收到实时变更事件，正在增量更新。此设置用于配置兜底定时重扫，以覆盖不支持远端通知的 NAS 服务端或断线期间的改动";
+"prefs.volume.updateMode.networkLiveListening.help" = "已开启网络卷实时监听：本机写入与支持变更通知的 NAS 远端改动将自动增量更新。若服务端不支持远端通知，可在此设置兜底定时重扫或随时手动重新扫描";
 
 /* Unified Rebuild Index Menu */
 "rebuild.menu.all" = "重建全部";

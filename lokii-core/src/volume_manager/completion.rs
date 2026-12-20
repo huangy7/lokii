@@ -30,6 +30,7 @@ pub(in crate::volume_manager) struct ScanCommit {
     pub(in crate::volume_manager) journal_uuid: Option<String>,
     pub(in crate::volume_manager) checkpoint: Option<cache::Checkpoint>,
     pub(in crate::volume_manager) store: IndexStore,
+    pub(in crate::volume_manager) network_capture: Option<NetworkScanCapture>,
 }
 
 pub(in crate::volume_manager) struct PruneCommit {
@@ -71,6 +72,7 @@ pub(in crate::volume_manager) struct ScanSuccess {
     pub(in crate::volume_manager) scan_duration: Duration,
     pub(in crate::volume_manager) event_id: u64,
     pub(in crate::volume_manager) journal_uuid: Option<String>,
+    pub(in crate::volume_manager) network_capture: Option<NetworkScanCapture>,
 }
 
 pub(in crate::volume_manager) struct PruneApplied {
@@ -105,7 +107,16 @@ pub(in crate::volume_manager) enum WorkerEvent {
         persist_manifest: bool,
     },
     JournalInvalidated { volume_id: String, generation: u64 },
-    EventsApplied { volume_id: String, generation: u64, applied_id: u64, applied_events: usize, changed: bool },
+    EventsApplied {
+        volume_id: String,
+        generation: u64,
+        applied_id: Option<u64>,
+        applied_events: usize,
+        changed: bool,
+        mark_live_observed: bool,
+    },
+    /// 网络卷实时事件流发生丢事件或重建流窗口：按卷兜底策略决定是否安排全量重扫。
+    NetworkStreamGap { volume_id: String, generation: u64 },
     CacheSaveFinished(Box<CacheSaveFinished>),
 }
 
@@ -213,8 +224,24 @@ pub(in crate::volume_manager) fn on_completion(inner: &mut CoordinatorInner, eve
         WorkerEvent::JournalInvalidated { volume_id, generation } => {
             on_journal_invalidated(inner, &volume_id, generation, volumes_dir)
         }
-        WorkerEvent::EventsApplied { volume_id, generation, applied_id, applied_events, changed } => {
-            on_events_applied(inner, &volume_id, generation, applied_id, applied_events, changed)
+        WorkerEvent::EventsApplied {
+            volume_id,
+            generation,
+            applied_id,
+            applied_events,
+            changed,
+            mark_live_observed,
+        } => on_events_applied(
+            inner,
+            &volume_id,
+            generation,
+            applied_id,
+            applied_events,
+            changed,
+            mark_live_observed,
+        ),
+        WorkerEvent::NetworkStreamGap { volume_id, generation } => {
+            on_network_stream_gap(inner, &volume_id, generation, now)
         }
         WorkerEvent::CacheSaveFinished(finished) => on_cache_save_finished(inner, *finished, volumes_dir, now),
     };
@@ -234,13 +261,16 @@ pub(in crate::volume_manager) fn complete(
 }
 
 pub(in crate::volume_manager) fn on_scan_succeeded(inner: &mut CoordinatorInner, success: ScanSuccess, volumes_dir: &Path) -> TransitionEffects {
-    let ScanSuccess { job, compact, scan_duration, event_id, journal_uuid } = success;
+    let ScanSuccess { job, compact, scan_duration, event_id, journal_uuid, network_capture } = success;
     let mut effects = TransitionEffects::default();
     // 扫描期间若有事件流仍挂着，它对应的是旧分片，换入新结果前一并摘下
     let stale_stream = inner.streams.remove(&job.volume_id);
     let Some(slot) = find_live_slot(inner, &job.volume_id, job.generation) else {
         if let Some(stale) = stale_stream {
             inner.streams.insert(job.volume_id.clone(), stale);
+        }
+        if let Some(capture) = network_capture {
+            effects.raw_streams_to_drop.push(capture.stream);
         }
         return effects;
     };
@@ -249,6 +279,8 @@ pub(in crate::volume_manager) fn on_scan_succeeded(inner: &mut CoordinatorInner,
     }
     slot.attached_stream = None;
     slot.stream_snapshot = None;
+    slot.stream_unavailable = false;
+    slot.network_live_events_observed = false;
     slot.in_flight_scan_snapshot = None;
     slot.in_flight_prune_snapshot = None;
     slot.scanned_count.store(0, Ordering::Relaxed);
@@ -276,6 +308,7 @@ pub(in crate::volume_manager) fn on_scan_succeeded(inner: &mut CoordinatorInner,
         journal_uuid,
         checkpoint: slot.checkpoint(),
         store: slot.store.clone(),
+        network_capture,
     };
     effects
         .cache_saves
@@ -287,33 +320,48 @@ pub(in crate::volume_manager) fn on_scan_succeeded(inner: &mut CoordinatorInner,
 pub(in crate::volume_manager) fn on_commit_scan(
     inner: &mut CoordinatorInner,
     finished: &CacheSaveFinished,
-    commit: ScanCommit,
+    mut commit: ScanCommit,
     effects: &mut TransitionEffects,
 ) {
-    let Some(slot) = find_live_slot(inner, &finished.volume_id, finished.generation) else {
+    let Some(idx) = live_slot_index(inner, &finished.volume_id, finished.generation) else {
+        if let Some(capture) = commit.network_capture.take() {
+            effects.raw_streams_to_drop.push(capture.stream);
+        }
         push_orphan_cache_if_unclaimed(inner, &finished.volume_id, finished.cache_path.clone(), effects);
         return;
     };
+    let should_attach = inner.slots[idx].supports_live_stream(&inner.config.index);
+    let slot = &mut inner.slots[idx];
     slot.state = VolumeState::Online;
     // 扫描阶段已等待过事件日志就绪：持久日志卷仍拿不到 UUID 时先标记无实时流，避免上线瞬间闪烁「实时更新」；
     // 仍入队 AttachStream 以便日志稍后出现时能自动恢复。
     slot.stream_unavailable = commit.kind == VolumeKind::LocalExternal
         && fstype_supports_persistent_fsevents_journal(&commit.fstype)
         && commit.journal_uuid.is_none();
-    let attach = (commit.kind == VolumeKind::LocalExternal).then(|| AttachStreamJob {
-        volume_id: slot.volume_id.clone(),
-        generation: slot.generation,
-        mount_root: commit.mount_root,
-        subpath: commit.subpath,
-        fstype: commit.fstype,
-        active_path: commit.active_path,
-        since_event_id: commit.checkpoint.map(|c| c.event_id),
-        stored_journal_uuid: commit.journal_uuid,
-        require_journal_verify: false,
-        target_snapshot: commit.target_snapshot,
-        cancel: Arc::clone(&slot.cancel_token),
-        store: commit.store,
-    });
+    let attach = if should_attach {
+        let is_local = commit.kind == VolumeKind::LocalExternal;
+        Some(AttachStreamJob {
+            volume_id: slot.volume_id.clone(),
+            generation: slot.generation,
+            kind: commit.kind,
+            mount_root: commit.mount_root,
+            subpath: commit.subpath,
+            fstype: commit.fstype,
+            active_path: commit.active_path,
+            since_event_id: if is_local { commit.checkpoint.map(|c| c.event_id) } else { None },
+            stored_journal_uuid: if is_local { commit.journal_uuid } else { None },
+            require_journal_verify: false,
+            target_snapshot: commit.target_snapshot,
+            cancel: Arc::clone(&slot.cancel_token),
+            store: commit.store,
+            network_capture: if is_local { None } else { commit.network_capture.take() },
+        })
+    } else {
+        if let Some(capture) = commit.network_capture.take() {
+            effects.raw_streams_to_drop.push(capture.stream);
+        }
+        None
+    };
     let record = (!slot.dirty_cache && !matches!(slot.identity, VolumeIdentity::PendingPath { .. }))
         .then(|| slot.to_record());
     if let Some(rec) = record {
@@ -344,6 +392,8 @@ pub(in crate::volume_manager) fn on_scan_disconnected(
     slot.active_mount_root = None;
     slot.is_remounted = false;
     slot.skip_missing_rescan = false;
+    slot.stream_unavailable = false;
+    slot.network_live_events_observed = false;
     // 扫描期间遇到临时断连时设置 30 秒退避重试，避免网络恢复后永远停留在 Offline，也避免死挂载高频打扰
     slot.next_reconnect_retry = Some(now + Duration::from_secs(30));
     slot.entry_count = slot.store.len() as u64;
@@ -455,19 +505,22 @@ pub(in crate::volume_manager) fn on_prune_applied(inner: &mut CoordinatorInner, 
 
 pub(in crate::volume_manager) fn stream_job_for_slot(slot: &VolumeSlot, target_snapshot: VolumeScopeSnapshot) -> Option<AttachStreamJob> {
     let mount_root = slot.active_mount_root.as_deref()?;
+    let is_local = slot.kind == VolumeKind::LocalExternal;
     Some(AttachStreamJob {
         volume_id: slot.volume_id.clone(),
         generation: slot.generation,
+        kind: slot.kind,
         mount_root: PathBuf::from(mount_root),
         subpath: slot.subpath.clone(),
         fstype: slot.fstype.clone(),
         active_path: PathBuf::from(&slot.active_configured_path),
-        since_event_id: slot.last_event_id,
-        stored_journal_uuid: slot.journal_uuid.clone(),
-        require_journal_verify: true,
+        since_event_id: if is_local { slot.last_event_id } else { None },
+        stored_journal_uuid: if is_local { slot.journal_uuid.clone() } else { None },
+        require_journal_verify: is_local,
         target_snapshot,
         cancel: Arc::clone(&slot.cancel_token),
         store: slot.store.clone(),
+        network_capture: None,
     })
 }
 
@@ -515,7 +568,7 @@ pub(in crate::volume_manager) fn on_commit_prune(inner: &mut CoordinatorInner, c
             }
             if commit.reattach_stream_after
                 && slot.state == VolumeState::Online
-                && slot.kind == VolumeKind::LocalExternal
+                && slot.supports_live_stream(&cfg_snap.index)
                 && slot.attached_stream.is_none()
             {
                 if let Some(job) = stream_job_for_slot(slot, commit.target_snapshot.clone()) {
@@ -537,7 +590,7 @@ pub(in crate::volume_manager) fn on_commit_prune(inner: &mut CoordinatorInner, c
                     }
                     if slot.state == VolumeState::NeedsConfirmation
                         && merged.allows_live_stream()
-                        && slot.kind == VolumeKind::LocalExternal
+                        && slot.supports_live_stream(&cfg_snap.index)
                         && slot.attached_stream.is_none()
                     {
                         if let Some(job) = stream_job_for_slot(slot, live_target.clone()) {
@@ -552,7 +605,7 @@ pub(in crate::volume_manager) fn on_commit_prune(inner: &mut CoordinatorInner, c
                         .is_some_and(|r| r != VolumeConfirmReason::FilterWidened);
                     let reattach_after = !blocked_by_higher
                         && slot.state == VolumeState::Online
-                        && slot.kind == VolumeKind::LocalExternal;
+                        && slot.supports_live_stream(&cfg_snap.index);
                     enqueue_prune_for_slot(slot, live_target, !blocked_by_higher, reattach_after, effects);
                 }
                 VolumeScopeAction::NoOp => {}
@@ -600,6 +653,7 @@ pub(in crate::volume_manager) fn on_stream_attached(inner: &mut CoordinatorInner
         s.volume_id == volume_id
             && s.generation == generation
             && s.live_stream_allowed()
+            && s.supports_live_stream(&inner.config.index)
             && !s.cancel_token.load(Ordering::SeqCst)
     }) else {
         // 挂接期间卷已换代或离线：新流直接释放
@@ -644,16 +698,25 @@ pub(in crate::volume_manager) fn on_stream_unavailable(
         s.volume_id == volume_id
             && s.generation == generation
             && s.live_stream_allowed()
+            && s.supports_live_stream(&inner.config.index)
             && !s.cancel_token.load(Ordering::SeqCst)
     }) else {
         return effects;
     };
     let slot = &mut inner.slots[idx];
     let changed = slot.journal_uuid != journal_uuid;
-    let mode_changed = !slot.stream_unavailable;
+    let was_live_observed = slot.network_live_events_observed;
+    let had_stream = slot.attached_stream.is_some();
+    let mode_changed = !slot.stream_unavailable || was_live_observed || had_stream;
     slot.journal_uuid = journal_uuid;
+    slot.attached_stream = None;
     slot.stream_snapshot = None;
+    slot.network_live_events_observed = false;
     slot.stream_unavailable = true;
+    effects.streams_to_stop.retain(|stop| stop.volume_id != volume_id);
+    if let Some(stale) = inner.streams.remove(volume_id) {
+        effects.handles_to_drop.push(stale.handle);
+    }
     if mode_changed {
         effects.notify = inner.on_status_change.clone();
     }
@@ -692,34 +755,99 @@ pub(in crate::volume_manager) fn on_journal_invalidated(inner: &mut CoordinatorI
     effects
 }
 
-/// 一批事件已写入卷分片：推进检查点并标记缓存待落盘
+/// 一批事件已写入卷分片：推进检查点（若存在）并标记缓存待落盘。
 pub(in crate::volume_manager) fn on_events_applied(
     inner: &mut CoordinatorInner,
     volume_id: &str,
     generation: u64,
-    applied_id: u64,
+    applied_id: Option<u64>,
     applied_events: usize,
     changed: bool,
+    mark_live_observed: bool,
 ) -> TransitionEffects {
     let mut effects = TransitionEffects::default();
+    let mut newly_observed = false;
+    let mut matched = false;
     if let Some(slot) = inner
         .slots
         .iter_mut()
         .find(|s| s.volume_id == volume_id && s.generation == generation && s.live_stream_allowed())
     {
-        slot.last_event_id = Some(applied_id);
-        slot.entry_count = slot.store.len() as u64;
-        slot.dirty_cache = true;
-        slot.cache_seq = slot.cache_seq.wrapping_add(1);
-        slot.cache_persistence.applied_events =
-            slot.cache_persistence.applied_events.saturating_add(applied_events);
-        if slot.state == VolumeState::NeedsConfirmation {
-            slot.dirty_upper_bound = true;
+        matched = true;
+        if let Some(id) = applied_id {
+            slot.last_event_id = Some(id);
+        }
+        if changed || applied_id.is_some() {
+            slot.entry_count = slot.store.len() as u64;
+            slot.dirty_cache = true;
+            slot.cache_seq = slot.cache_seq.wrapping_add(1);
+            slot.cache_persistence.applied_events =
+                slot.cache_persistence.applied_events.saturating_add(applied_events);
+            if slot.state == VolumeState::NeedsConfirmation {
+                slot.dirty_upper_bound = true;
+            }
+        }
+        if mark_live_observed
+            && slot.kind == VolumeKind::Network
+            && applied_events > 0
+            && !slot.network_live_events_observed
+        {
+            slot.network_live_events_observed = true;
+            newly_observed = true;
         }
     }
-    if changed {
+    if matched && (changed || newly_observed) {
         effects.notify = inner.on_status_change.clone();
     }
+    effects
+}
+
+/// 网络卷事件流出现丢事件/重建流窗口：
+/// 仅当该卷开启了定时重扫兜底且距上次触发超过自适应冷却期时，安排一次后台兜底重扫；
+/// 定时重扫为关闭时绝不擅自扫描网络共享。
+pub(in crate::volume_manager) fn on_network_stream_gap(
+    inner: &mut CoordinatorInner,
+    volume_id: &str,
+    generation: u64,
+    now: Instant,
+) -> TransitionEffects {
+    let cfg_snap = inner.config.clone();
+    let mut effects = TransitionEffects::default();
+    let Some(slot) = inner.slots.iter_mut().find(|s| {
+        s.volume_id == volume_id
+            && s.generation == generation
+            && s.kind == VolumeKind::Network
+            && s.state == VolumeState::Online
+            && s.pending_confirm_reason.is_none()
+            && !s.cancel_token.load(Ordering::SeqCst)
+    }) else {
+        return effects;
+    };
+    if cfg_snap
+        .index
+        .effective_volume_rescan_minutes(&slot.configured_path)
+        .is_none()
+    {
+        return effects;
+    }
+    let cooldown = Duration::from_secs(300).max(
+        slot.last_scan_duration
+            .unwrap_or_default()
+            .saturating_mul(5),
+    );
+    if slot
+        .last_rescan_triggered
+        .is_some_and(|at| now.saturating_duration_since(at) < cooldown)
+    {
+        return effects;
+    }
+    let target_snapshot = VolumeScopeSnapshot::from_config(
+        &cfg_snap,
+        Path::new(&slot.configured_path),
+        Path::new(&slot.active_configured_path),
+    );
+    prepare_slot_for_scan(slot, &cfg_snap, target_snapshot, now, &mut effects);
+    effects.notify = inner.on_status_change.clone();
     effects
 }
 

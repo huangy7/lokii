@@ -56,6 +56,8 @@ pub(crate) struct EventBatcher {
     dir_counts: HashMap<PathBuf, u32>,
     hot_dir_triggered: bool,
     cachedir_tags: HashMap<PathBuf, bool>,
+    disable_fast_lane: bool,
+    skip_cachedir_tag_probe: bool,
 }
 
 fn is_static_noisy_component(name: &str) -> bool {
@@ -67,6 +69,15 @@ fn is_static_noisy_component(name: &str) -> bool {
 }
 
 impl EventBatcher {
+    /// 为网络卷创建合并队列：禁用 15ms 快车道以使用 500ms/2s 合并窗口，并跳过同步 `CACHEDIR.TAG` 磁盘探测。
+    pub(crate) fn for_network() -> Self {
+        Self {
+            disable_fast_lane: true,
+            skip_cachedir_tag_probe: true,
+            ..Self::default()
+        }
+    }
+
     fn is_noisy_path(&mut self, path: &Path) -> bool {
         if path.components().any(|c| {
             c.as_os_str()
@@ -74,6 +85,9 @@ impl EventBatcher {
                 .is_some_and(is_static_noisy_component)
         }) {
             return true;
+        }
+        if self.skip_cachedir_tag_probe {
+            return false;
         }
         for ancestor in path.ancestors().skip(1).take(4) {
             if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
@@ -164,7 +178,8 @@ impl EventBatcher {
 
     #[inline]
     pub(crate) fn is_fast_lane(&self) -> bool {
-        !self.pending.is_empty()
+        !self.disable_fast_lane
+            && !self.pending.is_empty()
             && self.pending.len() <= FAST_BATCH_MAX_PATHS
             && !self.hot_dir_triggered
             && self.burst_until.is_none_or(|until| Instant::now() >= until)
@@ -224,6 +239,36 @@ impl EventBatcher {
             return default.min(rem_quiet).min(rem_max);
         }
         default
+    }
+
+    /// 精确计算主队列剩余防抖等待时间，供网络卷与 `ShallowDirQueue` 复用同一 `recv_timeout` 时避免被浅层定时唤醒截断静默窗口。
+    pub fn remaining_debounce_timeout(&self) -> Duration {
+        let default = Duration::from_millis(DEFAULT_DEBOUNCE_MS);
+        if self.is_fast_lane() {
+            return self.debounce_timeout();
+        }
+        if !self.pending.is_empty() || self.first_pending.is_some() {
+            let rem_quiet = match self.last_pending {
+                Some(last) => default.saturating_sub(last.elapsed()),
+                None => default,
+            };
+            let rem_max = match self.first_pending {
+                Some(first) => MAX_DEBOUNCE.saturating_sub(first.elapsed()),
+                None => default,
+            };
+            return rem_quiet.min(rem_max);
+        }
+        self.debounce_timeout()
+    }
+
+    /// 自最后一次普通事件入队以来，是否已满静默等待阈值。
+    pub fn is_quiet_elapsed(&self) -> bool {
+        let min_quiet = if self.is_fast_lane() {
+            Duration::from_millis(FAST_DEBOUNCE_MS)
+        } else {
+            Duration::from_millis(DEFAULT_DEBOUNCE_MS)
+        };
+        self.last_pending.is_none_or(|t| t.elapsed() >= min_quiet)
     }
 
     /// 是否应当刷入：主队列到期、延迟嘈杂队列到期，或双方均空时沿用 `quiet` 空轮询信号。
@@ -565,5 +610,32 @@ mod tests {
         assert_eq!(noisy_events, 3);
         assert_eq!(noisy_due.len(), 3);
         assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn network_batcher_disables_fast_lane_and_cachedir_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cachedir = tmp.path().join("smb_cachedir");
+        std::fs::create_dir_all(&cachedir).unwrap();
+        std::fs::write(
+            cachedir.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        let mut batch = EventBatcher::for_network();
+        // 即使目录下存在 CACHEDIR.TAG，网络批次也跳过远端 stat 探测，将其留在常规 500ms 队列
+        batch.enqueue(cachedir.join("blob.bin"), 1, None);
+        assert!(!batch.is_fast_lane());
+        assert!(batch.debounce_timeout() > Duration::from_millis(FAST_DEBOUNCE_MS));
+        assert!(batch.is_due(true));
+        let (due, count) = batch.take_due(true);
+        assert_eq!(count, 1);
+        assert!(due.contains_key(&cachedir.join("blob.bin")));
+
+        // 静态嘈杂目录名仍在内存直接识别并延迟
+        batch.enqueue(PathBuf::from("/Volumes/NAS/proj/node_modules/pkg.js"), 1, None);
+        assert!(!batch.is_due(true));
+        assert!(!batch.is_empty());
     }
 }

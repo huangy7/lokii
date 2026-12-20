@@ -810,6 +810,12 @@ mod macos_bulk {
         Unsupported,
     }
 
+    pub(super) enum StrictBulkOutcome {
+        Done,
+        Unsupported,
+        Incomplete,
+    }
+
     /// 通过 macOS `getattrlistbulk(2)` 批量拉取目录下条目的名称与核心元数据，
     /// 对 SMB/网络卷可将原本的 `readdir + N 次 lstat` 合并为少量批量系统调用，显著降低网络往返与 CPU 占用。
     pub(super) fn enumerate_dir_bulk(
@@ -819,10 +825,59 @@ mod macos_bulk {
         buf: &mut [u64],
         cancel: &AtomicBool,
         is_mounted: &dyn Fn() -> bool,
-        mut on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
+        on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
     ) -> Result<BulkOutcome, VolumeScanError> {
+        match enumerate_dir_bulk_inner(
+            dir,
+            is_root,
+            abort_on_disconnect,
+            false,
+            buf,
+            cancel,
+            is_mounted,
+            on_entry,
+        )? {
+            StrictBulkOutcome::Unsupported => Ok(BulkOutcome::Unsupported),
+            StrictBulkOutcome::Done | StrictBulkOutcome::Incomplete => Ok(BulkOutcome::Done),
+        }
+    }
+
+    /// 严格完整性版本的批量目录枚举：任何非瞬时消失条目（`ENOENT`）的批量/条目级读取错误
+    /// 都会返回 `Incomplete`，供网络卷浅层对账触发零删除保护。
+    pub(super) fn enumerate_dir_bulk_strict(
+        dir: &Path,
+        is_root: bool,
+        abort_on_disconnect: bool,
+        buf: &mut [u64],
+        cancel: &AtomicBool,
+        is_mounted: &dyn Fn() -> bool,
+        on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
+    ) -> Result<StrictBulkOutcome, VolumeScanError> {
+        enumerate_dir_bulk_inner(
+            dir,
+            is_root,
+            abort_on_disconnect,
+            true,
+            buf,
+            cancel,
+            is_mounted,
+            on_entry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enumerate_dir_bulk_inner(
+        dir: &Path,
+        is_root: bool,
+        abort_on_disconnect: bool,
+        strict_complete: bool,
+        buf: &mut [u64],
+        cancel: &AtomicBool,
+        is_mounted: &dyn Fn() -> bool,
+        mut on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
+    ) -> Result<StrictBulkOutcome, VolumeScanError> {
         let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
-            return Ok(BulkOutcome::Unsupported);
+            return Ok(StrictBulkOutcome::Unsupported);
         };
         // 非根目录启用 O_NOFOLLOW，防止父目录枚举与打开子目录之间发生符号链接替换（TOCTOU）
         let mut open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
@@ -838,7 +893,11 @@ mod macos_bulk {
             if is_root {
                 return Err(VolumeScanError::RootUnavailable(err.to_string()));
             }
-            return Ok(BulkOutcome::Done);
+            return Ok(if strict_complete {
+                StrictBulkOutcome::Incomplete
+            } else {
+                StrictBulkOutcome::Done
+            });
         }
         let _fd_guard = OwnedDirFd(fd);
 
@@ -871,15 +930,21 @@ mod macos_bulk {
                 )
             };
             if count == 0 {
-                return Ok(BulkOutcome::Done);
+                return Ok(StrictBulkOutcome::Done);
             }
             if count < 0 {
                 let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(VolumeScanError::Cancelled);
+                    }
+                    continue;
+                }
                 if let Some(code) = err.raw_os_error() {
                     if !saw_any_batch
                         && matches!(code, libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)
                     {
-                        return Ok(BulkOutcome::Unsupported);
+                        return Ok(StrictBulkOutcome::Unsupported);
                     }
                 }
                 if abort_on_disconnect && is_disconnect_error(&err, is_mounted) {
@@ -888,7 +953,11 @@ mod macos_bulk {
                 if is_root && !saw_any_batch {
                     return Err(VolumeScanError::RootUnavailable(err.to_string()));
                 }
-                return Ok(BulkOutcome::Done);
+                return Ok(if strict_complete {
+                    StrictBulkOutcome::Incomplete
+                } else {
+                    StrictBulkOutcome::Done
+                });
             }
             saw_any_batch = true;
 
@@ -901,6 +970,9 @@ mod macos_bulk {
                     return Err(VolumeScanError::Cancelled);
                 }
                 if pos + 4 > raw.len() {
+                    if strict_complete {
+                        return Ok(StrictBulkOutcome::Incomplete);
+                    }
                     break;
                 }
                 let entry_len = unsafe {
@@ -908,6 +980,9 @@ mod macos_bulk {
                 } as usize;
                 let entry_end = pos.saturating_add(entry_len);
                 if entry_len < 4 + std::mem::size_of::<AttrSet>() || entry_end > raw.len() {
+                    if strict_complete {
+                        return Ok(StrictBulkOutcome::Incomplete);
+                    }
                     break;
                 }
 
@@ -920,6 +995,9 @@ mod macos_bulk {
                 // 按 getattrlistbulk(2) 约定，ATTR_CMN_ERROR 紧跟在 ATTR_CMN_RETURNED_ATTRS 之后
                 if (returned.commonattr & ATTR_CMN_ERROR) != 0 {
                     if cursor + 4 > entry_end {
+                        if strict_complete {
+                            return Ok(StrictBulkOutcome::Incomplete);
+                        }
                         pos = entry_end;
                         continue;
                     }
@@ -934,6 +1012,9 @@ mod macos_bulk {
                                 return Err(VolumeScanError::Disconnected(io_err.to_string()));
                             }
                         }
+                        if strict_complete && err_code != libc::ENOENT as u32 {
+                            return Ok(StrictBulkOutcome::Incomplete);
+                        }
                         pos = entry_end;
                         continue;
                     }
@@ -942,6 +1023,9 @@ mod macos_bulk {
                 let mut name_slice: Option<&[u8]> = None;
                 if (returned.commonattr & ATTR_CMN_NAME) != 0 {
                     if cursor + std::mem::size_of::<AttrReference>() > entry_end {
+                        if strict_complete {
+                            return Ok(StrictBulkOutcome::Incomplete);
+                        }
                         pos = entry_end;
                         continue;
                     }
@@ -960,13 +1044,20 @@ mod macos_bulk {
                                 None => bytes,
                             };
                             name_slice = Some(trimmed);
+                        } else if strict_complete {
+                            return Ok(StrictBulkOutcome::Incomplete);
                         }
+                    } else if strict_complete {
+                        return Ok(StrictBulkOutcome::Incomplete);
                     }
                 }
 
                 let mut is_dir = false;
                 if (returned.commonattr & ATTR_CMN_OBJTYPE) != 0 {
                     if cursor + 4 > entry_end {
+                        if strict_complete {
+                            return Ok(StrictBulkOutcome::Incomplete);
+                        }
                         pos = entry_end;
                         continue;
                     }
@@ -980,6 +1071,9 @@ mod macos_bulk {
                 let mut created_at = 0u64;
                 if (returned.commonattr & ATTR_CMN_CRTIME) != 0 {
                     if cursor + std::mem::size_of::<RawTimespec>() > entry_end {
+                        if strict_complete {
+                            return Ok(StrictBulkOutcome::Incomplete);
+                        }
                         pos = entry_end;
                         continue;
                     }
@@ -993,6 +1087,9 @@ mod macos_bulk {
                 let mut modified = 0u64;
                 if (returned.commonattr & ATTR_CMN_MODTIME) != 0 {
                     if cursor + std::mem::size_of::<RawTimespec>() > entry_end {
+                        if strict_complete {
+                            return Ok(StrictBulkOutcome::Incomplete);
+                        }
                         pos = entry_end;
                         continue;
                     }
@@ -1006,6 +1103,9 @@ mod macos_bulk {
                 let mut is_dataless = false;
                 if (returned.commonattr & ATTR_CMN_FLAGS) != 0 {
                     if cursor + 4 > entry_end {
+                        if strict_complete {
+                            return Ok(StrictBulkOutcome::Incomplete);
+                        }
                         pos = entry_end;
                         continue;
                     }
@@ -1053,8 +1153,48 @@ fn enumerate_dir_fallback(
     abort_on_disconnect: bool,
     cancel: &std::sync::atomic::AtomicBool,
     is_mounted: &dyn Fn() -> bool,
-    mut on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
+    on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
 ) -> Result<(), VolumeScanError> {
+    enumerate_dir_fallback_inner(
+        dir,
+        is_root,
+        abort_on_disconnect,
+        false,
+        cancel,
+        is_mounted,
+        on_entry,
+    )
+    .map(|_| ())
+}
+
+fn enumerate_dir_fallback_strict(
+    dir: &Path,
+    is_root: bool,
+    abort_on_disconnect: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    is_mounted: &dyn Fn() -> bool,
+    on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
+) -> Result<bool, VolumeScanError> {
+    enumerate_dir_fallback_inner(
+        dir,
+        is_root,
+        abort_on_disconnect,
+        true,
+        cancel,
+        is_mounted,
+        on_entry,
+    )
+}
+
+fn enumerate_dir_fallback_inner(
+    dir: &Path,
+    is_root: bool,
+    abort_on_disconnect: bool,
+    strict_complete: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    is_mounted: &dyn Fn() -> bool,
+    mut on_entry: impl FnMut(&std::ffi::OsStr, &str, bool, u64, u64, u64, bool) -> Result<(), VolumeScanError>,
+) -> Result<bool, VolumeScanError> {
     let read_dir = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) => {
@@ -1064,7 +1204,7 @@ fn enumerate_dir_fallback(
             if is_root {
                 return Err(VolumeScanError::RootUnavailable(err.to_string()));
             }
-            return Ok(());
+            return Ok(!strict_complete);
         }
     };
 
@@ -1078,6 +1218,9 @@ fn enumerate_dir_fallback(
                 if abort_on_disconnect && is_disconnect_error(&err, is_mounted) {
                     return Err(VolumeScanError::Disconnected(err.to_string()));
                 }
+                if strict_complete {
+                    return Ok(false);
+                }
                 continue;
             }
         };
@@ -1086,6 +1229,12 @@ fn enumerate_dir_fallback(
             Err(err) => {
                 if abort_on_disconnect && is_disconnect_error(&err, is_mounted) {
                     return Err(VolumeScanError::Disconnected(err.to_string()));
+                }
+                if strict_complete {
+                    if err.kind() == std::io::ErrorKind::NotFound && is_mounted() {
+                        continue;
+                    }
+                    return Ok(false);
                 }
                 continue;
             }
@@ -1099,7 +1248,7 @@ fn enumerate_dir_fallback(
         let is_dataless = is_dataless_path_lstat(&entry.path());
         on_entry(&name, &name_str, is_dir, size, modified, created_at, is_dataless)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// 原子扫描独立挂载卷并直接流式写入 `CompactIndex`。
@@ -1271,6 +1420,315 @@ pub fn scan_volume_compact_atomic(
     }
 
     Ok(index)
+}
+
+/// `list_dir_shallow` 返回的单个直接子项磁盘快照。
+#[derive(Debug, Clone)]
+pub(crate) struct ShallowDirEntry {
+    pub raw_name: std::ffi::OsString,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: u64,
+    pub created_at: u64,
+    pub is_dataless: bool,
+    pub is_shallow_container: bool,
+}
+
+/// 网络卷浅层目录枚举结果：严格区分「确认不存在」与「网络抖动/权限/取消等瞬态错误」，
+/// 避免暂时断连或权限波动被误判为目录已删除而误删索引。
+#[derive(Debug)]
+pub(crate) enum ShallowDirResult {
+    Entries(Vec<ShallowDirEntry>),
+    NotFound,
+    NotADir,
+    TransientError,
+}
+
+/// 仅枚举 `dir` 下一层直接子项并应用目录级过滤，不递归进入任何子目录。
+pub(crate) fn list_dir_shallow(
+    dir: &Path,
+    filter: &crate::filter::CompiledFilter,
+    cancel: &std::sync::atomic::AtomicBool,
+    is_mounted: &dyn Fn() -> bool,
+) -> ShallowDirResult {
+    if cancel.load(Ordering::Relaxed) || !is_mounted() {
+        return ShallowDirResult::TransientError;
+    }
+
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) => {
+            if is_disconnect_error(&err, is_mounted) {
+                return ShallowDirResult::TransientError;
+            }
+            if err.kind() == std::io::ErrorKind::NotFound && is_mounted() {
+                return ShallowDirResult::NotFound;
+            }
+            return ShallowDirResult::TransientError;
+        }
+    };
+
+    if !meta.is_dir() {
+        return ShallowDirResult::NotADir;
+    }
+
+    if is_dataless_path_lstat(dir) {
+        return ShallowDirResult::Entries(Vec::new());
+    }
+
+    let dir_str = dir.to_string_lossy();
+    let mut path_buf = String::with_capacity(dir_str.len() + 64);
+    if dir_str == "/" {
+        path_buf.push('/');
+    } else {
+        path_buf.push_str(dir_str.trim_end_matches('/'));
+        path_buf.push('/');
+    }
+    let prefix_len = path_buf.len();
+    let dir_ctx = filter.dir_child_context(dir, filter.include_hidden());
+    let mut entries = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut bulk_buf = vec![0u64; 8192];
+
+    let mut handle_entry = |raw_name: &std::ffi::OsStr,
+                            name: &str,
+                            is_dir: bool,
+                            size: u64,
+                            modified: u64,
+                            created_at: u64,
+                            is_dataless: bool|
+     -> Result<(), VolumeScanError> {
+        path_buf.truncate(prefix_len);
+        path_buf.push_str(name);
+        match filter.evaluate_child(&dir_ctx, Path::new(&path_buf), name, is_dir) {
+            crate::filter::ScopeDecision::HardDrop => {}
+            crate::filter::ScopeDecision::IndexShallowContainer => {
+                entries.push(ShallowDirEntry {
+                    raw_name: raw_name.to_os_string(),
+                    name: name.to_owned(),
+                    is_dir,
+                    size,
+                    modified,
+                    created_at,
+                    is_dataless,
+                    is_shallow_container: true,
+                });
+            }
+            crate::filter::ScopeDecision::IndexNormally => {
+                entries.push(ShallowDirEntry {
+                    raw_name: raw_name.to_os_string(),
+                    name: name.to_owned(),
+                    is_dir,
+                    size,
+                    modified,
+                    created_at,
+                    is_dataless,
+                    is_shallow_container: false,
+                });
+            }
+        }
+        Ok(())
+    };
+
+    #[cfg(target_os = "macos")]
+    let enum_res: Result<bool, VolumeScanError> = match macos_bulk::enumerate_dir_bulk_strict(
+        dir,
+        true,
+        true,
+        &mut bulk_buf,
+        cancel,
+        is_mounted,
+        &mut handle_entry,
+    ) {
+        Ok(macos_bulk::StrictBulkOutcome::Done) => Ok(true),
+        Ok(macos_bulk::StrictBulkOutcome::Incomplete) => Ok(false),
+        Ok(macos_bulk::StrictBulkOutcome::Unsupported) => {
+            enumerate_dir_fallback_strict(dir, true, true, cancel, is_mounted, &mut handle_entry)
+        }
+        Err(err) => Err(err),
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let enum_res: Result<bool, VolumeScanError> =
+        enumerate_dir_fallback_strict(dir, true, true, cancel, is_mounted, &mut handle_entry);
+
+    match enum_res {
+        Ok(false) => ShallowDirResult::TransientError,
+        Ok(true) => {
+            if cancel.load(Ordering::Relaxed) || !is_mounted() {
+                ShallowDirResult::TransientError
+            } else {
+                ShallowDirResult::Entries(entries)
+            }
+        }
+        Err(
+            VolumeScanError::Disconnected(_)
+            | VolumeScanError::Cancelled
+            | VolumeScanError::IndexLimit(_),
+        ) => ShallowDirResult::TransientError,
+        Err(VolumeScanError::RootUnavailable(_)) => match std::fs::symlink_metadata(dir) {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !is_disconnect_error(&err, is_mounted)
+                    && is_mounted() =>
+            {
+                ShallowDirResult::NotFound
+            }
+            Ok(m) if !m.is_dir() => ShallowDirResult::NotADir,
+            _ => ShallowDirResult::TransientError,
+        },
+    }
+}
+
+/// 单线程批量扫描单个子树（网络卷发现全新子目录时使用），避免多线程并发打 SMB。
+pub(crate) fn scan_subtree_serial(
+    root: &Path,
+    filter: &crate::filter::CompiledFilter,
+    cancel: &std::sync::atomic::AtomicBool,
+    is_mounted: &dyn Fn() -> bool,
+) -> Result<Vec<FileEntry>, VolumeScanError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VolumeScanError::Cancelled);
+    }
+    if !is_mounted() {
+        return Err(VolumeScanError::Disconnected(format!(
+            "volume for {root:?} is not mounted"
+        )));
+    }
+
+    let root_meta = match std::fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(err) => {
+            if is_disconnect_error(&err, is_mounted) {
+                return Err(VolumeScanError::Disconnected(err.to_string()));
+            }
+            return Err(VolumeScanError::RootUnavailable(err.to_string()));
+        }
+    };
+
+    let root_is_dir = root_meta.is_dir();
+    let include_hidden = filter.include_hidden();
+    let root_decision = filter.evaluate_with_hidden(root, root_is_dir, include_hidden);
+    if root_decision == crate::filter::ScopeDecision::HardDrop {
+        return Ok(Vec::new());
+    }
+
+    let root_str = root.to_string_lossy().into_owned();
+    let root_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root_str.clone());
+    let mut ext_buf = String::with_capacity(32);
+    write_extension_lowercase(&root_name, root_is_dir, &mut ext_buf);
+    let mut entries = vec![FileEntry {
+        name: root_name,
+        path: root_str,
+        is_dir: root_is_dir,
+        size: if root_is_dir { 0 } else { root_meta.len() },
+        modified: system_time_to_unix_secs(root_meta.modified()),
+        created_at: system_time_to_unix_secs(root_meta.created()),
+        extension: ext_buf.clone(),
+    }];
+
+    if root_decision == crate::filter::ScopeDecision::IndexShallowContainer
+        || !root_is_dir
+        || is_dataless_path_lstat(root)
+    {
+        return Ok(entries);
+    }
+
+    let mut dirs = std::collections::VecDeque::new();
+    dirs.push_back(root.to_path_buf());
+    let mut is_first_dir = true;
+    let mut path_buf = String::with_capacity(512);
+    #[cfg(target_os = "macos")]
+    let mut bulk_buf = vec![0u64; 8192];
+
+    while let Some(dir) = dirs.pop_back() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VolumeScanError::Cancelled);
+        }
+
+        let dir_str = dir.to_string_lossy();
+        path_buf.clear();
+        if dir_str == "/" {
+            path_buf.push('/');
+        } else {
+            path_buf.push_str(dir_str.trim_end_matches('/'));
+            path_buf.push('/');
+        }
+        let prefix_len = path_buf.len();
+        let is_root = is_first_dir;
+        is_first_dir = false;
+        let dir_ctx = filter.dir_child_context(&dir, include_hidden);
+
+        let mut handle_entry = |raw_name: &std::ffi::OsStr,
+                                name: &str,
+                                is_dir: bool,
+                                size: u64,
+                                modified: u64,
+                                created_at: u64,
+                                is_dataless: bool|
+         -> Result<(), VolumeScanError> {
+            path_buf.truncate(prefix_len);
+            path_buf.push_str(name);
+            match filter.evaluate_child(&dir_ctx, Path::new(&path_buf), name, is_dir) {
+                crate::filter::ScopeDecision::HardDrop => return Ok(()),
+                crate::filter::ScopeDecision::IndexShallowContainer => {}
+                crate::filter::ScopeDecision::IndexNormally => {
+                    if is_dir && !is_dataless {
+                        dirs.push_back(dir.join(raw_name));
+                    }
+                }
+            }
+            write_extension_lowercase(name, is_dir, &mut ext_buf);
+            entries.push(FileEntry {
+                name: name.to_owned(),
+                path: path_buf.clone(),
+                is_dir,
+                size,
+                modified,
+                created_at,
+                extension: ext_buf.clone(),
+            });
+            Ok(())
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            match macos_bulk::enumerate_dir_bulk(
+                &dir,
+                is_root,
+                true,
+                &mut bulk_buf,
+                cancel,
+                is_mounted,
+                &mut handle_entry,
+            )? {
+                macos_bulk::BulkOutcome::Done => {}
+                macos_bulk::BulkOutcome::Unsupported => {
+                    enumerate_dir_fallback(&dir, is_root, true, cancel, is_mounted, &mut handle_entry)?;
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            enumerate_dir_fallback(&dir, is_root, true, cancel, is_mounted, &mut handle_entry)?;
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VolumeScanError::Cancelled);
+    }
+    if !is_mounted() {
+        return Err(VolumeScanError::Disconnected(format!(
+            "volume for {root:?} left mount table during subtree scan"
+        )));
+    }
+
+    Ok(entries)
 }
 
 /// 并行原子扫描本地外置高速卷（如 Thunderbolt / USB-C 外置 SSD）并流式写入 `CompactIndex`。
@@ -2466,5 +2924,93 @@ mod tests {
 
         assert!(paths.contains(&docs.join("Budget.xlsx").to_string_lossy().into_owned()));
         assert!(paths.contains(&keep_dir.join("pkg.json").to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn list_dir_shallow_and_scan_subtree_serial_handle_filters_and_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let target = root.join("Target");
+        let nested = target.join("Nested");
+        let bundle = target.join("Q4.pages");
+        let excluded = target.join("node_modules");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(bundle.join("Index")).unwrap();
+        fs::create_dir_all(&excluded).unwrap();
+
+        fs::write(target.join("top.txt"), "hello").unwrap();
+        fs::write(nested.join("inner.txt"), "world!").unwrap();
+        fs::write(bundle.join("Index/Document.iwa"), "iwa").unwrap();
+        fs::write(excluded.join("pkg.js"), "ignored").unwrap();
+
+        let mut config = crate::config::AppConfig::default();
+        config.index.include_hidden = false;
+        let filter = crate::filter::CompiledFilter::for_volume(&config, &root);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        match list_dir_shallow(&target, &filter, &cancel, &|| true) {
+            ShallowDirResult::Entries(items) => {
+                let names: std::collections::HashMap<String, (bool, bool)> = items
+                    .into_iter()
+                    .map(|e| (e.name, (e.is_dir, e.is_shallow_container)))
+                    .collect();
+                assert_eq!(names.get("top.txt"), Some(&(false, false)));
+                assert_eq!(names.get("Nested"), Some(&(true, false)));
+                assert_eq!(names.get("Q4.pages"), Some(&(true, true)));
+                assert!(!names.contains_key("node_modules"));
+                assert!(!names.contains_key("inner.txt"));
+            }
+            other => panic!("expected Entries, got {other:?}"),
+        }
+
+        assert!(matches!(
+            list_dir_shallow(&target.join("missing_dir"), &filter, &cancel, &|| true),
+            ShallowDirResult::NotFound
+        ));
+        assert!(matches!(
+            list_dir_shallow(&target.join("top.txt"), &filter, &cancel, &|| true),
+            ShallowDirResult::NotADir
+        ));
+        assert!(matches!(
+            list_dir_shallow(&target.join("missing_dir"), &filter, &cancel, &|| false),
+            ShallowDirResult::TransientError
+        ));
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(matches!(
+            list_dir_shallow(&target, &filter, &cancelled, &|| true),
+            ShallowDirResult::TransientError
+        ));
+
+        let subtree = scan_subtree_serial(&target, &filter, &cancel, &|| true).unwrap();
+        let sub_paths: std::collections::HashSet<String> =
+            subtree.into_iter().map(|e| e.path).collect();
+        assert!(sub_paths.contains(&target.to_string_lossy().into_owned()));
+        assert!(sub_paths.contains(&target.join("top.txt").to_string_lossy().into_owned()));
+        assert!(sub_paths.contains(&nested.to_string_lossy().into_owned()));
+        assert!(sub_paths.contains(&nested.join("inner.txt").to_string_lossy().into_owned()));
+        assert!(sub_paths.contains(&bundle.to_string_lossy().into_owned()));
+        assert!(!sub_paths.contains(&bundle.join("Index/Document.iwa").to_string_lossy().into_owned()));
+        assert!(!sub_paths.contains(&excluded.to_string_lossy().into_owned()));
+
+        assert!(matches!(
+            scan_subtree_serial(&target, &filter, &cancelled, &|| true),
+            Err(VolumeScanError::Cancelled)
+        ));
+        assert!(matches!(
+            scan_subtree_serial(&target, &filter, &cancel, &|| false),
+            Err(VolumeScanError::Disconnected(_))
+        ));
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() != 0 } {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = root.join("Locked");
+            fs::create_dir_all(&locked_dir).unwrap();
+            fs::write(locked_dir.join("secret.txt"), "data").unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let res = list_dir_shallow(&locked_dir, &filter, &cancel, &|| true);
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(res, ShallowDirResult::TransientError));
+        }
     }
 }

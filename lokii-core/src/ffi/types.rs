@@ -62,6 +62,25 @@ pub struct FfiVolumeStatus {
     pub scanned_count: u64,
     pub supports_persistent_journal: bool,
     pub update_mode: FfiVolumeUpdateMode,
+    pub network_live_watch_state: FfiNetworkLiveWatchState,
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiNetworkLiveWatchState {
+    Disabled,
+    Listening,
+    Active,
+}
+
+impl From<crate::volume_manager::NetworkLiveWatchState> for FfiNetworkLiveWatchState {
+    fn from(state: crate::volume_manager::NetworkLiveWatchState) -> Self {
+        use crate::volume_manager::NetworkLiveWatchState;
+        match state {
+            NetworkLiveWatchState::Disabled => Self::Disabled,
+            NetworkLiveWatchState::Listening => Self::Listening,
+            NetworkLiveWatchState::Active => Self::Active,
+        }
+    }
 }
 
 /// 卷内容如何保持最新；`explicit` 表示用户已为该卷单独设置过重扫方式
@@ -178,6 +197,7 @@ pub struct FfiIndexConfig {
     pub exclude_sensitive: bool,
     pub sensitive_names: Vec<String>,
     pub max_results: u64,
+    pub network_live_watch: bool,
     pub network_rescan_enabled: bool,
     pub network_rescan_minutes: u64,
     pub serial_scan_paths: Vec<String>,
@@ -550,6 +570,7 @@ impl From<VolumeStatusInfo> for FfiVolumeStatus {
             scanned_count: info.scanned_count,
             supports_persistent_journal: info.supports_persistent_journal,
             update_mode: info.update_mode.into(),
+            network_live_watch_state: info.network_live_watch_state.into(),
         }
     }
 }
@@ -634,6 +655,7 @@ impl FfiAppConfig {
         config.index.exclude_sensitive = self.index.exclude_sensitive;
         config.index.sensitive_names = self.index.sensitive_names;
         config.index.max_results = usize::try_from(self.index.max_results).unwrap_or(usize::MAX);
+        config.index.network_live_watch = self.index.network_live_watch;
         config.index.network_rescan_enabled = network_rescan_enabled;
         config.index.network_rescan_minutes = network_rescan_minutes;
         config.index.serial_scan_paths = self.index.serial_scan_paths;
@@ -664,6 +686,7 @@ impl From<AppConfig> for FfiAppConfig {
             exclude_sensitive: cfg.index.exclude_sensitive,
             sensitive_names: cfg.index.sensitive_names,
             max_results: cfg.index.max_results as u64,
+            network_live_watch: cfg.index.network_live_watch,
             network_rescan_enabled: cfg.index.network_rescan_enabled,
             network_rescan_minutes: cfg.index.network_rescan_minutes,
             serial_scan_paths: cfg.index.serial_scan_paths,

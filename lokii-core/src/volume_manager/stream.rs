@@ -136,12 +136,25 @@ pub(in crate::volume_manager) fn attach_stream_for_job(
     inner: &Arc<RwLock<CoordinatorInner>>,
     manifest_save_lock: &Arc<Mutex<()>>,
     queue: &Arc<WorkerQueue>,
+    fast_mount_lister: &Arc<dyn Fn() -> Vec<MountedFsInfo> + Send + Sync>,
     journal_uuid_provider: &JournalUuidProvider,
     journal_ready_wait: Duration,
     volumes_dir: &Path,
     job: AttachStreamJob,
 ) {
     if job.cancel.load(Ordering::SeqCst) {
+        return;
+    }
+
+    if job.kind == VolumeKind::Network {
+        attach_network_stream_for_job(
+            inner,
+            manifest_save_lock,
+            queue,
+            fast_mount_lister,
+            volumes_dir,
+            job,
+        );
         return;
     }
 
@@ -438,9 +451,45 @@ impl VolumeStreamTarget {
         self.complete(WorkerEvent::EventsApplied {
             volume_id: self.volume_id.clone(),
             generation: self.generation,
-            applied_id,
+            applied_id: Some(applied_id),
             applied_events,
             changed,
+            mark_live_observed: false,
+        });
+    }
+
+    /// 网络卷实时事件流增量写入完成：无检查点事件 ID，仅在真正改动分片时标脏缓存。
+    pub(in crate::volume_manager) fn record_network_applied(
+        &self,
+        applied_events: usize,
+        changed: bool,
+        mark_live_observed: bool,
+    ) {
+        self.complete(WorkerEvent::EventsApplied {
+            volume_id: self.volume_id.clone(),
+            generation: self.generation,
+            applied_id: None,
+            applied_events,
+            changed,
+            mark_live_observed,
+        });
+    }
+
+    /// 网络卷事件流出现丢事件/重置窗口并已重开新流：按各卷兜底策略决定是否安排重扫。
+    pub(in crate::volume_manager) fn network_stream_gap(&self) {
+        self.complete(WorkerEvent::NetworkStreamGap {
+            volume_id: self.volume_id.clone(),
+            generation: self.generation,
+        });
+    }
+
+    /// 重开网络卷事件流失败时降级为无实时流。
+    pub(in crate::volume_manager) fn stream_unavailable(&self) {
+        self.complete(WorkerEvent::StreamUnavailable {
+            volume_id: self.volume_id.clone(),
+            generation: self.generation,
+            journal_uuid: None,
+            persist_manifest: false,
         });
     }
 

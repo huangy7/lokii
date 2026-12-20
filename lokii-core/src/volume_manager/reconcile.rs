@@ -351,6 +351,7 @@ pub(in crate::volume_manager) fn prepare_slot_for_scan(
         target_snapshot,
         serial_scan_required,
         device_name: slot.from_name.clone(),
+        network_live_watch: config.index.network_live_watch,
         scanned_count: Arc::clone(&slot.scanned_count),
         cancel: Arc::clone(&slot.cancel_token),
     }));
@@ -360,14 +361,12 @@ pub(in crate::volume_manager) fn enqueue_attach_stream_for_slot(
     slot: &mut VolumeSlot,
     target_snapshot: VolumeScopeSnapshot,
     require_journal_verify: bool,
+    index: &IndexConfig,
     effects: &mut TransitionEffects,
 ) {
-    // 本次挂载会话已确认该卷没有事件日志：重复挂接只会按跨会话规则误判日志失效并打断定时重扫，
-    // 卷离线后标记清除，重新挂载时照常校验
-    if slot.stream_unavailable {
-        return;
-    }
-    if slot.kind != VolumeKind::LocalExternal {
+    // 本次挂载会话已确认该卷没有事件日志，或当前配置未启用该卷实时流：
+    // 卷离线或配置开关重新开启时会清除 unavailable 标记，再照常挂接。
+    if slot.stream_unavailable || !slot.supports_live_stream(index) {
         return;
     }
     let mount_root = slot
@@ -377,19 +376,22 @@ pub(in crate::volume_manager) fn enqueue_attach_stream_for_slot(
         .unwrap_or_else(|| PathBuf::from(&slot.active_configured_path));
     stop_attached_stream(slot, effects);
     slot.stream_snapshot = Some(target_snapshot.clone());
+    let is_local = slot.kind == VolumeKind::LocalExternal;
     effects.tasks.push(WorkerTask::AttachStream(AttachStreamJob {
         volume_id: slot.volume_id.clone(),
         generation: slot.generation,
+        kind: slot.kind,
         mount_root,
         subpath: slot.subpath.clone(),
         fstype: slot.fstype.clone(),
         active_path: PathBuf::from(&slot.active_configured_path),
-        since_event_id: slot.last_event_id,
-        stored_journal_uuid: slot.journal_uuid.clone(),
-        require_journal_verify,
+        since_event_id: if is_local { slot.last_event_id } else { None },
+        stored_journal_uuid: if is_local { slot.journal_uuid.clone() } else { None },
+        require_journal_verify: is_local && require_journal_verify,
         target_snapshot,
         cancel: Arc::clone(&slot.cancel_token),
         store: slot.store.clone(),
+        network_capture: None,
     }));
 }
 
@@ -557,6 +559,7 @@ pub(in crate::volume_manager) fn reset_slot_for_volume_swap(
     slot.last_event_id = None;
     slot.journal_uuid = None;
     slot.stream_unavailable = false;
+    slot.network_live_events_observed = false;
     slot.last_rescan_triggered = None;
     slot.last_scan_duration = None;
     slot.next_reconnect_retry = None;
@@ -720,6 +723,7 @@ pub(in crate::volume_manager) struct PrevSlot {
     pub(in crate::volume_manager) state: VolumeState,
     pub(in crate::volume_manager) active: Option<String>,
     pub(in crate::volume_manager) reason: Option<VolumeConfirmReason>,
+    pub(in crate::volume_manager) live_watch_state: NetworkLiveWatchState,
 }
 
 /// 一轮对账共享的输入
@@ -1133,7 +1137,7 @@ pub(in crate::volume_manager) fn decide_cached_scope(
                 slot.state = VolumeState::NeedsConfirmation;
                 slot.in_flight_prune_snapshot = None;
 
-                if merged.allows_live_stream() && slot.kind == VolumeKind::LocalExternal
+                if merged.allows_live_stream() && slot.supports_live_stream(&ctx.config.index)
                 {
                     let stream_matches = slot.attached_stream.is_some()
                         && slot
@@ -1145,12 +1149,14 @@ pub(in crate::volume_manager) fn decide_cached_scope(
                             slot,
                             target_snapshot,
                             true,
+                            &ctx.config.index,
                             effects,
                         );
                     }
                 } else {
                     stop_attached_stream(slot, effects);
                     slot.stream_snapshot = None;
+                    slot.network_live_events_observed = false;
                 }
 
                 manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
@@ -1161,7 +1167,7 @@ pub(in crate::volume_manager) fn decide_cached_scope(
                     .is_some_and(|r| r != VolumeConfirmReason::FilterWidened);
                 let clear_widened = !blocked_by_higher;
                 let reattach_after =
-                    !blocked_by_higher && slot.kind == VolumeKind::LocalExternal;
+                    !blocked_by_higher && slot.supports_live_stream(&ctx.config.index);
 
                 if slot.store.is_empty() {
                     slot.scope_snapshot = Some(target_snapshot.clone());
@@ -1170,20 +1176,27 @@ pub(in crate::volume_manager) fn decide_cached_scope(
                     if clear_widened {
                         slot.pending_confirm_reason = None;
                         slot.state = VolumeState::Online;
-                        if slot.kind == VolumeKind::LocalExternal
-                            && slot.attached_stream.is_none()
-                        {
-                            enqueue_attach_stream_for_slot(
-                                slot,
-                                target_snapshot,
-                                true,
-                                effects,
-                            );
+                        if slot.supports_live_stream(&ctx.config.index) {
+                            if slot.attached_stream.is_none() {
+                                enqueue_attach_stream_for_slot(
+                                    slot,
+                                    target_snapshot,
+                                    true,
+                                    &ctx.config.index,
+                                    effects,
+                                );
+                            }
+                        } else {
+                            stop_attached_stream(slot, effects);
+                            slot.stream_snapshot = None;
+                            slot.network_live_events_observed = false;
+                            slot.stream_unavailable = false;
                         }
                     } else {
                         slot.state = VolumeState::NeedsConfirmation;
                         stop_attached_stream(slot, effects);
                         slot.stream_snapshot = None;
+                        slot.network_live_events_observed = false;
                     }
                     manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
                 } else {
@@ -1215,19 +1228,26 @@ pub(in crate::volume_manager) fn decide_cached_scope(
                     slot.state = VolumeState::NeedsConfirmation;
                     stop_attached_stream(slot, effects);
                     slot.stream_snapshot = None;
+                    slot.network_live_events_observed = false;
                     manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
                 } else {
                     slot.state = VolumeState::Online;
                     manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
-                    if slot.kind == VolumeKind::LocalExternal
-                        && slot.attached_stream.is_none()
-                    {
-                        enqueue_attach_stream_for_slot(
-                            slot,
-                            target_snapshot,
-                            true,
-                            effects,
-                        );
+                    if slot.supports_live_stream(&ctx.config.index) {
+                        if slot.attached_stream.is_none() {
+                            enqueue_attach_stream_for_slot(
+                                slot,
+                                target_snapshot,
+                                true,
+                                &ctx.config.index,
+                                effects,
+                            );
+                        }
+                    } else {
+                        stop_attached_stream(slot, effects);
+                        slot.stream_snapshot = None;
+                        slot.network_live_events_observed = false;
+                        slot.stream_unavailable = false;
                     }
                 }
             }
@@ -1254,18 +1274,19 @@ pub(in crate::volume_manager) fn decide_unclaimed_cache(
     slot.pending_confirm_reason = Some(reason);
     slot.state = VolumeState::NeedsConfirmation;
 
-    if reason.allows_live_stream() && slot.kind == VolumeKind::LocalExternal {
+    if reason.allows_live_stream() && slot.supports_live_stream(&ctx.config.index) {
         let stream_matches = slot.attached_stream.is_some()
             && slot
                 .stream_snapshot
                 .as_ref()
                 .is_some_and(|s| s.semantically_eq(&target_snapshot));
         if !stream_matches {
-            enqueue_attach_stream_for_slot(slot, target_snapshot, true, effects);
+            enqueue_attach_stream_for_slot(slot, target_snapshot, true, &ctx.config.index, effects);
         }
     } else {
         stop_attached_stream(slot, effects);
         slot.stream_snapshot = None;
+        slot.network_live_events_observed = false;
     }
 
     manifest_changed |= persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
@@ -1299,6 +1320,7 @@ pub(in crate::volume_manager) fn decide_unmounted(
     slot.is_remounted = false;
     slot.skip_missing_rescan = false;
     slot.stream_unavailable = false;
+    slot.network_live_events_observed = false;
     if reconcile_offline_slot_scope(slot, ctx.config, effects) {
         slot_manifest_dirty = true;
     }
@@ -1380,6 +1402,7 @@ pub(in crate::volume_manager) fn reconcile_partition_locked(
             state: slot.state,
             active: slot.active_mount_root.clone(),
             reason: slot.pending_confirm_reason,
+            live_watch_state: slot.network_live_watch_state(&cfg_snap.index),
         };
 
         let suppressed_by_unmount = resolved.as_ref().is_some_and(|res| {
@@ -1413,6 +1436,7 @@ pub(in crate::volume_manager) fn reconcile_partition_locked(
         if slot.state != prev.state
             || slot.active_mount_root != prev.active
             || slot.pending_confirm_reason != prev.reason
+            || slot.network_live_watch_state(&cfg_snap.index) != prev.live_watch_state
         {
             status_changed = true;
         }

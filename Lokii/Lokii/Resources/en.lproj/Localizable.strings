@@ -103,9 +103,12 @@
 "prefs.includeHidden.description" = "Include dotfiles and hidden folders such as .config and .zshrc.";
 "prefs.excludeSensitive" = "Protect credentials";
 "prefs.excludeSensitive.description" = "Keep .ssh, .gnupg, .aws, .kube and other credential folders out of the index.";
+"prefs.networkLiveWatch" = "Live-watch network volume changes";
+"prefs.networkLiveWatch.description" = "Detects local writes immediately, plus remote edits on NAS servers with change notifications";
+"prefs.networkLiveWatch.tip" = "Watches mounted network volumes via macOS file system events to update the index incrementally without full rescans. Local writes are always captured immediately; remote edits depend on whether your NAS server supports SMB directory change notifications. Use periodic or manual rescans below as a fallback for unsupported servers or offline periods.";
 "prefs.networkRescan" = "Auto-rescan volumes without live updates";
 "prefs.networkRescan.description" = "Each volume can override this";
-"prefs.networkRescan.tip" = "Changes on network shares and on volumes without a file system event log cannot be detected live. These volumes are rescanned in the background at this interval while online, which may wake sleeping NAS drives. Pick a different interval or turn rescans off for a single volume in the list above; you can always rescan manually.";
+"prefs.networkRescan.tip" = "Applies to volumes without a file system event log, and acts as a fallback for network shares (covering NAS servers without remote change notifications or offline gaps). These volumes are rescanned in the background at this interval while online, which may wake sleeping NAS drives. Pick a different interval or turn rescans off for a single volume in the list above; you can always rescan manually.";
 "prefs.networkRescan.off" = "Off";
 "prefs.networkRescan.minutes" = "%d min";
 "prefs.networkRescan.hours" = "%d hours";
@@ -488,8 +491,11 @@
 "volume.banner.confirm.multi" = "%2$d volumes including \"%1$@\" need rescanning; older results stay searchable";
 "volume.banner.action.updateNow" = "Scan Now";
 "volume.banner.manual.networkShare" = "\"%@\" is a network share; changes made on other devices won't appear in search automatically";
+"volume.banner.manual.networkShare.liveWatch" = "\"%@\" has live watching enabled, but some NAS servers don't push remote change notifications; enable periodic rescan as a fallback";
 "volume.banner.manual.noEventJournal" = "\"%@\" has no file system event log; changes won't appear in search automatically";
 "volume.banner.manual.multi" = "Changes on %2$d volumes including \"%1$@\" won't appear in search automatically";
+"volume.banner.manual.multi.liveWatch" = "%2$d network volumes including \"%1$@\" have live watching enabled, but some NAS servers don't push remote change notifications; enable periodic rescan as a fallback";
+"volume.banner.manual.multi.mixed" = "%2$d volumes including \"%1$@\" may not sync all changes automatically; enable periodic rescan as a fallback";
 "volume.banner.action.keepManual" = "Keep Manual";
 "volume.banner.action.configure" = "Configure…";
 "volume.banner.action.close" = "Close";
@@ -506,6 +512,10 @@
 "prefs.volume.updateMode.periodic.help" = "This volume can't update live and is rescanned in the background at the selected interval";
 "prefs.volume.updateMode.networkShare.help" = "Changes made on other devices can't be detected live on a network share; set a rescan interval or rescan manually";
 "prefs.volume.updateMode.noEventJournal.help" = "This volume has no file system event log and can't update live; set a rescan interval or rescan manually";
+"prefs.volume.networkLive.active" = "Live events received";
+"prefs.volume.networkLive.active.help" = "Live change events have been received for this network share during the current mount session and are syncing incrementally. Local writes are captured immediately; if edits from other devices don't appear automatically, enable periodic rescan or rescan manually";
+"prefs.volume.updateMode.networkLiveActive.help" = "Live change events have been received during this mount session and updates are syncing incrementally. This setting configures a fallback periodic rescan for NAS servers without remote notifications or offline gaps";
+"prefs.volume.updateMode.networkLiveListening.help" = "Live watching is enabled for this network share: local writes and remote edits from NAS servers that support change notifications update incrementally. If your server does not push remote notifications, set a fallback periodic rescan or rescan manually";
 
 /* Unified Rebuild Index Menu */
 "rebuild.menu.all" = "Rebuild All";

@@ -98,7 +98,8 @@ final class LargeFilesViewModelTests: XCTestCase {
             confirmReason: nil,
             scannedCount: 0,
             supportsPersistentJournal: kind == "local_external",
-            updateMode: .live
+            updateMode: .live,
+            networkLiveWatchState: .disabled
         )
     }
 

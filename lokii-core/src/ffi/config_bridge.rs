@@ -62,6 +62,12 @@ impl LokiiCore {
         self.volumes
             .notify_volume_did_unmount(Path::new(&mount_path));
     }
+
+    /// Notify the coordinator that macOS woke from sleep so network volume
+    /// live-watch streams can reattach over reconnected sessions.
+    pub fn notify_system_did_wake(&self) {
+        self.volumes.notify_system_did_wake();
+    }
 }
 
 /// Preview Smart Case and inline regex-sugar state using the core query parser.

@@ -192,12 +192,13 @@ fn volume_without_event_journal_is_not_reattached_within_the_same_mount_session(
             IndexStore::new(),
         )
     };
+    let default_index = IndexConfig::default();
     let mut effects = TransitionEffects::default();
-    enqueue_attach_stream_for_slot(&mut slot, snap.clone(), true, &mut effects);
+    enqueue_attach_stream_for_slot(&mut slot, snap.clone(), true, &default_index, &mut effects);
     assert!(effects.tasks.is_empty(), "同一挂载会话内不重复挂接，避免误判日志失效");
 
     slot.stream_unavailable = false;
-    enqueue_attach_stream_for_slot(&mut slot, snap, true, &mut effects);
+    enqueue_attach_stream_for_slot(&mut slot, snap, true, &default_index, &mut effects);
     assert!(matches!(effects.tasks.as_slice(), [WorkerTask::AttachStream(_)]), "重新挂载后照常校验挂接");
 }
 
@@ -675,7 +676,14 @@ fn completion_scan_goes_online_after_the_cache_save_and_records_only_when_saved(
 
         let mut scanned = pure_complete(
             &mut inner,
-            WorkerEvent::ScanSucceeded(Box::new(ScanSuccess { job, compact, scan_duration: Duration::from_secs(1), event_id: 9, journal_uuid: None })),
+            WorkerEvent::ScanSucceeded(Box::new(ScanSuccess {
+                job,
+                compact,
+                scan_duration: Duration::from_secs(1),
+                event_id: 9,
+                journal_uuid: None,
+                network_capture: None,
+            })),
             now,
         );
         let slot = &inner.slots[0];
@@ -701,7 +709,17 @@ fn completion_events_from_an_older_generation_are_ignored() {
     let vid = slot.volume_id.clone();
     let stale_gen = 2;
     let events: Vec<(&str, WorkerEvent)> = vec![
-        ("事件已写入", WorkerEvent::EventsApplied { volume_id: vid.clone(), generation: stale_gen, applied_id: 99, applied_events: 3, changed: false }),
+        (
+            "事件已写入",
+            WorkerEvent::EventsApplied {
+                volume_id: vid.clone(),
+                generation: stale_gen,
+                applied_id: Some(99),
+                applied_events: 3,
+                changed: false,
+                mark_live_observed: false,
+            },
+        ),
         ("日志失效", WorkerEvent::JournalInvalidated { volume_id: vid.clone(), generation: stale_gen }),
         ("扫描断连", WorkerEvent::ScanDisconnected { volume_id: vid.clone(), generation: stale_gen }),
         ("扫描根不可用", WorkerEvent::ScanRootUnavailable { volume_id: vid.clone(), generation: stale_gen }),
@@ -858,6 +876,7 @@ fn commit_scan_marks_persistent_volume_without_journal_unavailable_immediately()
                 journal_uuid: journal_uuid.clone(),
                 checkpoint: None,
                 store,
+                network_capture: None,
             })),
         };
 
@@ -868,4 +887,397 @@ fn commit_scan_marks_persistent_volume_without_journal_unavailable_immediately()
         assert_eq!(task_kinds(&committed), ["attach"]);
         assert!(committed.notify.is_some());
     }
+}
+
+fn pure_network_mount() -> MountedFsInfo {
+    MountedFsInfo {
+        mount_point: "/Volumes/NAS".to_string(),
+        fstype: "smbfs".to_string(),
+        from_name: "//nas.local/Share".to_string(),
+        is_local: false,
+        uuid: None,
+        total_bytes: 2_000_000,
+        volume_name: "NAS".to_string(),
+    }
+}
+
+fn pure_network_identity() -> VolumeIdentity {
+    build_identity_for_mount(&pure_network_mount(), "").1
+}
+
+fn pure_network_config(live_watch: bool) -> AppConfig {
+    let mut cfg = AppConfig::default();
+    cfg.index.index_paths = vec!["/Volumes/NAS".to_string()];
+    cfg.index.network_live_watch = live_watch;
+    cfg
+}
+
+fn pure_cached_network_slot(config: &AppConfig) -> VolumeSlot {
+    let snapshot = VolumeScopeSnapshot::from_config(config, Path::new("/Volumes/NAS"), Path::new("/Volumes/NAS"));
+    let vid = pure_network_identity().volume_id();
+    let store = IndexStore::new();
+    store.replace_compact(
+        CompactIndex::from_entries(vec![make_entry("readme.md", "/Volumes/NAS/readme.md", false)]).unwrap(),
+    );
+    VolumeSlot {
+        display_name: "NAS".to_string(),
+        fstype: "smbfs".to_string(),
+        from_name: "//nas.local/Share".to_string(),
+        entry_count: 1,
+        has_cache: true,
+        scope_snapshot: Some(snapshot),
+        ..VolumeSlot::for_test(vid, "/Volumes/NAS", VolumeKind::Network, pure_network_identity(), store)
+    }
+}
+
+#[test]
+fn network_live_watch_attaches_only_when_enabled_and_toggles_without_rescan() {
+    let now = Instant::now();
+    let mounts = [base_mounts(), vec![pure_network_mount()]].concat();
+
+    // 1. Reconcile with network_live_watch == true -> attaches network stream, state Listening
+    let enabled_cfg = pure_network_config(true);
+    let slot_on = pure_cached_network_slot(&enabled_cfg);
+    let mut inner_on = pure_inner(enabled_cfg.clone(), vec![slot_on]);
+    let attach_fx = pure_transition(&mut inner_on, SlotEvent::MountsRefreshed, &mounts, now).effects;
+    assert_eq!(task_kinds(&attach_fx), ["attach"]);
+    assert_eq!(
+        inner_on.slots[0].network_live_watch_state(&inner_on.config.index),
+        NetworkLiveWatchState::Listening
+    );
+    assert!(matches!(
+        attach_fx.tasks[0],
+        WorkerTask::AttachStream(ref j)
+            if j.kind == VolumeKind::Network && j.since_event_id.is_none() && j.stored_journal_uuid.is_none()
+    ));
+
+    // Simulate stream attached & live events observed -> Active
+    inner_on.slots[0].attached_stream = Some(1);
+    let vid = inner_on.slots[0].volume_id.clone();
+    inner_on.slots[0].network_live_events_observed = true;
+
+    // 2. Toggle network_live_watch OFF -> stops stream, resets observed flag, notifies UI, 0 scans
+    let disabled_cfg = pure_network_config(false);
+    let off_fx = pure_transition(
+        &mut inner_on,
+        SlotEvent::ConfigUpdated { config: &disabled_cfg },
+        &mounts,
+        now,
+    )
+    .effects;
+    assert!(off_fx.tasks.is_empty(), "关闭开关不得触发扫描或重挂流");
+    assert_eq!(off_fx.streams_to_stop.len(), 1);
+    assert!(inner_on.slots[0].attached_stream.is_none());
+    assert!(!inner_on.slots[0].network_live_events_observed);
+    assert_eq!(
+        inner_on.slots[0].network_live_watch_state(&inner_on.config.index),
+        NetworkLiveWatchState::Disabled
+    );
+    assert!(off_fx.notify.is_some());
+
+    // 3. Reconcile while disabled -> stays unattached; mark stream_unavailable to verify ON clears it
+    let still_off = pure_transition(&mut inner_on, SlotEvent::MountsRefreshed, &mounts, now).effects;
+    assert!(still_off.tasks.is_empty());
+
+    inner_on.slots[0].stream_unavailable = true;
+    // 4. Toggle network_live_watch ON -> clears stream_unavailable, attaches stream immediately, 0 scans
+    let on_fx = pure_transition(
+        &mut inner_on,
+        SlotEvent::ConfigUpdated { config: &enabled_cfg },
+        &mounts,
+        now,
+    )
+    .effects;
+    assert_eq!(task_kinds(&on_fx), ["attach"]);
+    assert!(!inner_on.slots[0].stream_unavailable);
+    assert_eq!(
+        inner_on.slots[0].network_live_watch_state(&inner_on.config.index),
+        NetworkLiveWatchState::Listening
+    );
+    assert!(on_fx.notify.is_some());
+    assert_eq!(inner_on.slots[0].volume_id, vid);
+}
+
+#[test]
+fn network_events_applied_keeps_event_id_none_transitions_to_active_and_avoids_dirty_on_noop() {
+    let now = Instant::now();
+    let cfg = pure_network_config(true);
+    let slot = VolumeSlot {
+        attached_stream: Some(1),
+        ..pure_cached_network_slot(&cfg)
+    };
+    let vid = slot.volume_id.clone();
+    let mut inner = pure_inner(cfg.clone(), vec![slot]);
+
+    // First live observation with no net index mutation (changed == false): transitions Listening -> Active,
+    // notifies UI, keeps last_event_id == None, and does NOT dirty cache.
+    let noop_live = pure_complete(
+        &mut inner,
+        WorkerEvent::EventsApplied {
+            volume_id: vid.clone(),
+            generation: 1,
+            applied_id: None,
+            applied_events: 2,
+            changed: false,
+            mark_live_observed: true,
+        },
+        now,
+    );
+    assert!(inner.slots[0].last_event_id.is_none());
+    assert!(inner.slots[0].network_live_events_observed);
+    assert!(!inner.slots[0].dirty_cache);
+    assert_eq!(
+        inner.slots[0].network_live_watch_state(&cfg.index),
+        NetworkLiveWatchState::Active
+    );
+    assert!(noop_live.notify.is_some());
+
+    // Subsequent live observation with changed == false: already Active, silent no-op.
+    let repeat_noop = pure_complete(
+        &mut inner,
+        WorkerEvent::EventsApplied {
+            volume_id: vid.clone(),
+            generation: 1,
+            applied_id: None,
+            applied_events: 1,
+            changed: false,
+            mark_live_observed: true,
+        },
+        now,
+    );
+    assert!(repeat_noop.notify.is_none());
+    assert!(!inner.slots[0].dirty_cache);
+
+    // Real mutation with changed == true: dirties cache & notifies UI, still keeps last_event_id == None.
+    let changed_live = pure_complete(
+        &mut inner,
+        WorkerEvent::EventsApplied {
+            volume_id: vid,
+            generation: 1,
+            applied_id: None,
+            applied_events: 1,
+            changed: true,
+            mark_live_observed: true,
+        },
+        now,
+    );
+    assert!(inner.slots[0].last_event_id.is_none());
+    assert!(inner.slots[0].dirty_cache);
+    assert!(changed_live.notify.is_some());
+}
+
+#[test]
+fn network_stream_gap_respects_rescan_setting_and_cooldown() {
+    let now = Instant::now();
+
+    // When periodic rescan is Off -> NetworkStreamGap must do nothing
+    let cfg_off = pure_network_config(true);
+    let slot_off = pure_cached_network_slot(&cfg_off);
+    let vid_off = slot_off.volume_id.clone();
+    let mut inner_off = pure_inner(cfg_off, vec![slot_off]);
+    let gap_off = pure_complete(
+        &mut inner_off,
+        WorkerEvent::NetworkStreamGap {
+            volume_id: vid_off,
+            generation: 1,
+        },
+        now,
+    );
+    assert!(gap_off.tasks.is_empty());
+    assert_eq!(inner_off.slots[0].state, VolumeState::Online);
+
+    // When periodic rescan is enabled -> triggers scan once, then blocks inside cooldown
+    let mut cfg_on = pure_network_config(true);
+    cfg_on.index.network_rescan_enabled = true;
+    cfg_on.index.network_rescan_minutes = 60;
+    let mut slot_on = pure_cached_network_slot(&cfg_on);
+    slot_on.last_scan_duration = Some(Duration::from_secs(10));
+    let vid_on = slot_on.volume_id.clone();
+    let mut inner_on = pure_inner(cfg_on, vec![slot_on]);
+
+    let gap_first = pure_complete(
+        &mut inner_on,
+        WorkerEvent::NetworkStreamGap {
+            volume_id: vid_on.clone(),
+            generation: 1,
+        },
+        now,
+    );
+    assert_eq!(task_kinds(&gap_first), ["scan"]);
+    assert_eq!(inner_on.slots[0].state, VolumeState::Syncing);
+
+    // Reset back to Online inside 300s cooldown -> second gap suppressed
+    inner_on.slots[0].state = VolumeState::Online;
+    let gen_after = inner_on.slots[0].generation;
+    let gap_cooldown = pure_complete(
+        &mut inner_on,
+        WorkerEvent::NetworkStreamGap {
+            volume_id: vid_on.clone(),
+            generation: gen_after,
+        },
+        now + Duration::from_secs(100),
+    );
+    assert!(gap_cooldown.tasks.is_empty());
+
+    // After cooldown expires -> gap rescan allowed again
+    let gap_after = pure_complete(
+        &mut inner_on,
+        WorkerEvent::NetworkStreamGap {
+            volume_id: vid_on,
+            generation: gen_after,
+        },
+        now + Duration::from_secs(301),
+    );
+    assert_eq!(task_kinds(&gap_after), ["scan"]);
+}
+
+#[test]
+fn system_did_wake_reattaches_network_stream_preserving_observed_and_unmount_resets_it() {
+    let now = Instant::now();
+    let cfg = pure_network_config(true);
+    let slot = VolumeSlot {
+        attached_stream: Some(1),
+        network_live_events_observed: true,
+        stream_unavailable: true,
+        ..pure_cached_network_slot(&cfg)
+    };
+    let mounts = [base_mounts(), vec![pure_network_mount()]].concat();
+    let mut inner = pure_inner(cfg, vec![slot]);
+
+    // Wake reattaches network stream, clears stream_unavailable, and preserves observed state
+    let wake_fx = pure_transition(&mut inner, SlotEvent::SystemDidWake, &mounts, now).effects;
+    assert_eq!(task_kinds(&wake_fx), ["attach"]);
+    assert!(!inner.slots[0].stream_unavailable);
+    assert!(inner.slots[0].network_live_events_observed);
+    assert_eq!(
+        inner.slots[0].network_live_watch_state(&inner.config.index),
+        NetworkLiveWatchState::Active
+    );
+
+    // WillUnmount -> goes offline & resets network_live_events_observed
+    let unmount_fx = pure_transition(
+        &mut inner,
+        SlotEvent::WillUnmount {
+            mount_path: Path::new("/Volumes/NAS"),
+        },
+        &mounts,
+        now,
+    )
+    .effects;
+    assert!(unmount_fx.notify.is_some());
+    assert_eq!(inner.slots[0].state, VolumeState::Offline);
+    assert!(!inner.slots[0].network_live_events_observed);
+    assert_eq!(
+        inner.slots[0].network_live_watch_state(&inner.config.index),
+        NetworkLiveWatchState::Disabled
+    );
+}
+
+#[test]
+fn network_live_watch_disabled_in_initial_scan_confirm_and_stream_unavailable_cleans_up() {
+    let now = Instant::now();
+    let cfg = pure_network_config(true);
+    let mut slot = pure_cached_network_slot(&cfg);
+    slot.state = VolumeState::NeedsConfirmation;
+    slot.pending_confirm_reason = Some(VolumeConfirmReason::InitialScan);
+    assert_eq!(
+        slot.network_live_watch_state(&cfg.index),
+        NetworkLiveWatchState::Disabled,
+        "InitialScan without live stream must not report Listening"
+    );
+
+    // Online + live events observed, then StreamUnavailable arrives -> resets observed & stream
+    let online_slot = VolumeSlot {
+        attached_stream: Some(1),
+        network_live_events_observed: true,
+        ..pure_cached_network_slot(&cfg)
+    };
+    let vid = online_slot.volume_id.clone();
+    let mut inner = pure_inner(cfg, vec![online_slot]);
+    let fx = pure_complete(
+        &mut inner,
+        WorkerEvent::StreamUnavailable {
+            volume_id: vid,
+            generation: 1,
+            journal_uuid: None,
+            persist_manifest: false,
+        },
+        now,
+    );
+    assert!(fx.notify.is_some());
+    assert!(inner.slots[0].stream_unavailable);
+    assert!(inner.slots[0].attached_stream.is_none());
+    assert!(!inner.slots[0].network_live_events_observed);
+    assert_eq!(
+        inner.slots[0].network_live_watch_state(&inner.config.index),
+        NetworkLiveWatchState::Disabled
+    );
+}
+
+#[test]
+fn worker_queue_enqueue_preserves_network_scan_capture_on_redundant_attach() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let Some(stream) = fsevents::watch_network(&root, false, tx) else {
+        return;
+    };
+    let queue = WorkerQueue::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let store = IndexStore::new();
+    let snap = VolumeScopeSnapshot::from_config(&AppConfig::default(), &root, &root);
+
+    let first = WorkerTask::AttachStream(AttachStreamJob {
+        volume_id: "vol-net".into(),
+        generation: 3,
+        kind: VolumeKind::Network,
+        mount_root: root.clone(),
+        subpath: String::new(),
+        fstype: "smbfs".into(),
+        active_path: root.clone(),
+        since_event_id: None,
+        stored_journal_uuid: None,
+        require_journal_verify: false,
+        target_snapshot: snap.clone(),
+        cancel: Arc::clone(&cancel),
+        store: store.clone(),
+        network_capture: Some(NetworkScanCapture {
+            stream,
+            rx,
+            dirty_dirs: vec![root.join("Sub")],
+            overflowed: true,
+        }),
+    });
+    queue.enqueue(first);
+
+    let redundant = WorkerTask::AttachStream(AttachStreamJob {
+        volume_id: "vol-net".into(),
+        generation: 3,
+        kind: VolumeKind::Network,
+        mount_root: root.clone(),
+        subpath: String::new(),
+        fstype: "smbfs".into(),
+        active_path: root.clone(),
+        since_event_id: None,
+        stored_journal_uuid: None,
+        require_journal_verify: false,
+        target_snapshot: snap,
+        cancel,
+        store,
+        network_capture: None,
+    });
+    queue.enqueue(redundant);
+
+    let state = queue.state.lock();
+    assert_eq!(state.queue.len(), 1);
+    match &state.queue[0] {
+        WorkerTask::AttachStream(job) => {
+            let cap = job.network_capture.as_ref().expect("capture must be preserved");
+            assert_eq!(cap.dirty_dirs, vec![root.join("Sub")]);
+            assert!(cap.overflowed);
+        }
+        _ => panic!("expected AttachStream"),
+    }
+    drop(state);
+    queue.shutdown();
 }

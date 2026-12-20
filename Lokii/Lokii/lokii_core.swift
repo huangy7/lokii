@@ -928,6 +928,12 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func isScanning()  -> Bool
     
     /**
+     * Notify the coordinator that macOS woke from sleep so network volume
+     * live-watch streams can reattach over reconnected sessions.
+     */
+    func notifySystemDidWake() 
+    
+    /**
      * Notify the coordinator that `mount_path` finished unmounting.
      */
     func notifyVolumeDidUnmount(mountPath: String) 
@@ -1231,6 +1237,16 @@ open func isScanning() -> Bool  {
     uniffi_lokii_core_fn_method_lokiicore_is_scanning(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Notify the coordinator that macOS woke from sleep so network volume
+     * live-watch streams can reattach over reconnected sessions.
+     */
+open func notifySystemDidWake()  {try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_notify_system_did_wake(self.uniffiClonePointer(),$0
+    )
+}
 }
     
     /**
@@ -1726,13 +1742,14 @@ public struct FfiIndexConfig {
     public var excludeSensitive: Bool
     public var sensitiveNames: [String]
     public var maxResults: UInt64
+    public var networkLiveWatch: Bool
     public var networkRescanEnabled: Bool
     public var networkRescanMinutes: UInt64
     public var serialScanPaths: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(indexPaths: [String], indexApps: Bool, exclude: [String], excludeGlobs: [String], excludePaths: [String], includeHidden: Bool, excludeSensitive: Bool, sensitiveNames: [String], maxResults: UInt64, networkRescanEnabled: Bool, networkRescanMinutes: UInt64, serialScanPaths: [String]) {
+    public init(indexPaths: [String], indexApps: Bool, exclude: [String], excludeGlobs: [String], excludePaths: [String], includeHidden: Bool, excludeSensitive: Bool, sensitiveNames: [String], maxResults: UInt64, networkLiveWatch: Bool, networkRescanEnabled: Bool, networkRescanMinutes: UInt64, serialScanPaths: [String]) {
         self.indexPaths = indexPaths
         self.indexApps = indexApps
         self.exclude = exclude
@@ -1742,6 +1759,7 @@ public struct FfiIndexConfig {
         self.excludeSensitive = excludeSensitive
         self.sensitiveNames = sensitiveNames
         self.maxResults = maxResults
+        self.networkLiveWatch = networkLiveWatch
         self.networkRescanEnabled = networkRescanEnabled
         self.networkRescanMinutes = networkRescanMinutes
         self.serialScanPaths = serialScanPaths
@@ -1782,6 +1800,9 @@ extension FfiIndexConfig: Equatable, Hashable {
         if lhs.maxResults != rhs.maxResults {
             return false
         }
+        if lhs.networkLiveWatch != rhs.networkLiveWatch {
+            return false
+        }
         if lhs.networkRescanEnabled != rhs.networkRescanEnabled {
             return false
         }
@@ -1804,6 +1825,7 @@ extension FfiIndexConfig: Equatable, Hashable {
         hasher.combine(excludeSensitive)
         hasher.combine(sensitiveNames)
         hasher.combine(maxResults)
+        hasher.combine(networkLiveWatch)
         hasher.combine(networkRescanEnabled)
         hasher.combine(networkRescanMinutes)
         hasher.combine(serialScanPaths)
@@ -1828,6 +1850,7 @@ public struct FfiConverterTypeFfiIndexConfig: FfiConverterRustBuffer {
                 excludeSensitive: FfiConverterBool.read(from: &buf), 
                 sensitiveNames: FfiConverterSequenceString.read(from: &buf), 
                 maxResults: FfiConverterUInt64.read(from: &buf), 
+                networkLiveWatch: FfiConverterBool.read(from: &buf), 
                 networkRescanEnabled: FfiConverterBool.read(from: &buf), 
                 networkRescanMinutes: FfiConverterUInt64.read(from: &buf), 
                 serialScanPaths: FfiConverterSequenceString.read(from: &buf)
@@ -1844,6 +1867,7 @@ public struct FfiConverterTypeFfiIndexConfig: FfiConverterRustBuffer {
         FfiConverterBool.write(value.excludeSensitive, into: &buf)
         FfiConverterSequenceString.write(value.sensitiveNames, into: &buf)
         FfiConverterUInt64.write(value.maxResults, into: &buf)
+        FfiConverterBool.write(value.networkLiveWatch, into: &buf)
         FfiConverterBool.write(value.networkRescanEnabled, into: &buf)
         FfiConverterUInt64.write(value.networkRescanMinutes, into: &buf)
         FfiConverterSequenceString.write(value.serialScanPaths, into: &buf)
@@ -3213,10 +3237,11 @@ public struct FfiVolumeStatus {
     public var scannedCount: UInt64
     public var supportsPersistentJournal: Bool
     public var updateMode: FfiVolumeUpdateMode
+    public var networkLiveWatchState: FfiNetworkLiveWatchState
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(volumeId: String, configuredPath: String, activePath: String?, displayName: String, kind: String, state: FfiVolumeState, entryCount: UInt64, lastSyncAt: UInt64?, isRemounted: Bool, hasCache: Bool, confirmReason: FfiVolumeConfirmReason?, scannedCount: UInt64, supportsPersistentJournal: Bool, updateMode: FfiVolumeUpdateMode) {
+    public init(volumeId: String, configuredPath: String, activePath: String?, displayName: String, kind: String, state: FfiVolumeState, entryCount: UInt64, lastSyncAt: UInt64?, isRemounted: Bool, hasCache: Bool, confirmReason: FfiVolumeConfirmReason?, scannedCount: UInt64, supportsPersistentJournal: Bool, updateMode: FfiVolumeUpdateMode, networkLiveWatchState: FfiNetworkLiveWatchState) {
         self.volumeId = volumeId
         self.configuredPath = configuredPath
         self.activePath = activePath
@@ -3231,6 +3256,7 @@ public struct FfiVolumeStatus {
         self.scannedCount = scannedCount
         self.supportsPersistentJournal = supportsPersistentJournal
         self.updateMode = updateMode
+        self.networkLiveWatchState = networkLiveWatchState
     }
 }
 
@@ -3283,6 +3309,9 @@ extension FfiVolumeStatus: Equatable, Hashable {
         if lhs.updateMode != rhs.updateMode {
             return false
         }
+        if lhs.networkLiveWatchState != rhs.networkLiveWatchState {
+            return false
+        }
         return true
     }
 
@@ -3301,6 +3330,7 @@ extension FfiVolumeStatus: Equatable, Hashable {
         hasher.combine(scannedCount)
         hasher.combine(supportsPersistentJournal)
         hasher.combine(updateMode)
+        hasher.combine(networkLiveWatchState)
     }
 }
 
@@ -3326,7 +3356,8 @@ public struct FfiConverterTypeFfiVolumeStatus: FfiConverterRustBuffer {
                 confirmReason: FfiConverterOptionTypeFfiVolumeConfirmReason.read(from: &buf), 
                 scannedCount: FfiConverterUInt64.read(from: &buf), 
                 supportsPersistentJournal: FfiConverterBool.read(from: &buf), 
-                updateMode: FfiConverterTypeFfiVolumeUpdateMode.read(from: &buf)
+                updateMode: FfiConverterTypeFfiVolumeUpdateMode.read(from: &buf), 
+                networkLiveWatchState: FfiConverterTypeFfiNetworkLiveWatchState.read(from: &buf)
         )
     }
 
@@ -3345,6 +3376,7 @@ public struct FfiConverterTypeFfiVolumeStatus: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.scannedCount, into: &buf)
         FfiConverterBool.write(value.supportsPersistentJournal, into: &buf)
         FfiConverterTypeFfiVolumeUpdateMode.write(value.updateMode, into: &buf)
+        FfiConverterTypeFfiNetworkLiveWatchState.write(value.networkLiveWatchState, into: &buf)
     }
 }
 
@@ -3841,6 +3873,83 @@ public func FfiConverterTypeFfiManualUpdateReason_lower(_ value: FfiManualUpdate
 
 
 extension FfiManualUpdateReason: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum FfiNetworkLiveWatchState {
+    
+    case disabled
+    case listening
+    case active
+}
+
+
+#if compiler(>=6)
+extension FfiNetworkLiveWatchState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiNetworkLiveWatchState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiNetworkLiveWatchState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiNetworkLiveWatchState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .disabled
+        
+        case 2: return .listening
+        
+        case 3: return .active
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiNetworkLiveWatchState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .disabled:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .listening:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .active:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNetworkLiveWatchState_lift(_ buf: RustBuffer) throws -> FfiNetworkLiveWatchState {
+    return try FfiConverterTypeFfiNetworkLiveWatchState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNetworkLiveWatchState_lower(_ value: FfiNetworkLiveWatchState) -> RustBuffer {
+    return FfiConverterTypeFfiNetworkLiveWatchState.lower(value)
+}
+
+
+extension FfiNetworkLiveWatchState: Equatable, Hashable {}
 
 
 
@@ -5087,6 +5196,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_is_scanning() != 16523) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_lokiicore_notify_system_did_wake() != 46059) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_notify_volume_did_unmount() != 43716) {

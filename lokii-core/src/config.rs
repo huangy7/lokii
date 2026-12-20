@@ -128,6 +128,8 @@ pub struct IndexConfig {
     pub sensitive_names: Vec<String>,
     /// Maximum number of search results to return.
     pub max_results: usize,
+    /// 是否为已挂载网络卷启用实时 macOS FSEvents 监听；默认开启，可在不唤醒休眠硬盘或全量重扫的前提下即时捕获本机写入与支持变更通知的 NAS 远端改动。
+    pub network_live_watch: bool,
     /// 是否按设定间隔自动重扫在线网络卷；默认关闭以避免周期唤醒休眠中的 NAS 硬盘。
     pub network_rescan_enabled: bool,
     /// 开启自动重扫后，非本地卷（网络共享等）上的索引根每隔多少分钟整棵重扫一次；FSEvents 看不到远端改动。
@@ -242,6 +244,7 @@ struct IndexConfigWire {
     exclude_sensitive: bool,
     sensitive_names: Vec<String>,
     max_results: usize,
+    network_live_watch: Option<bool>,
     network_rescan_enabled: Option<bool>,
     network_rescan_minutes: Option<u64>,
     serial_scan_paths: Vec<String>,
@@ -261,6 +264,7 @@ impl Default for IndexConfigWire {
             exclude_sensitive: defaults.exclude_sensitive,
             sensitive_names: defaults.sensitive_names,
             max_results: defaults.max_results,
+            network_live_watch: None,
             network_rescan_enabled: None,
             network_rescan_minutes: None,
             serial_scan_paths: defaults.serial_scan_paths,
@@ -298,6 +302,9 @@ impl From<IndexConfigWire> for IndexConfig {
             exclude_sensitive: wire.exclude_sensitive,
             sensitive_names: wire.sensitive_names,
             max_results: wire.max_results,
+            network_live_watch: wire
+                .network_live_watch
+                .unwrap_or(defaults.network_live_watch),
             network_rescan_enabled,
             network_rescan_minutes,
             serial_scan_paths: wire.serial_scan_paths,
@@ -393,6 +400,7 @@ impl Default for IndexConfig {
                 ".msmtprc".to_string(),
             ],
             max_results: 500,
+            network_live_watch: true,
             network_rescan_enabled: false,
             network_rescan_minutes: 1440,
             serial_scan_paths: Vec::new(),
@@ -645,7 +653,10 @@ sensitive_names = [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-stor
 # 搜索结果最大返回数量
 max_results = 500
 
-# 是否按设定间隔自动重扫在线网络卷（网络共享无法实时感知远端改动；默认关闭以避免唤醒休眠中的 NAS 硬盘）
+# 是否为已挂载网络卷启用实时文件事件监听（默认开启；即时捕获本机写入及支持 SMB 目录变更通知的 NAS 远端改动）
+network_live_watch = true
+
+# 是否按设定间隔自动重扫在线网络卷（不支持远端通知的服务端可开启兜底；默认关闭以避免唤醒休眠中的 NAS 硬盘）
 network_rescan_enabled = false
 
 # 开启自动重扫后，在线网络卷的重扫间隔（分钟，默认 1440 即 24 小时）
@@ -1134,6 +1145,7 @@ toggle_window = "Cmd+Alt+F"
         assert!(config.exclude_sensitive);
         assert!(config.sensitive_names.contains(&".ssh".to_string()));
         assert_eq!(config.max_results, 500);
+        assert!(config.network_live_watch);
         assert!(!config.network_rescan_enabled);
         assert_eq!(config.network_rescan_minutes, 1440);
 
@@ -1143,6 +1155,7 @@ toggle_window = "Cmd+Alt+F"
         assert!(parsed_default.index.exclude.contains(&".DS_Store".to_string()));
         assert!(parsed_default.index.sensitive_names.contains(&".ssh".to_string()));
         assert!(!parsed_default.index.exclude.contains(&".nox".to_string()));
+        assert!(parsed_default.index.network_live_watch);
         assert!(!parsed_default.index.network_rescan_enabled);
         assert_eq!(parsed_default.index.network_rescan_minutes, 1440);
     }
@@ -1198,10 +1211,19 @@ volume_rescan = [
 
     #[test]
     fn test_network_rescan_config_backward_compatibility() {
-        // 缺失新旧字段时回退默认：关闭且默认间隔 24 小时
+        // 缺失新旧字段时回退默认：实时监听默认开启，定时重扫关闭且默认间隔 24 小时
         let empty: IndexConfig = toml::from_str("").expect("parse empty index");
+        assert!(empty.network_live_watch);
         assert!(!empty.network_rescan_enabled);
         assert_eq!(empty.network_rescan_minutes, 1440);
+
+        let disabled_watch: IndexConfig =
+            serde_json::from_str(r#"{"network_live_watch":false}"#).expect("parse disabled live watch");
+        assert!(!disabled_watch.network_live_watch);
+        let toml_disabled = toml::to_string(&disabled_watch).expect("serialize disabled watch");
+        assert!(toml_disabled.contains("network_live_watch = false"));
+        let reparsed_watch: IndexConfig = toml::from_str(&toml_disabled).expect("reparse disabled watch");
+        assert!(!reparsed_watch.network_live_watch);
 
         // 遗留配置以 0 表示关闭：映射为关闭并回填 1440，避免再次开启时出现 0 分钟无效间隔
         let legacy_off: IndexConfig =
@@ -1363,6 +1385,7 @@ max_results = 200
         assert!(DEFAULT_CONFIG_TOML.contains("hide_on_blur = true"));
         assert!(DEFAULT_CONFIG_TOML.contains("remember_position = false"));
         assert!(DEFAULT_CONFIG_TOML.contains("max_results = 500"));
+        assert!(DEFAULT_CONFIG_TOML.contains("network_live_watch = true"));
         assert!(DEFAULT_CONFIG_TOML.contains("network_rescan_enabled = false"));
         assert!(DEFAULT_CONFIG_TOML.contains("network_rescan_minutes = 1440"));
     }

@@ -25,6 +25,16 @@ pub struct VolumeStatusInfo {
     pub scanned_count: u64,
     pub supports_persistent_journal: bool,
     pub update_mode: VolumeUpdateMode,
+    pub network_live_watch_state: NetworkLiveWatchState,
+}
+
+/// 网络卷实时事件监听在当前挂载会话内的状态：
+/// `Disabled`（开关关闭、流不可用或卷未在线）、`Listening`（已挂接路径流等待通知）、`Active`（当前挂载会话已实际收到变更事件）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkLiveWatchState {
+    Disabled,
+    Listening,
+    Active,
 }
 
 /// 卷内容如何保持最新。`explicit` 表示用户已为该卷单独设置过重扫方式（而非跟随全局默认）。
@@ -138,6 +148,8 @@ pub(in crate::volume_manager) struct VolumeSlot {
     pub(in crate::volume_manager) attached_stream: Option<u64>,
     /// 本地卷最近一次挂接事件流因缺少事件日志而失败：只能靠定时或手动重扫更新
     pub(in crate::volume_manager) stream_unavailable: bool,
+    /// 当前挂载会话内，网络卷是否已实际通过实时事件流收到并处理过文件系统通知
+    pub(in crate::volume_manager) network_live_events_observed: bool,
     pub(in crate::volume_manager) last_rescan_triggered: Option<Instant>,
     /// 最近一次扫描耗时，用于对慢速网络卷做周期重扫自适应冷却，防止扫完立刻再扫
     pub(in crate::volume_manager) last_scan_duration: Option<Duration>,
@@ -193,6 +205,7 @@ impl VolumeSlot {
             store,
             attached_stream: None,
             stream_unavailable: false,
+            network_live_events_observed: false,
             last_rescan_triggered: None,
             last_scan_duration: None,
             next_reconnect_retry: None,
@@ -260,6 +273,36 @@ impl VolumeSlot {
         }
     }
 
+    /// 卷当前配置是否允许挂接实时事件流：本地外置卷始终支持，网络卷跟随 `network_live_watch` 开关。
+    pub(in crate::volume_manager) fn supports_live_stream(
+        &self,
+        index: &crate::config::IndexConfig,
+    ) -> bool {
+        match self.kind {
+            VolumeKind::LocalExternal => true,
+            VolumeKind::Network => index.network_live_watch,
+        }
+    }
+
+    /// 计算网络卷当前实时监听状态的公开快照。
+    pub(in crate::volume_manager) fn network_live_watch_state(
+        &self,
+        index: &crate::config::IndexConfig,
+    ) -> NetworkLiveWatchState {
+        if self.kind != VolumeKind::Network
+            || !index.network_live_watch
+            || self.stream_unavailable
+            || !self.live_stream_allowed()
+        {
+            return NetworkLiveWatchState::Disabled;
+        }
+        if self.network_live_events_observed {
+            NetworkLiveWatchState::Active
+        } else {
+            NetworkLiveWatchState::Listening
+        }
+    }
+
     /// 卷是否只能靠重扫保持最新（网络共享，或挂不上事件流的本地卷）
     pub(in crate::volume_manager) fn needs_rescan_for_updates(&self) -> bool {
         self.kind == VolumeKind::Network || self.stream_unavailable
@@ -314,6 +357,7 @@ impl VolumeSlot {
             supports_persistent_journal: self.kind == VolumeKind::LocalExternal
                 && fstype_supports_persistent_fsevents_journal(&self.fstype),
             update_mode: self.update_mode(index),
+            network_live_watch_state: self.network_live_watch_state(index),
         }
     }
 
@@ -397,8 +441,18 @@ pub(in crate::volume_manager) struct ScanJob {
     pub(in crate::volume_manager) serial_scan_required: bool,
     /// 设备节点名；是否机械硬盘需查询 IOKit，留到 worker 线程中判定，不在协调器锁内阻塞
     pub(in crate::volume_manager) device_name: String,
+    /// 网络卷扫描期间同步开启的 FSEvents 监听与脏目录捕获窗口，供扫描提交后无缝交接给实时流
+    pub(in crate::volume_manager) network_live_watch: bool,
     pub(in crate::volume_manager) scanned_count: Arc<AtomicU64>,
     pub(in crate::volume_manager) cancel: Arc<AtomicBool>,
+}
+
+/// 网络卷全量扫描窗口期间预先开启的路径事件流与已捕获的脏目录队列。
+pub(in crate::volume_manager) struct NetworkScanCapture {
+    pub(in crate::volume_manager) stream: fsevents::Stream,
+    pub(in crate::volume_manager) rx: mpsc::Receiver<Vec<fsevents::Event>>,
+    pub(in crate::volume_manager) dirty_dirs: Vec<PathBuf>,
+    pub(in crate::volume_manager) overflowed: bool,
 }
 
 impl ScanJob {
@@ -411,6 +465,7 @@ impl ScanJob {
 pub(in crate::volume_manager) struct AttachStreamJob {
     pub(in crate::volume_manager) volume_id: String,
     pub(in crate::volume_manager) generation: u64,
+    pub(in crate::volume_manager) kind: VolumeKind,
     pub(in crate::volume_manager) mount_root: PathBuf,
     pub(in crate::volume_manager) subpath: String,
     pub(in crate::volume_manager) fstype: String,
@@ -421,6 +476,7 @@ pub(in crate::volume_manager) struct AttachStreamJob {
     pub(in crate::volume_manager) target_snapshot: VolumeScopeSnapshot,
     pub(in crate::volume_manager) cancel: Arc<AtomicBool>,
     pub(in crate::volume_manager) store: IndexStore,
+    pub(in crate::volume_manager) network_capture: Option<NetworkScanCapture>,
 }
 
 

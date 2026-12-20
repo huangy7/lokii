@@ -7,6 +7,54 @@ use crate::string_pool::StringPool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryId(pub usize);
 
+/// 指定目录下单个直接子项的轻量快照，供网络卷浅层目录差量对账使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectChildSnapshot {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: u64,
+}
+
+fn normalize_parent_prefix(dir: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if dir.is_empty() {
+        return None;
+    }
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Some(std::borrow::Cow::Borrowed("/"))
+    } else {
+        Some(std::borrow::Cow::Owned(format!("{trimmed}/")))
+    }
+}
+
+fn strip_dir_trailing_slash(prefix: &str) -> String {
+    if prefix == "/" {
+        "/".to_string()
+    } else {
+        prefix.trim_end_matches('/').to_owned()
+    }
+}
+
+fn dir_prefix_eq_case_insensitive(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+fn record_ci_dir_candidate(matched: &mut Option<String>, candidate: String) -> bool {
+    match matched.as_deref() {
+        None => {
+            *matched = Some(candidate);
+            true
+        }
+        Some(prev) if prev == candidate => true,
+        Some(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexError {
     IdOverflow,
@@ -3948,6 +3996,127 @@ impl HeapIndex {
         self.parents.find(&format!("{dir}/")).is_some()
     }
 
+    /// 获取目录下当前索引的全部直接子项快照，不含更深层后代。
+    /// 目录未命中且无原始路径记录时直接返回空集合，不触发惰性 `ParentCsr` 构建。
+    pub fn direct_children(&self, dir: &str) -> Vec<DirectChildSnapshot> {
+        let Some(prefix) = normalize_parent_prefix(dir) else {
+            return Vec::new();
+        };
+        let pid = self.parents.find(prefix.as_ref());
+        let has_raw = self.raw_paths.len() > 0;
+        if pid.is_none() && !has_raw {
+            return Vec::new();
+        }
+        let pcsr = self.parent_csr();
+        let mut out = Vec::new();
+        if let Some(pid) = pid {
+            let (base_s, ov_s) = pcsr.parent_slices(pid);
+            out.reserve(base_s.len() + ov_s.len());
+            for &ord in base_s.iter().chain(ov_s.iter()) {
+                let Some(record) = self.records.get(ord as usize) else {
+                    continue;
+                };
+                if record.is_tombstone() || record.raw_path || record.path != pid {
+                    continue;
+                }
+                let Some(name) = self.names.get(record.name) else {
+                    continue;
+                };
+                out.push(DirectChildSnapshot {
+                    name: name.to_owned(),
+                    is_dir: record.is_dir,
+                    size: record.size,
+                    modified: record.modified,
+                });
+            }
+        }
+        if has_raw {
+            let prefix_ref = prefix.as_ref();
+            for &ord in &pcsr.raw_path_ordinals {
+                let Some(record) = self.records.get(ord as usize) else {
+                    continue;
+                };
+                if record.is_tombstone() || !record.raw_path {
+                    continue;
+                }
+                let Some(raw) = self.raw_paths.get(record.path) else {
+                    continue;
+                };
+                let (p, n) = split_path(raw);
+                if p == prefix_ref && !n.is_empty() {
+                    out.push(DirectChildSnapshot {
+                        name: n.to_owned(),
+                        is_dir: record.is_dir,
+                        size: record.size,
+                        modified: record.modified,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// 解析索引中与 `dir` 大小写无关等价的唯一规范目录路径（不含末尾 `/`；根目录为 `"/"`）。
+    ///
+    /// 先走 O(深度) 精确匹配；未命中时退化为折叠目录树定位。若索引中同时存在两个仅大小写不同的目录，
+    /// 视为大小写敏感文件系统上的歧义场景并返回 `None`。
+    pub fn resolve_dir_path_ci(&self, dir: &str) -> Option<String> {
+        let prefix = normalize_parent_prefix(dir)?;
+        let prefix_ref = prefix.as_ref();
+        if self.parents.find(prefix_ref).is_some() {
+            return Some(strip_dir_trailing_slash(prefix_ref));
+        }
+
+        let mut matched: Option<String> = None;
+        if prefix_ref != "/" {
+            let folded = crate::cjk::fold_str(prefix_ref);
+            let ranges = self.parents.find_subtree_ranges_folded(&folded);
+            if !ranges.is_empty() {
+                let dfs = self.parents.dfs_index();
+                let mut buf = String::with_capacity(prefix_ref.len());
+                for range in ranges {
+                    let Some(&pid) = dfs.dfs_order.get(range.dfs_start as usize) else {
+                        continue;
+                    };
+                    if self.parents.ref_count(pid) == 0 {
+                        continue;
+                    }
+                    buf.clear();
+                    self.parents.format_into(pid, &mut buf);
+                    if dir_prefix_eq_case_insensitive(&buf, prefix_ref)
+                        && !record_ci_dir_candidate(&mut matched, buf.clone())
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if self.raw_paths.len() > 0 {
+            let pcsr = self.parent_csr();
+            for &ord in &pcsr.raw_path_ordinals {
+                let Some(record) = self.records.get(ord as usize) else {
+                    continue;
+                };
+                if record.is_tombstone() || !record.raw_path {
+                    continue;
+                }
+                let Some(raw) = self.raw_paths.get(record.path) else {
+                    continue;
+                };
+                let (p, n) = split_path(raw);
+                if !n.is_empty()
+                    && dir_prefix_eq_case_insensitive(p, prefix_ref)
+                    && !record_ci_dir_candidate(&mut matched, p.to_owned())
+                {
+                    return None;
+                }
+            }
+        }
+
+        matched.map(|m| strip_dir_trailing_slash(&m))
+    }
+
     pub fn pool_counts(&self) -> (usize, usize, usize, usize) {
         (
             self.names.len(),
@@ -5271,6 +5440,153 @@ impl MmapV7State {
             }
         }
         self.delta_parents.find(&clean).is_some()
+    }
+
+    fn direct_children(&self, dir: &str) -> Vec<DirectChildSnapshot> {
+        let Some(prefix) = normalize_parent_prefix(dir) else {
+            return Vec::new();
+        };
+        let prefix_ref = prefix.as_ref();
+        let mut pids = [0u32; 2];
+        let mut pid_len = 0usize;
+        if let Some(pid) = self.base.dir_find_live(prefix_ref) {
+            if self.parent_ref_count(pid) > 0 {
+                pids[pid_len] = pid;
+                pid_len += 1;
+            }
+        }
+        if let Some(local) = self.delta_parents.find(prefix_ref) {
+            pids[pid_len] = self.base.dir_count() as u32 + local;
+            pid_len += 1;
+        }
+        let has_raw = self.base.raw_path_count() > 0 || self.delta_raw_paths.len() > 0;
+        if pid_len == 0 && !has_raw {
+            return Vec::new();
+        }
+        let pcsr = self.parent_csr();
+        let mut out = Vec::new();
+        for &pid in &pids[..pid_len] {
+            let (base_s, ov_s) = pcsr.parent_slices(pid);
+            out.reserve(base_s.len() + ov_s.len());
+            for &ord in base_s.iter().chain(ov_s.iter()) {
+                let ord_usize = ord as usize;
+                let Some(hot) = self.get_hot(ord_usize) else {
+                    continue;
+                };
+                if hot.raw_path || hot.path != pid {
+                    continue;
+                }
+                let Some(name) = self.name_text(hot.name) else {
+                    continue;
+                };
+                out.push(DirectChildSnapshot {
+                    name: name.to_owned(),
+                    is_dir: hot.is_dir,
+                    size: self.size(ord_usize),
+                    modified: self.modified(ord_usize),
+                });
+            }
+        }
+        if has_raw {
+            for &ord in &pcsr.raw_path_ordinals {
+                let ord_usize = ord as usize;
+                let Some(hot) = self.get_hot(ord_usize) else {
+                    continue;
+                };
+                if !hot.raw_path {
+                    continue;
+                }
+                let Some(raw) = self.raw_path_text(hot.path) else {
+                    continue;
+                };
+                let (p, n) = split_path(raw);
+                if p == prefix_ref && !n.is_empty() {
+                    out.push(DirectChildSnapshot {
+                        name: n.to_owned(),
+                        is_dir: hot.is_dir,
+                        size: self.size(ord_usize),
+                        modified: self.modified(ord_usize),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_dir_path_ci(&self, dir: &str) -> Option<String> {
+        let prefix = normalize_parent_prefix(dir)?;
+        let prefix_ref = prefix.as_ref();
+        if self
+            .base
+            .dir_find_live(prefix_ref)
+            .is_some_and(|pid| self.parent_ref_count(pid) > 0)
+            || self.delta_parents.find(prefix_ref).is_some()
+        {
+            return Some(strip_dir_trailing_slash(prefix_ref));
+        }
+
+        let mut matched: Option<String> = None;
+        if prefix_ref != "/" {
+            let folded = crate::cjk::fold_str(prefix_ref);
+            let mut buf = String::with_capacity(prefix_ref.len());
+            for range in self.base.dir_find_subtree_ranges_folded(&folded) {
+                let pid = range.dfs_start;
+                if self.parent_ref_count(pid) == 0 {
+                    continue;
+                }
+                buf.clear();
+                self.base.dir_format_node_into(pid, &mut buf);
+                if dir_prefix_eq_case_insensitive(&buf, prefix_ref)
+                    && !record_ci_dir_candidate(&mut matched, buf.clone())
+                {
+                    return None;
+                }
+            }
+            let delta_ranges = self.delta_parents.find_subtree_ranges_folded(&folded);
+            if !delta_ranges.is_empty() {
+                let dfs = self.delta_parents.dfs_index();
+                for range in delta_ranges {
+                    let Some(&local_pid) = dfs.dfs_order.get(range.dfs_start as usize) else {
+                        continue;
+                    };
+                    if self.delta_parents.ref_count(local_pid) == 0 {
+                        continue;
+                    }
+                    buf.clear();
+                    self.delta_parents.format_into(local_pid, &mut buf);
+                    if dir_prefix_eq_case_insensitive(&buf, prefix_ref)
+                        && !record_ci_dir_candidate(&mut matched, buf.clone())
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if self.base.raw_path_count() > 0 || self.delta_raw_paths.len() > 0 {
+            let pcsr = self.parent_csr();
+            for &ord in &pcsr.raw_path_ordinals {
+                let ord_usize = ord as usize;
+                let Some(hot) = self.get_hot(ord_usize) else {
+                    continue;
+                };
+                if !hot.raw_path {
+                    continue;
+                }
+                let Some(raw) = self.raw_path_text(hot.path) else {
+                    continue;
+                };
+                let (p, n) = split_path(raw);
+                if !n.is_empty()
+                    && dir_prefix_eq_case_insensitive(p, prefix_ref)
+                    && !record_ci_dir_candidate(&mut matched, p.to_owned())
+                {
+                    return None;
+                }
+            }
+        }
+
+        matched.map(|m| strip_dir_trailing_slash(&m))
     }
 
     fn pool_counts(&self) -> (usize, usize, usize, usize) {
@@ -6703,6 +7019,20 @@ impl CompactIndex {
         }
     }
 
+    pub fn direct_children(&self, dir: &str) -> Vec<DirectChildSnapshot> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.direct_children(dir),
+            IndexBacking::MmapV7(s) => s.direct_children(dir),
+        }
+    }
+
+    pub fn resolve_dir_path_ci(&self, dir: &str) -> Option<String> {
+        match &self.backing {
+            IndexBacking::Heap(h) => h.resolve_dir_path_ci(dir),
+            IndexBacking::MmapV7(s) => s.resolve_dir_path_ci(dir),
+        }
+    }
+
     pub fn pool_counts(&self) -> (usize, usize, usize, usize) {
         match &self.backing {
             IndexBacking::Heap(h) => h.pool_counts(),
@@ -7829,5 +8159,201 @@ mod tests {
         assert_eq!(index.len(), 10_000);
         assert_eq!(index.records().len(), 10_000);
         index.validate().unwrap();
+    }
+
+    #[test]
+    fn direct_children_works_on_heap_and_mmap_v7_including_delta_mutations() {
+        let make = |name: &str, path: &str, is_dir: bool, size: u64, modified: u64| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            size,
+            modified,
+            created_at: 10,
+            extension: String::new(),
+        };
+
+        let entries = vec![
+            make("top.txt", "/top.txt", false, 5, 50),
+            make("NAS", "/Volumes/NAS", true, 0, 100),
+            make("a.txt", "/Volumes/NAS/a.txt", false, 111, 200),
+            make("sub", "/Volumes/NAS/sub", true, 0, 300),
+            make("deep.txt", "/Volumes/NAS/sub/deep.txt", false, 999, 400),
+            make("nested", "/Volumes/NAS/sub/nested", true, 0, 500),
+            make("leaf.txt", "/Volumes/NAS/sub/nested/leaf.txt", false, 7, 600),
+        ];
+
+        let sort_children = |mut v: Vec<DirectChildSnapshot>| {
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v
+        };
+
+        let mut heap = CompactIndex::from_entries(entries).unwrap();
+        let expected_nas = vec![
+            DirectChildSnapshot {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: 111,
+                modified: 200,
+            },
+            DirectChildSnapshot {
+                name: "sub".into(),
+                is_dir: true,
+                size: 0,
+                modified: 300,
+            },
+        ];
+        assert_eq!(sort_children(heap.direct_children("/Volumes/NAS")), expected_nas);
+        assert_eq!(sort_children(heap.direct_children("/Volumes/NAS/")), expected_nas);
+        assert!(heap.direct_children("/Volumes/Missing").is_empty());
+        assert!(heap.direct_children("").is_empty());
+        assert_eq!(
+            heap.direct_children("/"),
+            vec![DirectChildSnapshot {
+                name: "top.txt".into(),
+                is_dir: false,
+                size: 5,
+                modified: 50,
+            }]
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("direct_children.v7.cache");
+        crate::cache::save_compact(&heap, None, &cache_path).unwrap();
+        let (mut mmap, _) = crate::cache::load_compact(&cache_path).unwrap();
+        assert!(mmap.is_mmap_v7());
+
+        assert_eq!(sort_children(mmap.direct_children("/Volumes/NAS")), expected_nas);
+        assert_eq!(sort_children(mmap.direct_children("/Volumes/NAS/")), expected_nas);
+        assert_eq!(
+            sort_children(mmap.direct_children("/Volumes/NAS/sub")),
+            vec![
+                DirectChildSnapshot {
+                    name: "deep.txt".into(),
+                    is_dir: false,
+                    size: 999,
+                    modified: 400,
+                },
+                DirectChildSnapshot {
+                    name: "nested".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified: 500,
+                },
+            ]
+        );
+        assert_eq!(
+            mmap.direct_children("/"),
+            vec![DirectChildSnapshot {
+                name: "top.txt".into(),
+                is_dir: false,
+                size: 5,
+                modified: 50,
+            }]
+        );
+        assert!(mmap.direct_children("/Volumes/Missing").is_empty());
+
+        // Exercise delta additions, metadata overwrite, and tombstone on both Heap and MmapV7
+        let delta_adds = vec![
+            make("a.txt", "/Volumes/NAS/a.txt", false, 222, 250),
+            make("b.txt", "/Volumes/NAS/b.txt", false, 333, 260),
+            make("fresh_dir", "/Volumes/NAS/fresh_dir", true, 0, 270),
+            make("in_fresh.txt", "/Volumes/NAS/fresh_dir/in_fresh.txt", false, 1, 271),
+        ];
+        heap.apply_event_batch(&[], &[], &["/Volumes/NAS/sub".into()], delta_adds.clone())
+            .unwrap();
+        mmap.apply_event_batch(&[], &[], &["/Volumes/NAS/sub".into()], delta_adds)
+            .unwrap();
+
+        let expected_after = vec![
+            DirectChildSnapshot {
+                name: "a.txt".into(),
+                is_dir: false,
+                size: 222,
+                modified: 250,
+            },
+            DirectChildSnapshot {
+                name: "b.txt".into(),
+                is_dir: false,
+                size: 333,
+                modified: 260,
+            },
+            DirectChildSnapshot {
+                name: "fresh_dir".into(),
+                is_dir: true,
+                size: 0,
+                modified: 270,
+            },
+        ];
+        assert_eq!(sort_children(heap.direct_children("/Volumes/NAS")), expected_after);
+        assert_eq!(sort_children(mmap.direct_children("/Volumes/NAS")), expected_after);
+        assert!(heap.direct_children("/Volumes/NAS/sub").is_empty());
+        assert!(mmap.direct_children("/Volumes/NAS/sub").is_empty());
+    }
+
+    #[test]
+    fn resolve_dir_path_ci_handles_exact_folded_delta_and_ambiguous_casings() {
+        let make = |name: &str, path: &str, is_dir: bool| FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            size: if is_dir { 0 } else { 10 },
+            modified: 100,
+            created_at: 10,
+            extension: String::new(),
+        };
+
+        let entries = vec![
+            make("nas", "/Volumes/nas", true),
+            make("Music", "/Volumes/nas/Music", true),
+            make("track.flac", "/Volumes/nas/Music/track.flac", false),
+            make("Sub", "/Volumes/nas/Sub", true),
+            make("a.txt", "/Volumes/nas/Sub/a.txt", false),
+            make("CaseA", "/Volumes/nas/Dup", true),
+            make("x.txt", "/Volumes/nas/Dup/x.txt", false),
+            make("CaseB", "/Volumes/nas/dup", true),
+            make("y.txt", "/Volumes/nas/dup/y.txt", false),
+        ];
+
+        let mut heap = CompactIndex::from_entries(entries).unwrap();
+        assert_eq!(
+            heap.resolve_dir_path_ci("/Volumes/nas/Music"),
+            Some("/Volumes/nas/Music".to_string())
+        );
+        assert_eq!(
+            heap.resolve_dir_path_ci("/volumes/NAS/music/"),
+            Some("/Volumes/nas/Music".to_string())
+        );
+        assert_eq!(
+            heap.resolve_dir_path_ci("/volumes/nas/SUB"),
+            Some("/Volumes/nas/Sub".to_string())
+        );
+        assert_eq!(heap.resolve_dir_path_ci("/volumes/nas/dup"), None);
+        assert_eq!(heap.resolve_dir_path_ci("/volumes/nas/Missing"), None);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("resolve_ci.v7.cache");
+        crate::cache::save_compact(&heap, None, &cache_path).unwrap();
+        let (mut mmap, _) = crate::cache::load_compact(&cache_path).unwrap();
+
+        let delta_entries = vec![
+            make("b.txt", "/Volumes/nas/Sub/b.txt", false),
+            make("Delta", "/Volumes/nas/DeltaDir", true),
+            make("d.txt", "/Volumes/nas/DeltaDir/d.txt", false),
+        ];
+        heap.apply_event_batch(&[], &[], &[], delta_entries.clone()).unwrap();
+        mmap.apply_event_batch(&[], &[], &[], delta_entries).unwrap();
+
+        for idx in [&heap, &mmap] {
+            assert_eq!(
+                idx.resolve_dir_path_ci("/VOLUMES/NAS/sub"),
+                Some("/Volumes/nas/Sub".to_string())
+            );
+            assert_eq!(
+                idx.resolve_dir_path_ci("/volumes/nas/deltadir"),
+                Some("/Volumes/nas/DeltaDir".to_string())
+            );
+            assert_eq!(idx.resolve_dir_path_ci("/volumes/nas/DUP"), None);
+        }
     }
 }
