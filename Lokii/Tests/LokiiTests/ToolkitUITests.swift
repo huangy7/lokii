@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 import SwiftUI
 import XCTest
 @testable import LokiiAppLib
@@ -467,5 +468,88 @@ final class ToolkitUITests: XCTestCase {
             keys.insert(key)
         }
         return keys
+    }
+
+    @MainActor
+    func testLargeFilesQuickLookHostCoordinatorStepsConsecutivelyAndSkipsOffline() {
+        let rows: [(path: String, offline: Bool)] = [
+            ("/tmp/lf_1.dmg", false),
+            ("/Volumes/NAS/lf_offline.iso", true),
+            ("/tmp/lf_2.zip", false),
+            ("/tmp/lf_3.mov", false),
+        ]
+
+        let coordinator = QuickLookHost.Coordinator()
+        coordinator.previewURL = URL(fileURLWithPath: rows[0].path)
+        coordinator.onStepPreview = { currentPath, delta in
+            let curIdx = currentPath.flatMap { path in
+                rows.firstIndex(where: { $0.path == path })
+            } ?? -1
+            guard let nextIdx = QuickLookNavigation.nextPreviewableIndex(
+                from: curIdx,
+                delta: delta,
+                count: rows.count,
+                isPreviewable: { !rows[$0].offline }
+            ) else {
+                return nil
+            }
+            return URL(fileURLWithPath: rows[nextIdx].path)
+        }
+
+        let down = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 125
+        )!
+        let up = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 126
+        )!
+        let escape = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 53
+        )!
+
+        // 连续 Down：跳过离线项到达第 2 项、第 3 项，越界保留当前 URL
+        XCTAssertTrue(coordinator.previewPanel(nil, handle: down))
+        XCTAssertEqual(coordinator.previewURL?.path, "/tmp/lf_2.zip")
+        XCTAssertTrue(coordinator.previewPanel(nil, handle: down))
+        XCTAssertEqual(coordinator.previewURL?.path, "/tmp/lf_3.mov")
+        XCTAssertTrue(coordinator.previewPanel(nil, handle: down))
+        XCTAssertEqual(coordinator.previewURL?.path, "/tmp/lf_3.mov")
+
+        // 连续 Up：返回第 2 项并跳过离线项回到第 0 项
+        XCTAssertTrue(coordinator.previewPanel(nil, handle: up))
+        XCTAssertEqual(coordinator.previewURL?.path, "/tmp/lf_2.zip")
+        XCTAssertTrue(coordinator.previewPanel(nil, handle: up))
+        XCTAssertEqual(coordinator.previewURL?.path, "/tmp/lf_1.dmg")
+        XCTAssertTrue(coordinator.previewPanel(nil, handle: up))
+        XCTAssertEqual(coordinator.previewURL?.path, "/tmp/lf_1.dmg")
+
+        // 非上下键返回 false
+        XCTAssertFalse(coordinator.previewPanel(nil, handle: escape))
     }
 }

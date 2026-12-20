@@ -52,6 +52,9 @@ extension SearchResultsViewController {
         let selected = selectedResults
         guard requireAllOnline(selected) else { return }
         delegate?.searchResultsDidConsumeResult()
+        if view.window?.firstResponder !== tableView {
+            view.window?.makeFirstResponder(tableView)
+        }
         let panel = QLPreviewPanel.shared()
         // 先显示，让面板经响应链接管 dataSource（显示时同步挂载 controller），再刷新
         panel?.makeKeyAndOrderFront(nil)

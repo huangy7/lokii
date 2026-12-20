@@ -64,15 +64,17 @@ final class QuickLookResponderView: NSView {
 }
 
 /// 桥接 `QLPreviewPanel` 生命周期与当前预览文件 URL 的宿主视图。
-fileprivate struct QuickLookHost: NSViewRepresentable {
+struct QuickLookHost: NSViewRepresentable {
     @Binding var previewURL: URL?
     @Binding var triggerToken: UInt64
+    let onStepPreview: (String?, Int) -> URL?
 
     @MainActor
     final class Coordinator: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
         var previewURL: URL?
         weak var responderView: QuickLookResponderView?
         var lastHandledToken: UInt64 = 0
+        var onStepPreview: ((String?, Int) -> URL?)?
 
         nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
             MainActor.assumeIsolated {
@@ -86,6 +88,23 @@ fileprivate struct QuickLookHost: NSViewRepresentable {
                 return previewURL
             }
             return resolvedURL as NSURL?
+        }
+
+        nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+            guard let event, let action = QuickLookNavigation.action(for: event) else {
+                return false
+            }
+            return MainActor.assumeIsolated {
+                switch action {
+                case .step(let delta):
+                    guard previewURL != nil else { return false }
+                    if let nextURL = onStepPreview?(previewURL?.path, delta) {
+                        previewURL = nextURL
+                        panel?.reloadData()
+                    }
+                    return true
+                }
+            }
         }
     }
 
@@ -103,6 +122,7 @@ fileprivate struct QuickLookHost: NSViewRepresentable {
     func updateNSView(_ nsView: QuickLookResponderView, context: Context) {
         let coordinator = context.coordinator
         coordinator.responderView = nsView
+        coordinator.onStepPreview = onStepPreview
 
         if previewURL == nil {
             coordinator.previewURL = nil
@@ -557,6 +577,7 @@ struct LargeFilesPane: View {
     @State private var refreshRotationDegrees: Double = 0
     @State private var quickLookURL: URL?
     @State private var quickLookTriggerToken: UInt64 = 0
+    @State private var quickLookScrollTargetPath: String?
     @State private var actionWarningMessage: String?
     @State private var actionWarningDismissTask: Task<Void, Never>?
     @State private var localizationRevision = 0
@@ -655,8 +676,14 @@ struct LargeFilesPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
         .background(
-            QuickLookHost(previewURL: $quickLookURL, triggerToken: $quickLookTriggerToken)
-                .frame(width: 0, height: 0)
+            QuickLookHost(
+                previewURL: $quickLookURL,
+                triggerToken: $quickLookTriggerToken,
+                onStepPreview: { currentPath, delta in
+                    stepQuickLook(from: currentPath, delta: delta)
+                }
+            )
+            .frame(width: 0, height: 0)
         )
         .searchable(
             text: $viewModel.searchQuery,
@@ -932,33 +959,40 @@ struct LargeFilesPane: View {
     private func resultsListView(rows: [LargeFileDisplayRow]) -> some View {
         let resolvedFocusedPath = focusedItemPath
 
-        return ScrollView(.vertical, showsIndicators: true) {
-            LazyVStack(spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                    LargeFileRow(
-                        row: row,
-                        isSelected: viewModel.selectedPaths.contains(row.item.path),
-                        isFocused: resolvedFocusedPath == row.item.path,
-                        isInteractionDisabled: isTrashing,
-                        onToggleSelection: { viewModel.toggleSelection(for: row.item.path) },
-                        onFocus: { focusedItemPath = row.item.path },
-                        onQuickLook: { triggerQuickLook(for: row.item) },
-                        onOpen: { openItem(row.item) },
-                        onReveal: { revealItem(row.item) },
-                        onCopyPath: { copyItemPath(row.item) }
-                    )
-                    .equatable()
+        return ScrollViewReader { scrollProxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        LargeFileRow(
+                            row: row,
+                            isSelected: viewModel.selectedPaths.contains(row.item.path),
+                            isFocused: resolvedFocusedPath == row.item.path,
+                            isInteractionDisabled: isTrashing,
+                            onToggleSelection: { viewModel.toggleSelection(for: row.item.path) },
+                            onFocus: { focusedItemPath = row.item.path },
+                            onQuickLook: { triggerQuickLook(for: row.item) },
+                            onOpen: { openItem(row.item) },
+                            onReveal: { revealItem(row.item) },
+                            onCopyPath: { copyItemPath(row.item) }
+                        )
+                        .equatable()
+                        .id(row.id)
 
-                    if index < rows.count - 1 {
-                        Divider()
-                            .opacity(0.6)
+                        if index < rows.count - 1 {
+                            Divider()
+                                .opacity(0.6)
+                        }
                     }
                 }
             }
+            .id(viewModel.categoryFilter)
+            .scrollIndicators(.visible)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .onChange(of: quickLookScrollTargetPath) { targetPath in
+                guard let targetPath else { return }
+                scrollProxy.scrollTo(targetPath)
+            }
         }
-        .id(viewModel.categoryFilter)
-        .scrollIndicators(.visible)
-        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }
 
     // MARK: - 底部常驻汇总清理栏
@@ -1225,14 +1259,39 @@ struct LargeFilesPane: View {
 
     private func dismissQuickLook() {
         quickLookURL = nil
+        quickLookScrollTargetPath = nil
         quickLookTriggerToken &+= 1
     }
 
     private func triggerQuickLook(for item: FfiLargeFileItem) {
         focusedItemPath = item.path
         guard requireItemOnline(item) else { return }
+        quickLookScrollTargetPath = nil
         quickLookURL = URL(fileURLWithPath: item.path)
         quickLookTriggerToken &+= 1
+    }
+
+    private func stepQuickLook(from currentPath: String?, delta: Int) -> URL? {
+        let rows = visibleRows
+        let activePath = currentPath ?? quickLookURL?.path ?? focusedItemPath
+        let currentIndex = activePath.flatMap { path in
+            rows.firstIndex(where: { $0.item.path == path })
+        } ?? -1
+        guard let nextIndex = QuickLookNavigation.nextPreviewableIndex(
+            from: currentIndex,
+            delta: delta,
+            count: rows.count,
+            isPreviewable: { !viewModel.isItemOffline(rows[$0].item) }
+        ) else {
+            return nil
+        }
+        let nextItem = rows[nextIndex].item
+        let nextURL = URL(fileURLWithPath: nextItem.path)
+        // 此处仅更新状态与滚动锚点，不递增 triggerToken，避免 updateNSView 误把同一面板当成再次空格而收起。
+        focusedItemPath = nextItem.path
+        quickLookScrollTargetPath = nextItem.path
+        quickLookURL = nextURL
+        return nextURL
     }
 
     private func openItem(_ item: FfiLargeFileItem) {

@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 import XCTest
 @testable import LokiiAppLib
 
@@ -687,5 +688,71 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertTrue(controllerSource.contains("glassHostView.layer?.cornerCurve = .continuous"))
         XCTAssertTrue(controllerSource.contains("glassHostView.layer?.masksToBounds = true"))
         XCTAssertFalse(controllerSource.contains("\"line.3.horizontal.decrease\",\n                title: L(\"floatingBar.noMatches\")"))
+    }
+
+    func testFloatingSearchQuickLookArrowNavigation() {
+        let controller = FloatingSearchWindowController(engine: SearchEngine())
+        _ = controller.window
+
+        let items = [
+            TestFixture.searchResult(name: "one.txt", path: "/tmp/fb_one.txt", extension: "txt"),
+            TestFixture.searchResult(name: "off.txt", path: "/Volumes/NAS/fb_off.txt", extension: "txt", isOffline: true),
+            TestFixture.searchResult(name: "two.txt", path: "/tmp/fb_two.txt", extension: "txt"),
+        ]
+        controller.results = items
+        controller.tableView.reloadData()
+        controller.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        XCTAssertEqual((controller.previewPanel(nil, previewItemAt: 0) as? NSURL)?.path, "/tmp/fb_one.txt")
+
+        let down = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 125
+        )!
+        let up = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 126
+        )!
+        let space = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: " ",
+            charactersIgnoringModifiers: " ",
+            isARepeat: false,
+            keyCode: 49
+        )!
+
+        // 跳过离线行到第 2 行，到底部继续按 Down 原地停住，按 Up 回到第 0 行
+        XCTAssertTrue(controller.previewPanel(nil, handle: down))
+        XCTAssertEqual(controller.tableView.selectedRow, 2)
+        XCTAssertEqual((controller.previewPanel(nil, previewItemAt: 0) as? NSURL)?.path, "/tmp/fb_two.txt")
+
+        XCTAssertTrue(controller.previewPanel(nil, handle: down))
+        XCTAssertEqual(controller.tableView.selectedRow, 2)
+
+        XCTAssertTrue(controller.previewPanel(nil, handle: up))
+        XCTAssertEqual(controller.tableView.selectedRow, 0)
+        XCTAssertEqual((controller.previewPanel(nil, previewItemAt: 0) as? NSURL)?.path, "/tmp/fb_one.txt")
+
+        XCTAssertFalse(controller.previewPanel(nil, handle: space))
     }
 }

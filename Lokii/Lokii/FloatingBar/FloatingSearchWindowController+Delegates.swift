@@ -231,6 +231,28 @@ extension FloatingSearchWindowController: FloatingSearchPreviewPanelHandling, QL
         return NSURL(fileURLWithPath: item.path)
     }
 
+    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard let event,
+              let action = QuickLookNavigation.action(for: event),
+              !results.isEmpty else {
+            return false
+        }
+        switch action {
+        case .step(let delta):
+            if let targetRow = QuickLookNavigation.nextPreviewableIndex(
+                from: tableView.selectedRow,
+                delta: delta,
+                count: results.count,
+                isPreviewable: { !isResultOffline(results[$0]) }
+            ) {
+                tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                tableView.scrollRowToVisible(targetRow)
+                snapScrollToRowBoundary(animated: false)
+            }
+            return true
+        }
+    }
+
     func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
         let row = tableView.selectedRow
         guard row >= 0, row < results.count else { return .zero }
