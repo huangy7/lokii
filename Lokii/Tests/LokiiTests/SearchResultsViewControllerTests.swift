@@ -1672,4 +1672,185 @@ final class SearchResultsViewControllerTests: XCTestCase {
             XCTAssertTrue(enContent.contains("\"\(key)\""), "Missing \(key) in en Localizable.strings")
         }
     }
+
+    func testQuickLookNavigationActionAndNextIndexHelpers() {
+        let bareDown = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 125
+        )!
+        let bareUp = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 126
+        )!
+        let cmdDown = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 125
+        )!
+        let shiftUp = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.shift, .numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 126
+        )!
+        let space = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: " ",
+            charactersIgnoringModifiers: " ",
+            isARepeat: false,
+            keyCode: 49
+        )!
+        let keyUpDown = NSEvent.keyEvent(
+            with: .keyUp,
+            location: .zero,
+            modifierFlags: [.numericPad, .function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 125
+        )!
+
+        XCTAssertEqual(QuickLookNavigation.action(for: bareDown), .step(1))
+        XCTAssertEqual(QuickLookNavigation.action(for: bareUp), .step(-1))
+        XCTAssertNil(QuickLookNavigation.action(for: cmdDown))
+        XCTAssertNil(QuickLookNavigation.action(for: shiftUp))
+        XCTAssertNil(QuickLookNavigation.action(for: space))
+        XCTAssertNil(QuickLookNavigation.action(for: keyUpDown))
+
+        let onlineMask = [true, false, true, false, false]
+        XCTAssertEqual(
+            QuickLookNavigation.nextPreviewableIndex(from: 0, delta: 1, count: onlineMask.count) { onlineMask[$0] },
+            2
+        )
+        XCTAssertNil(
+            QuickLookNavigation.nextPreviewableIndex(from: 2, delta: 1, count: onlineMask.count) { onlineMask[$0] }
+        )
+        XCTAssertEqual(
+            QuickLookNavigation.nextPreviewableIndex(from: 2, delta: -1, count: onlineMask.count) { onlineMask[$0] },
+            0
+        )
+        XCTAssertNil(
+            QuickLookNavigation.nextPreviewableIndex(from: 0, delta: -1, count: onlineMask.count) { onlineMask[$0] }
+        )
+        XCTAssertEqual(
+            QuickLookNavigation.nextPreviewableIndex(from: -1, delta: 1, count: onlineMask.count) { onlineMask[$0] },
+            0
+        )
+        XCTAssertEqual(
+            QuickLookNavigation.nextPreviewableIndex(from: -1, delta: -1, count: onlineMask.count) { onlineMask[$0] },
+            2
+        )
+        XCTAssertNil(
+            QuickLookNavigation.nextPreviewableIndex(from: 0, delta: 1, count: 0) { _ in true }
+        )
+    }
+
+    func testSearchResultsQuickLookArrowNavigationAndOfflineSkipAndBoundary() {
+        let controller = SearchResultsViewController()
+        let delegate = MockDelegate()
+        controller.delegate = delegate
+        _ = controller.view
+
+        var moveUpAtTopCalls = 0
+        controller.tableView.onMoveUpAtTop = { moveUpAtTopCalls += 1 }
+
+        let items = [
+            TestFixture.searchResult(name: "one.txt", path: "/tmp/ql_one.txt", extension: "txt"),
+            TestFixture.searchResult(name: "off.txt", path: "/Volumes/NAS/ql_off.txt", extension: "txt", isOffline: true),
+            TestFixture.searchResult(name: "two.txt", path: "/tmp/ql_two.txt", extension: "txt"),
+            TestFixture.searchResult(name: "three.txt", path: "/tmp/ql_three.txt", extension: "txt"),
+        ]
+        controller.displayResults(items, preserveSelection: false)
+        controller.selectFirstRow()
+
+        let makeArrow: (UInt16, NSEvent.ModifierFlags) -> NSEvent = { code, flags in
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: flags.union([.numericPad, .function]),
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: code
+            )!
+        }
+        let down = makeArrow(125, [])
+        let up = makeArrow(126, [])
+        let right = makeArrow(124, [])
+        let cmdDown = makeArrow(125, [.command])
+
+        // 顶部按 Up 消费按键但不移走焦点（不触发 onMoveUpAtTop）
+        XCTAssertTrue(controller.previewPanel(nil, handle: up))
+        XCTAssertEqual(controller.tableView.selectedRow, 0)
+        XCTAssertEqual(moveUpAtTopCalls, 0)
+
+        // 左右键及带修饰键事件交还 Quick Look 原生处理
+        XCTAssertFalse(controller.previewPanel(nil, handle: right))
+        XCTAssertFalse(controller.previewPanel(nil, handle: cmdDown))
+
+        // 向下跳过离线第 1 行直接选中第 2 行
+        XCTAssertTrue(controller.previewPanel(nil, handle: down))
+        XCTAssertEqual(controller.tableView.selectedRow, 2)
+        XCTAssertEqual((controller.previewPanel(nil, previewItemAt: 0) as? NSURL)?.path, "/tmp/ql_two.txt")
+        XCTAssertEqual(delegate.selectedResult?.path, "/tmp/ql_two.txt")
+
+        // 继续向下到第 3 行，再到底部按 Down 停住
+        XCTAssertTrue(controller.previewPanel(nil, handle: down))
+        XCTAssertEqual(controller.tableView.selectedRow, 3)
+        XCTAssertTrue(controller.previewPanel(nil, handle: down))
+        XCTAssertEqual(controller.tableView.selectedRow, 3)
+
+        // 向上跳过离线第 1 行回到第 0 行
+        XCTAssertTrue(controller.previewPanel(nil, handle: up))
+        XCTAssertEqual(controller.tableView.selectedRow, 2)
+        XCTAssertTrue(controller.previewPanel(nil, handle: up))
+        XCTAssertEqual(controller.tableView.selectedRow, 0)
+        XCTAssertEqual(moveUpAtTopCalls, 0)
+
+        // 多选态按方向键收敛为单选并定位相邻可预览项
+        controller.tableView.selectRowIndexes(IndexSet([0, 2]), byExtendingSelection: false)
+        XCTAssertEqual(controller.tableView.selectedRowIndexes.count, 2)
+        XCTAssertTrue(controller.previewPanel(nil, handle: down))
+        XCTAssertEqual(controller.tableView.selectedRowIndexes.count, 1)
+    }
 }

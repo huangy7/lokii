@@ -418,6 +418,45 @@ extension SearchResultsViewController: NSMenuItemValidation {
     }
 }
 
+// MARK: - Quick Look Keyboard Navigation
+
+enum QuickLookKeyAction: Equatable {
+    case step(Int)
+}
+
+enum QuickLookNavigation {
+    /// 解析快速查看面板收到的键盘事件：仅拦截无修饰键（忽略方向键自带的 `.numericPad`/`.function`）
+    /// 的上下方向键用于切换条目，空格、Esc、左右键与 Command+C 等均交由 Quick Look 原生处理。
+    static func action(for event: NSEvent) -> QuickLookKeyAction? {
+        guard event.type == .keyDown else { return nil }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard modifiers.isEmpty else { return nil }
+        switch event.keyCode {
+        case 126: return .step(-1)
+        case 125: return .step(1)
+        default: return nil
+        }
+    }
+
+    /// 沿指定方向寻找下一个可预览（在线）条目的索引；跳过离线项，到达边界或该方向无在线项时返回 `nil`。
+    static func nextPreviewableIndex(
+        from currentIndex: Int,
+        delta: Int,
+        count: Int,
+        isPreviewable: (Int) -> Bool
+    ) -> Int? {
+        guard count > 0, delta != 0 else { return nil }
+        var candidate = currentIndex < 0 ? (delta > 0 ? 0 : count - 1) : (currentIndex + delta)
+        while candidate >= 0 && candidate < count {
+            if isPreviewable(candidate) {
+                return candidate
+            }
+            candidate += delta
+        }
+        return nil
+    }
+}
+
 // MARK: - QLPreviewPanelDataSource & QLPreviewPanelDelegate
 
 extension SearchResultsViewController: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
@@ -451,6 +490,41 @@ extension SearchResultsViewController: QLPreviewPanelDataSource, QLPreviewPanelD
         let items = previewableResults
         guard index >= 0, index < items.count else { return nil }
         return NSURL(fileURLWithPath: items[index].path)
+    }
+
+    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard let event,
+              let action = QuickLookNavigation.action(for: event),
+              !results.isEmpty else {
+            return false
+        }
+        switch action {
+        case .step(let delta):
+            let selected = tableView.selectedRowIndexes
+            let anchorRow: Int
+            if selected.count > 1, let panel {
+                let rows = Array(selected)
+                let previewIdx = panel.currentPreviewItemIndex
+                if previewIdx >= 0 && previewIdx < rows.count {
+                    anchorRow = rows[previewIdx]
+                } else {
+                    anchorRow = tableView.selectedRow
+                }
+            } else {
+                anchorRow = tableView.selectedRow
+            }
+            if let targetRow = QuickLookNavigation.nextPreviewableIndex(
+                from: anchorRow,
+                delta: delta,
+                count: results.count,
+                isPreviewable: { !isResultOffline(results[$0]) }
+            ) {
+                // `selectRowIndexes` 同步触发 `tableViewSelectionDidChange`，由其刷新预览面板避免重复 reloadData。
+                tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                tableView.scrollRowToVisible(targetRow)
+            }
+            return true
+        }
     }
 
     /// 当前选中项对应的文件图标视图，用作快速预览等比缩放动画的屏幕锚点与过渡位图
