@@ -813,6 +813,7 @@ fn worker_queue_enqueue_enforces_generation_and_cancellation_monotonicity() {
         target_snapshot: snap.clone(),
         serial_scan_required: false,
         device_name: String::new(),
+        network_live_watch: true,
         scanned_count: Arc::new(AtomicU64::new(0)),
         cancel: Arc::clone(&active_cancel_2),
     }));
@@ -821,6 +822,7 @@ fn worker_queue_enqueue_enforces_generation_and_cancellation_monotonicity() {
     queue.enqueue(WorkerTask::AttachStream(AttachStreamJob {
         volume_id: "vid-a".to_string(),
         generation: 1,
+        kind: VolumeKind::LocalExternal,
         mount_root: PathBuf::from("/Volumes/A"),
         subpath: String::new(),
         fstype: "apfs".to_string(),
@@ -831,12 +833,14 @@ fn worker_queue_enqueue_enforces_generation_and_cancellation_monotonicity() {
         target_snapshot: snap.clone(),
         cancel: active_cancel_1,
         store: IndexStore::new(),
+        network_capture: None,
     }));
 
     // Cancelled task (even with higher generation) must not enqueue or evict
     queue.enqueue(WorkerTask::AttachStream(AttachStreamJob {
         volume_id: "vid-a".to_string(),
         generation: 3,
+        kind: VolumeKind::LocalExternal,
         mount_root: PathBuf::from("/Volumes/A"),
         subpath: String::new(),
         fstype: "apfs".to_string(),
@@ -847,6 +851,7 @@ fn worker_queue_enqueue_enforces_generation_and_cancellation_monotonicity() {
         target_snapshot: snap.clone(),
         cancel: cancelled_3,
         store: IndexStore::new(),
+        network_capture: None,
     }));
 
     // Unrelated volume coexists independently
@@ -861,6 +866,7 @@ fn worker_queue_enqueue_enforces_generation_and_cancellation_monotonicity() {
         target_snapshot: snap.clone(),
         serial_scan_required: true,
         device_name: String::new(),
+        network_live_watch: true,
         scanned_count: Arc::new(AtomicU64::new(0)),
         cancel: Arc::new(AtomicBool::new(false)),
     }));
@@ -885,6 +891,7 @@ fn worker_queue_enqueue_enforces_generation_and_cancellation_monotonicity() {
         target_snapshot: snap.clone(),
         serial_scan_required: false,
         device_name: String::new(),
+        network_live_watch: true,
         scanned_count: Arc::new(AtomicU64::new(0)),
         cancel: Arc::new(AtomicBool::new(false)),
     }));
@@ -899,6 +906,7 @@ fn worker_queue_enqueue_enforces_generation_and_cancellation_monotonicity() {
         target_snapshot: snap,
         serial_scan_required: false,
         device_name: String::new(),
+        network_live_watch: true,
         scanned_count: Arc::new(AtomicU64::new(0)),
         cancel: Arc::new(AtomicBool::new(false)),
     }));

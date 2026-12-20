@@ -117,6 +117,7 @@ pub(super) fn scan_commit_finished(volume_id: &str, generation: u64, cache_path:
             journal_uuid: None,
             checkpoint: None,
             store: store.clone(),
+            network_capture: None,
         })),
     }))
 }
@@ -125,6 +126,7 @@ pub(super) fn attach_task(volume_id: &str, generation: u64) -> WorkerTask {
     WorkerTask::AttachStream(AttachStreamJob {
         volume_id: volume_id.to_string(),
         generation,
+        kind: VolumeKind::LocalExternal,
         mount_root: PathBuf::from("/tmp"),
         subpath: String::new(),
         fstype: "apfs".to_string(),
@@ -139,5 +141,6 @@ pub(super) fn attach_task(volume_id: &str, generation: u64) -> WorkerTask {
         ),
         cancel: Arc::new(AtomicBool::new(false)),
         store: IndexStore::new(),
+        network_capture: None,
     })
 }

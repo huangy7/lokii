@@ -227,6 +227,13 @@ struct PreferencesIndexPane: View {
                             isOn: $viewModel.includeOfflineResults
                         )
 
+                        SettingsToggleRow(
+                            L("prefs.networkLiveWatch"),
+                            description: L("prefs.networkLiveWatch.description"),
+                            tip: L("prefs.networkLiveWatch.tip"),
+                            isOn: $viewModel.networkLiveWatch
+                        )
+
                         HStack(alignment: .center, spacing: 14) {
                             SettingsRowLabel(
                                 L("prefs.networkRescan"),

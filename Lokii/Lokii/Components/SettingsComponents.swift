@@ -164,18 +164,20 @@ struct SettingsInfoTip: View {
 struct SettingsToggleRow: View {
     let title: String
     let description: String?
+    let tip: String?
     @Binding var isOn: Bool
 
-    init(_ title: String, description: String? = nil, isOn: Binding<Bool>) {
+    init(_ title: String, description: String? = nil, tip: String? = nil, isOn: Binding<Bool>) {
         self.title = title
         self.description = description
+        self.tip = tip
         self._isOn = isOn
     }
 
     var body: some View {
         // 使用 HStack(.center) 避免 LabeledContent 在左侧多行说明下按首行基线对齐导致开关偏上
         HStack(alignment: .center, spacing: 14) {
-            SettingsRowLabel(title, description: description)
+            SettingsRowLabel(title, description: description, tip: tip)
             Spacer(minLength: 12)
             Toggle("", isOn: $isOn)
                 .toggleStyle(.switch)

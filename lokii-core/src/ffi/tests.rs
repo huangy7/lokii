@@ -13,6 +13,7 @@ fn typed_config_update_keeps_unmodelled_fields_and_normalizes_rescan() {
     edit.general.show_menu_bar_icon = false;
     edit.general.default_sort = FfiSearchSort::ModifiedDesc;
     edit.index.index_paths = vec!["/tmp/a".into()];
+    edit.index.network_live_watch = false;
     edit.index.network_rescan_enabled = true;
     edit.index.network_rescan_minutes = 0;
 
@@ -22,6 +23,7 @@ fn typed_config_update_keeps_unmodelled_fields_and_normalizes_rescan() {
     assert!(!applied.general.show_menu_bar_icon);
     assert_eq!(applied.general.default_sort, search::SearchSort::ModifiedDesc);
     assert_eq!(applied.index.index_paths, vec!["/tmp/a".to_string()]);
+    assert!(!applied.index.network_live_watch);
     assert!(!applied.index.network_rescan_enabled, "0 分钟间隔规约为关闭");
     assert_eq!(
         applied.index.network_rescan_minutes,
@@ -133,6 +135,10 @@ fn default_app_config_matches_app_config_default() {
     assert_eq!(ffi_cfg.index.exclude_sensitive, expected.index.exclude_sensitive);
     assert_eq!(ffi_cfg.index.sensitive_names, expected.index.sensitive_names);
     assert_eq!(ffi_cfg.index.max_results, expected.index.max_results as u64);
+    assert_eq!(
+        ffi_cfg.index.network_live_watch,
+        expected.index.network_live_watch
+    );
     assert_eq!(
         ffi_cfg.index.network_rescan_enabled,
         expected.index.network_rescan_enabled
@@ -1699,6 +1705,7 @@ fn rebuild_primary_index_leaves_external_volumes_untouched_and_needs_confirmatio
         scanned_count: 0,
         supports_persistent_journal: true,
         update_mode: crate::volume_manager::VolumeUpdateMode::Live,
+        network_live_watch_state: crate::volume_manager::NetworkLiveWatchState::Disabled,
     };
     assert!(matches!(
         check_volume_guard_with(

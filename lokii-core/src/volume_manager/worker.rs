@@ -56,37 +56,84 @@ impl WorkerQueue {
         }
     }
 
-    pub(in crate::volume_manager) fn enqueue(&self, task: WorkerTask) {
+    pub(in crate::volume_manager) fn enqueue(&self, mut task: WorkerTask) {
         if task.is_cancelled() {
             return;
         }
-        let mut guard = self.state.lock();
-        if guard.shutdown {
-            return;
+        let mut evicted: Vec<WorkerTask> = Vec::new();
+        {
+            let mut guard = self.state.lock();
+            if guard.shutdown {
+                drop(guard);
+                return;
+            }
+            let vid = task.volume_id().to_string();
+            let incoming_gen = task.generation();
+            let incoming_is_attach = matches!(task, WorkerTask::AttachStream(_));
+            if guard.queue.iter().any(|existing| {
+                existing.volume_id() == vid
+                    && !existing.is_cancelled()
+                    && (existing.generation() > incoming_gen
+                        // 挂接事件流不得顶掉同代际的扫描或裁剪：被顶掉的裁剪不会再被排入（在途快照仍在），
+                        // 而扫描与裁剪完成后都会按需重新挂接事件流
+                        || (incoming_is_attach
+                            && existing.generation() == incoming_gen
+                            && !matches!(existing, WorkerTask::AttachStream(_))))
+            }) {
+                drop(guard);
+                return;
+            }
+            // 同代际且同路径的 `AttachStream` 若未带捕获窗口，保留队列中已有扫描捕获状态，防止覆盖丢失脏目录。
+            if let WorkerTask::AttachStream(ref mut new_job) = task {
+                if new_job.network_capture.is_none() {
+                    for existing in &mut guard.queue {
+                        if let WorkerTask::AttachStream(ref mut old_job) = existing {
+                            if old_job.volume_id == vid
+                                && old_job.generation == incoming_gen
+                                && !old_job.cancel.load(Ordering::SeqCst)
+                                && paths_equal_ci(&old_job.active_path, &new_job.active_path)
+                                && old_job.network_capture.is_some()
+                            {
+                                new_job.network_capture = old_job.network_capture.take();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut i = 0usize;
+            while i < guard.queue.len() {
+                if guard.queue[i].volume_id() == vid {
+                    if let Some(old) = guard.queue.remove(i) {
+                        evicted.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            guard.queue.push_back(task);
+            self.cvar.notify_all();
         }
-        let vid = task.volume_id();
-        let incoming_gen = task.generation();
-        let incoming_is_attach = matches!(task, WorkerTask::AttachStream(_));
-        if guard.queue.iter().any(|existing| {
-            existing.volume_id() == vid
-                && !existing.is_cancelled()
-                && (existing.generation() > incoming_gen
-                    // 挂接事件流不得顶掉同代际的扫描或裁剪：被顶掉的裁剪不会再被排入（在途快照仍在），
-                    // 而扫描与裁剪完成后都会按需重新挂接事件流
-                    || (incoming_is_attach
-                        && existing.generation() == incoming_gen
-                        && !matches!(existing, WorkerTask::AttachStream(_))))
-        }) {
-            return;
-        }
-        guard.queue.retain(|existing| existing.volume_id() != vid);
-        guard.queue.push_back(task);
-        self.cvar.notify_all();
+        // 在锁外释放被顶替任务（可能含 `NetworkScanCapture` 中的 `fsevents::Stream`），避免与回调线程互等
+        drop(evicted);
     }
 
     pub(in crate::volume_manager) fn remove_volume(&self, volume_id: &str) {
-        let mut guard = self.state.lock();
-        guard.queue.retain(|existing| existing.volume_id() != volume_id);
+        let mut removed: Vec<WorkerTask> = Vec::new();
+        {
+            let mut guard = self.state.lock();
+            let mut i = 0usize;
+            while i < guard.queue.len() {
+                if guard.queue[i].volume_id() == volume_id {
+                    if let Some(old) = guard.queue.remove(i) {
+                        removed.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        drop(removed);
     }
 
     /// 取出首个所属卷当前不在执行的任务，并把它标记为执行中。
@@ -124,10 +171,14 @@ impl WorkerQueue {
     }
 
     pub(in crate::volume_manager) fn shutdown(&self) {
-        let mut guard = self.state.lock();
-        guard.shutdown = true;
-        guard.queue.clear();
-        self.cvar.notify_all();
+        let drained: VecDeque<WorkerTask> = {
+            let mut guard = self.state.lock();
+            guard.shutdown = true;
+            let tasks = std::mem::take(&mut guard.queue);
+            self.cvar.notify_all();
+            tasks
+        };
+        drop(drained);
     }
 
     #[cfg(test)]
@@ -189,11 +240,13 @@ pub(in crate::volume_manager) fn execute_prune_job(
 }
 
 /// 后台 worker：取出所属卷当前不在执行的任务，只做 I/O，结果作为完成事件交回协调器
+#[allow(clippy::too_many_arguments)]
 pub(in crate::volume_manager) fn run_worker_loop(
     inner: Arc<RwLock<CoordinatorInner>>,
     manifest_save_lock: Arc<Mutex<()>>,
     queue: Arc<WorkerQueue>,
     mount_lister: Arc<dyn Fn() -> Vec<MountedFsInfo> + Send + Sync>,
+    fast_mount_lister: Arc<dyn Fn() -> Vec<MountedFsInfo> + Send + Sync>,
     journal_uuid_provider: JournalUuidProvider,
     journal_ready_wait: Duration,
     volumes_dir: PathBuf,
@@ -217,6 +270,7 @@ pub(in crate::volume_manager) fn run_worker_loop(
                     &inner,
                     &manifest_save_lock,
                     &queue,
+                    &fast_mount_lister,
                     &journal_uuid_provider,
                     journal_ready_wait,
                     &volumes_dir,
@@ -285,38 +339,67 @@ pub(in crate::volume_manager) fn execute_scan_job(
     };
 
     let scan_started = Instant::now();
+    // 网络卷扫描前预开路径事件流，避免扫描窗口内新增/改名文件因无历史检查点而漏捕。
+    let (capture_stream, capture_rx) =
+        if job.kind == VolumeKind::Network && job.network_live_watch {
+            let (tx, rx) = mpsc::channel();
+            match fsevents::watch_network(&job.root, !job.subpath.is_empty(), tx) {
+                Some(stream) => (Some(stream), Some(rx)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+    let mut capture_dirty_dirs: Vec<PathBuf> = Vec::new();
+    let mut capture_dirty_set: HashSet<PathBuf> = HashSet::new();
+    let mut capture_overflowed = false;
+
     let notify_cb = inner.read().on_status_change.clone();
     let scanned_counter = Arc::clone(&job.scanned_count);
     let mut last_notify = Instant::now()
         .checked_sub(SCAN_PROGRESS_NOTIFY_INTERVAL)
         .unwrap_or_else(Instant::now);
-    let mut progress = |count: u64| {
-        scanned_counter.store(count, Ordering::Relaxed);
-        if last_notify.elapsed() >= SCAN_PROGRESS_NOTIFY_INTERVAL {
-            last_notify = Instant::now();
-            if let Some(ref cb) = notify_cb {
-                cb();
-            }
-        }
-    };
 
-    // 非旋转本地外置卷（SSD）启用多线程并行扫描；机械硬盘（HDD）、用户指定串行卷与网络卷采用单线程批量读取
-    let scan_result = if job.kind == VolumeKind::LocalExternal && !job.uses_serial_scan() {
-        scanner::scan_volume_compact_atomic_parallel(
-            &job.root,
-            &filter,
-            &job.cancel,
-            &is_mounted,
-            &mut progress,
-        )
-    } else {
-        scanner::scan_volume_compact_atomic(
-            &job.root,
-            &filter,
-            &job.cancel,
-            &is_mounted,
-            &mut progress,
-        )
+    let scan_result = {
+        let mut progress = |count: u64| {
+            scanned_counter.store(count, Ordering::Relaxed);
+            if last_notify.elapsed() >= SCAN_PROGRESS_NOTIFY_INTERVAL {
+                last_notify = Instant::now();
+                if let Some(ref rx) = capture_rx {
+                    drain_network_capture_events(
+                        rx,
+                        &job.root,
+                        &filter,
+                        job.target_snapshot.include_hidden,
+                        &mut capture_dirty_dirs,
+                        &mut capture_dirty_set,
+                        &mut capture_overflowed,
+                    );
+                }
+                if let Some(ref cb) = notify_cb {
+                    cb();
+                }
+            }
+        };
+
+        // 非旋转本地外置卷（SSD）启用多线程并行扫描；机械硬盘（HDD）、用户指定串行卷与网络卷采用单线程批量读取
+        if job.kind == VolumeKind::LocalExternal && !job.uses_serial_scan() {
+            scanner::scan_volume_compact_atomic_parallel(
+                &job.root,
+                &filter,
+                &job.cancel,
+                &is_mounted,
+                &mut progress,
+            )
+        } else {
+            scanner::scan_volume_compact_atomic(
+                &job.root,
+                &filter,
+                &job.cancel,
+                &is_mounted,
+                &mut progress,
+            )
+        }
     };
 
     // 强制卸载时，内核把已打开目录的读取截断成「正常读完」，扫描器拿到的是残缺结果却报告成功。
@@ -332,8 +415,29 @@ pub(in crate::volume_manager) fn execute_scan_job(
         Ok(compact) => {
             let scan_duration = scan_started.elapsed();
             if job.cancel.load(Ordering::SeqCst) {
+                drop(capture_stream);
                 return;
             }
+            if let Some(ref rx) = capture_rx {
+                drain_network_capture_events(
+                    rx,
+                    &job.root,
+                    &filter,
+                    job.target_snapshot.include_hidden,
+                    &mut capture_dirty_dirs,
+                    &mut capture_dirty_set,
+                    &mut capture_overflowed,
+                );
+            }
+            let network_capture = match (capture_stream, capture_rx) {
+                (Some(stream), Some(rx)) => Some(NetworkScanCapture {
+                    stream,
+                    rx,
+                    dirty_dirs: capture_dirty_dirs,
+                    overflowed: capture_overflowed,
+                }),
+                _ => None,
+            };
             // Pre-build search query structures off-lock before touching the slot.
             compact.warm_query_index();
             if compact.len() >= 65_536 {
@@ -345,14 +449,22 @@ pub(in crate::volume_manager) fn execute_scan_job(
                 scan_duration,
                 event_id,
                 journal_uuid,
+                network_capture,
             }))
         }
-        Err(VolumeScanError::Cancelled) => return,
-        Err(VolumeScanError::Disconnected(_)) => WorkerEvent::ScanDisconnected {
-            volume_id: job.volume_id,
-            generation: job.generation,
-        },
+        Err(VolumeScanError::Cancelled) => {
+            drop(capture_stream);
+            return;
+        }
+        Err(VolumeScanError::Disconnected(_)) => {
+            drop(capture_stream);
+            WorkerEvent::ScanDisconnected {
+                volume_id: job.volume_id,
+                generation: job.generation,
+            }
+        }
         Err(VolumeScanError::RootUnavailable(_)) | Err(VolumeScanError::IndexLimit(_)) => {
+            drop(capture_stream);
             WorkerEvent::ScanRootUnavailable {
                 volume_id: job.volume_id,
                 generation: job.generation,
@@ -360,5 +472,116 @@ pub(in crate::volume_manager) fn execute_scan_job(
         }
     };
     complete(inner, manifest_save_lock, volumes_dir, queue, event);
+}
+
+fn push_capture_dir(
+    dir: PathBuf,
+    scan_root: &Path,
+    filter: &CompiledFilter,
+    include_hidden: bool,
+    dirty_dirs: &mut Vec<PathBuf>,
+    dirty_set: &mut HashSet<PathBuf>,
+    overflowed: &mut bool,
+) {
+    let rebased = network_stream::rebase_to_scope_root(&dir, scan_root);
+    if !paths_equal_ci(&rebased, scan_root)
+        && filter.evaluate_with_hidden(&rebased, true, include_hidden)
+            == crate::filter::ScopeDecision::HardDrop
+    {
+        return;
+    }
+    if dirty_set.contains(&rebased) {
+        return;
+    }
+    if dirty_dirs.len() >= MAX_PENDING_SHALLOW_DIRS {
+        *overflowed = true;
+        return;
+    }
+    dirty_set.insert(rebased.clone());
+    dirty_dirs.push(rebased);
+}
+
+fn drain_network_capture_events(
+    rx: &mpsc::Receiver<Vec<fsevents::Event>>,
+    scan_root: &Path,
+    filter: &CompiledFilter,
+    include_hidden: bool,
+    dirty_dirs: &mut Vec<PathBuf>,
+    dirty_set: &mut HashSet<PathBuf>,
+    overflowed: &mut bool,
+) {
+    while let Ok(batch) = rx.try_recv() {
+        for ev in batch {
+            if ev.flags & (fsevents::HISTORY_DONE | fsevents::MOUNT_CHANGED) != 0 {
+                continue;
+            }
+            if ev.flags
+                & (fsevents::IDS_WRAPPED | fsevents::KERNEL_DROPPED | fsevents::USER_DROPPED)
+                != 0
+            {
+                *overflowed = true;
+                push_capture_dir(
+                    scan_root.to_path_buf(),
+                    scan_root,
+                    filter,
+                    include_hidden,
+                    dirty_dirs,
+                    dirty_set,
+                    overflowed,
+                );
+                continue;
+            }
+            if ev.flags & fsevents::MUST_SCAN_SUBDIRS != 0 {
+                if path_starts_with_ci(scan_root, &ev.path) {
+                    push_capture_dir(
+                        scan_root.to_path_buf(),
+                        scan_root,
+                        filter,
+                        include_hidden,
+                        dirty_dirs,
+                        dirty_set,
+                        overflowed,
+                    );
+                } else if path_starts_with_ci(&ev.path, scan_root) {
+                    push_capture_dir(
+                        ev.path,
+                        scan_root,
+                        filter,
+                        include_hidden,
+                        dirty_dirs,
+                        dirty_set,
+                        overflowed,
+                    );
+                }
+                continue;
+            }
+            if path_starts_with_ci(&ev.path, scan_root) {
+                if let Some(parent) = ev.path.parent() {
+                    if path_starts_with_ci(parent, scan_root) {
+                        push_capture_dir(
+                            parent.to_path_buf(),
+                            scan_root,
+                            filter,
+                            include_hidden,
+                            dirty_dirs,
+                            dirty_set,
+                            overflowed,
+                        );
+                    }
+                }
+                if ev.flags & fsevents::ITEM_IS_DIR != 0 {
+                    push_capture_dir(
+                        ev.path,
+                        scan_root,
+                        filter,
+                        include_hidden,
+                        dirty_dirs,
+                        dirty_set,
+                        overflowed,
+                    );
+                }
+            }
+        }
+    }
 }
 

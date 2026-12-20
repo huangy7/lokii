@@ -9,7 +9,12 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const ITEM_CREATED: u32 = fs::kFSEventStreamEventFlagItemCreated;
 pub(crate) const ITEM_REMOVED: u32 = fs::kFSEventStreamEventFlagItemRemoved;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ITEM_MODIFIED: u32 = fs::kFSEventStreamEventFlagItemModified;
 pub(crate) const ITEM_RENAMED: u32 = fs::kFSEventStreamEventFlagItemRenamed;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const ITEM_INODE_META_MOD: u32 = fs::kFSEventStreamEventFlagItemInodeMetaMod;
+pub(crate) const ITEM_IS_DIR: u32 = fs::kFSEventStreamEventFlagItemIsDir;
 pub(crate) const ROOT_CHANGED: u32 = fs::kFSEventStreamEventFlagRootChanged;
 pub(crate) const SINCE_NOW: u64 = fs::kFSEventStreamEventIdSinceNow;
 
@@ -391,6 +396,68 @@ pub(crate) fn watch_device(
     }
 }
 
+/// 通过主机路径级 `FSEventStreamCreate` 监听已挂载网络卷（或卷内子目录）。
+///
+/// 网络共享在 macOS 上不支持设备级相对事件流（`FSEventStreamCreateRelativeToDevice` 收不到事件），
+/// 因此使用主机路径流并以 1.0 秒合并窗口且不启用 `NoDefer` 控制回调频次；
+/// 仅在监听卷内子目录时启用 `WatchRoot`，避免整卷挂载生命周期事件干扰。
+pub(crate) fn watch_network(
+    root: &Path,
+    is_subpath: bool,
+    tx: std::sync::mpsc::Sender<Vec<Event>>,
+) -> Option<Stream> {
+    let c_path = CString::new(root.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let array = cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 1, &cf::kCFTypeArrayCallBacks);
+        if array.is_null() {
+            return None;
+        }
+        let string = cf::CFStringCreateWithCString(
+            cf::kCFAllocatorDefault,
+            c_path.as_ptr(),
+            cf::kCFStringEncodingUTF8,
+        );
+        if string.is_null() {
+            cf::CFRelease(array);
+            return None;
+        }
+        cf::CFArrayAppendValue(array, string);
+        cf::CFRelease(string);
+
+        let context = fs::FSEventStreamContext {
+            version: 0,
+            info: Box::into_raw(Box::new(StreamContext {
+                tx,
+                mount_root: None,
+            })) as *mut c_void,
+            retain: None,
+            release: Some(release_context),
+            copy_description: None,
+        };
+        let mut create_flags = fs::kFSEventStreamCreateFlagFileEvents
+            | fs::kFSEventStreamCreateFlagUseCFTypes
+            | CREATE_FLAG_USE_EXTENDED_DATA;
+        if is_subpath {
+            create_flags |= fs::kFSEventStreamCreateFlagWatchRoot;
+        }
+        let stream = fs::FSEventStreamCreate(
+            cf::kCFAllocatorDefault,
+            on_stream_events,
+            &context,
+            array,
+            SINCE_NOW,
+            1.0,
+            create_flags,
+        );
+        cf::CFRelease(array);
+        if stream.is_null() {
+            release_context(context.info);
+            return None;
+        }
+        start_stream_on_queue(stream)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +654,24 @@ mod tests {
         assert!(
             events.iter().any(|e| e.flags & ROOT_CHANGED != 0),
             "WatchRoot stream must deliver ROOT_CHANGED on in-place root replacement, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn watch_network_delivers_live_events_for_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _stream = watch_network(&root, false, tx).expect("network stream");
+        std::thread::sleep(Duration::from_millis(200));
+
+        let file = root.join("net_file.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let events = collect_until(&rx, |events| events.iter().any(|e| e.path == file));
+        assert!(
+            events.iter().any(|e| e.path == file),
+            "watch_network must deliver events for {file:?}, got {events:?}"
         );
     }
 }

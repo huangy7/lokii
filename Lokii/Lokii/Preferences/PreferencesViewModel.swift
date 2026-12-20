@@ -198,6 +198,12 @@ class PreferencesViewModel: ObservableObject {
             refreshDiagnosticIfNeeded()
         }
     }
+    @Published var networkLiveWatch: Bool = LokiiConfig.IndexConfig.defaultNetworkLiveWatch {
+        didSet {
+            guard !isLoading else { return }
+            recomputePendingSaveRequiresRebuild()
+        }
+    }
     @Published var networkRescanEnabled: Bool = LokiiConfig.IndexConfig.defaultNetworkRescanEnabled {
         didSet {
             guard !isLoading else { return }
@@ -276,6 +282,7 @@ class PreferencesViewModel: ObservableObject {
             draft.excludePaths = excludePaths
             draft.includeHidden = includeHidden
             draft.excludeSensitive = excludeSensitive
+            draft.networkLiveWatch = networkLiveWatch
             draft.networkRescanEnabled = networkRescanEnabled
             draft.networkRescanMinutes = networkRescanMinutes
             return draft
@@ -288,6 +295,7 @@ class PreferencesViewModel: ObservableObject {
             excludePaths = newValue.excludePaths
             includeHidden = newValue.includeHidden
             excludeSensitive = newValue.excludeSensitive
+            networkLiveWatch = newValue.networkLiveWatch
             networkRescanEnabled = newValue.networkRescanEnabled
             networkRescanMinutes = newValue.networkRescanMinutes
         }
@@ -1362,6 +1370,7 @@ class PreferencesViewModel: ObservableObject {
 
     /// 索引配置的出厂默认值，直接透传自 Rust `AppConfig::default()` 单一来源。
     static var defaultIndexPaths: [String] { LokiiConfig.IndexConfig.defaultIndexPaths }
+    static var defaultNetworkLiveWatch: Bool { LokiiConfig.IndexConfig.defaultNetworkLiveWatch }
     static var defaultNetworkRescanEnabled: Bool { LokiiConfig.IndexConfig.defaultNetworkRescanEnabled }
     static var defaultNetworkRescanMinutes: Int { LokiiConfig.IndexConfig.defaultNetworkRescanMinutes }
     static var defaultExcludePatterns: [String] { LokiiConfig.IndexConfig.defaultExclude }
@@ -1392,6 +1401,7 @@ class PreferencesViewModel: ObservableObject {
             excludePaths == defaults.excludePaths &&
             includeHidden == defaults.includeHidden &&
             excludeSensitive == defaults.excludeSensitive &&
+            networkLiveWatch == defaults.networkLiveWatch &&
             networkRescanEnabled == defaults.networkRescanEnabled &&
             networkRescanMinutes == defaults.networkRescanMinutes
     }

@@ -427,6 +427,11 @@ RustBuffer uniffi_lokii_core_fn_method_lokiicore_initialize(void*_Nonnull ptr, v
 int8_t uniffi_lokii_core_fn_method_lokiicore_is_scanning(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_NOTIFY_SYSTEM_DID_WAKE
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_NOTIFY_SYSTEM_DID_WAKE
+void uniffi_lokii_core_fn_method_lokiicore_notify_system_did_wake(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_NOTIFY_VOLUME_DID_UNMOUNT
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_NOTIFY_VOLUME_DID_UNMOUNT
 void uniffi_lokii_core_fn_method_lokiicore_notify_volume_did_unmount(void*_Nonnull ptr, RustBuffer mount_path, RustCallStatus *_Nonnull out_status
@@ -984,6 +989,12 @@ uint16_t uniffi_lokii_core_checksum_method_lokiicore_initialize(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_IS_SCANNING
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_IS_SCANNING
 uint16_t uniffi_lokii_core_checksum_method_lokiicore_is_scanning(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_NOTIFY_SYSTEM_DID_WAKE
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_NOTIFY_SYSTEM_DID_WAKE
+uint16_t uniffi_lokii_core_checksum_method_lokiicore_notify_system_did_wake(void
     
 );
 #endif

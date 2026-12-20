@@ -13,6 +13,7 @@ struct IndexSettings: Equatable {
     var excludePaths: [String]
     var includeHidden: Bool
     var excludeSensitive: Bool
+    var networkLiveWatch: Bool
     var networkRescanEnabled: Bool
     var networkRescanMinutes: Int
 
@@ -24,6 +25,7 @@ struct IndexSettings: Equatable {
         excludePaths = config.excludePaths
         includeHidden = config.includeHidden
         excludeSensitive = config.excludeSensitive
+        networkLiveWatch = config.networkLiveWatch
         networkRescanEnabled = config.networkRescanEnabled
         networkRescanMinutes = config.networkRescanMinutes
     }
@@ -40,6 +42,7 @@ struct IndexSettings: Equatable {
         config.excludePaths = excludePaths
         config.includeHidden = includeHidden
         config.excludeSensitive = excludeSensitive
+        config.networkLiveWatch = networkLiveWatch
         config.networkRescanEnabled = networkRescanEnabled
         config.networkRescanMinutes = networkRescanMinutes
         return config

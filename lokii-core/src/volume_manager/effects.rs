@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(in crate::volume_manager) struct TransitionEffects {
     pub(in crate::volume_manager) handles_to_drop: Vec<VolumeStreamHandle>,
+    pub(in crate::volume_manager) raw_streams_to_drop: Vec<fsevents::Stream>,
     pub(in crate::volume_manager) streams_to_stop: Vec<StreamStop>,
     pub(in crate::volume_manager) cancelled: Vec<CancelledWork>,
     pub(in crate::volume_manager) files_to_delete: Vec<(String, PathBuf)>,
@@ -134,6 +135,7 @@ impl TransitionEffects {
         };
         drop(stopped);
         drop(std::mem::take(&mut self.handles_to_drop));
+        drop(std::mem::take(&mut self.raw_streams_to_drop));
         for (volume_id, path) in std::mem::take(&mut self.files_to_delete) {
             unlink_orphan_cache_if_still_absent(inner, &volume_id, &path);
         }

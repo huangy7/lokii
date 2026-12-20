@@ -19,6 +19,8 @@ pub(in crate::volume_manager) enum SlotEvent<'a> {
     Cancel { path_or_id: &'a str },
     ClearCache { path_or_id: &'a str },
     RescanTick { now_unix: u64 },
+    /// 系统休眠唤醒：重接在线网络卷实时事件流，跨休眠断线重连后恢复变更通知。
+    SystemDidWake,
 }
 
 impl SlotEvent<'_> {
@@ -117,6 +119,7 @@ pub(in crate::volume_manager) fn transition(
         SlotEvent::Cancel { path_or_id } => on_cancel_scan(inner, path_or_id, &ctx),
         SlotEvent::ClearCache { path_or_id } => on_clear_cache(inner, path_or_id, &ctx),
         SlotEvent::RescanTick { now_unix } => Transition::new(network_rescan_tick(inner, ctx.now, now_unix)),
+        SlotEvent::SystemDidWake => on_system_did_wake(inner),
         SlotEvent::Mounted { .. }
         | SlotEvent::DidUnmount { .. }
         | SlotEvent::MountsRefreshed
@@ -238,6 +241,8 @@ pub(in crate::volume_manager) fn on_will_unmount(inner: &mut CoordinatorInner, m
             slot.is_remounted = false;
             slot.unmounting_until = Some(unmount_deadline);
             slot.skip_missing_rescan = false;
+            slot.stream_unavailable = false;
+            slot.network_live_events_observed = false;
             reconcile_offline_slot_scope(slot, &cfg_snap, &mut effects);
             slot.entry_count = slot.store.len() as u64;
             // 拔出前把内存中的改动写入缓存；记录随缓存落盘推进，避免 manifest 领先于磁盘上的分片
@@ -324,6 +329,19 @@ pub(in crate::volume_manager) fn on_config_updated(
         }
     }
 
+    let prev_network_live_watch = inner.config.index.network_live_watch;
+    let new_network_live_watch = new_config.index.network_live_watch;
+    if prev_network_live_watch != new_network_live_watch {
+        for slot in &mut inner.slots {
+            if slot.kind == VolumeKind::Network {
+                slot.stream_unavailable = false;
+                if !new_network_live_watch {
+                    slot.network_live_events_observed = false;
+                }
+            }
+        }
+    }
+
     inner.config = new_config;
     ctx.inputs.partition = Some(crate::volumes::PathPartition { primary_paths, mounted_targets: targets });
     let loaded_entries = reconcile_into(inner, ctx, false, &newly_added_paths, &mut effects);
@@ -331,7 +349,10 @@ pub(in crate::volume_manager) fn on_config_updated(
     if manifest_dirty {
         effects.save_manifest = true;
     }
-    if !removed_ids.is_empty() {
+    if !removed_ids.is_empty()
+        || (prev_network_live_watch != new_network_live_watch
+            && inner.slots.iter().any(|s| s.kind == VolumeKind::Network))
+    {
         effects.notify = inner.on_status_change.clone();
     }
     Transition::loaded(effects, loaded_entries)
@@ -421,13 +442,13 @@ pub(in crate::volume_manager) fn on_cancel_scan(inner: &mut CoordinatorInner, pa
         slot.state = VolumeState::NeedsConfirmation;
     } else if let Some(reason) = slot.pending_confirm_reason {
         slot.state = VolumeState::NeedsConfirmation;
-        if reason.allows_live_stream() && slot.kind == VolumeKind::LocalExternal {
-            enqueue_attach_stream_for_slot(slot, target_snapshot, true, &mut effects);
+        if reason.allows_live_stream() && slot.supports_live_stream(&cfg_snap.index) {
+            enqueue_attach_stream_for_slot(slot, target_snapshot, true, &cfg_snap.index, &mut effects);
         }
     } else {
         slot.state = VolumeState::Online;
-        if slot.kind == VolumeKind::LocalExternal {
-            enqueue_attach_stream_for_slot(slot, target_snapshot, true, &mut effects);
+        if slot.supports_live_stream(&cfg_snap.index) {
+            enqueue_attach_stream_for_slot(slot, target_snapshot, true, &cfg_snap.index, &mut effects);
         }
     }
 
@@ -545,5 +566,36 @@ pub(in crate::volume_manager) fn network_slot_rescan_due(
         .last_rescan_triggered
         .is_some_and(|at| now.saturating_duration_since(at) < effective_interval);
     elapsed_since_sync && !recently_triggered
+}
+
+/// 系统唤醒时重建在线网络卷 FSEvents 流：睡眠重连 SMB 后，旧路径流可能失活，
+/// 重新挂流可恢复实时监听且保留本会话已观测到实时通知的状态。
+pub(in crate::volume_manager) fn on_system_did_wake(inner: &mut CoordinatorInner) -> Transition {
+    let cfg_snap = inner.config.clone();
+    let mut effects = TransitionEffects::default();
+    if !cfg_snap.index.network_live_watch {
+        return Transition::new(effects);
+    }
+    for slot in &mut inner.slots {
+        if slot.kind == VolumeKind::Network
+            && slot.live_stream_allowed()
+            && slot.active_mount_root.is_some()
+        {
+            slot.stream_unavailable = false;
+            let target_snapshot = VolumeScopeSnapshot::from_config(
+                &cfg_snap,
+                Path::new(&slot.configured_path),
+                Path::new(&slot.active_configured_path),
+            );
+            enqueue_attach_stream_for_slot(
+                slot,
+                target_snapshot,
+                false,
+                &cfg_snap.index,
+                &mut effects,
+            );
+        }
+    }
+    Transition::new(effects)
 }
 

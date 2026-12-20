@@ -11,6 +11,7 @@ final class IndexSettingsTests: XCTestCase {
         var settings = IndexSettings(base)
         settings.indexPaths = ["/tmp/a"]
         settings.includeHidden.toggle()
+        settings.networkLiveWatch.toggle()
         settings.networkRescanMinutes = 7
 
         let applied = settings.applied(to: base)
@@ -26,6 +27,11 @@ final class IndexSettingsTests: XCTestCase {
         XCTAssertFalse(vm.isIndexDirty)
 
         vm.networkRescanMinutes = vm.savedIndex.networkRescanMinutes + 1
+        XCTAssertTrue(vm.isIndexDirty)
+        vm.discardIndexChanges()
+        XCTAssertEqual(vm.indexDraft, vm.savedIndex)
+
+        vm.networkLiveWatch = !vm.savedIndex.networkLiveWatch
         XCTAssertTrue(vm.isIndexDirty)
         vm.discardIndexChanges()
         XCTAssertEqual(vm.indexDraft, vm.savedIndex)
