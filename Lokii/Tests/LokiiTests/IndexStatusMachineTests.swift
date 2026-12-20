@@ -114,4 +114,35 @@ final class IndexStatusMachineTests: XCTestCase {
         XCTAssertTrue(model.isRebuilding)
         XCTAssertTrue(model.isBusy)
     }
+
+    func testModelTracksAndResetsRebuildScannedCount() {
+        let model = IndexStatusModel()
+        model.send(.startupMode(isColdStart: true))
+        model.send(.progress(scanned: 55, source: .initialize))
+        XCTAssertEqual(model.rebuildScannedCount, 0, "冷启动初始化计数不计入重建计数")
+
+        model.send(.ready(total: 55, source: .initialize))
+        XCTAssertEqual(model.rebuildScannedCount, 0)
+
+        // 外部发起重建：progress 更新计数，ready 归零
+        model.send(.progress(scanned: 1200, source: .rebuild))
+        XCTAssertEqual(model.phase, .rebuilding)
+        XCTAssertEqual(model.rebuildScannedCount, 1200)
+        model.send(.ready(total: 1500, source: .rebuild))
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(model.rebuildScannedCount, 0)
+
+        // 本端发起重建后被中止或失败均归零
+        XCTAssertTrue(model.beginRebuild())
+        model.send(.progress(scanned: 800, source: .rebuild))
+        XCTAssertEqual(model.rebuildScannedCount, 800)
+        model.send(.rebuildAborted(total: 1500))
+        XCTAssertEqual(model.rebuildScannedCount, 0)
+
+        XCTAssertTrue(model.beginRebuild())
+        model.send(.progress(scanned: 300, source: .rebuild))
+        XCTAssertEqual(model.rebuildScannedCount, 300)
+        model.send(.watcherError(message: "failed", source: .rebuild))
+        XCTAssertEqual(model.rebuildScannedCount, 0)
+    }
 }

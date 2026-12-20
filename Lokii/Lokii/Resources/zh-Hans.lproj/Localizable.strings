@@ -129,7 +129,7 @@
 "prefs.save" = "保存";
 "prefs.saveAndRebuild" = "保存并重建";
 "prefs.index.rebuildNow" = "重建索引";
-"prefs.index.rebuildNow.help" = "立即重新扫描所有已保存的本地索引目录";
+"prefs.index.rebuildNow.help" = "立即重新扫描本地或已挂载的外置卷索引";
 "prefs.unsavedChanges.title" = "索引更改尚未保存";
 "prefs.unsavedChanges.message" = "你对索引路径、排除规则或隐藏文件选项的修改还没有保存。";
 "prefs.unsavedChanges.save" = "保存";
@@ -155,7 +155,7 @@
 /* SearchWindow - toolbar & view options */
 "search.toggleSidebar" = "切换侧边栏";
 "search.rebuildIndex" = "重建索引";
-"search.rebuildIndex.tooltip" = "重建索引 (⌘⇧R)";
+"search.rebuildIndex.tooltip" = "重建索引";
 "window.viewOptions" = "视图选项";
 "window.resetSize" = "恢复默认窗口大小";
 "menu.zoomIn" = "放大字号";
@@ -507,12 +507,18 @@
 "prefs.volume.updateMode.networkShare.help" = "网络共享上其他设备的改动无法实时感知，可设置定时重扫或随时手动重新扫描";
 "prefs.volume.updateMode.noEventJournal.help" = "该卷没有文件系统事件日志，无法实时更新，可设置定时重扫或随时手动重新扫描";
 
-/* Manual Rebuild Scope Confirmation */
-"rebuild.scopeConfirm.title" = "选择重建索引范围";
-"rebuild.scopeConfirm.message" = "检测到已连接的外置卷（%@）。大型外置盘全量重扫可能耗时较长，建议仅重建本地索引。";
-"rebuild.scopeConfirm.primaryOnly" = "仅重建本地索引（推荐）";
-"rebuild.scopeConfirm.all" = "全部重建（含外置卷）";
-"rebuild.scopeConfirm.cancel" = "取消";
+/* Unified Rebuild Index Menu */
+"rebuild.menu.all" = "重建全部";
+"rebuild.menu.local" = "本地索引";
+"rebuild.menu.parentScanning" = "重建索引（扫描中）";
+"rebuild.menu.leafScanning" = "正在重建索引 · %@ 项";
+"rebuild.menu.leafScanningNoCount" = "正在重建索引…";
+"rebuild.menu.localScanning" = "本地索引 · 正在扫描 %@ 项";
+"rebuild.menu.localScanningNoCount" = "本地索引 · 正在扫描…";
+"rebuild.menu.volumeScanning" = "%1$@ · 正在扫描 %2$@ 项";
+"rebuild.menu.volumeScanningNoCount" = "%@ · 正在扫描…";
+"rebuild.menu.volumeNeedsScan" = "%@ · 待扫描";
+"tray.tooltip.scanning" = "Lokii — %@";
 
 /* Path Diagnosis, Rule Lookup & Cloud Drives */
 "prefs.diagnostic.sectionTitle" = "路径排查";

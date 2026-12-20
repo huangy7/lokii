@@ -121,6 +121,7 @@ struct IndexStatusMachine: Equatable {
 /// 不再各自从通知里推导，因此对「是否正在重建」等判断永远一致。主线程访问。
 final class IndexStatusModel: ObservableObject {
     @Published private(set) var phase: IndexPhase = .initializing
+    @Published private(set) var rebuildScannedCount: UInt64 = 0
     private var machine = IndexStatusMachine()
     private let effectSubject = PassthroughSubject<IndexStatusEffect, Never>()
 
@@ -143,6 +144,20 @@ final class IndexStatusModel: ObservableObject {
 
     private func publish(_ effects: [IndexStatusEffect]) {
         if phase != machine.phase { phase = machine.phase }
+        var nextCount = rebuildScannedCount
+        for effect in effects {
+            switch effect {
+            case .rebuildStarted, .finished, .rebuildFailed, .initializationFailed:
+                nextCount = 0
+            case let .progress(scanned, isColdStartScan) where !isColdStartScan && machine.phase == .rebuilding:
+                nextCount = scanned
+            case .startup, .progress, .totalChanged, .refreshResults:
+                break
+            }
+        }
+        if rebuildScannedCount != nextCount {
+            rebuildScannedCount = nextCount
+        }
         effects.forEach(effectSubject.send)
     }
 }

@@ -242,7 +242,8 @@ class PreferencesViewModel: ObservableObject {
     /// 索引配置保存失败提示
     @Published var indexSaveErrorMessage: String? = nil
     /// 后台主索引重建进行中标记与实时扫描计数，用于设置页底部闭环反馈
-    /// 镜像引擎共享索引状态的重建阶段，与主视窗、悬浮条对「是否正在重建」的判断保持一致
+    /// 镜像引擎共享索引状态的阶段与重建标记，与主视窗、悬浮条对「是否正在重建」的判断保持一致
+    @Published private(set) var indexPhase: IndexPhase = .initializing
     @Published private(set) var isRebuildingIndex: Bool = false
     @Published var rebuildScannedCount: UInt64 = 0
     /// 缓存当前索引草稿保存是否触发全量重建：仅在草稿/已存配置/卷挂载生命周期/FDA 变更时重算，避免 SwiftUI 高频重绘反复跨 FFI。
@@ -333,8 +334,12 @@ class PreferencesViewModel: ObservableObject {
             self?.recomputePendingSaveRequiresRebuild()
         }
         engine.indexStatus.$phase
+            .removeDuplicates()
             .sink { [weak self] phase in
                 guard let self else { return }
+                if self.indexPhase != phase {
+                    self.indexPhase = phase
+                }
                 let rebuilding = phase == .rebuilding
                 if rebuilding != self.isRebuildingIndex {
                     self.isRebuildingIndex = rebuilding
@@ -1114,28 +1119,30 @@ class PreferencesViewModel: ObservableObject {
         }
     }
 
-    func triggerManualRebuild(window: NSWindow? = NSApp.keyWindow) {
-        guard !isIndexDirty, !isRebuildingIndex, !engine.isScanning else { return }
-        ManualRebuildCoordinator.requestRebuild(
-            window: window,
-            statuses: engine.getVolumeStatuses(),
-            onPrimaryOnly: { [weak self] in
-                self?.startManualRebuild(includeExternal: false)
-            },
-            onRebuildAll: { [weak self] in
-                self?.startManualRebuild(includeExternal: true)
-            }
+    var rebuildMenuModel: IndexRebuildMenuModel {
+        let anyVolumeSyncing = volumeStatuses.contains { $0.state == .syncing }
+        let bgPrimaryScanning = (indexPhase == .idle) && !anyVolumeSyncing && engine.isScanning
+        return IndexRebuildMenuModel.make(
+            indexPhase: indexPhase,
+            primaryScannedCount: rebuildScannedCount,
+            isPrimaryBackgroundScanning: bgPrimaryScanning,
+            volumeStatuses: volumeStatuses,
+            baseTitleKey: "prefs.index.rebuildNow",
+            isBlockedByUnsavedChanges: isIndexDirty
         )
     }
 
-    private func startManualRebuild(includeExternal: Bool) {
-        guard !isIndexDirty, !isRebuildingIndex, !engine.isScanning else { return }
-        indexSaveErrorMessage = nil
-        guard engine.indexStatus.beginRebuild() else { return }
-        if includeExternal {
-            engine.rebuildIndex()
+    @discardableResult
+    func performRebuild(_ target: IndexRebuildTarget) -> IndexRebuildExecutionResult {
+        guard !isIndexDirty else { return .rejectedBusy }
+        if target == .all || target == .primaryOnly {
+            indexSaveErrorMessage = nil
         } else {
-            engine.rebuildPrimaryIndex()
+            volumeActionErrorMessage = nil
+        }
+        return IndexRebuildCoordinator.execute(target, on: engine) { [weak self] outcome in
+            guard let self, !outcome.succeeded else { return }
+            self.volumeActionErrorMessage = outcome.errorMessage ?? L("prefs.volume.actionFailed")
         }
     }
 
