@@ -129,7 +129,7 @@
 "prefs.save" = "Save";
 "prefs.saveAndRebuild" = "Save & Rebuild";
 "prefs.index.rebuildNow" = "Rebuild Index";
-"prefs.index.rebuildNow.help" = "Rescan all saved local index directories immediately";
+"prefs.index.rebuildNow.help" = "Rescan local or mounted external volume indexes immediately";
 "prefs.unsavedChanges.title" = "Index changes are not saved yet";
 "prefs.unsavedChanges.message" = "Your changes to index paths, exclude rules, or hidden file options have not been saved.";
 "prefs.unsavedChanges.save" = "Save";
@@ -155,7 +155,7 @@
 /* SearchWindow - toolbar & view options */
 "search.toggleSidebar" = "Toggle Sidebar";
 "search.rebuildIndex" = "Rebuild Index";
-"search.rebuildIndex.tooltip" = "Rebuild Index (⌘⇧R)";
+"search.rebuildIndex.tooltip" = "Rebuild Index";
 "window.viewOptions" = "View Options";
 "window.resetSize" = "Reset Window Size";
 "menu.zoomIn" = "Zoom In";
@@ -507,12 +507,18 @@
 "prefs.volume.updateMode.networkShare.help" = "Changes made on other devices can't be detected live on a network share; set a rescan interval or rescan manually";
 "prefs.volume.updateMode.noEventJournal.help" = "This volume has no file system event log and can't update live; set a rescan interval or rescan manually";
 
-/* Manual Rebuild Scope Confirmation */
-"rebuild.scopeConfirm.title" = "Choose Index Rebuild Scope";
-"rebuild.scopeConfirm.message" = "Connected external volumes detected (%@). Full rescans of large external drives can take a long time; rebuilding the local index only is recommended.";
-"rebuild.scopeConfirm.primaryOnly" = "Rebuild Local Index Only (Recommended)";
-"rebuild.scopeConfirm.all" = "Rebuild All (Include External Volumes)";
-"rebuild.scopeConfirm.cancel" = "Cancel";
+/* Unified Rebuild Index Menu */
+"rebuild.menu.all" = "Rebuild All";
+"rebuild.menu.local" = "Local Index";
+"rebuild.menu.parentScanning" = "Rebuild Index (Scanning)";
+"rebuild.menu.leafScanning" = "Rebuilding Index · %@ items";
+"rebuild.menu.leafScanningNoCount" = "Rebuilding Index…";
+"rebuild.menu.localScanning" = "Local Index · Scanning %@ items";
+"rebuild.menu.localScanningNoCount" = "Local Index · Scanning…";
+"rebuild.menu.volumeScanning" = "%1$@ · Scanning %2$@ items";
+"rebuild.menu.volumeScanningNoCount" = "%@ · Scanning…";
+"rebuild.menu.volumeNeedsScan" = "%@ · Needs Scan";
+"tray.tooltip.scanning" = "Lokii — %@";
 
 /* Path Diagnosis, Rule Lookup & Cloud Drives */
 "prefs.diagnostic.sectionTitle" = "Path Inspector";

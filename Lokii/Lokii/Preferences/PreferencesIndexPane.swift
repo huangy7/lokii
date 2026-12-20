@@ -565,18 +565,59 @@ struct PreferencesIndexPane: View {
             HStack(spacing: 10) {
                 // 维护性次要动作放左侧弱化；重建中由紧随其后的进度指示占位，避免与进度文字挤在一起
                 if !viewModel.isRebuildingIndex {
-                    Button {
-                        viewModel.triggerManualRebuild()
-                    } label: {
-                        Label(L("prefs.index.rebuildNow"), systemImage: "arrow.clockwise")
+                    let menuModel = viewModel.rebuildMenuModel
+                    if menuModel.hasMountedVolumes {
+                        Menu {
+                            Button {
+                                viewModel.performRebuild(menuModel.rebuildAll.target)
+                            } label: {
+                                Label(menuModel.rebuildAll.title, systemImage: menuModel.rebuildAll.symbolName)
+                            }
+                            .disabled(!menuModel.rebuildAll.isEnabled)
+
+                            Divider()
+
+                            Button {
+                                viewModel.performRebuild(menuModel.primary.target)
+                            } label: {
+                                Label(menuModel.primary.title, systemImage: menuModel.primary.symbolName)
+                            }
+                            .disabled(!menuModel.primary.isEnabled)
+
+                            Divider()
+
+                            ForEach(menuModel.volumes) { item in
+                                Button {
+                                    viewModel.performRebuild(item.target)
+                                } label: {
+                                    Label(item.title, systemImage: item.symbolName)
+                                }
+                                .disabled(!item.isEnabled)
+                            }
+                        } label: {
+                            Label(L("prefs.index.rebuildNow"), systemImage: "arrow.clockwise")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .font(.system(size: 11, weight: .medium))
+                        // 显式着色的无边框控件禁用时不会自动变灰
+                        .foregroundStyle(viewModel.isIndexDirty ? Color.secondary : Color.accentColor)
+                        .fixedSize()
+                        .disabled(viewModel.isIndexDirty || !menuModel.isParentEnabled)
+                        .help(L("prefs.index.rebuildNow.help"))
+                    } else {
+                        Button {
+                            viewModel.performRebuild(.primaryOnly)
+                        } label: {
+                            Label(L("prefs.index.rebuildNow"), systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11, weight: .medium))
+                        // 显式着色的无边框按钮禁用时不会自动变灰
+                        .foregroundStyle(viewModel.isIndexDirty ? Color.secondary : Color.accentColor)
+                        .fixedSize()
+                        .disabled(viewModel.isIndexDirty || !menuModel.primary.isEnabled)
+                        .help(L("prefs.index.rebuildNow.help"))
                     }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11, weight: .medium))
-                    // 显式着色的无边框按钮禁用时不会自动变灰
-                    .foregroundStyle(viewModel.isIndexDirty ? Color.secondary : Color.accentColor)
-                    .fixedSize()
-                    .disabled(viewModel.isIndexDirty || viewModel.isRebuildingIndex)
-                    .help(L("prefs.index.rebuildNow.help"))
                 }
 
                 if viewModel.isIndexDirty {

@@ -197,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toolkitController: ToolkitWindowController?
     private var dockCoordinator: DockVisibilityCoordinator?
     private weak var matchPathMenuItem: NSMenuItem?
+    private var rebuildMenuController: IndexRebuildMenuController?
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -224,6 +225,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 注册应用支持向系统“服务（Services）”导出的数据类型
         NSApp.registerServicesMenuSendTypes(Array(ServicesPasteboard.allTypes), returnTypes: [])
 
+        let rebuildController = IndexRebuildMenuController(engine: engine)
+        rebuildController.onBusyFeedback = { [weak self] in
+            self?.mainWindow?.notifyBackgroundIndexingActive()
+        }
+        rebuildController.onStatusToolTipChanged = { [weak self] tip in
+            self?.statusItem?.button?.toolTip = tip
+        }
+        self.rebuildMenuController = rebuildController
+
         let statusController = StatusItemVisibilityController<NSStatusItem>(
             createItem: { [weak self] in
                 self?.makeConfiguredStatusItem()
@@ -249,6 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerGlobalShortcut()
 
         let mainWindow = SearchWindow(engine: engine)
+        mainWindow.rebuildMenuController = rebuildController
         self.mainWindow = mainWindow
         mainWindow.onWillShow = { [weak self] in
             self?.dockCoordinator?.prepareForWindowPresentation() ?? false
@@ -342,6 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Lokii")
             button.action = #selector(statusItemClicked)
             button.target = self
+            button.toolTip = rebuildMenuController?.currentTrayToolTip ?? "Lokii"
             // Use leftMouseDown (not leftMouseUp) to avoid highlight stuck bug (Pitfall #2)
             button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
@@ -407,9 +419,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(makeItem(key: "tray.preferences", symbol: "gearshape", action: #selector(openPreferences)))
 
-        let trayRebuildItem = makeItem(key: "tray.rebuildIndex", symbol: "arrow.clockwise", action: #selector(rebuildIndex))
-        trayRebuildItem.isEnabled = mainWindow?.canTriggerRebuild ?? false
-        menu.addItem(trayRebuildItem)
+        if let trayRebuildItem = rebuildMenuController?.makeTrayMenuItem() {
+            menu.addItem(trayRebuildItem)
+        }
 
         menu.addItem(makeItem(key: "tray.toolkit", symbol: "cube.box", action: #selector(openToolkitMenuAction)))
 
@@ -447,6 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onLanguageChanged() {
         NSApp.mainMenu?.refreshLocalizedTitles()
         statusItem?.menu?.refreshLocalizedTitles()
+        rebuildMenuController?.refreshAll()
     }
 
     private func setupMainMenu() {
@@ -472,11 +485,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         prefsItem.target = self
         appMenu.addItem(prefsItem)
 
-        // Rebuild Index with Cmd+Shift+R
-        let rebuildItem = NSMenuItem(localizedKey: "menu.rebuildIndex", action: #selector(rebuildIndex), keyEquivalent: "r")
-        rebuildItem.keyEquivalentModifierMask = [.command, .shift]
-        rebuildItem.target = self
-        appMenu.addItem(rebuildItem)
+        // Rebuild Index
+        if let rebuildItem = rebuildMenuController?.makeMainMenuItem() {
+            appMenu.addItem(rebuildItem)
+        }
 
         let toolkitItem = NSMenuItem(localizedKey: "menu.toolkit", action: #selector(openToolkitMenuAction), keyEquivalent: "")
         toolkitItem.target = self
@@ -648,10 +660,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc private func rebuildIndex() {
-        mainWindow?.triggerRebuildIndex()
-    }
-
     @objc private func resetWindowSize() {
         mainWindow?.resetToDefaultWindowFrame()
         floatingSearchWindow?.resetSavedPosition()
@@ -693,9 +701,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(rebuildIndex) {
-            return mainWindow?.canTriggerRebuild ?? false
-        }
         if menuItem.action == #selector(togglePresentationMode) {
             let key = presentationModeStore.currentMode == .floatingBar
                 ? "menu.switchToStandardWindow"
@@ -716,6 +721,7 @@ extension AppDelegate: NSMenuItemValidation {
 
 extension AppDelegate: NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) {
+        rebuildMenuController?.clearActiveTrayItem()
         statusItem?.menu = nil  // Re-enable button action for next left-click
         statusItem?.button?.highlight(false)  // Fix highlight stuck bug (Pitfall #2)
     }

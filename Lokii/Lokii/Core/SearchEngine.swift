@@ -790,63 +790,6 @@ extension FfiVolumeStatus {
     }
 }
 
-/// 协调主窗口底栏、全局菜单/快捷键与设置页三处手动「重建索引」入口的作用域决策与确认弹窗。
-enum ManualRebuildCoordinator {
-    /// 返回当前在线或待确认的外置卷/网络卷（全量重建时会连带重扫的对象）。
-    static func activeExternalVolumes(in statuses: [FfiVolumeStatus]) -> [FfiVolumeStatus] {
-        statuses.filter { $0.state == .online || $0.state == .needsConfirmation }
-    }
-
-    /// 仅当存在在线或待确认的外部卷时弹出双模式作用域确认框；否则静默仅重建本地索引。
-    static func requiresScopeConfirmation(for statuses: [FfiVolumeStatus]) -> Bool {
-        !activeExternalVolumes(in: statuses).isEmpty
-    }
-
-    static func requestRebuild(
-        window: NSWindow?,
-        statuses: [FfiVolumeStatus],
-        onPrimaryOnly: @escaping () -> Void,
-        onRebuildAll: @escaping () -> Void
-    ) {
-        let active = activeExternalVolumes(in: statuses)
-        guard !active.isEmpty else {
-            onPrimaryOnly()
-            return
-        }
-
-        let names = active.map { status -> String in
-            if !status.displayName.isEmpty { return status.displayName }
-            return (status.configuredPath as NSString).lastPathComponent
-        }.joined(separator: "、")
-
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = L("rebuild.scopeConfirm.title")
-        alert.informativeText = String(format: L("rebuild.scopeConfirm.message"), names)
-        alert.addButton(withTitle: L("rebuild.scopeConfirm.primaryOnly"))
-        alert.addButton(withTitle: L("rebuild.scopeConfirm.all"))
-        alert.addButton(withTitle: L("rebuild.scopeConfirm.cancel"))
-
-        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
-            switch response {
-            case .alertFirstButtonReturn:
-                onPrimaryOnly()
-            case .alertSecondButtonReturn:
-                onRebuildAll()
-            default:
-                break
-            }
-        }
-
-        if let window, window.isVisible {
-            alert.beginSheetModal(for: window, completionHandler: handleResponse)
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-            handleResponse(alert.runModal())
-        }
-    }
-}
-
 /// 主窗口顶部内嵌提示条的展示状态。只承载需要用户做决定的事；扫描进度属于后台状态，显示在底栏。
 enum VolumeBannerState: Equatable {
     case hidden

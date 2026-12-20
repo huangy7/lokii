@@ -417,11 +417,17 @@ final class IndexConfigTests: XCTestCase {
             "prefs.volume.updateIndex",
             "prefs.volume.cancelScan",
             "prefs.volume.nonPersistentJournalHint",
-            "rebuild.scopeConfirm.title",
-            "rebuild.scopeConfirm.message",
-            "rebuild.scopeConfirm.primaryOnly",
-            "rebuild.scopeConfirm.all",
-            "rebuild.scopeConfirm.cancel",
+            "rebuild.menu.all",
+            "rebuild.menu.local",
+            "rebuild.menu.parentScanning",
+            "rebuild.menu.leafScanning",
+            "rebuild.menu.leafScanningNoCount",
+            "rebuild.menu.localScanning",
+            "rebuild.menu.localScanningNoCount",
+            "rebuild.menu.volumeScanning",
+            "rebuild.menu.volumeScanningNoCount",
+            "rebuild.menu.volumeNeedsScan",
+            "tray.tooltip.scanning",
         ]
         for key in requiredKeys {
             XCTAssertNotNil(zhDict[key], "zh-Hans 缺少本地化 key: \(key)")
@@ -665,70 +671,6 @@ final class IndexConfigTests: XCTestCase {
             VolumeRescanChoice.every(minutes: 2 * 1440 + 60).label(localize: localizeZh),
             PreferencesIndexPane.networkRescanCustomIntervalLabel(minutes: 2 * 1440 + 60),
             "非预设间隔与全局下拉一样显示为自定义"
-        )
-    }
-
-    func testManualRebuildScopeDecision() {
-        let offline = TestFixture.volumeStatus(
-            volumeId: "v-off",
-            configuredPath: "/Volumes/Off",
-            displayName: "Off",
-            kind: "local_external",
-            state: .offline,
-            entryCount: 100
-        )
-        let missing = TestFixture.volumeStatus(
-            volumeId: "v-miss",
-            configuredPath: "/Volumes/Miss",
-            displayName: "Miss",
-            kind: "network",
-            state: .missing
-        )
-        let syncing = TestFixture.volumeStatus(
-            volumeId: "v-sync",
-            configuredPath: "/Volumes/Sync",
-            displayName: "Sync",
-            kind: "local_external",
-            state: .syncing
-        )
-        let online = TestFixture.volumeStatus(
-            volumeId: "v-on",
-            configuredPath: "/Volumes/On",
-            displayName: "OnDrive",
-            kind: "local_external",
-            state: .online,
-            entryCount: 500
-        )
-        let confirm = TestFixture.volumeStatus(
-            volumeId: "v-conf",
-            configuredPath: "/Volumes/Conf",
-            displayName: "ConfDrive",
-            kind: "local_external",
-            state: .needsConfirmation,
-            entryCount: 800,
-            confirmReason: .filterWidened
-        )
-
-        // 无在线/待确认外置卷时跳过弹窗，直接走仅重建本地索引回调
-        XCTAssertFalse(ManualRebuildCoordinator.requiresScopeConfirmation(for: []))
-        XCTAssertFalse(ManualRebuildCoordinator.requiresScopeConfirmation(for: [offline, missing, syncing]))
-        var primaryOnlyCalled = false
-        var rebuildAllCalled = false
-        ManualRebuildCoordinator.requestRebuild(
-            window: nil,
-            statuses: [offline, missing, syncing],
-            onPrimaryOnly: { primaryOnlyCalled = true },
-            onRebuildAll: { rebuildAllCalled = true }
-        )
-        XCTAssertTrue(primaryOnlyCalled)
-        XCTAssertFalse(rebuildAllCalled)
-
-        // 存在 .online 或 .needsConfirmation 外部卷时需弹出双模式确认框
-        XCTAssertTrue(ManualRebuildCoordinator.requiresScopeConfirmation(for: [offline, online]))
-        XCTAssertTrue(ManualRebuildCoordinator.requiresScopeConfirmation(for: [offline, confirm]))
-        XCTAssertEqual(
-            ManualRebuildCoordinator.activeExternalVolumes(in: [offline, missing, syncing, online, confirm]).map(\.volumeId),
-            ["v-on", "v-conf"]
         )
     }
 

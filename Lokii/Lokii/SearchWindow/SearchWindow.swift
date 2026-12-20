@@ -135,6 +135,7 @@ final class SearchWindow: NSWindowController {
     private var indexingState: IndexPhase { engine.indexStatus.phase }
     private var indexStatusCancellables: Set<AnyCancellable> = []
     private var volumeStatusCancellable: AnyCancellable?
+    weak var rebuildMenuController: IndexRebuildMenuController?
     /// 本次运行中用户收起的横幅记录；有新卷进入对应状态或重启后自动重新展示。
     private var bannerDismissals = VolumeBannerDismissals()
 
@@ -358,6 +359,7 @@ final class SearchWindow: NSWindowController {
         let syncing = VolumeScanProgress.syncingVolumes(in: statuses)
         searchResultsViewController.updateVolumeScanProgress(syncing)
         volumeScanText = VolumeScanProgress.summary(for: syncing)
+        syncRebuildButtonState(using: statuses)
     }
 
     override func showWindow(_ sender: Any?) {
@@ -837,8 +839,9 @@ final class SearchWindow: NSWindowController {
             }
 
         case .rebuildStarted:
-            searchResultsViewController.setRebuildEnabled(false)
+            syncRebuildButtonState()
             searchResultsViewController.setRebuildSpinning(true)
+            statusText = .key("search.indexing")
             showInlineProgress()
 
         case let .progress(scanned, isColdStartScan):
@@ -858,7 +861,7 @@ final class SearchWindow: NSWindowController {
                 hideInlineProgress()
             }
             searchResultsViewController.setRebuildSpinning(false)
-            searchResultsViewController.setRebuildEnabled(true)
+            syncRebuildButtonState()
             searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
             refreshCurrentResults()
 
@@ -869,7 +872,7 @@ final class SearchWindow: NSWindowController {
         case .rebuildFailed:
             hideInlineProgress()
             searchResultsViewController.setRebuildSpinning(false)
-            searchResultsViewController.setRebuildEnabled(true)
+            syncRebuildButtonState()
             statusText = .formatted("search.indexedCount", formatFileCount(engine.stats.totalCount))
 
         case let .initializationFailed(message):
@@ -879,7 +882,7 @@ final class SearchWindow: NSWindowController {
             overlayState = nil
             hideInlineProgress()
             searchField.isEnabled = false
-            searchResultsViewController.setRebuildEnabled(false)
+            syncRebuildButtonState()
             searchResultsViewController.setRebuildSpinning(false)
             statusText = .key("search.initializationFailed")
 
@@ -1181,47 +1184,27 @@ final class SearchWindow: NSWindowController {
 
     // MARK: - Rebuild Action
 
-    var canTriggerRebuild: Bool {
-        indexingState == .idle && !engine.isScanning
+    func notifyBackgroundIndexingActive() {
+        searchResultsViewController.notifyBackgroundIndexingActive()
     }
 
-    func triggerRebuildIndex() {
-        rebuildIndexClicked()
+    private func syncRebuildButtonState(using statuses: [FfiVolumeStatus]? = nil) {
+        let currentStatuses = statuses ?? engine.getVolumeStatuses()
+        let hasMountedVolumes = !IndexRebuildMenuModel.mountedVolumes(in: currentStatuses).isEmpty
+        switch indexingState {
+        case .initializing, .failed:
+            searchResultsViewController.setRebuildEnabled(false)
+        case .rebuilding:
+            searchResultsViewController.setRebuildEnabled(hasMountedVolumes)
+        case .idle:
+            searchResultsViewController.setRebuildEnabled(true)
+        }
     }
 
     @objc private func rebuildIndexClicked() {
-        guard indexingState == .idle else { return }
-
-        if engine.isScanning {
-            searchResultsViewController.notifyBackgroundIndexingActive()
-            return
-        }
-
-        ManualRebuildCoordinator.requestRebuild(
-            window: window,
-            statuses: engine.getVolumeStatuses(),
-            onPrimaryOnly: { [weak self] in
-                self?.performManualRebuild(includeExternal: false)
-            },
-            onRebuildAll: { [weak self] in
-                self?.performManualRebuild(includeExternal: true)
-            }
-        )
-    }
-
-    private func performManualRebuild(includeExternal: Bool) {
-        guard indexingState == .idle else { return }
-        if engine.isScanning {
-            searchResultsViewController.notifyBackgroundIndexingActive()
-            return
-        }
-
-        guard engine.indexStatus.beginRebuild() else { return }
-        statusText = .key("search.indexing")
-        if includeExternal {
-            engine.rebuildIndex()
-        } else {
-            engine.rebuildPrimaryIndex()
+        let controller = rebuildMenuController ?? IndexRebuildMenuController(engine: engine)
+        controller.triggerFromWindowButton(anchorView: searchResultsViewController.rebuildContainer) { [weak self] in
+            self?.searchResultsViewController.notifyBackgroundIndexingActive()
         }
     }
 
