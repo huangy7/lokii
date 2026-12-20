@@ -6,6 +6,7 @@ import XCTest
 final class PresentationControllerTests: XCTestCase {
     private final class FakeSurface: PresentationSurface {
         var isPresented = false
+        var isForeground = false
         var isOnScreen = false
         var hidesOnResign = true
         var handoff = SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto)
@@ -14,12 +15,14 @@ final class PresentationControllerTests: XCTestCase {
 
         func present(anchorRect: NSRect?) {
             isPresented = true
+            isForeground = true
             isOnScreen = true
             log.append(anchorRect == nil ? "present" : "present@anchor")
         }
 
         func dismiss() {
             isPresented = false
+            isForeground = false
             isOnScreen = false
             log.append("dismiss")
         }
@@ -40,6 +43,7 @@ final class PresentationControllerTests: XCTestCase {
     private var activations = 0
     private var suppressed = false
     private var statusItemPressed = false
+    private var currentTime: TimeInterval = 100.0
 
     override func setUp() {
         super.setUp()
@@ -51,6 +55,7 @@ final class PresentationControllerTests: XCTestCase {
         activations = 0
         suppressed = false
         statusItemPressed = false
+        currentTime = 100.0
     }
 
     override func tearDown() {
@@ -65,7 +70,8 @@ final class PresentationControllerTests: XCTestCase {
             modeStore: store,
             isResignHideSuppressed: { [unowned self] in self.suppressed },
             isStatusItemPressed: { [unowned self] in self.statusItemPressed },
-            activateApp: { [unowned self] in self.activations += 1 }
+            activateApp: { [unowned self] in self.activations += 1 },
+            now: { [unowned self] in self.currentTime }
         )
     }
 
@@ -86,26 +92,30 @@ final class PresentationControllerTests: XCTestCase {
 
     func testTrayPressThatCausesResignLeavesDecisionToTheClick() {
         let controller = makeController()
-        controller.toggle()
+        controller.toggle(source: .statusItem)
         XCTAssertTrue(standard.isPresented)
 
-        // 按下托盘图标：系统先派发失焦，此时左键正按在图标上，失焦路径不收起
+        // 按下托盘图标：系统先派发即将失焦与失焦，此时左键正按在图标上，失焦路径不收起
         statusItemPressed = true
+        controller.willResignActive()
+        standard.isForeground = false
         controller.resignActive()
         XCTAssertTrue(standard.isPresented)
-        // 随后到达的托盘点击按真实可见性收起，完成「点击关闭」
-        controller.toggle()
+        // 随后到达的托盘点击消费回执并按真实可见性收起，完成「点击关闭」
+        controller.toggle(source: .statusItem)
         XCTAssertFalse(standard.isPresented)
         statusItemPressed = false
 
         // 下一次托盘点击正常打开，不存在被吞掉的点击
-        controller.toggle()
+        controller.toggle(source: .statusItem)
         XCTAssertTrue(standard.isPresented)
     }
 
     func testOrdinaryResignStillHidesAndNextToggleReopens() {
         let controller = makeController()
         controller.toggle()
+        controller.willResignActive()
+        standard.isForeground = false
         controller.resignActive()
         XCTAssertFalse(standard.isPresented, "切到其他应用时照常失焦收起")
         controller.toggle()
@@ -184,7 +194,158 @@ final class PresentationControllerTests: XCTestCase {
         let controller = makeController()
         standard.isOnScreen = true
         standard.isPresented = false
+        standard.isForeground = false
         controller.toggle()
         XCTAssertEqual(standard.log, ["present"], "被遮挡视为未显示，开关应把它带到前台")
+    }
+
+    func testBackgroundRetainedWindowIsBroughtToForegroundOnFirstHotkeyThenDismissedOnSecond() {
+        let controller = makeController()
+        standard.hidesOnResign = false
+        controller.toggle(source: .hotkey)
+        XCTAssertEqual(standard.log, ["present"])
+        XCTAssertEqual(activations, 1)
+
+        // 用户切换到其他应用，窗口留在后台可见但失去前台焦点
+        controller.willResignActive()
+        standard.isForeground = false
+        controller.resignActive()
+        XCTAssertTrue(standard.isPresented)
+
+        // 第一次按下快捷键：直接置前并重新聚焦，不能先隐藏
+        controller.toggle(source: .hotkey)
+        XCTAssertEqual(standard.log, ["present", "present"])
+        XCTAssertEqual(activations, 2)
+        XCTAssertTrue(standard.isForeground)
+
+        // 已在前台时第二次按下快捷键：收起窗口
+        controller.toggle(source: .hotkey)
+        XCTAssertEqual(standard.log, ["present", "present", "dismiss"])
+        XCTAssertFalse(standard.isPresented)
+    }
+
+    func testBackgroundRetainedWindowIsBroughtToForegroundOnFirstStatusItemClick() {
+        let controller = makeController()
+        standard.hidesOnResign = false
+        controller.toggle(source: .hotkey)
+
+        // 在其他应用活跃时（失焦前已在后台），随后用户左键点击状态栏图标
+        controller.willResignActive()
+        standard.isForeground = false
+        controller.resignActive()
+        statusItemPressed = true
+        controller.willResignActive()
+        controller.resignActive()
+
+        controller.toggle(source: .statusItem)
+        XCTAssertEqual(standard.log, ["present", "present"])
+        XCTAssertTrue(standard.isForeground)
+        statusItemPressed = false
+    }
+
+    func testAuxiliaryWindowFocusedInSameAppBringsSearchWindowToFront() {
+        let controller = makeController()
+        controller.toggle(source: .hotkey)
+
+        // 焦点位于同应用的「偏好设置」或「工具箱」，主搜索窗可见但不是前台窗口
+        standard.isForeground = false
+        controller.toggle(source: .hotkey)
+        XCTAssertEqual(standard.log, ["present", "present"])
+
+        // 模拟按下状态栏时焦点也在偏好设置窗，点击托盘应把主搜索窗置前而非关闭
+        standard.isForeground = false
+        statusItemPressed = true
+        controller.willResignActive()
+        controller.resignActive()
+        controller.toggle(source: .statusItem)
+        XCTAssertEqual(standard.log, ["present", "present", "present"])
+        statusItemPressed = false
+    }
+
+    func testStatusItemResignReceiptIgnoredByHotkeyAndExpiresCleanly() {
+        let controller = makeController()
+        standard.hidesOnResign = false
+        controller.toggle(source: .hotkey)
+
+        // 模拟刚从前台按下状态栏引发失焦并记录回执，此时误按全局快捷键必须无视回执并置前
+        statusItemPressed = true
+        controller.willResignActive()
+        standard.isForeground = false
+        controller.resignActive()
+        statusItemPressed = false
+        controller.toggle(source: .hotkey)
+        XCTAssertEqual(standard.log, ["present", "present"])
+
+        // 回执超过 1 秒有效窗口后，点击托盘应按当前后台状态置前而非关闭
+        statusItemPressed = true
+        controller.willResignActive()
+        standard.isForeground = false
+        controller.resignActive()
+        currentTime += 1.5
+        controller.toggle(source: .statusItem)
+        XCTAssertEqual(standard.log, ["present", "present", "present"])
+        statusItemPressed = false
+
+        // didBecomeActive 应清理未消费的回执
+        statusItemPressed = true
+        controller.willResignActive()
+        standard.isForeground = false
+        controller.resignActive()
+        statusItemPressed = false
+        controller.didBecomeActive()
+        controller.toggle(source: .statusItem)
+        XCTAssertEqual(standard.log, ["present", "present", "present", "present"])
+    }
+
+    func testTrayClickBeforeResignStillDismissesForegroundWindow() {
+        let controller = makeController()
+        controller.toggle(source: .hotkey)
+        XCTAssertTrue(standard.isForeground)
+
+        // 先派发点击再进入失焦序列：仍立即收起且不会在随后的失焦回调里重复操作
+        statusItemPressed = true
+        controller.toggle(source: .statusItem)
+        XCTAssertFalse(standard.isPresented)
+        controller.willResignActive()
+        controller.resignActive()
+        statusItemPressed = false
+        XCTAssertEqual(standard.log, ["present", "dismiss"])
+    }
+
+    func testTrayClickBetweenWillResignAndDidResignStillDismissesForegroundWindow() {
+        let controller = makeController()
+        controller.toggle(source: .hotkey)
+        XCTAssertTrue(standard.isForeground)
+
+        // 点击在 willResignActive 与 didResignActive 之间到达：仍可凭前态与按压状态正常关闭，并在松手后重新打开
+        statusItemPressed = true
+        controller.willResignActive()
+        standard.isForeground = false
+        controller.toggle(source: .statusItem)
+        XCTAssertFalse(standard.isPresented)
+        controller.resignActive()
+        statusItemPressed = false
+
+        controller.toggle(source: .statusItem)
+        XCTAssertEqual(standard.log, ["present", "dismiss", "present"])
+    }
+
+    func testFloatingBarForegroundToggleAndBackgroundWake() {
+        let controller = makeController()
+        store.currentMode = .floatingBar
+        controller.toggle(source: .hotkey)
+        XCTAssertTrue(floating.isForeground)
+
+        // 若悬浮条在拖动出文件期间保持显示并失去焦点，按快捷键直接拉回前台
+        floating.hidesOnResign = false
+        controller.willResignActive()
+        floating.isForeground = false
+        controller.resignActive()
+        controller.toggle(source: .hotkey)
+        XCTAssertEqual(floating.log, ["present", "present"])
+
+        // 已在前台再按一次快捷键则收起
+        controller.toggle(source: .hotkey)
+        XCTAssertEqual(floating.log, ["present", "present", "dismiss"])
     }
 }

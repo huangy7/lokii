@@ -330,7 +330,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        presentation?.didBecomeActive()
         clearFDAPromptIfGranted()
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        presentation?.willResignActive()
     }
 
     func applicationDidResignActive(_ notification: Notification) {
@@ -369,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem?.menu = menu
             statusItem?.button?.performClick(nil)
         } else {
-            presentation?.toggle(anchorRect: statusItemScreenFrame())
+            presentation?.toggle(anchorRect: statusItemScreenFrame(), source: .statusItem)
         }
     }
 
@@ -560,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Actions
 
     @objc private func toggleWindow() {
-        presentation?.toggle()
+        presentation?.toggle(source: .hotkey)
     }
 
     @objc private func togglePresentationMode() {
