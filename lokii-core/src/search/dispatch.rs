@@ -132,6 +132,21 @@ pub(super) fn try_posix_colon_fallback(
     (!results.is_empty()).then_some((results, fallback_cs))
 }
 
+/// 判断单层实时目录列举兜底是否会被未授权受保护目录拦截（纯词法校验，不触发文件系统访问）。
+fn is_dir_blocked_for_live_fallback(
+    dir: &std::path::Path,
+    has_fda: bool,
+    granted_protected_dirs: &[String],
+    home: Option<&std::path::Path>,
+) -> bool {
+    let blocked = crate::scanner::active_protected_paths_with_home(
+        has_fda,
+        granted_protected_dirs,
+        home,
+    );
+    crate::scanner::is_protected_or_descendant(dir, &blocked)
+}
+
 /// 未索引绝对路径目录的单层实时兜底列举（`std::fs::read_dir`），仅用于补齐系统目录或外挂卷等尚未建库路径。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fallback_read_dir(
@@ -167,6 +182,16 @@ pub(super) fn fallback_read_dir(
         if path_search::match_scope_candidates(&parent_folded, &path_query.scope_candidates)
             .is_none()
         {
+            return Vec::new();
+        }
+    }
+
+    let dir_path = std::path::Path::new(&dir_disk);
+    if crate::scanner::is_under_any_protected_path(dir_path) {
+        let access = crate::permissions::check_disk_access();
+        let granted = access.granted_protected_dirs();
+        let home = dirs::home_dir();
+        if is_dir_blocked_for_live_fallback(dir_path, access.has_fda, &granted, home.as_deref()) {
             return Vec::new();
         }
     }
@@ -1051,4 +1076,85 @@ pub fn dispatch(
     let (results, _, error) =
         dispatch_with_options(store, query, mode, CaseSensitivity::Auto, max_results);
     (results, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn live_fallback_blocks_ungranted_protected_dirs_and_respects_grants() {
+        let home = Path::new("/Users/tester");
+
+        assert!(is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Desktop"),
+            false,
+            &[],
+            Some(home),
+        ));
+        assert!(is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Documents"),
+            false,
+            &[],
+            Some(home),
+        ));
+        assert!(is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Downloads"),
+            false,
+            &[],
+            Some(home),
+        ));
+        assert!(is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Pictures"),
+            false,
+            &[],
+            Some(home),
+        ));
+        assert!(is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Library/Mail"),
+            false,
+            &[],
+            Some(home),
+        ));
+        assert!(is_dir_blocked_for_live_fallback(
+            Path::new("/System/Volumes/Data/Users/tester/Desktop"),
+            false,
+            &[],
+            Some(home),
+        ));
+        assert!(!is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Projects"),
+            false,
+            &[],
+            Some(home),
+        ));
+
+        let granted = vec!["/Users/tester/Downloads".to_string()];
+        assert!(!is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Downloads"),
+            false,
+            &granted,
+            Some(home),
+        ));
+        assert!(!is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Downloads/sub"),
+            false,
+            &granted,
+            Some(home),
+        ));
+        assert!(is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Desktop"),
+            false,
+            &granted,
+            Some(home),
+        ));
+
+        assert!(!is_dir_blocked_for_live_fallback(
+            Path::new("/Users/tester/Desktop"),
+            true,
+            &[],
+            Some(home),
+        ));
+    }
 }

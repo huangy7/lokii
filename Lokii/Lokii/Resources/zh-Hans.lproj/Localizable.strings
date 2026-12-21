@@ -151,6 +151,13 @@
 "prefs.privacy.openSettings" = "打开系统设置";
 "prefs.privacy.viewGuide" = "查看步骤";
 "prefs.privacy.rebuildHint" = "如果你刚刚完成授权，建议回到主窗口执行一次“重建索引”。";
+"prefs.privacy.folders.sectionTitle" = "单个文件夹权限";
+"prefs.privacy.folders.request" = "请求授权";
+"prefs.privacy.folders.denied" = "已拒绝";
+"prefs.privacy.folders.footer" = "单独授权后，无需开启完全磁盘访问权限即可索引对应文件夹。iCloud 云盘等可在「索引 → 本机云盘」中开启；系统目录与媒体图库仍需完全磁盘访问权限。";
+"prefs.privacy.folder.desktop" = "桌面";
+"prefs.privacy.folder.documents" = "文稿";
+"prefs.privacy.folder.downloads" = "下载";
 
 /* SearchWindow - search field */
 "search.placeholder" = "搜索文件...";
@@ -566,6 +573,7 @@
 "prefs.diagnostic.status.excludedPackageSubtitle" = "「%@」作为单个文档包收录，默认不展开内部资源以避免碎片噪音或触发云端下载。";
 "prefs.diagnostic.status.protectedFdaTitle" = "缺少完全磁盘访问权限";
 "prefs.diagnostic.status.protectedFdaSubtitle" = "「%@」为系统隐私保护目录，授权后才会扫描。";
+"prefs.diagnostic.status.protectedFolderSubtitle" = "「%@」为系统隐私保护目录，可在「隐私」设置中单独授权该文件夹，或开启完全磁盘访问权限。";
 "prefs.diagnostic.status.symlinkTitle" = "符号链接目录未跟随";
 "prefs.diagnostic.status.symlinkSubtitle" = "扫描器不自动跟随符号链接「%1$@」，真实位置「%2$@」未被收录。";
 "prefs.diagnostic.fix.piercePath" = "仅将 %@ 加入索引";

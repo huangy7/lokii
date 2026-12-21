@@ -1,19 +1,17 @@
 use crate::indexer::FileEntry;
 use crate::path_utils::{path_starts_with_ci, paths_equal_ci};
-use crate::permissions::has_full_disk_access;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// 没有完全磁盘访问权限时，macOS 会弹窗询问的受保护路径。
-/// 直接跳过这些路径，避免触发系统权限对话框。
-pub(crate) fn protected_paths() -> Vec<PathBuf> {
-    let Some(home) = dirs::home_dir() else {
+/// 没有完全磁盘访问权限时，macOS 会弹窗询问或需要保护的基准目录列表（不含 Data 卷别名）。
+pub(crate) fn protected_base_paths_with_home(home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home else {
         return vec![];
     };
     let lib = home.join("Library");
-    let base_paths = vec![
+    vec![
         // ~/Library 下的受保护目录
         lib.join("Application Support"),
         lib.join("Caches"),
@@ -48,11 +46,56 @@ pub(crate) fn protected_paths() -> Vec<PathBuf> {
         // 系统目录（有些可能触发弹窗，有些是为防止误扫）
         PathBuf::from("/System/Library/Assets"),
         PathBuf::from("/Library/Application Support/com.apple.TCC"),
-    ];
+    ]
+}
 
-    // macOS 可能返回 Data Volume 真实路径（/System/Volumes/Data/...），
-    // 为避免 /Users/... 过滤失效，这里补充等价别名路径。
+/// 剔除已单独授权目录后的有效受保护基准目录（不含 Data 卷别名）。
+pub(crate) fn active_protected_base_paths_with_home(
+    has_fda: bool,
+    granted_protected_dirs: &[String],
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    if has_fda {
+        return Vec::new();
+    }
+    protected_base_paths_with_home(home)
+        .into_iter()
+        .filter(|base| {
+            !granted_protected_dirs
+                .iter()
+                .any(|granted| paths_equal_ci(base, Path::new(granted)))
+        })
+        .collect()
+}
+
+/// 在剔除已授权目录后再展开 macOS Data 卷别名（`/System/Volumes/Data/...`），
+/// 确保 `/Users/...` 与底层卷真实路径成对放行或拦截。
+pub(crate) fn active_protected_paths_with_home(
+    has_fda: bool,
+    granted_protected_dirs: &[String],
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let base_paths = active_protected_base_paths_with_home(has_fda, granted_protected_dirs, home);
+    if base_paths.is_empty() {
+        return base_paths;
+    }
     with_macos_data_volume_aliases(base_paths)
+}
+
+/// 计算当前主目录对应的有效受保护路径列表（含 Data 卷别名）。
+pub(crate) fn active_protected_paths(
+    has_fda: bool,
+    granted_protected_dirs: &[String],
+) -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    active_protected_paths_with_home(has_fda, granted_protected_dirs, home.as_deref())
+}
+
+/// 没有完全磁盘访问权限时，macOS 会弹窗询问的受保护路径全集。
+/// 直接跳过这些路径，避免触发系统权限对话框。
+#[cfg(test)]
+pub(crate) fn protected_paths() -> Vec<PathBuf> {
+    active_protected_paths(false, &[])
 }
 
 fn with_macos_data_volume_aliases(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -86,15 +129,18 @@ pub(crate) fn is_protected_or_descendant(path: &Path, protected: &[PathBuf]) -> 
         .any(|p| paths_equal_ci(path, p) || path_starts_with_ci(path, p))
 }
 
+/// 词法判断路径是否落在受保护目录全集（含 macOS Data 卷别名）之内，供检索兜底分支快速剪枝。
+pub(crate) fn is_under_any_protected_path(path: &Path) -> bool {
+    static ALL_PROTECTED: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let all = ALL_PROTECTED.get_or_init(|| active_protected_paths(false, &[]));
+    is_protected_or_descendant(path, all)
+}
+
 #[cfg(test)]
 fn dummy_filter() -> std::sync::Arc<crate::filter::CompiledFilter> {
     let mut cfg = crate::config::AppConfig::default();
     cfg.index.index_paths = vec![];
     std::sync::Arc::new(crate::filter::CompiledFilter::from_config(&cfg))
-}
-
-pub(crate) fn contains_protected_descendant(path: &Path, protected: &[PathBuf]) -> bool {
-    protected.iter().any(|p| path_starts_with_ci(p, path))
 }
 
 /// macOS `<sys/stat.h>` `SF_DATALESS`：云端未物化占位条目，避免 `open()` 触发云端下载或阻塞。
@@ -145,11 +191,24 @@ pub fn scan_directories(
     include_hidden: bool,
     progress: Arc<AtomicUsize>,
 ) -> Vec<FileEntry> {
+    let access = crate::permissions::check_disk_access();
+    let skip_paths = active_protected_paths(access.has_fda, &access.granted_protected_dirs());
+    scan_directories_with_skip_paths(paths, filter, include_hidden, &skip_paths, progress)
+}
+
+pub(crate) fn scan_directories_with_skip_paths(
+    paths: &[PathBuf],
+    filter: Arc<crate::filter::CompiledFilter>,
+    include_hidden: bool,
+    skip_paths: &[PathBuf],
+    progress: Arc<AtomicUsize>,
+) -> Vec<FileEntry> {
     let mut entries = Vec::new();
     scan_borrowed_with_sink(
         paths,
         filter,
         include_hidden,
+        skip_paths,
         progress,
         |name, path, is_dir, size, modified, created_at, extension| {
             entries.push(FileEntry {
@@ -174,12 +233,25 @@ pub fn scan_compact(
     include_hidden: bool,
     progress: Arc<AtomicUsize>,
 ) -> Result<crate::compact_index::CompactIndex, crate::compact_index::IndexError> {
+    let access = crate::permissions::check_disk_access();
+    let skip_paths = active_protected_paths(access.has_fda, &access.granted_protected_dirs());
+    scan_compact_with_skip_paths(paths, filter, include_hidden, &skip_paths, progress)
+}
+
+pub(crate) fn scan_compact_with_skip_paths(
+    paths: &[PathBuf],
+    filter: Arc<crate::filter::CompiledFilter>,
+    include_hidden: bool,
+    skip_paths: &[PathBuf],
+    progress: Arc<AtomicUsize>,
+) -> Result<crate::compact_index::CompactIndex, crate::compact_index::IndexError> {
     let mut index = crate::compact_index::CompactIndex::new();
     let mut hints = crate::compact_index::InternHints::default();
     scan_borrowed_with_sink(
         paths,
         filter,
         include_hidden,
+        skip_paths,
         progress,
         |name, path, is_dir, size, modified, created_at, extension| {
             index.push_borrowed_with_hints(
@@ -356,22 +428,16 @@ fn scan_borrowed_with_sink(
     paths: &[PathBuf],
     filter: Arc<crate::filter::CompiledFilter>,
     include_hidden: bool,
+    skip_paths: &[PathBuf],
     progress: Arc<AtomicUsize>,
     mut sink: impl FnMut(&str, &str, bool, u64, u64, u64, &str) -> Result<(), crate::compact_index::IndexError>,
 ) -> Result<(), crate::compact_index::IndexError> {
-    // 没有 FDA 时跳过受保护路径，避免触发系统权限弹窗
-    let skip_paths: Vec<PathBuf> = if has_full_disk_access() {
-        vec![]
-    } else {
-        protected_paths()
-    };
-
     let scan_roots = deduplicate_scan_roots(paths, &filter, include_hidden);
     let mut initial_dirs = Vec::new();
     let mut ext_buf = String::with_capacity(32);
 
     for root in &scan_roots {
-        if is_protected_or_descendant(root, &skip_paths) {
+        if is_protected_or_descendant(root, skip_paths) {
             continue;
         }
         let Ok(root_meta) = std::fs::metadata(root) else {
@@ -430,7 +496,7 @@ fn scan_borrowed_with_sink(
     let (tx, rx) = std::sync::mpsc::sync_channel::<PrimaryDirBatch>(64);
 
     let filter_ref = &filter;
-    let skip_paths_ref = &skip_paths;
+    let skip_paths_ref = skip_paths;
     let queue_ref = &queue;
     let cancel_ref = &cancel;
 
@@ -2131,6 +2197,7 @@ mod tests {
                     exclude_sensitive: true,
                     sensitive_names: config.index.sensitive_names.clone(),
                     has_fda: true,
+                    granted_protected_dirs: vec![],
                 };
                 crate::filter::CompiledFilter::from_primary_snapshot(&snap)
             } else {
@@ -2408,6 +2475,20 @@ mod tests {
             !protected.contains(&PathBuf::from("/System/Applications")),
             "/System/Applications must not be blocked in protected_paths"
         );
+    }
+
+    #[test]
+    fn test_active_protected_paths_removes_granted_dir_and_data_alias() {
+        let home = Path::new("/Users/tester");
+        let granted = vec!["/Users/tester/Downloads".to_string()];
+        let active = active_protected_paths_with_home(false, &granted, Some(home));
+        assert!(!active.contains(&PathBuf::from("/Users/tester/Downloads")));
+        assert!(!active.contains(&PathBuf::from("/System/Volumes/Data/Users/tester/Downloads")));
+        assert!(active.contains(&PathBuf::from("/Users/tester/Desktop")));
+        assert!(active.contains(&PathBuf::from("/System/Volumes/Data/Users/tester/Desktop")));
+        assert!(active.contains(&PathBuf::from("/Users/tester/Documents")));
+        assert!(active.contains(&PathBuf::from("/System/Volumes/Data/Users/tester/Documents")));
+        assert!(active_protected_paths_with_home(true, &granted, Some(home)).is_empty());
     }
 
     #[test]

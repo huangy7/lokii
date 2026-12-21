@@ -493,10 +493,30 @@ struct IndexPathDiagnosticSection: View {
         case .excludedByPackageBundle:
             return String(format: L("prefs.diagnostic.status.excludedPackageSubtitle"), draft.matchedRule ?? "")
         case .protectedByFda:
-            return String(format: L("prefs.diagnostic.status.protectedFdaSubtitle"), draft.matchedRule ?? "")
+            let rule = draft.matchedRule ?? ""
+            if Self.isIndividuallyGrantableFolder(rule) {
+                return String(format: L("prefs.diagnostic.status.protectedFolderSubtitle"), rule)
+            }
+            return String(format: L("prefs.diagnostic.status.protectedFdaSubtitle"), rule)
         case .symlinkNotFollowed:
             return String(format: L("prefs.diagnostic.status.symlinkSubtitle"), draft.matchedRule ?? "", draft.symlinkTarget ?? "")
         }
+    }
+
+    static func isIndividuallyGrantableFolder(_ rule: String, homeDirectory: String = NSHomeDirectory()) -> Bool {
+        let normHome = CloudDriveDiscovery.expandPath("~", homeDirectory: homeDirectory)
+        var expanded = CloudDriveDiscovery.expandPath(rule, homeDirectory: normHome)
+        let dataPrefix = "/System/Volumes/Data"
+        if expanded.lowercased().hasPrefix(dataPrefix.lowercased() + "/") {
+            expanded = String(expanded.dropFirst(dataPrefix.count))
+        }
+        let targetLower = expanded.lowercased()
+        let allowed = [
+            (normHome + "/Desktop").lowercased(),
+            (normHome + "/Documents").lowercased(),
+            (normHome + "/Downloads").lowercased(),
+        ]
+        return allowed.contains(targetLower)
     }
 }
 

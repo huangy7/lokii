@@ -6,31 +6,68 @@ pub(in crate::watcher) struct Scope {
     pub(in crate::watcher) fingerprint: u64,
     pub(in crate::watcher) filter: CompiledFilter,
     pub(in crate::watcher) has_fda: bool,
+    pub(in crate::watcher) granted_protected_dirs: Vec<String>,
     pub(in crate::watcher) protected: Vec<PathBuf>,
-    /// 挂流的根（无 FDA 时绕开受保护目录）。
+    /// 挂流的根：保留未受权限阻塞的原始主根，避免拆根耗尽 WatchRoot 描述符或漏听新兄弟目录。
     pub(in crate::watcher) watch_paths: Vec<PathBuf>,
     /// 全量对账扫描的根。
     pub(in crate::watcher) scan_paths: Vec<PathBuf>,
     pub(in crate::watcher) include_hidden: bool,
 }
 
+fn watch_paths_for_roots(
+    scan_paths: &[PathBuf],
+    has_fda: bool,
+    protected: &[PathBuf],
+) -> Vec<PathBuf> {
+    scan_paths
+        .iter()
+        .filter(|path| has_fda || !scanner::is_protected_or_descendant(path, protected))
+        .cloned()
+        .collect()
+}
+
 impl Scope {
     pub(in crate::watcher) fn new(config: &AppConfig) -> Self {
-        Self::new_with_fda(config, has_full_disk_access())
+        let access = check_disk_access();
+        Self::new_with_access(config, access.has_fda, &access.granted_protected_dirs())
     }
 
+    #[allow(dead_code)]
+    #[cfg(test)]
     pub(in crate::watcher) fn new_with_fda(config: &AppConfig, has_fda: bool) -> Self {
-        let scan_paths = config.resolve_paths();
+        Self::new_with_access(config, has_fda, &[])
+    }
+
+    pub(in crate::watcher) fn new_with_access(
+        config: &AppConfig,
+        has_fda: bool,
+        granted_protected_dirs: &[String],
+    ) -> Self {
+        let normalized_granted = if has_fda {
+            Vec::new()
+        } else {
+            granted_protected_dirs.to_vec()
+        };
+        let protected = scanner::active_protected_paths(has_fda, &normalized_granted);
+        let scan_paths = config.resolve_paths_with_protected(&protected);
         let filter = CompiledFilter::from_config(config);
-        let (has_fda, protected, watch_paths) =
-            watch_scope_for_paths_with_fda(scan_paths.clone(), &filter, has_fda);
-        let snapshot = PrimaryScopeSnapshot::from_inputs(config, &scan_paths, &[], has_fda);
+        let watch_paths = watch_paths_for_roots(&scan_paths, has_fda, &protected);
+        let snapshot = PrimaryScopeSnapshot::from_inputs_with_granted(
+            config,
+            &scan_paths,
+            &[],
+            has_fda,
+            &normalized_granted,
+        );
         let fingerprint = snapshot.fingerprint_fnv1a();
+        let granted_protected_dirs = snapshot.granted_protected_dirs.clone();
         Self {
             snapshot,
             fingerprint,
             filter,
             has_fda,
+            granted_protected_dirs,
             protected,
             watch_paths,
             scan_paths,
@@ -39,37 +76,59 @@ impl Scope {
     }
 
     pub(in crate::watcher) fn new_primary(config: &AppConfig, volumes_dir: &Path) -> Self {
-        let (primary_paths, excluded_mount_roots) = primary_scope_inputs(config, volumes_dir);
-        Self::new_primary_with_inputs(
+        let access = check_disk_access();
+        let granted = access.granted_protected_dirs();
+        let active_protected = scanner::active_protected_paths(access.has_fda, &granted);
+        let (primary_paths, excluded_mount_roots) =
+            primary_scope_inputs_with_protected(config, volumes_dir, &active_protected);
+        Self::new_primary_with_access(
             config,
             primary_paths,
             excluded_mount_roots,
-            has_full_disk_access(),
+            access.has_fda,
+            &granted,
         )
     }
 
+    #[allow(dead_code)]
+    #[cfg(test)]
     pub(in crate::watcher) fn new_primary_with_inputs(
         config: &AppConfig,
         primary_paths: Vec<PathBuf>,
         excluded_mount_roots: Vec<PathBuf>,
         has_fda: bool,
     ) -> Self {
+        Self::new_primary_with_access(config, primary_paths, excluded_mount_roots, has_fda, &[])
+    }
+
+    pub(in crate::watcher) fn new_primary_with_access(
+        config: &AppConfig,
+        primary_paths: Vec<PathBuf>,
+        excluded_mount_roots: Vec<PathBuf>,
+        has_fda: bool,
+        granted_protected_dirs: &[String],
+    ) -> Self {
         let filter =
             CompiledFilter::from_primary_config(config, &primary_paths, &excluded_mount_roots);
-        let (has_fda, protected, watch_paths) =
-            watch_scope_for_paths_with_fda(primary_paths.clone(), &filter, has_fda);
-        let snapshot = PrimaryScopeSnapshot::from_inputs(
+        let snapshot = PrimaryScopeSnapshot::from_inputs_with_granted(
             config,
             &primary_paths,
             &excluded_mount_roots,
             has_fda,
+            granted_protected_dirs,
         );
+        let protected =
+            scanner::active_protected_paths(snapshot.has_fda, &snapshot.granted_protected_dirs);
+        let watch_paths = watch_paths_for_roots(&primary_paths, snapshot.has_fda, &protected);
         let fingerprint = snapshot.fingerprint_fnv1a();
+        let granted_protected_dirs = snapshot.granted_protected_dirs.clone();
+        let has_fda = snapshot.has_fda;
         Self {
             snapshot,
             fingerprint,
             filter,
             has_fda,
+            granted_protected_dirs,
             protected,
             watch_paths,
             scan_paths: primary_paths,
@@ -77,13 +136,18 @@ impl Scope {
         }
     }
 
-    /// 内存裁剪统一谓词：同时涵盖 FDA 受保护目录、大小写无关排除前缀、穿透子根保护、敏感名与按根 `.app` 浅层容器。
+    #[inline]
+    pub(in crate::watcher) fn is_protected_blocked(&self, path: &Path) -> bool {
+        !self.has_fda && scanner::is_protected_or_descendant(path, &self.protected)
+    }
+
+    /// 内存裁剪统一谓词：先做低成本前缀/规则过滤挡掉海量噪声（如 `~/Library`），
+    /// 再校验有效受保护目录，避免无谓扫描几十条 TCC 规则。
     pub(in crate::watcher) fn retains_entry(&self, path: &Path, is_dir: bool) -> bool {
-        (self.has_fda || !scanner::is_protected_or_descendant(path, &self.protected))
-            && self
-                .filter
-                .evaluate_with_hidden(path, is_dir, self.include_hidden)
-                != ScopeDecision::HardDrop
+        self.filter
+            .evaluate_with_hidden(path, is_dir, self.include_hidden)
+            != ScopeDecision::HardDrop
+            && !self.is_protected_blocked(path)
     }
 
     /// 事件是否该处理：先剔除受保护路径与策略硬丢弃项，免得逐条 stat（受保护路径还会触发 TCC 弹窗）。
@@ -138,18 +202,42 @@ pub(crate) fn primary_scope_inputs(
     config: &AppConfig,
     volumes_dir: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    primary_scope_inputs_with_protected(config, volumes_dir, &[])
+}
+
+pub(crate) fn primary_scope_inputs_with_protected(
+    config: &AppConfig,
+    volumes_dir: &Path,
+    active_protected: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let manifest = crate::volumes::VolumeManifest::load_from_dir(volumes_dir);
     // 仅需挂载点路径做域划分，采用免 getattrlist 的轻量内核快照，绝不唤醒休眠外置机械硬盘。
     let mounts = crate::volumes::list_mounted_volumes_fast();
-    primary_scope_inputs_with(config, &manifest, &mounts)
+    primary_scope_inputs_with_and_protected(config, &manifest, &mounts, active_protected)
 }
 
+#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn primary_scope_inputs_with(
     config: &AppConfig,
     manifest: &crate::volumes::VolumeManifest,
     mounts: &[crate::volumes::MountedFsInfo],
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let partition = crate::volumes::partition_index_paths(config, manifest, mounts);
+    primary_scope_inputs_with_and_protected(config, manifest, mounts, &[])
+}
+
+pub(crate) fn primary_scope_inputs_with_and_protected(
+    config: &AppConfig,
+    manifest: &crate::volumes::VolumeManifest,
+    mounts: &[crate::volumes::MountedFsInfo],
+    active_protected: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let partition = crate::volumes::partition_index_paths_with_protected(
+        config,
+        manifest,
+        mounts,
+        active_protected,
+    );
     // Excluded mount roots track stable configured mount targets; active mount points are added
     // only when nested under a primary root so unmounts or -1 mount drift do not churn the primary
     // domain fingerprint.
@@ -272,6 +360,9 @@ pub(in crate::watcher) fn classify_primary_event(
         } else {
             PrimaryEventAction::RescanSubtree
         };
+    }
+    if scope.is_protected_blocked(&event.path) {
+        return PrimaryEventAction::Excluded;
     }
     if scope.scan_paths.iter().any(|root| paths_equal_ci(&event.path, root)) {
         // 非系统根 `/` 的删除、移走或原位目录替换必须精准收敛：
@@ -669,7 +760,15 @@ where
 
     /// 子树需整体对账；若覆盖了某个监听根，等同全量对账。
     pub(in crate::watcher) fn request_rescan(&mut self, path: PathBuf, id: u64) {
-        if self.scope.scan_paths.iter().any(|root| root.starts_with(&path)) {
+        if self.scope.is_protected_blocked(&path) {
+            return;
+        }
+        if self
+            .scope
+            .scan_paths
+            .iter()
+            .any(|root| path_starts_with_ci(root, &path))
+        {
             self.demand_reconcile(id);
         } else if self.scope.admits(&path) {
             self.rescans.push(path);
@@ -710,8 +809,9 @@ where
             changes.entry(dir).or_default().flags |= crate::fsevents::ITEM_CREATED;
         }
         for dir in self.rescans.drain(..) {
-            if self.scope.admits(&dir)
-                || self.scope.scan_paths.iter().any(|r| paths_equal_ci(r, &dir))
+            if !self.scope.is_protected_blocked(&dir)
+                && (self.scope.admits(&dir)
+                    || self.scope.scan_paths.iter().any(|r| paths_equal_ci(r, &dir)))
             {
                 changes.entry(dir).or_default().flags |= crate::fsevents::ITEM_CREATED;
             }
@@ -719,12 +819,13 @@ where
         let changed = !changes.is_empty();
         if changed {
             let (batch, renames) = resolve_changes(changes, &self.store);
-            if let Err(error) = apply_batch(
+            if let Err(error) = apply_batch_with_skip_paths(
                 batch,
                 renames,
                 &self.store,
                 &self.scope.filter,
                 self.scope.include_hidden,
+                &self.scope.protected,
             ) {
                 eprintln!("[Lokii] index event batch failed: {error}");
                 self.demand_reconcile(self.seen);
@@ -894,6 +995,7 @@ where
 
     pub(in crate::watcher) fn poll_control(&mut self) {
         let mut refresh_requested = false;
+        let mut permissions_requested = false;
         while let Ok(control) = self.control.try_recv() {
             match control {
                 Control::Replace(cmd) => {
@@ -916,16 +1018,28 @@ where
                 Control::RefreshScope => {
                     refresh_requested = true;
                 }
+                Control::RefreshPermissions => {
+                    permissions_requested = true;
+                }
             }
         }
         if refresh_requested {
-            self.poll_scope(true);
+            self.poll_scope_inner(true, true);
+        } else if permissions_requested {
+            self.poll_scope_inner(false, true);
         }
     }
 
-    /// 索引根、排除规则、隐藏文件或 FDA 变化后，执行结构化三分法增量更新并按新范围重开流。
+    /// 索引根、排除规则、隐藏文件或权限状态变化后，执行结构化三分法增量更新并按新范围重开流。
     pub(in crate::watcher) fn poll_scope(&mut self, force: bool) {
-        if !force && self.scope_checked.elapsed() < Duration::from_millis(DEFAULT_DEBOUNCE_MS) {
+        self.poll_scope_inner(force, force);
+    }
+
+    fn poll_scope_inner(&mut self, force: bool, force_permissions: bool) {
+        if !force
+            && !force_permissions
+            && self.scope_checked.elapsed() < Duration::from_millis(DEFAULT_DEBOUNCE_MS)
+        {
             return;
         }
         self.scope_checked = Instant::now();
@@ -949,19 +1063,25 @@ where
             }
         }
 
-        // 已获 FDA 时放宽至 30s 探测一次，未获权时保持 2s 轮询以兼顾授权即时生效与低系统调用开销
-        let fda_poll_interval = if self.scope.has_fda {
+        // 已获 FDA 或 3 个用户受保护目录均已单独授权时放宽至 30s 探测一次；否则每 10s 后台轮询，
+        // 主动请求授权或切回前台时通过 RefreshPermissions 立即绕过节流复检。
+        let all_user_granted = self.scope.has_fda
+            || self.scope.granted_protected_dirs.len() >= ProtectedFolderKind::ALL.len();
+        let fda_poll_interval = if all_user_granted {
             Duration::from_secs(30)
         } else {
-            Duration::from_secs(2)
+            Duration::from_secs(10)
         };
-        let current_has_fda = if self.fda_checked.elapsed() >= fda_poll_interval {
-            self.fda_checked = Instant::now();
-            has_full_disk_access()
-        } else {
-            self.scope.has_fda
-        };
-        let fda_changed = current_has_fda != self.scope.has_fda;
+        let (current_has_fda, current_granted) =
+            if force_permissions || self.fda_checked.elapsed() >= fda_poll_interval {
+                self.fda_checked = Instant::now();
+                let access = check_disk_access();
+                (access.has_fda, access.granted_protected_dirs())
+            } else {
+                (self.scope.has_fda, self.scope.granted_protected_dirs.clone())
+            };
+        let perm_changed = current_has_fda != self.scope.has_fda
+            || current_granted != self.scope.granted_protected_dirs;
 
         // 每 15 秒低频复核一次本地目录存在性与嵌套挂载排除集合，兼顾新建索引根/后挂载嵌套卷的自动感知与低空转开销
         let periodic_scope_refresh = self.scope_refreshed.elapsed() >= Duration::from_secs(15);
@@ -969,22 +1089,36 @@ where
             self.scope_refreshed = Instant::now();
         }
 
-        let next_scope = if !(force || dirty_seq_pending || index_changed || fda_changed || periodic_scope_refresh) {
+        let next_scope = if !(force
+            || dirty_seq_pending
+            || index_changed
+            || perm_changed
+            || periodic_scope_refresh)
+        {
             None
         } else {
             let config = changed_config
                 .as_ref()
                 .cloned()
                 .unwrap_or_else(|| self.config_store.read().clone());
-            let pure_periodic =
-                periodic_scope_refresh && !force && !dirty_seq_pending && !index_changed && !fda_changed;
+            let pure_periodic = periodic_scope_refresh
+                && !force
+                && !dirty_seq_pending
+                && !index_changed
+                && !perm_changed;
             if !pure_periodic {
                 self.missing_root_since.clear();
             }
+            let active_protected =
+                scanner::active_protected_paths(current_has_fda, &current_granted);
             match &self.primary_volumes_dir {
                 Some(volumes_dir) => {
                     let (mut primary_paths, excluded_mount_roots) =
-                        primary_scope_inputs(&config, volumes_dir);
+                        primary_scope_inputs_with_protected(
+                            &config,
+                            volumes_dir,
+                            &active_protected,
+                        );
                     // 抗抖动：纯 15 秒轮询且配置未变时，若既有本地主根暂时不可达，
                     // 仅在 MISSING_ROOT_GRACE 宽限期内保留，超时仍不存在则退出 scope 并清理。
                     if pure_periodic {
@@ -997,25 +1131,27 @@ where
                             MISSING_ROOT_GRACE,
                         );
                     }
-                    let next_snap = PrimaryScopeSnapshot::from_inputs(
+                    let next_snap = PrimaryScopeSnapshot::from_inputs_with_granted(
                         &config,
                         &primary_paths,
                         &excluded_mount_roots,
                         current_has_fda,
+                        &current_granted,
                     );
                     if next_snap != self.scope.snapshot {
-                        Some(Scope::new_primary_with_inputs(
+                        Some(Scope::new_primary_with_access(
                             &config,
                             primary_paths,
                             excluded_mount_roots,
                             current_has_fda,
+                            &current_granted,
                         ))
                     } else {
                         None
                     }
                 }
                 None => {
-                    let mut paths = config.resolve_paths();
+                    let mut paths = config.resolve_paths_with_protected(&active_protected);
                     if pure_periodic {
                         apply_missing_root_grace(
                             &self.scope.scan_paths,
@@ -1026,19 +1162,25 @@ where
                             MISSING_ROOT_GRACE,
                         );
                     }
-                    let next_snap =
-                        PrimaryScopeSnapshot::from_inputs(&config, &paths, &[], current_has_fda);
+                    let next_snap = PrimaryScopeSnapshot::from_inputs_with_granted(
+                        &config,
+                        &paths,
+                        &[],
+                        current_has_fda,
+                        &current_granted,
+                    );
                     if next_snap != self.scope.snapshot {
                         let filter = CompiledFilter::from_primary_config(&config, &paths, &[]);
-                        let (has_fda, protected, watch_paths) =
-                            watch_scope_for_paths_with_fda(paths.clone(), &filter, current_has_fda);
+                        let watch_paths =
+                            watch_paths_for_roots(&paths, next_snap.has_fda, &active_protected);
                         let fingerprint = next_snap.fingerprint_fnv1a();
                         Some(Scope {
-                            snapshot: next_snap,
+                            snapshot: next_snap.clone(),
                             fingerprint,
                             filter,
-                            has_fda,
-                            protected,
+                            has_fda: next_snap.has_fda,
+                            granted_protected_dirs: next_snap.granted_protected_dirs,
+                            protected: active_protected,
                             watch_paths,
                             scan_paths: paths,
                             include_hidden: config.index.include_hidden,
@@ -1073,8 +1215,9 @@ where
                     self.scope_rescans.clear();
                     self.pending_prune = false;
                     self.rescans.retain(|dir| {
-                        self.scope.admits(dir)
-                            || self.scope.scan_paths.iter().any(|r| paths_equal_ci(r, dir))
+                        !self.scope.is_protected_blocked(dir)
+                            && (self.scope.admits(dir)
+                                || self.scope.scan_paths.iter().any(|r| paths_equal_ci(r, dir)))
                     });
                     if !self.rescans.is_empty() {
                         // 仍有未 flush 的升级补扫或事件回扫：保留 pending_snapshot 直到 flush 完成，绝不丢弃回扫
@@ -1109,8 +1252,9 @@ where
                         self.scope.retains_entry(Path::new(path), is_dir)
                     });
                     self.rescans.retain(|dir| {
-                        self.scope.admits(dir)
-                            || self.scope.scan_paths.iter().any(|r| paths_equal_ci(r, dir))
+                        !self.scope.is_protected_blocked(dir)
+                            && (self.scope.admits(dir)
+                                || self.scope.scan_paths.iter().any(|r| paths_equal_ci(r, dir)))
                     });
                     self.dirty = true;
                     self.restart(self.applied.load(Ordering::Acquire));

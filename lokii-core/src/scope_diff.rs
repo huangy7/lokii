@@ -219,6 +219,14 @@ fn fnv1a_feed_exclude_globs(hash: &mut u64, globs: &[String]) {
     }
 }
 
+fn fnv1a_feed_granted_protected_dirs(hash: &mut u64, has_fda: bool, dirs: &[String]) {
+    // 仅在无完全磁盘访问权限且存在单独授权目录时掺入指纹，保持既有 FDA / 无授权缓存指纹不变。
+    if !has_fda && !dirs.is_empty() {
+        fnv1a_feed_bytes(hash, b"granted_protected_dirs");
+        fnv1a_feed_path_list(hash, dirs);
+    }
+}
+
 /// 主索引结构化范围快照：与 `Checkpoint` 一起原子内嵌进 v6 `index.cache` 头部。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimaryScopeSnapshot {
@@ -234,6 +242,8 @@ pub struct PrimaryScopeSnapshot {
     pub exclude_sensitive: bool,
     pub sensitive_names: Vec<String>,
     pub has_fda: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_protected_dirs: Vec<String>,
 }
 
 impl PrimaryScopeSnapshot {
@@ -243,6 +253,18 @@ impl PrimaryScopeSnapshot {
         primary_roots: &[PathBuf],
         excluded_mount_roots: &[PathBuf],
         has_fda: bool,
+    ) -> Self {
+        Self::from_inputs_with_granted(config, primary_roots, excluded_mount_roots, has_fda, &[])
+    }
+
+    /// 根据当前配置、本地主根列表、挂载排除根与细粒度权限状态构造规范化快照。
+    /// 已获 FDA 时强制清空 `granted_protected_dirs`，确保 `PartialEq` 与指纹归一化语义一致。
+    pub fn from_inputs_with_granted(
+        config: &AppConfig,
+        primary_roots: &[PathBuf],
+        excluded_mount_roots: &[PathBuf],
+        has_fda: bool,
+        granted_protected_dirs: &[String],
     ) -> Self {
         let normalized_primary = dedup_and_sort_paths(
             primary_roots
@@ -271,6 +293,11 @@ impl PrimaryScopeSnapshot {
                 .into_iter()
                 .map(|p| normalize_lexical_pathbuf(&p)),
         );
+        let normalized_granted = if has_fda {
+            Vec::new()
+        } else {
+            dedup_and_sort_paths(granted_protected_dirs.iter().cloned())
+        };
 
         Self {
             schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
@@ -284,6 +311,7 @@ impl PrimaryScopeSnapshot {
             exclude_sensitive: config.index.exclude_sensitive,
             sensitive_names: dedup_and_sort_lowercase(config.index.sensitive_names.iter().cloned()),
             has_fda,
+            granted_protected_dirs: normalized_granted,
         }
     }
 
@@ -304,6 +332,7 @@ impl PrimaryScopeSnapshot {
             | (u64::from(self.has_fda) << 2);
         fnv1a_feed_u64(&mut hash, flags);
         fnv1a_feed_exclude_globs(&mut hash, &self.exclude_globs);
+        fnv1a_feed_granted_protected_dirs(&mut hash, self.has_fda, &self.granted_protected_dirs);
         if hash == 0 { 1 } else { hash }
     }
 }
@@ -500,37 +529,96 @@ pub(crate) fn path_chain_admitted_normally(
     false
 }
 
+fn diff_primary_scope_with_access_and_home(
+    old: &PrimaryScopeSnapshot,
+    new: &PrimaryScopeSnapshot,
+    home: Option<&Path>,
+    path_exists: impl Fn(&Path) -> bool,
+) -> PrimaryScopeAction {
+    let old_base = scanner::active_protected_base_paths_with_home(
+        old.has_fda,
+        &old.granted_protected_dirs,
+        home,
+    );
+    let new_base = scanner::active_protected_base_paths_with_home(
+        new.has_fda,
+        &new.granted_protected_dirs,
+        home,
+    );
+    let newly_unlocked: Vec<PathBuf> = old_base
+        .into_iter()
+        .filter(|p| !new_base.iter().any(|np| paths_equal_ci(p, np)))
+        .collect();
+    let old_protected = scanner::active_protected_paths_with_home(
+        old.has_fda,
+        &old.granted_protected_dirs,
+        home,
+    );
+    let new_protected = scanner::active_protected_paths_with_home(
+        new.has_fda,
+        &new.granted_protected_dirs,
+        home,
+    );
+    diff_primary_scope_with_access(
+        old,
+        new,
+        &old_protected,
+        &new_protected,
+        &newly_unlocked,
+        path_exists,
+    )
+}
+
 /// 主索引三分法 Diff（纯词法预览版，不触碰磁盘 `exists()`）。
 pub fn diff_primary_scope_lexical(
     old: &PrimaryScopeSnapshot,
     new: &PrimaryScopeSnapshot,
 ) -> PrimaryScopeAction {
-    let protected = if old.has_fda && new.has_fda {
-        Vec::new()
-    } else {
-        scanner::protected_paths()
-    };
-    diff_primary_scope_with(old, new, &protected, |_| true)
+    let home = dirs::home_dir();
+    diff_primary_scope_with_access_and_home(old, new, home.as_deref(), |_| true)
 }
 
-/// 主索引三分法 Diff（运行期版本，结合真实磁盘存在性判定移除挂载点与新获 FDA 受保护目录）。
+/// 主索引三分法 Diff（运行期版本，结合真实磁盘存在性判定移除挂载点与新解锁受保护目录）。
 pub fn diff_primary_scope_runtime(
     old: &PrimaryScopeSnapshot,
     new: &PrimaryScopeSnapshot,
 ) -> PrimaryScopeAction {
-    let protected = if old.has_fda && new.has_fda {
-        Vec::new()
-    } else {
-        scanner::protected_paths()
-    };
-    diff_primary_scope_with(old, new, &protected, |path| path.exists())
+    let home = dirs::home_dir();
+    diff_primary_scope_with_access_and_home(old, new, home.as_deref(), |path| path.exists())
 }
 
-/// 主索引三分法 Diff 核心实现（支持注入 `protected` 与 `path_exists` 供测试与词法预览复用）。
+/// 主索引三分法 Diff 核心实现（兼容旧测试签名，假设前后使用同一受保护集合）。
 pub fn diff_primary_scope_with(
     old: &PrimaryScopeSnapshot,
     new: &PrimaryScopeSnapshot,
     protected: &[PathBuf],
+    path_exists: impl Fn(&Path) -> bool,
+) -> PrimaryScopeAction {
+    let empty: [PathBuf; 0] = [];
+    let old_protected = if old.has_fda { &empty[..] } else { protected };
+    let new_protected = if new.has_fda { &empty[..] } else { protected };
+    let newly_unlocked: Vec<PathBuf> = old_protected
+        .iter()
+        .filter(|p| !new_protected.iter().any(|np| paths_equal_ci(p, np)))
+        .cloned()
+        .collect();
+    diff_primary_scope_with_access(
+        old,
+        new,
+        old_protected,
+        new_protected,
+        &newly_unlocked,
+        path_exists,
+    )
+}
+
+/// 主索引三分法 Diff 细粒度权限核心实现：支持注入前后有效受保护集合、新解锁候选目录与 `path_exists`。
+pub fn diff_primary_scope_with_access(
+    old: &PrimaryScopeSnapshot,
+    new: &PrimaryScopeSnapshot,
+    old_protected: &[PathBuf],
+    new_protected: &[PathBuf],
+    newly_unlocked_candidates: &[PathBuf],
     path_exists: impl Fn(&Path) -> bool,
 ) -> PrimaryScopeAction {
     if old.schema_version != new.schema_version {
@@ -579,10 +667,10 @@ pub fn diff_primary_scope_with(
         }
     };
 
-    // 3a. 严格覆盖判定（新增根 + 浅层应用根升格为普通根）
+    // 3a. 严格覆盖判定（新增根、浅层应用根升格为普通根、先前受保护被拦截的子根刚获得授权）
     for new_root_str in &new.primary_roots {
         let new_root = Path::new(new_root_str);
-        if (!new.has_fda && scanner::is_protected_or_descendant(new_root, protected))
+        if (!new.has_fda && scanner::is_protected_or_descendant(new_root, new_protected))
             || new_filter.evaluate_with_hidden(new_root, true, new.include_hidden)
                 == ScopeDecision::HardDrop
         {
@@ -598,7 +686,7 @@ pub fn diff_primary_scope_with(
                     &old_filter,
                     old.include_hidden,
                     old.has_fda,
-                    protected,
+                    old_protected,
                 );
                 let old_was_shallow = path_list_contains(&old.shallow_app_roots, old_root);
                 let new_is_shallow = path_list_contains(&new.shallow_app_roots, new_root);
@@ -613,7 +701,7 @@ pub fn diff_primary_scope_with(
         }
     }
 
-    // 3b. 挂载排除根移除分流：嵌套卷从配置移除且落在主根下并存在时局部补扫；漂移盘卸载走 NoOp
+    // 3b. 挂载排除根移除分流：先做权限与过滤判定，再触碰 path_exists，避免未授权目录弹窗
     for old_mount_str in &old.excluded_mount_roots {
         let old_mount = Path::new(old_mount_str);
         if path_list_contains(&new.excluded_mount_roots, old_mount) {
@@ -624,29 +712,27 @@ pub fn diff_primary_scope_with(
             .iter()
             .any(|r| path_starts_with_ci(old_mount, Path::new(r)));
         if under_new_primary
-            && path_exists(old_mount)
-            && (new.has_fda || !scanner::is_protected_or_descendant(old_mount, protected))
+            && (new.has_fda || !scanner::is_protected_or_descendant(old_mount, new_protected))
             && new_filter.evaluate_with_hidden(old_mount, true, new.include_hidden)
                 != ScopeDecision::HardDrop
+            && path_exists(old_mount)
         {
             push_unique_root(&mut scan_roots, old_mount.to_path_buf());
         }
     }
 
-    // 3c. 新获得 FDA：补扫先前受保护且在新范围内可读的目录
-    if !old.has_fda && new.has_fda {
-        for p in protected {
-            let under_new_primary = new
-                .primary_roots
-                .iter()
-                .any(|r| path_starts_with_ci(p, Path::new(r)));
-            if under_new_primary
-                && path_exists(p)
-                && new_filter.evaluate_with_hidden(p, true, new.include_hidden)
-                    != ScopeDecision::HardDrop
-            {
-                push_unique_root(&mut scan_roots, p.clone());
-            }
+    // 3c. 新解锁受保护目录（单独授权或升级 FDA）：仅补扫先前受阻且如今在新范围内可读的目录
+    for p in newly_unlocked_candidates {
+        let under_new_primary = new
+            .primary_roots
+            .iter()
+            .any(|r| path_starts_with_ci(p, Path::new(r)));
+        if under_new_primary
+            && new_filter.evaluate_with_hidden(p, true, new.include_hidden)
+                != ScopeDecision::HardDrop
+            && path_exists(p)
+        {
+            push_unique_root(&mut scan_roots, p.clone());
         }
     }
 
@@ -662,7 +748,7 @@ pub fn diff_primary_scope_with(
                 if !old_was_shallow && new_is_shallow {
                     return true;
                 }
-                // 该根在新快照中仍原样保留，未发生删根；其余过滤或 FDA 收窄由 lost_fda / regular_filter_changed 兜底。
+                // 该根在新快照中仍原样保留，未发生删根；其余过滤或权限收窄由 protection_narrowed / regular_filter_changed 兜底。
                 if paths_equal_ci(new_root, old_root) {
                     return false;
                 }
@@ -672,7 +758,7 @@ pub fn diff_primary_scope_with(
                     &new_filter,
                     new.include_hidden,
                     new.has_fda,
-                    protected,
+                    new_protected,
                 )
             }
         }
@@ -681,7 +767,9 @@ pub fn diff_primary_scope_with(
         .excluded_mount_roots
         .iter()
         .any(|m| !path_list_contains(&old.excluded_mount_roots, Path::new(m)));
-    let lost_fda = old.has_fda && !new.has_fda;
+    let protection_narrowed = new_protected
+        .iter()
+        .any(|p| !old_protected.iter().any(|op| paths_equal_ci(p, op)));
     let regular_filter_changed = !path_sets_equal(&old.exclude_paths, &new.exclude_paths)
         || old.exclude != new.exclude
         || old.exclude_globs != new.exclude_globs
@@ -689,8 +777,10 @@ pub fn diff_primary_scope_with(
         || old.exclude_sensitive != new.exclude_sensitive
         || !sensitive_sets_equal(&old.sensitive_names, &new.sensitive_names);
 
-    let has_narrowing =
-        root_removed_or_downgraded || mount_exclude_added || lost_fda || regular_filter_changed;
+    let has_narrowing = root_removed_or_downgraded
+        || mount_exclude_added
+        || protection_narrowed
+        || regular_filter_changed;
 
     if !scan_roots.is_empty() {
         PrimaryScopeAction::IncrementalUpdate {
@@ -721,6 +811,7 @@ mod tests {
             exclude_sensitive: true,
             sensitive_names: vec![".aws".into(), ".ssh".into()],
             has_fda: false,
+            granted_protected_dirs: vec![],
         }
     }
 
@@ -977,6 +1068,7 @@ mod tests {
             exclude_sensitive: true,
             sensitive_names: vec![],
             has_fda: true,
+            granted_protected_dirs: vec![],
         };
         let mut root_new = root_old.clone();
         root_new.exclude_paths.clear();
@@ -1059,6 +1151,7 @@ sensitive_names = []
             exclude_sensitive: true,
             sensitive_names: vec![],
             has_fda: true,
+            granted_protected_dirs: vec![],
         };
 
         let mut added_glob = old.clone();
@@ -1102,5 +1195,106 @@ sensitive_names = []
             diff_volume_scope(&vol_added, &vol_old, false),
             VolumeScopeAction::FullRebuild { .. }
         ));
+    }
+
+    #[test]
+    fn granted_protected_dirs_transitions_and_fingerprint_compat() {
+        let home = Path::new("/Users/dev");
+        let desktop = home.join("Desktop");
+        let documents = home.join("Documents");
+        let downloads = home.join("Downloads");
+
+        // 1. has_fda = true normalizes granted_protected_dirs away and keeps identical fingerprint
+        let mut fda_base = base_primary_snapshot();
+        fda_base.has_fda = true;
+        let cfg = AppConfig::default();
+        let fda_with_extra = PrimaryScopeSnapshot::from_inputs_with_granted(
+            &cfg,
+            &[home.to_path_buf()],
+            &[],
+            true,
+            &[downloads.to_string_lossy().into_owned()],
+        );
+        assert!(fda_with_extra.granted_protected_dirs.is_empty());
+        let fda_clean = PrimaryScopeSnapshot::from_inputs(&cfg, &[home.to_path_buf()], &[], true);
+        assert_eq!(fda_with_extra, fda_clean);
+        assert_eq!(fda_with_extra.fingerprint_fnv1a(), fda_clean.fingerprint_fnv1a());
+
+        // 2. Granting Downloads under ~ -> IncrementalUpdate scanning only ~/Downloads
+        let none_granted = base_primary_snapshot();
+        let mut dl_granted = none_granted.clone();
+        dl_granted.granted_protected_dirs = vec![downloads.to_string_lossy().into_owned()];
+        assert_ne!(
+            none_granted.fingerprint_fnv1a(),
+            dl_granted.fingerprint_fnv1a()
+        );
+        assert_eq!(
+            diff_primary_scope_with_access_and_home(&none_granted, &dl_granted, Some(home), |_| true),
+            PrimaryScopeAction::IncrementalUpdate {
+                prune_first: false,
+                scan_roots: vec![downloads.clone()],
+            }
+        );
+
+        // 3. Revoking Downloads -> PruneOnly
+        assert_eq!(
+            diff_primary_scope_with_access_and_home(&dl_granted, &none_granted, Some(home), |_| true),
+            PrimaryScopeAction::PruneOnly
+        );
+
+        // 4. Simultaneous grant Documents + revoke Downloads -> IncrementalUpdate with prune_first
+        let mut doc_granted = none_granted.clone();
+        doc_granted.granted_protected_dirs = vec![documents.to_string_lossy().into_owned()];
+        assert_eq!(
+            diff_primary_scope_with_access_and_home(&dl_granted, &doc_granted, Some(home), |_| true),
+            PrimaryScopeAction::IncrementalUpdate {
+                prune_first: true,
+                scan_roots: vec![documents.clone()],
+            }
+        );
+
+        // 5. Upgrading Downloads -> FDA does not redundantly rescan ~/Downloads
+        let mut full_fda = none_granted.clone();
+        full_fda.has_fda = true;
+        full_fda.granted_protected_dirs.clear();
+        let upgrade_action =
+            diff_primary_scope_with_access_and_home(&dl_granted, &full_fda, Some(home), |_| true);
+        match upgrade_action {
+            PrimaryScopeAction::IncrementalUpdate {
+                prune_first,
+                scan_roots,
+            } => {
+                assert!(!prune_first);
+                assert!(scan_roots.contains(&desktop));
+                assert!(scan_roots.contains(&documents));
+                assert!(!scan_roots.contains(&downloads));
+            }
+            other => panic!("expected IncrementalUpdate, got {other:?}"),
+        }
+
+        // 6. Downgrading FDA -> Downloads still granted triggers PruneOnly
+        assert_eq!(
+            diff_primary_scope_with_access_and_home(&full_fda, &dl_granted, Some(home), |_| true),
+            PrimaryScopeAction::PruneOnly
+        );
+
+        // 7. Explicit subdir ~/Downloads/Work transitions from blocked -> IncrementalUpdate on grant
+        let work = downloads.join("Work");
+        let mut explicit_none = none_granted.clone();
+        explicit_none.primary_roots = vec![work.to_string_lossy().into_owned()];
+        let mut explicit_dl = explicit_none.clone();
+        explicit_dl.granted_protected_dirs = vec![downloads.to_string_lossy().into_owned()];
+        assert_eq!(
+            diff_primary_scope_with_access_and_home(
+                &explicit_none,
+                &explicit_dl,
+                Some(home),
+                |_| true
+            ),
+            PrimaryScopeAction::IncrementalUpdate {
+                prune_first: false,
+                scan_roots: vec![work],
+            }
+        );
     }
 }

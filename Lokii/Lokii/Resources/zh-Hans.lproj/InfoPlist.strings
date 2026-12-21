@@ -1,0 +1,4 @@
+"NSAppleEventsUsageDescription" = "Lokii 使用 AppleScript 在访达中显示文件信息。";
+"NSDesktopFolderUsageDescription" = "Lokii 需要访问“桌面”文件夹以建立本地索引，供你快速搜索桌面文件。";
+"NSDocumentsFolderUsageDescription" = "Lokii 需要访问“文稿”文件夹以建立本地索引，供你快速搜索文稿文件。";
+"NSDownloadsFolderUsageDescription" = "Lokii 需要访问“下载”文件夹以建立本地索引，供你快速搜索下载文件。";

@@ -334,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         presentation?.didBecomeActive()
+        engine.refreshPermissions()
         clearFDAPromptIfGranted()
     }
 
@@ -738,6 +739,11 @@ extension AppDelegate: NSMenuDelegate {
 /// 应用启动入口，供可执行包装层调用以保证单实例锁在初始化任何核心服务前生效。
 public enum LokiiApplication {
     public static func main() {
+        if CommandLine.arguments.contains("--check-disk-access") {
+            TCCFolderAccessRequester.runPreflightProbeAndExit()
+        }
+        setenv("LOKII_SUPPORTS_TCC_PROBE", "1", 1)
+
         SingleInstanceGuard.acquireOrActivateExistingAndExit()
 
         let app = NSApplication.shared

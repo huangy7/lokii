@@ -1,0 +1,116 @@
+import XCTest
+@testable import LokiiAppLib
+
+final class DiskAccessTests: XCTestCase {
+    private let home = "/Users/tester"
+
+    func testIsUnderBlockedProtectedFolderRespectsFDAAndPerFolderGrants() {
+        let entries = [
+            FfiFolderAccessEntry(kind: .desktop, path: "\(home)/Desktop", status: .notDetermined),
+            FfiFolderAccessEntry(kind: .documents, path: "\(home)/Documents", status: .denied),
+            FfiFolderAccessEntry(kind: .downloads, path: "\(home)/Downloads", status: .granted),
+        ]
+
+        // FDA enabled unblocks everything
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Desktop/note.txt",
+            hasFullDiskAccess: true,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Library/Mail/V10",
+            hasFullDiskAccess: true,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+
+        // Without FDA: granted Downloads is unblocked, Desktop/Documents/FDA-only stay blocked
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Downloads",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Downloads/Work/spec.pdf",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertTrue(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Desktop",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertTrue(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Documents/Secret",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertTrue(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Library/Containers/com.example/Data",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/Projects/lokii",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        // Tilde input and boundary safety
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "~/Downloads/file.zip",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "\(home)/DesktopBackup",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+    }
+
+    func testDiagnosticIndividuallyGrantableFolderDetection() {
+        XCTAssertTrue(IndexPathDiagnosticSection.isIndividuallyGrantableFolder("~/Desktop", homeDirectory: home))
+        XCTAssertTrue(IndexPathDiagnosticSection.isIndividuallyGrantableFolder("~/Documents/", homeDirectory: home))
+        XCTAssertTrue(IndexPathDiagnosticSection.isIndividuallyGrantableFolder("/Users/tester/Downloads", homeDirectory: home))
+        XCTAssertTrue(IndexPathDiagnosticSection.isIndividuallyGrantableFolder("/System/Volumes/Data\(home)/Downloads", homeDirectory: home))
+        XCTAssertFalse(IndexPathDiagnosticSection.isIndividuallyGrantableFolder("\(home)/Projects/Desktop", homeDirectory: home))
+        XCTAssertFalse(IndexPathDiagnosticSection.isIndividuallyGrantableFolder("~/Library/Mail", homeDirectory: home))
+        XCTAssertFalse(IndexPathDiagnosticSection.isIndividuallyGrantableFolder("~/Pictures", homeDirectory: home))
+    }
+
+    func testShouldOpenFilesAndFoldersFallbackMatrix() {
+        XCTAssertTrue(PreferencesViewModel.shouldOpenFilesAndFoldersFallback(
+            requestResult: .notDetermined,
+            resolvedStatus: .notDetermined
+        ))
+        XCTAssertTrue(PreferencesViewModel.shouldOpenFilesAndFoldersFallback(
+            requestResult: .denied,
+            resolvedStatus: .notDetermined
+        ))
+        XCTAssertFalse(PreferencesViewModel.shouldOpenFilesAndFoldersFallback(
+            requestResult: .denied,
+            resolvedStatus: .denied
+        ))
+        XCTAssertFalse(PreferencesViewModel.shouldOpenFilesAndFoldersFallback(
+            requestResult: .granted,
+            resolvedStatus: .granted
+        ))
+        XCTAssertFalse(PreferencesViewModel.shouldOpenFilesAndFoldersFallback(
+            requestResult: .granted,
+            resolvedStatus: .notDetermined
+        ))
+        XCTAssertFalse(PreferencesViewModel.shouldOpenFilesAndFoldersFallback(
+            requestResult: .notDetermined,
+            resolvedStatus: .granted
+        ))
+    }
+}

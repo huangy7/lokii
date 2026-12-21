@@ -136,12 +136,16 @@ fn is_app_bundle_name(name: &str) -> bool {
 /// 是否为 macOS 常见文档/媒体目录包（如 iWork、照片图库等）。
 /// 这些目录在访达中表现为单个文件，仅收录包自身而不展开内部资源，以免碎片文件污染索引或触发未下载云盘包的拉取。
 pub(crate) fn is_package_bundle_name(name: &str) -> bool {
-    const PACKAGE_BUNDLE_EXTS: [&str; 9] = [
+    const PACKAGE_BUNDLE_EXTS: [&str; 13] = [
         "key",
         "numbers",
         "pages",
         "rtfd",
         "photoslibrary",
+        "photolibrary",
+        "musiclibrary",
+        "tvlibrary",
+        "imovielibrary",
         "fcpbundle",
         "logicx",
         "band",
@@ -421,13 +425,6 @@ impl IndexScopePolicy {
             exclude_sensitive: snapshot.exclude_sensitive,
             sensitive_names: snapshot.sensitive_names.clone(),
         }
-    }
-
-    /// 是否有排除前缀位于 `path` 之下：用于判断该目录内部是否还藏有需要单独监听的目标。
-    pub fn has_excluded_descendant(&self, path: &Path) -> bool {
-        self.excluded_prefixes
-            .iter()
-            .any(|prefix| path_starts_with_ci(&prefix.raw, path))
     }
 
     /// 按配置默认的 `include_hidden` 开关评估路径归属。
@@ -818,12 +815,20 @@ pub fn diagnose_path_lexical(
     config: &AppConfig,
     has_fda: bool,
 ) -> PathDiagnosis {
-    let protected = if has_fda {
-        Vec::new()
-    } else {
-        crate::scanner::protected_paths()
-    };
+    diagnose_path_lexical_with_access(path, is_dir, config, has_fda, &[])
+}
+
+/// 支持细粒度单独授权目录的纯词法路径诊断，零磁盘 I/O。
+pub fn diagnose_path_lexical_with_access(
+    path: &Path,
+    is_dir: bool,
+    config: &AppConfig,
+    has_fda: bool,
+    granted_protected_dirs: &[String],
+) -> PathDiagnosis {
     let home = dirs::home_dir();
+    let protected =
+        crate::scanner::active_protected_paths_with_home(has_fda, granted_protected_dirs, home.as_deref());
     diagnose_path_lexical_with(path, is_dir, config, has_fda, &protected, home.as_deref())
 }
 
@@ -1090,18 +1095,38 @@ pub fn diagnose_path_runtime(
     has_fda: bool,
     is_offline_volume: impl Fn(&Path) -> bool,
 ) -> PathDiagnosis {
+    diagnose_path_runtime_with_access(raw_path, config, has_fda, &[], is_offline_volume)
+}
+
+/// 支持细粒度单独授权目录的运行期路径诊断。
+pub fn diagnose_path_runtime_with_access(
+    raw_path: &str,
+    config: &AppConfig,
+    has_fda: bool,
+    granted_protected_dirs: &[String],
+    is_offline_volume: impl Fn(&Path) -> bool,
+) -> PathDiagnosis {
     let cleaned = clean_diagnostic_path_input(raw_path);
     let expanded = expand_tilde(&cleaned);
     let normalized = crate::path_utils::normalize_lexical(&expanded);
     let home = dirs::home_dir();
+    let active_protected =
+        crate::scanner::active_protected_paths_with_home(has_fda, granted_protected_dirs, home.as_deref());
 
     if is_offline_volume(&normalized) {
         let is_dir = normalized.extension().is_none();
-        return diagnose_path_lexical(&normalized, is_dir, config, has_fda);
+        return diagnose_path_lexical_with(
+            &normalized,
+            is_dir,
+            config,
+            has_fda,
+            &active_protected,
+            home.as_deref(),
+        );
     }
 
-    let protected_skip = !has_fda
-        && crate::scanner::is_protected_or_descendant(&normalized, &crate::scanner::protected_paths());
+    let protected_skip =
+        !has_fda && crate::scanner::is_protected_or_descendant(&normalized, &active_protected);
     let (exists_on_disk, is_dir) = if protected_skip {
         (None, normalized.extension().is_none())
     } else {
@@ -1114,7 +1139,14 @@ pub fn diagnose_path_runtime(
         }
     };
 
-    let mut diag = diagnose_path_lexical(&normalized, is_dir, config, has_fda);
+    let mut diag = diagnose_path_lexical_with(
+        &normalized,
+        is_dir,
+        config,
+        has_fda,
+        &active_protected,
+        home.as_deref(),
+    );
     diag.exists_on_disk = exists_on_disk;
 
     if diag.status == PathDiagnosisStatus::Indexed && exists_on_disk == Some(true) {
@@ -1128,7 +1160,8 @@ pub fn diagnose_path_runtime(
                 prefix_path.push(comp.as_os_str());
             }
 
-            // 扫描器对非根目录启用 O_NOFOLLOW，仅在匹配根之后出现目录级符号链接时进行穿透复检
+            // 扫描器对非根目录启用 O_NOFOLLOW，仅在匹配根之后出现目录级符号链接时进行穿透复检；
+            // 先 read_link 解析目标并校验权限，避免 metadata 跟随软链接进入未授权目录触发系统弹窗。
             for idx in in_depth..all_comps.len() {
                 prefix_path.push(all_comps[idx].as_os_str());
                 let is_symlink = std::fs::symlink_metadata(&prefix_path)
@@ -1137,11 +1170,6 @@ pub fn diagnose_path_runtime(
                     continue;
                 }
                 let has_next = idx + 1 < all_comps.len();
-                let points_to_dir =
-                    std::fs::metadata(&prefix_path).is_ok_and(|m| m.is_dir());
-                if !has_next && !points_to_dir {
-                    break;
-                }
 
                 let target_raw = std::fs::read_link(&prefix_path)
                     .map(|link_target| {
@@ -1155,10 +1183,7 @@ pub fn diagnose_path_runtime(
                         };
                         crate::path_utils::normalize_lexical(&joined)
                     })
-                    .unwrap_or_else(|_| {
-                        std::fs::canonicalize(&prefix_path)
-                            .unwrap_or_else(|_| prefix_path.clone())
-                    });
+                    .unwrap_or_else(|_| prefix_path.clone());
 
                 let mut resolved_full = target_raw.clone();
                 for suffix_comp in &all_comps[(idx + 1)..] {
@@ -1166,8 +1191,24 @@ pub fn diagnose_path_runtime(
                 }
                 resolved_full = crate::path_utils::normalize_lexical(&resolved_full);
 
-                let target_diag =
-                    diagnose_path_lexical(&resolved_full, is_dir, config, has_fda);
+                let target_blocked = !has_fda
+                    && crate::scanner::is_protected_or_descendant(&resolved_full, &active_protected);
+                if !has_next && !target_blocked {
+                    let points_to_dir =
+                        std::fs::metadata(&prefix_path).is_ok_and(|m| m.is_dir());
+                    if !points_to_dir {
+                        break;
+                    }
+                }
+
+                let target_diag = diagnose_path_lexical_with(
+                    &resolved_full,
+                    is_dir,
+                    config,
+                    has_fda,
+                    &active_protected,
+                    home.as_deref(),
+                );
                 let target_display = collapse_home_tilde_with(&target_raw, home.as_deref());
                 if target_diag.status == PathDiagnosisStatus::Indexed {
                     diag.symlink_target = Some(target_display);
@@ -2353,5 +2394,68 @@ mod tests {
             vol_policy.evaluate(&vol_root.join("Report.docx"), false),
             ScopeDecision::IndexNormally
         );
+    }
+
+    #[test]
+    fn test_media_library_bundles_and_granted_folder_diagnosis() {
+        for bundle in [
+            "Photos Library.photoslibrary",
+            "Archive.photolibrary",
+            "Music Library.musiclibrary",
+            "TV Library.tvlibrary",
+            "iMovie Library.imovielibrary",
+        ] {
+            assert!(
+                is_package_bundle_name(bundle),
+                "{bundle} must be treated as shallow package bundle"
+            );
+        }
+
+        let home = PathBuf::from("/Users/tester");
+        let mut config = AppConfig::default();
+        config.index.index_paths = vec![home.to_string_lossy().into_owned()];
+        let downloads_file = home.join("Downloads/report.pdf");
+        let desktop_file = home.join("Desktop/note.txt");
+
+        let blocked_protected = crate::scanner::active_protected_paths_with_home(
+            false,
+            &[],
+            Some(&home),
+        );
+        let d_blocked = diagnose_path_lexical_with(
+            &downloads_file,
+            false,
+            &config,
+            false,
+            &blocked_protected,
+            Some(&home),
+        );
+        assert_eq!(d_blocked.status, PathDiagnosisStatus::ProtectedByFda);
+
+        let dl_granted = vec![home.join("Downloads").to_string_lossy().into_owned()];
+        let partial_protected = crate::scanner::active_protected_paths_with_home(
+            false,
+            &dl_granted,
+            Some(&home),
+        );
+        let d_granted = diagnose_path_lexical_with(
+            &downloads_file,
+            false,
+            &config,
+            false,
+            &partial_protected,
+            Some(&home),
+        );
+        assert_eq!(d_granted.status, PathDiagnosisStatus::Indexed);
+
+        let d_desktop = diagnose_path_lexical_with(
+            &desktop_file,
+            false,
+            &config,
+            false,
+            &partial_protected,
+            Some(&home),
+        );
+        assert_eq!(d_desktop.status, PathDiagnosisStatus::ProtectedByFda);
     }
 }

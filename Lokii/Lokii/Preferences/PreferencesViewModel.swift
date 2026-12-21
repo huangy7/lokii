@@ -311,7 +311,10 @@ class PreferencesViewModel: ObservableObject {
     }
 
     @Published var hasFullDiskAccess: Bool = false
+    @Published var folderAccessEntries: [FfiFolderAccessEntry] = []
+    @Published var requestingFolders: Set<FfiProtectedFolderKind> = []
     @Published var selectedTab: String = "general"
+    private var permissionProbeGeneration: UInt64 = 0
     @Published var launchAtLogin: Bool = false {
         didSet {
             guard !isLoading, launchAtLogin != oldValue else { return }
@@ -787,11 +790,20 @@ class PreferencesViewModel: ObservableObject {
 
         localProbeGeneration &+= 1
         let generation = localProbeGeneration
+        let hasFDA = self.hasFullDiskAccess
+        let folderEntries = self.folderAccessEntries
 
         pathProbeQueue.async { [weak self] in
             var results: [String: Bool] = [:]
             let fm = FileManager.default
             for normalized in nonVolumeTargets {
+                if Self.isUnderBlockedProtectedFolder(
+                    normalized,
+                    hasFullDiskAccess: hasFDA,
+                    folderAccessEntries: folderEntries
+                ) {
+                    continue
+                }
                 var isDir: ObjCBool = false
                 let exists = fm.fileExists(atPath: normalized, isDirectory: &isDir) && isDir.boolValue
                 results[normalized] = exists
@@ -832,10 +844,128 @@ class PreferencesViewModel: ObservableObject {
         }
     }
 
+    /// 纯函数：判断路径是否落入当前无权访问的受保护目录，避免后台存在性探测触发系统权限弹窗。
+    static func isUnderBlockedProtectedFolder(
+        _ normalizedPath: String,
+        hasFullDiskAccess: Bool,
+        folderAccessEntries: [FfiFolderAccessEntry],
+        homeDirectory: String = NSHomeDirectory()
+    ) -> Bool {
+        if hasFullDiskAccess {
+            return false
+        }
+        let normHome = CloudDriveDiscovery.expandPath("~", homeDirectory: homeDirectory)
+        let targetLower = CloudDriveDiscovery.expandPath(normalizedPath, homeDirectory: normHome).lowercased()
+
+        func matches(_ base: String) -> Bool {
+            let baseLower = base.lowercased()
+            return targetLower == baseLower || targetLower.hasPrefix(baseLower + "/")
+        }
+
+        let userFolders: [(FfiProtectedFolderKind, String)] = [
+            (.desktop, normHome + "/Desktop"),
+            (.documents, normHome + "/Documents"),
+            (.downloads, normHome + "/Downloads"),
+        ]
+        for (kind, path) in userFolders {
+            if matches(path) {
+                let status = folderAccessEntries.first(where: { $0.kind == kind })?.status ?? .notDetermined
+                return status != .granted
+            }
+        }
+
+        let fdaOnlyDirs = [
+            normHome + "/Pictures",
+            normHome + "/Movies",
+            normHome + "/Music",
+            normHome + "/iTunes",
+            normHome + "/Library/Application Support",
+            normHome + "/Library/Caches",
+            normHome + "/Library/Containers",
+            normHome + "/Library/Group Containers",
+            normHome + "/Library/HTTPStorages",
+            normHome + "/Library/Application Scripts",
+            normHome + "/Library/Metadata",
+            normHome + "/Library/Cookies",
+            normHome + "/Library/IdentityServices",
+            normHome + "/Library/Sharing",
+            normHome + "/Library/Mail",
+            normHome + "/Library/Messages",
+            normHome + "/Library/Safari",
+            normHome + "/Library/Calendars",
+            normHome + "/Library/Reminders",
+            normHome + "/Library/HomeKit",
+            normHome + "/Library/Photos",
+            normHome + "/Library/Music",
+            normHome + "/Library/Media",
+            normHome + "/Library/MediaLibrary",
+            normHome + "/Library/PersonalizationPortrait",
+            normHome + "/Library/Suggestions",
+            "/System/Library/Assets",
+            "/Library/Application Support/com.apple.TCC",
+        ]
+        return fdaOnlyDirs.contains(where: matches)
+    }
+
     func updateFDAStatus() {
-        self.hasFullDiskAccess = engine.hasFullDiskAccess
-        recomputePendingSaveRequiresRebuild()
-        refreshDiagnosticIfNeeded()
+        permissionProbeGeneration &+= 1
+        let generation = permissionProbeGeneration
+        let engine = self.engine
+        pathProbeQueue.async { [weak self] in
+            let state = engine.checkDiskAccess()
+            DispatchQueue.main.async {
+                guard let self, self.permissionProbeGeneration == generation else { return }
+                let changed = self.hasFullDiskAccess != state.hasFda
+                    || self.folderAccessEntries != state.folders
+                self.hasFullDiskAccess = state.hasFda
+                self.folderAccessEntries = state.folders
+                if changed {
+                    engine.refreshPermissions()
+                }
+                self.recomputePendingSaveRequiresRebuild()
+                self.refreshDiagnosticIfNeeded()
+                self.refreshLocalPathChecks()
+            }
+        }
+    }
+
+    /// 仅当请求未获授权且系统状态仍停留于未决定（系统未弹出授权确认框）时，兜底跳转系统设置。
+    /// 若用户明确点击了“不允许”，状态会变为 `.denied` 并由行内按钮引导前往设置，避免打断当前操作。
+    static func shouldOpenFilesAndFoldersFallback(
+        requestResult: FfiFolderAccessStatus,
+        resolvedStatus: FfiFolderAccessStatus
+    ) -> Bool {
+        requestResult != .granted && resolvedStatus == .notDetermined
+    }
+
+    /// 在独立并发队列发起单目录系统授权框，避免阻塞主线程或串行探测队列。
+    func requestFolderAccess(_ kind: FfiProtectedFolderKind) {
+        guard !requestingFolders.contains(kind) else { return }
+        requestingFolders.insert(kind)
+        let engine = self.engine
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = engine.requestFolderAccess(kind)
+            let latest = engine.checkDiskAccess()
+            let resolvedStatus: FfiFolderAccessStatus = latest.hasFda
+                ? .granted
+                : (latest.folders.first(where: { $0.kind == kind })?.status ?? result)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.requestingFolders.remove(kind)
+                self.permissionProbeGeneration &+= 1
+                self.hasFullDiskAccess = latest.hasFda
+                self.folderAccessEntries = latest.folders
+                self.recomputePendingSaveRequiresRebuild()
+                self.refreshDiagnosticIfNeeded()
+                self.refreshLocalPathChecks()
+                if Self.shouldOpenFilesAndFoldersFallback(
+                    requestResult: result,
+                    resolvedStatus: resolvedStatus
+                ) {
+                    FDAGuideWindowController.openFilesAndFoldersSettingsPage()
+                }
+            }
+        }
     }
 
     func refreshAvailableTerminals() {

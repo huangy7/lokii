@@ -274,6 +274,12 @@ build_app() {
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$repo_root/Lokii/Lokii/Info.plist")</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>$(/usr/libexec/PlistBuddy -c 'Print :NSDesktopFolderUsageDescription' "$repo_root/Lokii/Lokii/Info.plist")</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>$(/usr/libexec/PlistBuddy -c 'Print :NSDocumentsFolderUsageDescription' "$repo_root/Lokii/Lokii/Info.plist")</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>$(/usr/libexec/PlistBuddy -c 'Print :NSDownloadsFolderUsageDescription' "$repo_root/Lokii/Lokii/Info.plist")</string>
 </dict>
 </plist>
 EOF

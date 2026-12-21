@@ -64,11 +64,22 @@ pub fn process_event_batch(
 }
 
 pub(crate) fn apply_batch(
+    batch: EventBatch,
+    renames: Vec<(String, String)>,
+    store: &IndexStore,
+    filter: &CompiledFilter,
+    include_hidden: bool,
+) -> Result<(usize, usize), crate::compact_index::IndexError> {
+    apply_batch_with_skip_paths(batch, renames, store, filter, include_hidden, &[])
+}
+
+pub(crate) fn apply_batch_with_skip_paths(
     mut batch: EventBatch,
     renames: Vec<(String, String)>,
     store: &IndexStore,
     filter: &CompiledFilter,
     include_hidden: bool,
+    skip_paths: &[PathBuf],
 ) -> Result<(usize, usize), crate::compact_index::IndexError> {
     let mut excluded_renames = Vec::new();
     let mut shallow_rename_entries = Vec::new();
@@ -133,10 +144,11 @@ pub(crate) fn apply_batch(
         }
     }
     if !dir_roots.is_empty() {
-        creates.extend(scanner::scan_directories(
+        creates.extend(scanner::scan_directories_with_skip_paths(
             &dir_roots,
             Arc::new(filter.clone()),
             include_hidden,
+            skip_paths,
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         ));
     }
@@ -151,81 +163,6 @@ pub(crate) fn apply_batch(
     store
         .write()
         .apply_event_batch(&renames, &excluded_renames, &remove_roots, creates)
-}
-
-// ── Safe Watch Paths ───────────────────────────────────────────────────────
-
-pub(in crate::watcher) fn collect_safe_watch_paths(
-    path: &Path,
-    filter: &CompiledFilter,
-    protected: &[PathBuf],
-    out: &mut Vec<PathBuf>,
-) {
-    // Evaluate pure in-memory exclusion and TCC checks before statting the path
-    // so excluded mount subtrees or ungranted directories are never touched on disk.
-    if filter.is_excluded(path) {
-        return;
-    }
-
-    if scanner::is_protected_or_descendant(path, protected) {
-        return;
-    }
-
-    if !path.exists() {
-        return;
-    }
-
-    match filter.evaluate(path, path.is_dir()) {
-        ScopeDecision::HardDrop | ScopeDecision::IndexShallowContainer => return,
-        ScopeDecision::IndexNormally => {}
-    }
-
-    // Check if this directory contains any protected or excluded descendants
-    let has_protected = scanner::contains_protected_descendant(path, protected);
-    let has_excluded = filter.has_excluded_descendant(path);
-
-    if has_protected || has_excluded {
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                collect_safe_watch_paths(&entry.path(), filter, protected, out);
-            }
-        }
-        return;
-    }
-
-    out.push(path.to_path_buf());
-}
-
-pub(in crate::watcher) fn safe_watch_paths(
-    paths: &[PathBuf],
-    filter: &CompiledFilter,
-    protected: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for path in paths {
-        collect_safe_watch_paths(path, filter, protected, &mut out);
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-pub(in crate::watcher) fn watch_scope_for_paths_with_fda(
-    paths: Vec<PathBuf>,
-    filter: &CompiledFilter,
-    has_fda: bool,
-) -> (bool, Vec<PathBuf>, Vec<PathBuf>) {
-    let protected = if has_fda {
-        vec![]
-    } else {
-        scanner::protected_paths()
-    };
-    let watch_paths = if has_fda {
-        paths
-    } else {
-        safe_watch_paths(&paths, filter, &protected)
-    };
-    (has_fda, protected, watch_paths)
 }
 
 // ── Resolving Changes ──────────────────────────────────────────────────────

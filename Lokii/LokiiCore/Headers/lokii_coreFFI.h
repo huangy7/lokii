@@ -372,6 +372,11 @@ void*_Nonnull uniffi_lokii_core_fn_constructor_lokiicore_new(RustCallStatus *_No
 int8_t uniffi_lokii_core_fn_method_lokiicore_cancel_volume_scan(void*_Nonnull ptr, RustBuffer path_or_id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_CHECK_DISK_ACCESS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_CHECK_DISK_ACCESS
+RustBuffer uniffi_lokii_core_fn_method_lokiicore_check_disk_access(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_CHECK_FDA
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_CHECK_FDA
 int8_t uniffi_lokii_core_fn_method_lokiicore_check_fda(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -480,6 +485,16 @@ int8_t uniffi_lokii_core_fn_method_lokiicore_rebuild_index(void*_Nonnull ptr, vo
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REBUILD_PRIMARY_INDEX
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REBUILD_PRIMARY_INDEX
 int8_t uniffi_lokii_core_fn_method_lokiicore_rebuild_primary_index(void*_Nonnull ptr, void*_Nonnull event_handler, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REFRESH_PERMISSIONS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REFRESH_PERMISSIONS
+void uniffi_lokii_core_fn_method_lokiicore_refresh_permissions(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REQUEST_FOLDER_ACCESS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_REQUEST_FOLDER_ACCESS
+RustBuffer uniffi_lokii_core_fn_method_lokiicore_request_folder_access(void*_Nonnull ptr, RustBuffer kind, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_RESCAN_VOLUME
@@ -926,6 +941,12 @@ uint16_t uniffi_lokii_core_checksum_method_lokiicore_cancel_volume_scan(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_CHECK_DISK_ACCESS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_CHECK_DISK_ACCESS
+uint16_t uniffi_lokii_core_checksum_method_lokiicore_check_disk_access(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_CHECK_FDA
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_CHECK_FDA
 uint16_t uniffi_lokii_core_checksum_method_lokiicore_check_fda(void
@@ -1055,6 +1076,18 @@ uint16_t uniffi_lokii_core_checksum_method_lokiicore_rebuild_index(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_REBUILD_PRIMARY_INDEX
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_REBUILD_PRIMARY_INDEX
 uint16_t uniffi_lokii_core_checksum_method_lokiicore_rebuild_primary_index(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_REFRESH_PERMISSIONS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_REFRESH_PERMISSIONS
+uint16_t uniffi_lokii_core_checksum_method_lokiicore_refresh_permissions(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_REQUEST_FOLDER_ACCESS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_REQUEST_FOLDER_ACCESS
+uint16_t uniffi_lokii_core_checksum_method_lokiicore_request_folder_access(void
     
 );
 #endif

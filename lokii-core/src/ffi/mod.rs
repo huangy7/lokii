@@ -389,9 +389,12 @@ impl LokiiCore {
         }
 
         let volumes_dir = primary_index::volumes_dir(&self.cache_dir);
+        let access = permissions::check_disk_access();
+        let has_fda = access.has_fda;
+        let granted = access.granted_protected_dirs();
+        let active_protected = crate::scanner::active_protected_paths(has_fda, &granted);
         let (primary_roots, excluded_mount_roots) =
-            watcher::primary_scope_inputs(&config, &volumes_dir);
-        let has_fda = permissions::has_full_disk_access();
+            watcher::primary_scope_inputs_with_protected(&config, &volumes_dir, &active_protected);
 
         let progress = Arc::new(AtomicUsize::new(0));
         let poller = ProgressPoller::start(
@@ -399,11 +402,12 @@ impl LokiiCore {
             Arc::clone(&progress),
             Arc::clone(&event_handler),
         );
-        let scan_res = primary_index::scan_config(
+        let scan_res = primary_index::scan_config_with_granted(
             &config,
             &primary_roots,
             &excluded_mount_roots,
             has_fda,
+            &granted,
             progress,
         );
         drop(poller);
@@ -487,12 +491,30 @@ impl LokiiCore {
         true
     }
 
-    fn build_primary_snapshot_fast(&self, cfg: &AppConfig, has_fda: bool) -> PrimaryScopeSnapshot {
+    fn build_primary_snapshot_fast(
+        &self,
+        cfg: &AppConfig,
+        has_fda: bool,
+        granted_protected_dirs: &[String],
+    ) -> PrimaryScopeSnapshot {
         let manifest = self.volumes.manifest_snapshot();
         let fast_mounts = self.volumes.mounted_volumes_fast();
+        let active_protected =
+            crate::scanner::active_protected_paths(has_fda, granted_protected_dirs);
         let (primary_roots, excluded_mount_roots) =
-            watcher::primary_scope_inputs_with(cfg, &manifest, &fast_mounts);
-        PrimaryScopeSnapshot::from_inputs(cfg, &primary_roots, &excluded_mount_roots, has_fda)
+            watcher::primary_scope_inputs_with_and_protected(
+                cfg,
+                &manifest,
+                &fast_mounts,
+                &active_protected,
+            );
+        PrimaryScopeSnapshot::from_inputs_with_granted(
+            cfg,
+            &primary_roots,
+            &excluded_mount_roots,
+            has_fda,
+            granted_protected_dirs,
+        )
     }
 }
 
@@ -736,6 +758,28 @@ impl LokiiCore {
         permissions::has_full_disk_access()
     }
 
+    /// Query full disk access and per-folder TCC permissions without prompting.
+    pub fn check_disk_access(&self) -> FfiDiskAccessState {
+        permissions::check_disk_access().into()
+    }
+
+    /// Trigger the native macOS permission prompt for a single folder (only when undetermined)
+    /// and immediately wake the watcher to re-check permissions.
+    pub fn request_folder_access(&self, kind: FfiProtectedFolderKind) -> FfiFolderAccessStatus {
+        let status = permissions::request_folder_access(kind.into());
+        self.refresh_permissions();
+        status.into()
+    }
+
+    /// Wake the primary watcher to re-check disk permissions immediately, bypassing polling throttle.
+    pub fn refresh_permissions(&self) {
+        permissions::invalidate_disk_access_cache();
+        let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(watcher) = watcher {
+            watcher.request_permission_refresh();
+        }
+    }
+
     /// Open a file with the default application (macOS `open` command).
     /// Returns `FfiError::IoError` immediately if the path belongs to an offline or unmounted volume.
     pub fn open_file(&self, path: String) -> Result<bool, FfiError> {
@@ -804,23 +848,39 @@ impl LokiiCore {
 
 impl LokiiCore {
     fn preview_scope_action_for(&self, draft: &AppConfig) -> FfiPrimaryScopeAction {
-        let has_fda = permissions::has_full_disk_access();
         let current = self.config_store.read().clone();
+        // 运行态复用 watcher 已应用的权限快照，避免设置页每次改动都在主线程同步发起 tccd XPC。
         let old_snapshot = self
             .watcher
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|handle| handle.current_applied_snapshot())
-            .unwrap_or_else(|| self.build_primary_snapshot_fast(&current, has_fda));
-        let new_snapshot = self.build_primary_snapshot_fast(draft, has_fda);
+            .unwrap_or_else(|| {
+                let access = permissions::check_disk_access();
+                let granted = access.granted_protected_dirs();
+                self.build_primary_snapshot_fast(&current, access.has_fda, &granted)
+            });
+        let new_snapshot = self.build_primary_snapshot_fast(
+            draft,
+            old_snapshot.has_fda,
+            &old_snapshot.granted_protected_dirs,
+        );
         diff_primary_scope_lexical(&old_snapshot, &new_snapshot).into()
     }
 
     fn diagnose_path_for(&self, path: &str, draft: &AppConfig) -> FfiPathDiagnosis {
-        let has_fda = permissions::has_full_disk_access();
+        let access = permissions::check_disk_access();
+        let granted = access.granted_protected_dirs();
         let is_offline_volume = self.volumes.offline_volume_probe();
-        crate::filter::diagnose_path_runtime(path, draft, has_fda, is_offline_volume).into()
+        crate::filter::diagnose_path_runtime_with_access(
+            path,
+            draft,
+            access.has_fda,
+            &granted,
+            is_offline_volume,
+        )
+        .into()
     }
 
     /// 配置更新的唯一提交路径：在更新锁内基于当前配置计算新配置，原子写盘后发布，

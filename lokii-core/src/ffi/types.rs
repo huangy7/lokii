@@ -311,6 +311,33 @@ pub struct FfiPathDiagnosis {
     pub exists_on_disk: Option<bool>,
 }
 
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FfiProtectedFolderKind {
+    Desktop,
+    Documents,
+    Downloads,
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiFolderAccessStatus {
+    Granted,
+    Denied,
+    NotDetermined,
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct FfiFolderAccessEntry {
+    pub kind: FfiProtectedFolderKind,
+    pub path: String,
+    pub status: FfiFolderAccessStatus,
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct FfiDiskAccessState {
+    pub has_fda: bool,
+    pub folders: Vec<FfiFolderAccessEntry>,
+}
+
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FfiVolumeState {
     Online,
@@ -519,6 +546,56 @@ impl From<crate::filter::PathDiagnosis> for FfiPathDiagnosis {
             suggested_index_path: diag.suggested_index_path,
             also_requires_fda: diag.also_requires_fda,
             exists_on_disk: diag.exists_on_disk,
+        }
+    }
+}
+
+impl From<crate::permissions::ProtectedFolderKind> for FfiProtectedFolderKind {
+    fn from(kind: crate::permissions::ProtectedFolderKind) -> Self {
+        match kind {
+            crate::permissions::ProtectedFolderKind::Desktop => Self::Desktop,
+            crate::permissions::ProtectedFolderKind::Documents => Self::Documents,
+            crate::permissions::ProtectedFolderKind::Downloads => Self::Downloads,
+        }
+    }
+}
+
+impl From<FfiProtectedFolderKind> for crate::permissions::ProtectedFolderKind {
+    fn from(kind: FfiProtectedFolderKind) -> Self {
+        match kind {
+            FfiProtectedFolderKind::Desktop => Self::Desktop,
+            FfiProtectedFolderKind::Documents => Self::Documents,
+            FfiProtectedFolderKind::Downloads => Self::Downloads,
+        }
+    }
+}
+
+impl From<crate::permissions::FolderAccessStatus> for FfiFolderAccessStatus {
+    fn from(status: crate::permissions::FolderAccessStatus) -> Self {
+        match status {
+            crate::permissions::FolderAccessStatus::Granted => Self::Granted,
+            crate::permissions::FolderAccessStatus::Denied => Self::Denied,
+            crate::permissions::FolderAccessStatus::NotDetermined => Self::NotDetermined,
+        }
+    }
+}
+
+impl From<crate::permissions::FolderAccessEntry> for FfiFolderAccessEntry {
+    fn from(entry: crate::permissions::FolderAccessEntry) -> Self {
+        Self {
+            kind: entry.kind.into(),
+            path: entry.path,
+            status: entry.status.into(),
+        }
+    }
+}
+
+impl From<crate::permissions::DiskAccessState> for FfiDiskAccessState {
+    fn from(state: crate::permissions::DiskAccessState) -> Self {
+        let folders = state.entries().into_iter().map(Into::into).collect();
+        Self {
+            has_fda: state.has_fda,
+            folders,
         }
     }
 }

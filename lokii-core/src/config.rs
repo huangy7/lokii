@@ -475,13 +475,20 @@ impl AppConfig {
     /// Resolve index paths, expanding "~" to the user's home directory.
     /// Silently skips paths that don't exist on disk.
     pub fn resolve_paths(&self) -> Vec<PathBuf> {
+        self.resolve_paths_with_protected(&[])
+    }
+
+    /// Resolve index paths without probing `exists()` on active protected directories.
+    pub(crate) fn resolve_paths_with_protected(&self, active_protected: &[PathBuf]) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self
             .index
             .index_paths
             .iter()
             .filter_map(|p| {
                 let resolved = expand_tilde(p);
-                if resolved.exists() {
+                if crate::scanner::is_protected_or_descendant(&resolved, active_protected)
+                    || resolved.exists()
+                {
                     Some(resolved)
                 } else {
                     None

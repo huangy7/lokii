@@ -151,6 +151,13 @@
 "prefs.privacy.openSettings" = "Open System Settings";
 "prefs.privacy.viewGuide" = "View Step-by-Step Guide";
 "prefs.privacy.rebuildHint" = "If you just granted access, it is a good idea to rebuild the index once from the main window.";
+"prefs.privacy.folders.sectionTitle" = "Individual Folder Access";
+"prefs.privacy.folders.request" = "Request Access";
+"prefs.privacy.folders.denied" = "Denied";
+"prefs.privacy.folders.footer" = "Granting individual folders lets Lokii index them without Full Disk Access. Cloud drives (such as iCloud Drive) can be enabled under Index → Local Cloud Drives. System and media library folders still require Full Disk Access.";
+"prefs.privacy.folder.desktop" = "Desktop";
+"prefs.privacy.folder.documents" = "Documents";
+"prefs.privacy.folder.downloads" = "Downloads";
 
 /* SearchWindow - search field */
 "search.placeholder" = "Search files...";
@@ -566,6 +573,7 @@
 "prefs.diagnostic.status.excludedPackageSubtitle" = "\"%@\" is indexed as a single package; internal files are skipped to avoid noise and cloud downloads.";
 "prefs.diagnostic.status.protectedFdaTitle" = "Full Disk Access Required";
 "prefs.diagnostic.status.protectedFdaSubtitle" = "\"%@\" is a macOS privacy-protected folder and is skipped until Full Disk Access is granted.";
+"prefs.diagnostic.status.protectedFolderSubtitle" = "\"%@\" is a macOS privacy-protected folder. You can grant access to this folder individually or enable Full Disk Access in Privacy Settings.";
 "prefs.diagnostic.status.symlinkTitle" = "Symlink Directory Not Followed";
 "prefs.diagnostic.status.symlinkSubtitle" = "Scanner skips symlink \"%1$@\", and its real target \"%2$@\" is not currently indexed.";
 "prefs.diagnostic.fix.piercePath" = "Index %@ Only";
