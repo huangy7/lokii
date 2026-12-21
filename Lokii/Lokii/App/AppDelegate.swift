@@ -225,6 +225,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 注册应用支持向系统“服务（Services）”导出的数据类型
         NSApp.registerServicesMenuSendTypes(Array(ServicesPasteboard.allTypes), returnTypes: [])
 
+        // engine.initialize() 在后台队列完成 Rust mmap 加载与 query.sock 绑定，所有 UI 回调均经
+        // DispatchQueue.main.async 派发，提前启动可与同步 AppKit 窗口装配并行且不会漏掉主线程订阅。
+        engine.initialize()
+
         let rebuildController = IndexRebuildMenuController(engine: engine)
         rebuildController.onBusyFeedback = { [weak self] in
             self?.mainWindow?.notifyBackgroundIndexingActive()
@@ -298,7 +302,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         self.presentation = presentation
         presentation.presentInitial()
-        engine.initialize()
 
         // 热启动直接就绪场景下，延迟 0.3 秒主动弹出授权提醒浮窗
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in

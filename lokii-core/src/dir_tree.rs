@@ -913,6 +913,25 @@ impl DirTree {
         Ok(id)
     }
 
+    /// 复用已驻留的存活目录节点槽位并递增直接引用计数，供同目录批量物化跳过重复路径格式化与字符串比对。
+    pub(crate) fn retain_live_id(&mut self, dir_id: u32) -> Result<u32, IndexError> {
+        let Some(node) = self.nodes.get_mut(dir_id as usize) else {
+            return Err(IndexError::InvalidReference);
+        };
+        if !node.is_live() {
+            return Err(IndexError::InvalidReference);
+        }
+        let next_refs = node
+            .direct_refs
+            .checked_add(1)
+            .ok_or(IndexError::ReferenceOverflow)?;
+        node.direct_refs = next_refs;
+        if next_refs == 1 {
+            self.active_dir_count += 1;
+        }
+        Ok(dir_id)
+    }
+
     pub fn release(&mut self, dir_id: u32) {
         let Some(node) = self.nodes.get_mut(dir_id as usize) else {
             return;

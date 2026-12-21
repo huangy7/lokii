@@ -32,6 +32,7 @@ private struct FilterPopoverContainerView: View {
 /// 3. 与主视窗 SearchWindow 工具栏过滤胶囊按钮保持双向状态联动与数量角标刷新。
 public final class FilterPopoverController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
+    private var isPopoverConfigured = false
     private let coordinator = FilterQuerySyncCoordinator()
     private let viewModel = FilterPopoverViewModel()
     private weak var searchField: NSSearchField?
@@ -56,15 +57,17 @@ public final class FilterPopoverController: NSObject, NSPopoverDelegate {
 
     public init(animates: Bool = true) {
         super.init()
-        setupPopover(animates: animates)
+        popover.behavior = .transient
+        popover.animates = animates
+        popover.delegate = self
     }
 
     // MARK: - 浮层装配与事件委托
 
-    private func setupPopover(animates: Bool) {
-        popover.behavior = .transient
-        popover.animates = animates
-        popover.delegate = self
+    /// 延迟创建 SwiftUI 宿主视图与测量拟合尺寸，避免冷启动构造主窗口时同步触发 SwiftUI 布局树初始化。
+    private func ensurePopoverConfigured() {
+        guard !isPopoverConfigured else { return }
+        isPopoverConfigured = true
 
         let containerView = FilterPopoverContainerView(
             viewModel: viewModel,
@@ -96,7 +99,6 @@ public final class FilterPopoverController: NSObject, NSPopoverDelegate {
             hostingController.sizingOptions = [.preferredContentSize]
         }
         popover.contentViewController = hostingController
-        updatePopoverContentSize()
     }
 
     /// 预测量 SwiftUI 宿主视图的真实拟合尺寸并同步至 NSPopover.contentSize。
@@ -127,6 +129,7 @@ public final class FilterPopoverController: NSObject, NSPopoverDelegate {
     /// 弹出气泡浮层，并在展示前根据当前输入框文本反向解析回填状态
     public func show(relativeTo view: NSView) {
         guard view.window != nil else { return }
+        ensurePopoverConfigured()
         if let field = searchField {
             syncStateFromQuery(field.stringValue)
         }
