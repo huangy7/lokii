@@ -2,6 +2,9 @@ import AppKit
 import SwiftUI
 
 final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
+    /// 权限引导窗口内容区固定尺寸；控制器与 SwiftUI 视图共用同一常量避免安全区缩放错位
+    static let contentSize = NSSize(width: 410, height: 178)
+
     static var current: FDAGuideWindowController?
     /// 权限引导窗口呈现前的回调钩子，用于在需要时提前升格应用激活策略。
     static var onWillShow: (() -> Void)?
@@ -44,7 +47,7 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
 
     init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 410, height: 166),
+            contentRect: NSRect(origin: .zero, size: Self.contentSize),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -52,7 +55,9 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
         window.title = L("fda.windowTitle")
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
-        window.isMovableByWindowBackground = true
+        // 关闭背景拖窗：macOS 13–15 上开启该属性会导致 WindowServer 抢先拦截 NSHostingView 内
+        // NSViewRepresentable 区域的拖动事件，使图标拖拽变成移动窗口；窗口移动由顶部透明标题栏承担。
+        window.isMovableByWindowBackground = false
         window.titlebarAppearsTransparent = true
         window.level = .floating
         window.center()
@@ -64,7 +69,9 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
 
+        let topInset = max(32, ceil(Self.contentSize.height - window.contentLayoutRect.maxY))
         let guideView = FDAGuideView(
+            topInset: topInset,
             onLater: { [weak self] dontShowAgain in
                 self?.handleDismiss(dontShowAgain: dontShowAgain)
             },
