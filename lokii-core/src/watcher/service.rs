@@ -349,6 +349,8 @@ pub(in crate::watcher) struct Service<F, P> {
     /// 用户态丢事件后的静默重放计数；冻结期间 `applied` 不推进，连续重放失败后改为全量对账。
     pub(in crate::watcher) gap: GapReplay,
     pub(in crate::watcher) catching_up: bool,
+    /// 启动历史回放完成后是否必须强制落盘（例如缓存格式升级或已完成启动期范围裁剪）。
+    pub(in crate::watcher) persist_after_catchup: bool,
     pub(in crate::watcher) history_done: bool,
     pub(in crate::watcher) history_paths: usize,
     /// 上次落盘后是否写入过变更。
@@ -412,6 +414,7 @@ where
                                     .store(self.scope.fingerprint, Ordering::Release);
                                 if needs_v6_persist {
                                     self.dirty = true;
+                                    self.persist_after_catchup = true;
                                 }
                             }
                         }
@@ -434,6 +437,7 @@ where
                                     .store(self.scope.fingerprint, Ordering::Release);
                                 self.pending_snapshot_active.store(false, Ordering::Release);
                                 self.dirty = true;
+                                self.persist_after_catchup = true;
                             }
                         }
                         PrimaryScopeAction::IncrementalUpdate {
@@ -466,6 +470,7 @@ where
                         self.batch.restart_window();
                     } else if needs_v6_persist {
                         self.dirty = true;
+                        self.persist_after_catchup = true;
                     }
                 }
             }
@@ -769,15 +774,23 @@ where
             }
         }
         let history_finished = std::mem::take(&mut self.history_done);
+        let mut should_persist = completed_incremental_snapshot;
         if history_finished {
             self.gap.history_caught_up();
             if std::mem::take(&mut self.catching_up) {
-                self.history_paths = 0;
-                self.persist_now();
-                return;
+                let replayed_paths = std::mem::take(&mut self.history_paths);
+                let must_persist_catchup = std::mem::take(&mut self.persist_after_catchup);
+                // 小规模启动回放直接留在 MmapV7 增量层，避免每次热启动都全量物化堆索引并重写大缓存；
+                // 仅当存在强制落盘标志（升级/裁剪）、回放量达到阈值或已退化为堆态时立即写盘。
+                if must_persist_catchup
+                    || replayed_paths >= HISTORY_PERSIST_PATHS
+                    || !self.store.is_mmap_v7()
+                {
+                    should_persist = true;
+                }
             }
         }
-        if completed_incremental_snapshot {
+        if should_persist {
             self.persist_now();
         }
     }
@@ -858,6 +871,7 @@ where
         self.reconcile_retry = None;
         self.gap.reset();
         self.catching_up = false;
+        self.persist_after_catchup = false;
         self.history_paths = 0;
         self.rescans.clear();
         self.scope_rescans.clear();

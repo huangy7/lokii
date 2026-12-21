@@ -205,6 +205,10 @@ impl IndexStore {
         self.mutation_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn is_mmap_v7(&self) -> bool {
+        self.entries.read().is_mmap_v7()
+    }
+
     pub(crate) fn needs_heap_remmap(&self, min_entries: usize) -> bool {
         let guard = self.entries.read();
         !guard.is_mmap_v7() && guard.len() >= min_entries
@@ -289,7 +293,44 @@ impl IndexStore {
     }
 
     /// Retains only entries matching `keep(path, is_dir)` and compacts query indexes.
-    pub fn retain_paths(&self, keep: impl FnMut(&str, bool) -> bool) -> usize {
+    ///
+    /// 对 `MmapV7` 基线先在读锁内完成两阶段预裁剪（无剔除时直接跳过写锁并维持 mmap 状态，
+    /// 有剔除时仅在短写锁内原子替换并把旧索引释放放到锁外），避免裁剪期间长时间阻塞并发搜索读锁。
+    pub fn retain_paths(&self, mut keep: impl FnMut(&str, bool) -> bool) -> usize {
+        let prebuilt = {
+            let read = self.entries.read();
+            let epoch = self.mutation_epoch.load(Ordering::Acquire);
+            read.try_build_pruned_mmap_v7(&mut keep)
+                .map(|result| (epoch, result))
+        };
+        if let Some((epoch, (pruned_opt, removed))) = prebuilt {
+            if removed == 0 && self.mutation_epoch.load(Ordering::Acquire) == epoch {
+                return 0;
+            }
+            if removed > 0 {
+                if let Some(pruned) = pruned_opt {
+                    let mut pruned = Some(pruned);
+                    let swapped = {
+                        let mut write = self.entries.write();
+                        if self.mutation_epoch.load(Ordering::Acquire) == epoch {
+                            self.mutation_epoch.fetch_add(1, Ordering::Release);
+                            Some(std::mem::replace(
+                                &mut *write,
+                                pruned.take().expect("pruned index present"),
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old_index) = swapped {
+                        drop(old_index);
+                        return removed;
+                    }
+                    // 若并发写入推进了 epoch，则已先释放写锁再析构未使用的 pruned，避免在写锁内释放大对象。
+                    drop(pruned);
+                }
+            }
+        }
         let mut write = self.entries.write();
         self.mutation_epoch.fetch_add(1, Ordering::Release);
         write.retain_paths(keep)
@@ -373,6 +414,55 @@ impl IndexStore {
             self.try_remmap_if_epoch_matches(epoch, base);
         }
         Ok(())
+    }
+
+    /// 在持有 `path_write_lock` 与 `store.read()` 期间原子采集检查点快照并写出 v7 临时文件，
+    /// 保证落盘的索引内容与 `checkpoint` 严格同代；释放索引读锁后再执行 `sync_data()` 与提交前校验。
+    pub(crate) fn persist_v7_with_locked_snapshot(
+        &self,
+        path: &std::path::Path,
+        remmap_min_entries: usize,
+        capture: impl FnOnce() -> Option<(
+            crate::cache::Checkpoint,
+            crate::scope_diff::PrimaryScopeSnapshot,
+        )>,
+        can_commit: impl Fn(&crate::cache::Checkpoint) -> bool,
+    ) -> Result<bool, crate::cache::CacheError> {
+        let remmap_info = {
+            let lock = crate::cache::path_write_lock(path);
+            let mut path_guard = lock.lock();
+            let (checkpoint, epoch, should_remmap, staged, file) = {
+                let guard = self.entries.read();
+                let Some((checkpoint, snapshot)) = capture() else {
+                    return Ok(false);
+                };
+                let epoch = self.mutation_epoch.load(Ordering::Acquire);
+                let should_remmap =
+                    guard.should_remmap_after_persist() && guard.len() >= remmap_min_entries;
+                let (staged, file) = crate::cache::write_v7_temp_unsynced(
+                    &guard,
+                    Some(checkpoint),
+                    Some(&snapshot),
+                    path,
+                )?;
+                (checkpoint, epoch, should_remmap, staged, file)
+            };
+            if !can_commit(&checkpoint) {
+                return Ok(false);
+            }
+            file.sync_data()?;
+            drop(file);
+            if !can_commit(&checkpoint) {
+                return Ok(false);
+            }
+            let base_opt = staged.commit_and_open_v7_unlocked(should_remmap)?;
+            *path_guard = path_guard.wrapping_add(1);
+            base_opt.map(|base| (epoch, base))
+        };
+        if let Some((epoch, base)) = remmap_info {
+            self.try_remmap_if_epoch_matches(epoch, base);
+        }
+        Ok(true)
     }
 
     pub(crate) fn persist_v7_and_maybe_remmap(
@@ -923,5 +1013,69 @@ mod tests {
         let base = staged.commit_and_open_v7_unlocked(true).unwrap().unwrap();
         assert!(!store.try_remmap_if_epoch_matches(mut_epoch_before, base));
         assert_eq!(store.len(), 33);
+    }
+
+    #[test]
+    fn retain_paths_on_mmap_v7_skips_degradation_when_zero_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retain_noop.cache");
+        let store = IndexStore::new();
+        let items: Vec<FileEntry> = (0..32)
+            .map(|i| make_entry(&format!("k_{i:02}.rs"), &format!("/src/k_{i:02}.rs"), false))
+            .collect();
+        store.replace(items);
+        store
+            .persist_v7_and_maybe_remmap_with_guard(None, None, &path, 10, || true)
+            .unwrap();
+        assert!(store.is_mmap_v7());
+
+        let removed = store.retain_paths(|_, _| true);
+        assert_eq!(removed, 0);
+        assert!(store.is_mmap_v7(), "zero-removal prune must keep MmapV7 backing");
+        assert_eq!(store.len(), 32);
+    }
+
+    #[test]
+    fn retain_paths_on_mmap_v7_prunes_in_single_pass_without_blocking_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retain_prune.cache");
+        let store = IndexStore::new();
+        let items: Vec<FileEntry> = (0..40)
+            .map(|i| {
+                let dir_name = if i % 2 == 0 { "keep" } else { "secret" };
+                make_entry(
+                    &format!("f_{i:02}.rs"),
+                    &format!("/{dir_name}/f_{i:02}.rs"),
+                    false,
+                )
+            })
+            .collect();
+        store.replace(items);
+        store
+            .persist_v7_and_maybe_remmap_with_guard(None, None, &path, 10, || true)
+            .unwrap();
+        assert!(store.is_mmap_v7());
+
+        let mut seen = std::collections::HashSet::new();
+        let mut reader_saw_live = false;
+        let removed = store.retain_paths(|p, _| {
+            assert!(
+                seen.insert(p.to_string()),
+                "predicate should evaluate each entry exactly once: {p}"
+            );
+            if !reader_saw_live {
+                // 裁剪谓词运行在读锁期间，并发读锁必须能够立即获取而不被阻塞
+                if let Some(guard) = store.entries.try_read() {
+                    reader_saw_live = guard.len() == 40;
+                }
+            }
+            !p.starts_with("/secret/")
+        });
+        assert_eq!(removed, 20);
+        assert!(reader_saw_live);
+        assert_eq!(store.len(), 20);
+        let hits = store.search("f_00.rs", 5);
+        assert_eq!(hits.len(), 1);
+        assert!(store.search("f_01.rs", 5).is_empty());
     }
 }

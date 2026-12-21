@@ -4937,6 +4937,16 @@ impl MmapV7State {
     }
 
     #[inline]
+    fn format_parent_into(&self, path_id: u32, out: &mut String) -> bool {
+        if let Some(parent) = self.dir_ref_only(path_id) {
+            parent.format_into(out);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn record_name_hot(&self, hot: HotRecord) -> &str {
         if hot.raw_path {
             self.raw_path_text(hot.path)
@@ -6453,21 +6463,96 @@ impl MmapV7State {
         Ok(Some((added, removed_only_count)))
     }
 
-    fn materialize_to_heap(&self) -> Result<HeapIndex, IndexError> {
+    /// 将只读 mmap 基线及增量层按可选保留位图物化为可写堆索引。
+    /// 通过 `dir_id_map` 缓存源父目录槽位到目标 `DirTree` 槽位的映射，保证每个目录仅格式化并入驻一次。
+    fn materialize_filtered(
+        &self,
+        kept_bits: Option<&[u64]>,
+        expected_live: usize,
+    ) -> Result<HeapIndex, IndexError> {
         let mut out = HeapIndex::default();
-        let live = self.len();
-        out.records.reserve(live);
-        out.names.reserve_lookup(self.base.name_count() + self.delta_names.len());
-        out.parents
-            .reserve_lookup(self.base.dir_count() + self.delta_parents.active_len());
+        out.records.reserve(expected_live);
+        out.names
+            .reserve_lookup(expected_live.min(self.base.name_count() + self.delta_names.len()));
+        out.parents.reserve_lookup(
+            expected_live.min(self.base.dir_count() + self.delta_parents.active_len()),
+        );
         out.extensions
             .reserve_lookup(self.base.ext_count() + self.delta_extensions.len());
         out.raw_paths
             .reserve_lookup(self.base.raw_path_count() + self.delta_raw_paths.len());
+        let mut dir_id_map =
+            vec![u32::MAX; self.base.dir_count() + self.delta_parents.slot_len()];
         let mut hints = InternHints::default();
+        let mut parent_buf = String::with_capacity(256);
         let mut full_path = String::with_capacity(256);
         let total = self.total_record_slots();
         for ord in 0..total {
+            if let Some(bits) = kept_bits {
+                if (bits[ord >> 6] & (1u64 << (ord & 63))) == 0 {
+                    continue;
+                }
+            }
+            let Some(hot) = self.get_hot(ord) else {
+                continue;
+            };
+            if !hot.raw_path {
+                if let (Some(name), Some(ext)) =
+                    (self.name_text(hot.name), self.ext_text(hot.extension))
+                {
+                    let pid = hot.path as usize;
+                    if !name.is_empty() && !name.contains('/') && pid < dir_id_map.len() {
+                        let name_id = out.names.intern_with_hint(name, &mut hints.name)?;
+                        let ext_id = match out
+                            .extensions
+                            .intern_with_hint(ext, &mut hints.extension)
+                        {
+                            Ok(id) => id,
+                            Err(err) => {
+                                out.names.release(name_id);
+                                return Err(err);
+                            }
+                        };
+                        let mapped = dir_id_map[pid];
+                        let parent_id = if mapped != u32::MAX {
+                            out.parents.retain_live_id(mapped)
+                        } else {
+                            parent_buf.clear();
+                            if !self.format_parent_into(hot.path, &mut parent_buf) {
+                                out.names.release(name_id);
+                                out.extensions.release(ext_id);
+                                continue;
+                            }
+                            match out.parents.intern(&parent_buf) {
+                                Ok(hid) => {
+                                    dir_id_map[pid] = hid;
+                                    Ok(hid)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        };
+                        let parent_id = match parent_id {
+                            Ok(id) => id,
+                            Err(err) => {
+                                out.names.release(name_id);
+                                out.extensions.release(ext_id);
+                                return Err(err);
+                            }
+                        };
+                        out.records.push(CompactRecord {
+                            name: name_id,
+                            path: parent_id,
+                            extension: ext_id,
+                            raw_path: false,
+                            is_dir: hot.is_dir,
+                            size: self.size(ord),
+                            modified: self.modified(ord),
+                            created_at: self.created_at(ord),
+                        });
+                        continue;
+                    }
+                }
+            }
             let Some(view) = self.view(ord) else {
                 continue;
             };
@@ -6485,6 +6570,64 @@ impl MmapV7State {
             out.records.push(rec);
         }
         Ok(out)
+    }
+
+    fn materialize_to_heap(&self) -> Result<HeapIndex, IndexError> {
+        self.materialize_filtered(None, self.len())
+    }
+
+    /// 两阶段只读裁剪：先在紧凑位图中标记存活条目（无任何堆索引分配），
+    /// 若无需剔除任何条目则直接返回 `Ok(None)` 维持 mmap 状态；否则仅物化保留集合。
+    fn build_pruned_heap(
+        &self,
+        keep: &mut impl FnMut(&str, bool) -> bool,
+    ) -> Result<Option<(HeapIndex, usize)>, IndexError> {
+        let total = self.total_record_slots();
+        let mut kept_bits = vec![0u64; total.div_ceil(64)];
+        let mut retained = 0usize;
+        let mut removed = 0usize;
+        let mut path_buf = String::with_capacity(256);
+        let mut last_pid: Option<u32> = None;
+        let mut parent_len = 0usize;
+        for ord in 0..total {
+            let Some(hot) = self.get_hot(ord) else {
+                continue;
+            };
+            let is_kept = if hot.raw_path {
+                let Some(raw) = self.raw_path_text(hot.path) else {
+                    continue;
+                };
+                keep(raw, hot.is_dir)
+            } else {
+                let Some(name) = self.name_text(hot.name) else {
+                    continue;
+                };
+                if last_pid == Some(hot.path) {
+                    path_buf.truncate(parent_len);
+                } else {
+                    path_buf.clear();
+                    if !self.format_parent_into(hot.path, &mut path_buf) {
+                        last_pid = None;
+                        continue;
+                    }
+                    parent_len = path_buf.len();
+                    last_pid = Some(hot.path);
+                }
+                path_buf.push_str(name);
+                keep(&path_buf, hot.is_dir)
+            };
+            if is_kept {
+                kept_bits[ord >> 6] |= 1u64 << (ord & 63);
+                retained += 1;
+            } else {
+                removed += 1;
+            }
+        }
+        if removed == 0 {
+            return Ok(None);
+        }
+        let heap = self.materialize_filtered(Some(&kept_bits), retained)?;
+        Ok(Some((heap, removed)))
     }
 
     fn encode_cache(&self) -> Vec<u8> {
@@ -7010,6 +7153,29 @@ impl CompactIndex {
 
     pub fn retain_paths(&mut self, keep: impl FnMut(&str, bool) -> bool) -> usize {
         self.as_heap_mut().retain_paths(keep)
+    }
+
+    /// 供调用方在持有读锁期间完成 mmap 索引的非阻塞预裁剪。
+    /// 返回 `None` 表示当前已是堆态索引；返回 `Some((None, 0))` 表示无需剔除任何条目。
+    pub(crate) fn try_build_pruned_mmap_v7(
+        &self,
+        keep: &mut impl FnMut(&str, bool) -> bool,
+    ) -> Option<(Option<Self>, usize)> {
+        let IndexBacking::MmapV7(s) = &self.backing else {
+            return None;
+        };
+        match s
+            .build_pruned_heap(keep)
+            .expect("valid v7 index prune materialization")
+        {
+            None => Some((None, 0)),
+            Some((heap, removed)) => Some((
+                Some(Self {
+                    backing: IndexBacking::Heap(Box::new(heap)),
+                }),
+                removed,
+            )),
+        }
     }
 
     pub fn has_children(&self, dir: &str) -> bool {
@@ -8355,5 +8521,85 @@ mod tests {
             );
             assert_eq!(idx.resolve_dir_path_ci("/volumes/nas/DUP"), None);
         }
+    }
+
+    #[test]
+    fn materialize_to_heap_preserves_base_delta_and_raw_paths_with_dir_map() {
+        let make = |name: &str, path: &str, is_dir: bool, size: u64| FileEntry {
+            name: name.to_string(),
+            path: path.to_string(),
+            is_dir,
+            size,
+            modified: 100 + size,
+            created_at: 200 + size,
+            extension: if is_dir {
+                String::new()
+            } else {
+                name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase())
+            },
+        };
+        let mut entries = vec![
+            make("a.rs", "/proj/src/a.rs", false, 10),
+            make("b.rs", "/proj/src/b.rs", false, 20),
+            make("c.rs", "/proj/src/c.rs", false, 30),
+            make("README.md", "/proj/README.md", false, 40),
+            make("drop.rs", "/proj/src/drop.rs", false, 50),
+        ];
+        // 插入非规范原始路径记录，覆盖 materialize_filtered 的 raw_path 回退分支
+        entries.push(FileEntry {
+            name: "bad".into(),
+            path: "relative/bad".into(),
+            is_dir: false,
+            size: 60,
+            modified: 160,
+            created_at: 260,
+            extension: String::new(),
+        });
+
+        let heap = CompactIndex::from_entries(entries).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache_path = dir.path().join("mat_dir_map.v7.cache");
+        crate::cache::save_compact(&heap, None, &cache_path).unwrap();
+        let (mut mmap, _) = crate::cache::load_compact(&cache_path).unwrap();
+
+        // 在只读基线上叠加增量删除与新增，再验证物化结果完全等价且引用计数合法
+        mmap.apply_event_batch(
+            &[],
+            &[],
+            &["/proj/src/drop.rs".to_string()],
+            vec![
+                make("d.rs", "/proj/src/d.rs", false, 70),
+                make("e.txt", "/proj/docs/e.txt", false, 80),
+            ],
+        )
+        .unwrap();
+
+        let materialized = match &mmap.backing {
+            IndexBacking::MmapV7(state) => CompactIndex {
+                backing: IndexBacking::Heap(Box::new(state.materialize_to_heap().unwrap())),
+            },
+            IndexBacking::Heap(_) => panic!("expected MmapV7 backing"),
+        };
+        materialized.validate().unwrap();
+        let mut got: Vec<(String, u64)> = materialized
+            .iter()
+            .map(|(_, v)| {
+                let m = v.materialize();
+                (m.path, m.size)
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("/proj/README.md".to_string(), 40),
+                ("/proj/docs/e.txt".to_string(), 80),
+                ("/proj/src/a.rs".to_string(), 10),
+                ("/proj/src/b.rs".to_string(), 20),
+                ("/proj/src/c.rs".to_string(), 30),
+                ("/proj/src/d.rs".to_string(), 70),
+                ("relative/bad".to_string(), 60),
+            ]
+        );
     }
 }

@@ -32,6 +32,9 @@ use service::*;
 
 // ── Index Service ──────────────────────────────────────────────────────────
 
+/// 启动历史回放达到该路径数时在 `HISTORY_DONE` 后立即重写缓存，避免下次启动重放过多事件；
+/// 更小的增量直接留在 `MmapV7` 增量层，由定时落盘与退出存盘兜底。
+pub(in crate::watcher) const HISTORY_PERSIST_PATHS: usize = 2_048;
 /// 兜底：变更再少也最多隔这么久落一次盘，避免检查点比 FSEvents 历史还旧。
 pub(crate) const PERSIST_EVERY: Duration = Duration::from_secs(12 * 3600);
 /// 未落盘的索引事件达到这么多条就先落一次盘：与启动回放要处理的事件数一一对应；取 REPLAY_PATH_LIMIT 的 1/4 留余量。
@@ -202,22 +205,17 @@ impl WatcherHandle {
         self.is_persist_safe().then_some(payload)
     }
 
-    /// 使用流式 v7 写入主索引缓存，并在索引无并发修改时原地切换 mmap 基座。
+    /// 仅在退出存盘时调用：在 `path_write_lock` 与 `store.read()` 下原子抓取检查点与索引内容，
+    /// 跳过退出前的冗余重映射（`usize::MAX`），并容忍 `sync_data()` 期间前向推进的 `applied`。
     pub fn persist_v7(&self, store: &IndexStore, path: &std::path::Path) {
-        let Some((checkpoint, snapshot)) = self.checkpoint_with_snapshot() else {
-            return;
-        };
-        let event_id = checkpoint.event_id;
-        let fingerprint = checkpoint.fingerprint;
-        if let Err(error) = store.persist_v7_and_maybe_remmap_with_guard(
-            Some(checkpoint),
-            Some(&snapshot),
+        if let Err(error) = store.persist_v7_with_locked_snapshot(
             path,
-            crate::indexer::REMMAP_MIN_ENTRIES,
-            || {
+            usize::MAX,
+            || self.checkpoint_with_snapshot(),
+            |cp| {
                 self.is_persist_safe()
-                    && self.applied.load(Ordering::Acquire) == event_id
-                    && self.fingerprint.load(Ordering::Acquire) == fingerprint
+                    && self.applied.load(Ordering::Acquire) >= cp.event_id
+                    && self.fingerprint.load(Ordering::Acquire) == cp.fingerprint
             },
         ) {
             eprintln!("[Lokii] index cache save failed: {error}");
@@ -431,6 +429,7 @@ where
             reconcile_retry: None,
             gap: GapReplay::new(GAP_QUIET),
             catching_up: false,
+            persist_after_catchup: false,
             history_done: false,
             history_paths: 0,
             dirty: false,

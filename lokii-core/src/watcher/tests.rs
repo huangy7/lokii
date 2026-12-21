@@ -267,6 +267,7 @@ fn idle_service_persisting<P: Fn(&[u8], crate::cache::Checkpoint, &PrimaryScopeS
         reconcile_retry: None,
         gap: GapReplay::new(GAP_QUIET),
         catching_up: false,
+        persist_after_catchup: false,
         history_done: false,
         history_paths: 0,
         dirty: false,
@@ -1572,6 +1573,7 @@ fn incremental_oracle_matches_fresh_scan_across_mutations_and_guards_halfway_per
         reconcile_retry: None,
         gap: GapReplay::new(GAP_QUIET),
         catching_up: false,
+        persist_after_catchup: false,
         history_done: false,
         history_paths: 0,
         dirty: false,
@@ -1714,6 +1716,7 @@ fn poll_scope_aba_revert_and_redirect_before_flush_preserves_pruned_root() {
         reconcile_retry: None,
         gap: GapReplay::new(GAP_QUIET),
         catching_up: false,
+        persist_after_catchup: false,
         history_done: false,
         history_paths: 0,
         dirty: false,
@@ -1840,6 +1843,7 @@ fn root_move_and_in_place_replace_events_clean_or_rescan_root() {
         reconcile_retry: None,
         gap: GapReplay::new(GAP_QUIET),
         catching_up: false,
+        persist_after_catchup: false,
         history_done: false,
         history_paths: 0,
         dirty: false,
@@ -2022,6 +2026,7 @@ fn poll_scope_preserves_upgrade_and_event_rescans_across_noop_prune_and_incremen
         reconcile_retry: None,
         gap: GapReplay::new(GAP_QUIET),
         catching_up: false,
+        persist_after_catchup: false,
         history_done: false,
         history_paths: 0,
         dirty: false,
@@ -2105,4 +2110,195 @@ fn persist_if_due_auto_remmaps_heap_back_to_mmap_v7_after_quiet() {
         "large heap index must automatically remmap back to MmapV7 after quiet window"
     );
     assert_eq!(store.len(), 32);
+}
+
+#[test]
+fn history_done_skips_persist_for_small_mmap_v7_delta() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let v7_path = root.join("skip_persist.cache");
+    let store = IndexStore::new();
+    let items: Vec<FileEntry> = (0..32)
+        .map(|i| {
+            make_entry(
+                &format!("s_{i:02}.rs"),
+                &root.join(format!("s_{i:02}.rs")).to_string_lossy(),
+                false,
+            )
+        })
+        .collect();
+    store.replace(items);
+    store
+        .persist_v7_and_maybe_remmap_with_guard(None, None, &v7_path, 10, || true)
+        .unwrap();
+    assert!(store.is_mmap_v7());
+
+    let persists = Arc::new(AtomicUsize::new(0));
+    let persists_cb = Arc::clone(&persists);
+    let mut service = idle_service_persisting(&store, &root, move |_, _, _| {
+        persists_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    service.catching_up = true;
+    service.persist_after_catchup = false;
+    service.history_paths = 5;
+    service.dirty = true;
+
+    service.intake(vec![event(root.clone(), crate::fsevents::HISTORY_DONE, 9)]);
+    service.flush();
+
+    assert!(!service.catching_up);
+    assert_eq!(service.history_paths, 0);
+    assert_eq!(persists.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn history_done_persists_when_persist_after_catchup_or_large_replay() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let v7_path = root.join("force_persist.cache");
+    let store = IndexStore::new();
+    let items: Vec<FileEntry> = (0..32)
+        .map(|i| {
+            make_entry(
+                &format!("p_{i:02}.rs"),
+                &root.join(format!("p_{i:02}.rs")).to_string_lossy(),
+                false,
+            )
+        })
+        .collect();
+    store.replace(items);
+    store
+        .persist_v7_and_maybe_remmap_with_guard(None, None, &v7_path, 10, || true)
+        .unwrap();
+    assert!(store.is_mmap_v7());
+
+    let persists = Arc::new(AtomicUsize::new(0));
+    let persists_cb = Arc::clone(&persists);
+    let mut service = idle_service_persisting(&store, &root, move |_, _, _| {
+        persists_cb.fetch_add(1, Ordering::Relaxed);
+    });
+
+    // Case 1: 强制落盘标记（升级或启动裁剪）必须立即写出
+    service.catching_up = true;
+    service.persist_after_catchup = true;
+    service.history_paths = 1;
+    service.intake(vec![event(root.clone(), crate::fsevents::HISTORY_DONE, 10)]);
+    service.flush();
+    assert_eq!(persists.load(Ordering::Relaxed), 1);
+    assert!(!service.persist_after_catchup);
+
+    // Case 2: 启动回放路径数达到阈值必须立即写出
+    service.catching_up = true;
+    service.persist_after_catchup = false;
+    service.history_paths = HISTORY_PERSIST_PATHS;
+    service.intake(vec![event(root.clone(), crate::fsevents::HISTORY_DONE, 11)]);
+    service.flush();
+    assert_eq!(persists.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn watcher_handle_persist_v7_tolerates_forward_applied_and_aborts_on_reset_or_fingerprint_change() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let v7_path = root.join("shutdown_v7.cache");
+    let store = IndexStore::new();
+    let items: Vec<FileEntry> = (0..24)
+        .map(|i| {
+            make_entry(
+                &format!("w_{i:02}.rs"),
+                &root.join(format!("w_{i:02}.rs")).to_string_lossy(),
+                false,
+            )
+        })
+        .collect();
+    store.replace(items);
+
+    let cfg = scoped_config(&root);
+    let snap = PrimaryScopeSnapshot::from_inputs(&cfg, &[root.clone()], &[], true);
+    let fp = snap.fingerprint_fnv1a();
+    let applied = Arc::new(AtomicU64::new(100));
+    let fingerprint = Arc::new(AtomicU64::new(fp));
+    let applied_snapshot = Arc::new(RwLock::new(snap.clone()));
+
+    // 1. sync_data 期间 applied 前向推进仍应成功落盘，且保持原样不强制重映射
+    let applied_cb = Arc::clone(&applied);
+    let committed = store
+        .persist_v7_with_locked_snapshot(
+            &v7_path,
+            usize::MAX,
+            || {
+                Some((
+                    crate::cache::Checkpoint {
+                        event_id: applied_cb.load(Ordering::Acquire),
+                        fingerprint: fp,
+                    },
+                    applied_snapshot.read().clone(),
+                ))
+            },
+            |cp| {
+                if applied_cb.load(Ordering::Acquire) == cp.event_id {
+                    applied_cb.store(cp.event_id + 5, Ordering::Release);
+                }
+                applied_cb.load(Ordering::Acquire) >= cp.event_id
+                    && fingerprint.load(Ordering::Acquire) == cp.fingerprint
+            },
+        )
+        .unwrap();
+    assert!(committed);
+    assert!(v7_path.exists());
+    assert!(!store.is_mmap_v7(), "shutdown save should skip remmap");
+
+    // 2. applied 被复位为 0（触发全量对账）必须放弃提交
+    let v7_reset = root.join("shutdown_reset.cache");
+    applied.store(100, Ordering::Release);
+    let applied_reset = Arc::clone(&applied);
+    let committed_reset = store
+        .persist_v7_with_locked_snapshot(
+            &v7_reset,
+            usize::MAX,
+            || {
+                Some((
+                    crate::cache::Checkpoint {
+                        event_id: 100,
+                        fingerprint: fp,
+                    },
+                    snap.clone(),
+                ))
+            },
+            |cp| {
+                applied_reset.store(0, Ordering::Release);
+                applied_reset.load(Ordering::Acquire) >= cp.event_id
+                    && fingerprint.load(Ordering::Acquire) == cp.fingerprint
+            },
+        )
+        .unwrap();
+    assert!(!committed_reset);
+    assert!(!v7_reset.exists());
+
+    // 3. fingerprint 变化必须放弃提交
+    let v7_fp = root.join("shutdown_fp.cache");
+    applied.store(100, Ordering::Release);
+    let fp_cell = Arc::clone(&fingerprint);
+    let committed_fp = store
+        .persist_v7_with_locked_snapshot(
+            &v7_fp,
+            usize::MAX,
+            || {
+                Some((
+                    crate::cache::Checkpoint {
+                        event_id: 100,
+                        fingerprint: fp,
+                    },
+                    snap.clone(),
+                ))
+            },
+            |cp| {
+                fp_cell.store(fp ^ 1, Ordering::Release);
+                applied.load(Ordering::Acquire) >= cp.event_id
+                    && fp_cell.load(Ordering::Acquire) == cp.fingerprint
+            },
+        )
+        .unwrap();
+    assert!(!committed_fp);
+    assert!(!v7_fp.exists());
 }
