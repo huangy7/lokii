@@ -40,6 +40,11 @@ final class DraggableIconNSView: NSView, NSDraggingSource {
     private var mouseDownPoint: NSPoint?
     private var hasBegunDragging = false
 
+    /// 供测试验证按下、抬起及拖拽会话结束后的内部追踪状态复位
+    var hasActiveDragTracking: Bool {
+        mouseDownPoint != nil || hasBegunDragging
+    }
+
     init(appURL: URL, size: CGFloat) {
         self.appURL = appURL
         self.size = size
@@ -49,6 +54,15 @@ final class DraggableIconNSView: NSView, NSDraggingSource {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    // 明确禁止此区域触发窗口背景拖拽，避免 macOS 13–15 抢先劫持图标拖放手势
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    // 浮窗处于非激活态（系统设置在前台）时允许首击直接起拖
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // 延迟窗口置前，确保从非激活浮窗直接拖出图标时不会将应用其他窗口遮挡在系统设置之上
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
 
     override func resetCursorRects() {
         super.resetCursorRects()
@@ -71,6 +85,10 @@ final class DraggableIconNSView: NSView, NSDraggingSource {
     }
 
     override func mouseUp(with event: NSEvent) {
+        resetDragTracking()
+    }
+
+    func resetDragTracking() {
         mouseDownPoint = nil
         hasBegunDragging = false
     }
@@ -89,14 +107,15 @@ final class DraggableIconNSView: NSView, NSDraggingSource {
         )
         draggingItem.setDraggingFrame(dragFrame, contents: icon)
 
+        NSApp.preventWindowOrdering()
         let session = beginDraggingSession(with: [draggingItem], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
         session.draggingFormation = .none
     }
 
     private func dragIconImage() -> NSImage {
-        if let customIcon = NSImage(named: "AppIcon"), customIcon.isValid {
-            let copy = customIcon.copy() as! NSImage
+        if let customIcon = NSImage(named: "AppIcon"), customIcon.isValid,
+           let copy = customIcon.copy() as? NSImage {
             copy.size = NSSize(width: size, height: size)
             return copy
         }
@@ -107,6 +126,11 @@ final class DraggableIconNSView: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        // 系统在启动拖拽会话后会接管事件流且不再回调 mouseUp，在此统一复位追踪状态
+        resetDragTracking()
     }
 
     func ignoreModifierKeys(for session: NSDraggingSession) -> Bool {
@@ -131,6 +155,7 @@ private struct DraggableAppBadgeRepresentable: NSViewRepresentable {
 
 // MARK: - FDA Guide View (Apple Native White Style with Direct Drag)
 struct FDAGuideView: View {
+    var topInset: CGFloat = 32
     var onLater: (Bool) -> Void
     var onOpenSettings: (Bool) -> Void
 
@@ -157,13 +182,7 @@ struct FDAGuideView: View {
             HStack(alignment: .top, spacing: 18) {
                 // Left: Draggable App Icon Lockup
                 VStack(spacing: 6) {
-                    ZStack {
-                        appIconBadge(size: 54)
-
-                        // Transparent native drag gesture layer over the icon
-                        DraggableAppBadgeRepresentable(appURL: appURL, size: 54)
-                            .frame(width: 54, height: 54)
-                    }
+                    appIconBadge(size: 54)
 
                     HStack(spacing: 3) {
                         Image(systemName: "hand.draw.fill")
@@ -178,6 +197,11 @@ struct FDAGuideView: View {
                         Capsule()
                             .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.35))
                     )
+                }
+                .contentShape(Rectangle())
+                // 将原生拖拽手势层覆盖整个图标与“可拖拽”胶囊组合，避免拖到胶囊时失效
+                .overlay {
+                    DraggableAppBadgeRepresentable(appURL: appURL, size: 54)
                 }
 
                 // Right: Text info & Finder fallback
@@ -214,7 +238,7 @@ struct FDAGuideView: View {
                     .padding(.top, 2)
                 }
             }
-            .padding(.top, 20)
+            .padding(.top, topInset)
 
             Spacer(minLength: 14)
 
@@ -223,11 +247,13 @@ struct FDAGuideView: View {
         }
         .padding(.horizontal, 22)
         .padding(.bottom, 16)
-        .frame(width: 410, height: 166)
-        .background(
-            Color(nsColor: .windowBackgroundColor)
-                .ignoresSafeArea()
+        .frame(
+            width: FDAGuideWindowController.contentSize.width,
+            height: FDAGuideWindowController.contentSize.height
         )
+        .background(Color(nsColor: .windowBackgroundColor))
+        // 在外层固定尺寸之上忽略顶部容器安全区，确保 topInset 精确从窗口顶边计算且不会在各系统版本引发高度膨胀或双倍留白
+        .ignoresSafeArea(.container, edges: .top)
         .onAppear {
             dontShowAgain = FDAGuideWindowController.isPromptDismissed
         }
