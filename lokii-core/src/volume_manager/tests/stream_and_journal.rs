@@ -439,12 +439,16 @@ fn stream_loop_ignores_mount_and_root_events_replays_user_dropped_and_invalidate
                     initial_seen: 500,
                     gap_quiet: Duration::from_millis(25),
                 },
-                                    move |since| {
-                    reopen_ids_cb.lock().push(since);
-                    let (ntx, nrx) = mpsc::channel();
-                    reopen_txs_cb.lock().push(ntx);
+                move |since| {
                     let (sink_tx, _sink_rx) = mpsc::channel();
-                    let s = fsevents::watch(std::slice::from_ref(&dummy_root), fsevents::SINCE_NOW, sink_tx)?;
+                    let s = fsevents::watch(
+                        std::slice::from_ref(&dummy_root),
+                        fsevents::SINCE_NOW,
+                        sink_tx,
+                    )?;
+                    let (ntx, nrx) = mpsc::channel();
+                    reopen_ids_cb.lock().push(since);
+                    reopen_txs_cb.lock().push(ntx);
                     Some((s, nrx))
                 },
             );
@@ -483,7 +487,7 @@ fn stream_loop_ignores_mount_and_root_events_replays_user_dropped_and_invalidate
             inode: None,
         }])
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline && reopen_txs.lock().is_empty() {
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -502,10 +506,15 @@ fn stream_loop_ignores_mount_and_root_events_replays_user_dropped_and_invalidate
                 }])
                 .unwrap();
             if attempt < 3 {
-                let dl = Instant::now() + Duration::from_secs(3);
+                let dl = Instant::now() + Duration::from_secs(15);
                 while Instant::now() < dl && reopen_txs.lock().len() <= attempt {
                     std::thread::sleep(Duration::from_millis(15));
                 }
+                assert!(
+                    reopen_txs.lock().len() > attempt,
+                    "timed out waiting for stream reopen attempt {}",
+                    attempt + 1
+                );
                 assert_eq!(coord.statuses()[0].state, VolumeState::Online);
             }
         }

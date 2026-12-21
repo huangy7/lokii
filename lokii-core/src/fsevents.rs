@@ -6,6 +6,7 @@ use fsevent_sys::core_foundation as cf;
 use std::ffi::{c_void, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(crate) const ITEM_CREATED: u32 = fs::kFSEventStreamEventFlagItemCreated;
 pub(crate) const ITEM_REMOVED: u32 = fs::kFSEventStreamEventFlagItemRemoved;
@@ -68,6 +69,11 @@ pub(crate) struct Event {
 const CREATE_FLAG_USE_EXTENDED_DATA: u32 = 0x40;
 const NUMBER_SINT64: isize = 4;
 const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+// macOS GUI 进程默认 RLIMIT_NOFILE 软上限为 256；WatchRoot 会为每个监听根及其所有祖先目录分量
+// 打开 O_EVTONLY 描述符，估算预算留出充足余量以避免触发 EMFILE。
+const WATCH_ROOT_ESTIMATED_FD_BUDGET: usize = 64;
+// 单个监听根除路径分量本身外，Data 卷 firmlink/底层节点额外占用的描述符余量。
+const WATCH_ROOT_PER_PATH_FD_OVERHEAD: usize = 3;
 
 #[link(name = "CoreServices", kind = "framework")]
 extern "C" {
@@ -209,10 +215,68 @@ extern "C" fn on_stream_events(
     let _ = ctx.tx.send(batch);
 }
 
+extern "C" fn retain_context(info: *const c_void) -> *const c_void {
+    if !info.is_null() {
+        unsafe { Arc::increment_strong_count(info as *const StreamContext) };
+    }
+    info
+}
+
 extern "C" fn release_context(info: *const c_void) {
     if !info.is_null() {
-        drop(unsafe { Box::from_raw(info as *mut StreamContext) });
+        unsafe { Arc::decrement_strong_count(info as *const StreamContext) };
     }
+}
+
+/// 根据监听根数量及路径深度估算 `WatchRoot` 描述符开销，超出预算时关闭该标志，
+/// 避免无完全磁盘访问权限时展开后的安全路径集合耗尽默认 256 个文件描述符上限。
+fn should_enable_watch_root(roots: &[PathBuf]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let mut estimated_fds: usize = 0;
+    for root in roots {
+        let per_root = root
+            .components()
+            .count()
+            .saturating_add(WATCH_ROOT_PER_PATH_FD_OVERHEAD);
+        estimated_fds = estimated_fds.saturating_add(per_root);
+        if estimated_fds > WATCH_ROOT_ESTIMATED_FD_BUDGET {
+            return false;
+        }
+    }
+    true
+}
+
+/// 通过成对的 `Arc` retain/release 回调创建 FSEventStream，避免建流失败时的双释放或泄漏：
+/// CoreFoundation 在早期参数校验失败时不调用 release，而在拷贝 context 后的失败路径上会先调用 release
+/// 再返回 NULL。若携带 `WatchRoot` 建流失败，则在保留调用方 `Arc` 引用的前提下剥离该标志重试一次。
+///
+/// 安全性：`StreamContext` 内含 `Send + !Sync` 的 `mpsc::Sender`，调用方在 `start_stream_on_queue`
+/// 启动回调前即释放本地 `Arc`，后续所有回调都在串行派发队列上执行，且 `Stream::drop` 通过
+/// `dispatch_sync_f(drained)` 等到所有在途回调完成后才释放流并触发最后一次引用计数归零。
+unsafe fn create_stream_with_fallback(
+    flags: fs::FSEventStreamCreateFlags,
+    ctx: Arc<StreamContext>,
+    mut create: impl FnMut(
+        *const fs::FSEventStreamContext,
+        fs::FSEventStreamCreateFlags,
+    ) -> fs::FSEventStreamRef,
+) -> fs::FSEventStreamRef {
+    let context = fs::FSEventStreamContext {
+        version: 0,
+        info: Arc::as_ptr(&ctx) as *mut c_void,
+        retain: Some(retain_context),
+        release: Some(release_context),
+        copy_description: None,
+    };
+    let mut stream = create(&context, flags);
+    if stream.is_null() && (flags & fs::kFSEventStreamCreateFlagWatchRoot) != 0 {
+        eprintln!("[Lokii] FSEventStreamCreate failed with WatchRoot; retrying without WatchRoot");
+        stream = create(&context, flags & !fs::kFSEventStreamCreateFlagWatchRoot);
+    }
+    drop(ctx);
+    stream
 }
 
 /// 运行中的流；Drop 即停止。
@@ -256,6 +320,10 @@ unsafe fn start_stream_on_queue(stream: fs::FSEventStreamRef) -> Option<Stream> 
         0,
     );
     let queue = dispatch_queue_create(c"lokii.fsevents".as_ptr(), attr);
+    if queue.is_null() {
+        fs::FSEventStreamRelease(stream);
+        return None;
+    }
     FSEventStreamSetDispatchQueue(stream, queue);
     let stream = Stream { stream, queue };
     (fs::FSEventStreamStart(stream.stream) != 0).then_some(stream)
@@ -273,6 +341,9 @@ pub(crate) fn watch(
     }
     unsafe {
         let array = cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 0, &cf::kCFTypeArrayCallBacks);
+        if array.is_null() {
+            return None;
+        }
         for root in roots {
             let Ok(c_path) = CString::new(root.as_os_str().as_bytes()) else {
                 continue;
@@ -287,32 +358,35 @@ pub(crate) fn watch(
                 cf::CFRelease(string);
             }
         }
-        let context = fs::FSEventStreamContext {
-            version: 0,
-            info: Box::into_raw(Box::new(StreamContext {
-                tx,
-                mount_root: None,
-            })) as *mut c_void,
-            retain: None,
-            release: Some(release_context),
-            copy_description: None,
-        };
-        let stream = fs::FSEventStreamCreate(
-            cf::kCFAllocatorDefault,
-            on_stream_events,
-            &context,
-            array,
-            since,
-            0.05,
-            fs::kFSEventStreamCreateFlagFileEvents
-                | fs::kFSEventStreamCreateFlagNoDefer
-                | fs::kFSEventStreamCreateFlagUseCFTypes
-                | fs::kFSEventStreamCreateFlagWatchRoot
-                | CREATE_FLAG_USE_EXTENDED_DATA,
-        );
+        if cf::CFArrayGetCount(array) == 0 {
+            cf::CFRelease(array);
+            return None;
+        }
+        let mut create_flags = fs::kFSEventStreamCreateFlagFileEvents
+            | fs::kFSEventStreamCreateFlagNoDefer
+            | fs::kFSEventStreamCreateFlagUseCFTypes
+            | CREATE_FLAG_USE_EXTENDED_DATA;
+        if should_enable_watch_root(roots) {
+            create_flags |= fs::kFSEventStreamCreateFlagWatchRoot;
+        }
+        let ctx = Arc::new(StreamContext {
+            tx,
+            mount_root: None,
+        });
+        let stream = create_stream_with_fallback(create_flags, ctx, |context, flags| {
+            fs::FSEventStreamCreate(
+                cf::kCFAllocatorDefault,
+                on_stream_events,
+                context,
+                array,
+                since,
+                0.05,
+                flags,
+            )
+        });
         cf::CFRelease(array);
         if stream.is_null() {
-            release_context(context.info);
+            eprintln!("[Lokii] FSEventStreamCreate failed for {} roots", roots.len());
             return None;
         }
         start_stream_on_queue(stream)
@@ -347,6 +421,9 @@ pub(crate) fn watch_device(
 
     unsafe {
         let array = cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 1, &cf::kCFTypeArrayCallBacks);
+        if array.is_null() {
+            return None;
+        }
         let string = cf::CFStringCreateWithCString(
             cf::kCFAllocatorDefault,
             c_rel.as_ptr(),
@@ -359,16 +436,6 @@ pub(crate) fn watch_device(
         cf::CFArrayAppendValue(array, string);
         cf::CFRelease(string);
 
-        let context = fs::FSEventStreamContext {
-            version: 0,
-            info: Box::into_raw(Box::new(StreamContext {
-                tx,
-                mount_root: Some(mount_root.to_path_buf()),
-            })) as *mut c_void,
-            retain: None,
-            release: Some(release_context),
-            copy_description: None,
-        };
         let mut create_flags = fs::kFSEventStreamCreateFlagFileEvents
             | fs::kFSEventStreamCreateFlagNoDefer
             | fs::kFSEventStreamCreateFlagUseCFTypes
@@ -377,19 +444,24 @@ pub(crate) fn watch_device(
         if !rel.is_empty() {
             create_flags |= fs::kFSEventStreamCreateFlagWatchRoot;
         }
-        let stream = fs::FSEventStreamCreateRelativeToDevice(
-            cf::kCFAllocatorDefault,
-            on_stream_events,
-            &context,
-            dev,
-            array,
-            since,
-            0.05,
-            create_flags,
-        );
+        let ctx = Arc::new(StreamContext {
+            tx,
+            mount_root: Some(mount_root.to_path_buf()),
+        });
+        let stream = create_stream_with_fallback(create_flags, ctx, |context, flags| {
+            fs::FSEventStreamCreateRelativeToDevice(
+                cf::kCFAllocatorDefault,
+                on_stream_events,
+                context,
+                dev,
+                array,
+                since,
+                0.05,
+                flags,
+            )
+        });
         cf::CFRelease(array);
         if stream.is_null() {
-            release_context(context.info);
             return None;
         }
         start_stream_on_queue(stream)
@@ -424,34 +496,29 @@ pub(crate) fn watch_network(
         cf::CFArrayAppendValue(array, string);
         cf::CFRelease(string);
 
-        let context = fs::FSEventStreamContext {
-            version: 0,
-            info: Box::into_raw(Box::new(StreamContext {
-                tx,
-                mount_root: None,
-            })) as *mut c_void,
-            retain: None,
-            release: Some(release_context),
-            copy_description: None,
-        };
         let mut create_flags = fs::kFSEventStreamCreateFlagFileEvents
             | fs::kFSEventStreamCreateFlagUseCFTypes
             | CREATE_FLAG_USE_EXTENDED_DATA;
         if is_subpath {
             create_flags |= fs::kFSEventStreamCreateFlagWatchRoot;
         }
-        let stream = fs::FSEventStreamCreate(
-            cf::kCFAllocatorDefault,
-            on_stream_events,
-            &context,
-            array,
-            SINCE_NOW,
-            1.0,
-            create_flags,
-        );
+        let ctx = Arc::new(StreamContext {
+            tx,
+            mount_root: None,
+        });
+        let stream = create_stream_with_fallback(create_flags, ctx, |context, flags| {
+            fs::FSEventStreamCreate(
+                cf::kCFAllocatorDefault,
+                on_stream_events,
+                context,
+                array,
+                SINCE_NOW,
+                1.0,
+                flags,
+            )
+        });
         cf::CFRelease(array);
         if stream.is_null() {
-            release_context(context.info);
             return None;
         }
         start_stream_on_queue(stream)
@@ -673,5 +740,226 @@ mod tests {
             events.iter().any(|e| e.path == file),
             "watch_network must deliver events for {file:?}, got {events:?}"
         );
+    }
+
+    #[test]
+    fn create_stream_with_fallback_handles_late_cf_failure_without_double_free_or_leak() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Arc::new(StreamContext {
+            tx,
+            mount_root: None,
+        });
+        unsafe {
+            let empty_array =
+                cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 0, &cf::kCFTypeArrayCallBacks);
+            assert!(!empty_array.is_null());
+            let stream = create_stream_with_fallback(
+                fs::kFSEventStreamCreateFlagFileEvents | fs::kFSEventStreamCreateFlagUseCFTypes,
+                ctx,
+                |context, flags| {
+                    fs::FSEventStreamCreate(
+                        cf::kCFAllocatorDefault,
+                        on_stream_events,
+                        context,
+                        empty_array,
+                        SINCE_NOW,
+                        0.05,
+                        flags,
+                    )
+                },
+            );
+            cf::CFRelease(empty_array);
+            assert!(stream.is_null());
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn create_stream_with_fallback_handles_early_cf_failure_without_leak() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Arc::new(StreamContext {
+            tx,
+            mount_root: None,
+        });
+        unsafe {
+            let array =
+                cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 1, &cf::kCFTypeArrayCallBacks);
+            assert!(!array.is_null());
+            let c_rel = CString::new("").unwrap();
+            let string = cf::CFStringCreateWithCString(
+                cf::kCFAllocatorDefault,
+                c_rel.as_ptr(),
+                cf::kCFStringEncodingUTF8,
+            );
+            assert!(!string.is_null());
+            cf::CFArrayAppendValue(array, string);
+            cf::CFRelease(string);
+            let stream = create_stream_with_fallback(
+                fs::kFSEventStreamCreateFlagFileEvents | fs::kFSEventStreamCreateFlagUseCFTypes,
+                ctx,
+                |context, flags| {
+                    fs::FSEventStreamCreateRelativeToDevice(
+                        cf::kCFAllocatorDefault,
+                        on_stream_events,
+                        context,
+                        0,
+                        array,
+                        SINCE_NOW,
+                        0.05,
+                        flags,
+                    )
+                },
+            );
+            cf::CFRelease(array);
+            assert!(stream.is_null());
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn create_stream_with_fallback_retries_without_watch_root_on_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let c_path = CString::new(root.as_os_str().as_bytes()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Arc::new(StreamContext {
+            tx,
+            mount_root: None,
+        });
+        let mut attempts = 0usize;
+        let stream = unsafe {
+            let array =
+                cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 1, &cf::kCFTypeArrayCallBacks);
+            assert!(!array.is_null());
+            let string = cf::CFStringCreateWithCString(
+                cf::kCFAllocatorDefault,
+                c_path.as_ptr(),
+                cf::kCFStringEncodingUTF8,
+            );
+            assert!(!string.is_null());
+            cf::CFArrayAppendValue(array, string);
+            cf::CFRelease(string);
+
+            let raw = create_stream_with_fallback(
+                fs::kFSEventStreamCreateFlagFileEvents
+                    | fs::kFSEventStreamCreateFlagNoDefer
+                    | fs::kFSEventStreamCreateFlagUseCFTypes
+                    | fs::kFSEventStreamCreateFlagWatchRoot
+                    | CREATE_FLAG_USE_EXTENDED_DATA,
+                ctx,
+                |context, flags| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        assert_ne!(flags & fs::kFSEventStreamCreateFlagWatchRoot, 0);
+                        // 模拟 CoreFoundation 在拷贝 context 后失败并提前调用 retain/release
+                        let c = &*context;
+                        if let Some(retain) = c.retain {
+                            retain(c.info);
+                        }
+                        if let Some(release) = c.release {
+                            release(c.info);
+                        }
+                        std::ptr::null_mut()
+                    } else {
+                        assert_eq!(flags & fs::kFSEventStreamCreateFlagWatchRoot, 0);
+                        fs::FSEventStreamCreate(
+                            cf::kCFAllocatorDefault,
+                            on_stream_events,
+                            context,
+                            array,
+                            SINCE_NOW,
+                            0.05,
+                            flags,
+                        )
+                    }
+                },
+            );
+            cf::CFRelease(array);
+            assert!(!raw.is_null());
+            start_stream_on_queue(raw).expect("stream started after fallback")
+        };
+        assert_eq!(attempts, 2);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        drop(stream);
+        // FSEventStreamRelease 可能在后台清理线程上异步触发最后一次 context.release（实测约 1ms 内完成），
+        // 这里使用带超时的 recv 等待发送端断开，既验证无泄漏又避免同步竞态。
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn watch_returns_none_and_drops_sender_when_all_roots_invalid() {
+        let invalid = PathBuf::from(OsStr::from_bytes(b"/tmp/\0bad"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(watch(std::slice::from_ref(&invalid), SINCE_NOW, tx).is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn should_enable_watch_root_respects_fd_budget() {
+        assert!(!should_enable_watch_root(&[]));
+        let few = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/System/Applications"),
+            PathBuf::from("/System/Cryptexes/App/System/Applications"),
+        ];
+        assert!(should_enable_watch_root(&few));
+
+        let many: Vec<PathBuf> = (0..50)
+            .map(|i| PathBuf::from(format!("/Users/test/item_{i}")))
+            .collect();
+        assert!(!should_enable_watch_root(&many));
+
+        let deep: Vec<PathBuf> = (0..6)
+            .map(|i| PathBuf::from(format!("/a/b/c/d/e/f/g/h/i/j/k/dir_{i}")))
+            .collect();
+        assert!(!should_enable_watch_root(&deep));
+    }
+
+    #[test]
+    fn watch_many_roots_succeeds_without_watch_root_fd_explosion_and_delivers_events() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let mut dirs = Vec::with_capacity(20);
+        for i in 0..20 {
+            let sub = base.join(format!("sub_{i:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            dirs.push(sub);
+        }
+
+        let open_fds_before = std::fs::read_dir("/dev/fd").unwrap().count();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stream = watch(&dirs, SINCE_NOW, tx);
+        assert!(stream.is_some(), "watch with 20 roots must succeed");
+        let open_fds_during = std::fs::read_dir("/dev/fd").unwrap().count();
+        let fd_delta = open_fds_during.saturating_sub(open_fds_before);
+        assert!(
+            fd_delta < 60,
+            "expected WatchRoot disabled for 20 roots; fd delta was {fd_delta} (before={open_fds_before}, during={open_fds_during})"
+        );
+
+        std::thread::sleep(Duration::from_millis(150));
+        let probe = dirs[10].join("probe.txt");
+        std::fs::write(&probe, "ok").unwrap();
+        let events = collect_until(&rx, |evts| evts.iter().any(|e| e.path == probe));
+        assert!(
+            events.iter().any(|e| e.path == probe),
+            "expected live event for {probe:?}, got {events:?}"
+        );
+        drop(stream);
     }
 }
