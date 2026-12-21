@@ -1206,14 +1206,97 @@ fn test_apply_batch_excluded_dir_create_is_ignored() {
     apply_batch(batch, Vec::new(), &store, &filter, true).unwrap();
 
     assert!(store.entries().is_empty());
+}
 
-    // collect_safe_watch_paths stops recursion on excluded directories when descending due to protected sibling
-    let protected_sibling = root.join("Documents");
-    fs::create_dir_all(&protected_sibling).unwrap();
-    let mut watch_out = Vec::new();
-    collect_safe_watch_paths(&root, &filter, std::slice::from_ref(&protected_sibling), &mut watch_out);
-    assert!(!watch_out.contains(&nm));
-    assert!(!watch_out.contains(&nm_child));
+#[test]
+fn scope_keeps_unblocked_roots_unsplit_and_skips_blocked_roots() {
+    let home = dirs::home_dir().expect("home dir");
+    let downloads_work = home.join("Downloads").join("Work");
+    let mut cfg = AppConfig::default();
+    cfg.index.index_paths = vec![
+        home.to_string_lossy().into_owned(),
+        downloads_work.to_string_lossy().into_owned(),
+    ];
+    let roots = vec![home.clone(), downloads_work.clone()];
+
+    let blocked = Scope::new_primary_with_access(&cfg, roots.clone(), Vec::new(), false, &[]);
+    assert_eq!(blocked.watch_paths, vec![home.clone()]);
+
+    let mut called = false;
+    let ev = crate::fsevents::Event {
+        id: 42,
+        path: downloads_work.clone(),
+        flags: crate::fsevents::ITEM_RENAMED,
+        inode: None,
+    };
+    assert_eq!(
+        classify_primary_event(&ev, &blocked, |_| {
+            called = true;
+            true
+        }),
+        PrimaryEventAction::Excluded
+    );
+    assert!(!called, "must never call root_present on blocked protected root");
+
+    let granted_dirs = vec![home.join("Downloads").to_string_lossy().into_owned()];
+    let granted =
+        Scope::new_primary_with_access(&cfg, roots, Vec::new(), false, &granted_dirs);
+    assert!(granted.watch_paths.contains(&home));
+    assert!(granted.watch_paths.contains(&downloads_work));
+}
+
+#[test]
+fn request_rescan_ignores_blocked_paths_and_matches_roots_ci() {
+    let home = dirs::home_dir().expect("home dir");
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let store = IndexStore::new();
+    let mut service = idle_service(&store, &root);
+
+    let blocked_dir = home.join("Downloads");
+    service.scope.has_fda = false;
+    service.scope.protected = vec![blocked_dir.clone()];
+    service.request_rescan(blocked_dir, 99);
+    assert!(!service.full_reconcile);
+    assert!(service.rescans.is_empty());
+
+    let upper_parent = PathBuf::from(root.parent().unwrap().to_string_lossy().to_uppercase());
+    service.request_rescan(upper_parent, 100);
+    assert!(service.full_reconcile);
+}
+
+#[test]
+fn apply_batch_with_skip_paths_skips_blocked_dir_and_scans_granted_dir() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let blocked = root.join("Blocked");
+    let allowed = root.join("Allowed");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::create_dir_all(&allowed).unwrap();
+    fs::write(blocked.join("secret.txt"), "x").unwrap();
+    fs::write(allowed.join("ok.txt"), "y").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.index.index_paths = vec![root.to_string_lossy().into_owned()];
+    cfg.index.exclude_paths = Vec::new();
+    let filter = CompiledFilter::from_config(&cfg);
+    let store = IndexStore::new();
+    let batch = EventBatch {
+        dir_creates: vec![blocked.clone(), allowed.clone()],
+        ..EventBatch::default()
+    };
+    apply_batch_with_skip_paths(
+        batch,
+        Vec::new(),
+        &store,
+        &filter,
+        true,
+        std::slice::from_ref(&blocked),
+    )
+    .unwrap();
+    let paths: Vec<String> = store.entries().into_iter().map(|e| e.path).collect();
+    assert!(paths.iter().any(|p| p.ends_with("/Allowed/ok.txt")));
+    assert!(!paths.iter().any(|p| p.contains("/Blocked/")));
 }
 
 #[test]

@@ -44,5 +44,11 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Lokii uses AppleScript to display file information in Finder.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Lokii indexes files in your Desktop folder so you can search them instantly.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Lokii indexes files in your Documents folder so you can search them instantly.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Lokii indexes files in your Downloads folder so you can search them instantly.</string>
 </dict>
 </plist>

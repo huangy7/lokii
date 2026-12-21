@@ -961,6 +961,7 @@ mod tests {
             exclude_sensitive: true,
             sensitive_names: vec![".ssh".into()],
             has_fda: true,
+            granted_protected_dirs: vec![],
         };
         let checkpoint = Checkpoint {
             event_id: 4242,

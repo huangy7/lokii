@@ -1,4 +1,5 @@
 import Cocoa
+import SwiftUI
 import XCTest
 @testable import LokiiAppLib
 
@@ -91,8 +92,15 @@ final class FDAGuideTests: XCTestCase {
         let controller = FDAGuideWindowController()
         let window = try XCTUnwrap(controller.window)
         let contentView = try XCTUnwrap(window.contentView)
+        window.layoutIfNeeded()
         contentView.layoutSubtreeIfNeeded()
 
+        let hostingView = try XCTUnwrap(contentView as? NSHostingView<FDAGuideView>)
+        XCTAssertTrue(hostingView.sizingOptions.isEmpty, "必须禁用 sizingOptions，避免安全区撑高窗口导致底部出现多余空白")
+
+        let contentRectSize = window.contentRect(forFrameRect: window.frame).size
+        XCTAssertEqual(contentRectSize.width, FDAGuideWindowController.contentSize.width, accuracy: 0.5)
+        XCTAssertEqual(contentRectSize.height, FDAGuideWindowController.contentSize.height, accuracy: 0.5)
         XCTAssertEqual(contentView.frame.size.width, FDAGuideWindowController.contentSize.width, accuracy: 0.5)
         XCTAssertEqual(contentView.frame.size.height, FDAGuideWindowController.contentSize.height, accuracy: 0.5)
 
@@ -115,6 +123,14 @@ final class FDAGuideTests: XCTestCase {
         XCTAssertTrue(contentView.hitTest(iconCenter) === dragView, "图标中心命中目标应为 DraggableIconNSView")
         XCTAssertTrue(contentView.hitTest(badgeCenter) === dragView, "胶囊徽章命中目标应为 DraggableIconNSView")
         XCTAssertFalse(contentView.hitTest(titlebarPoint) === dragView, "标题栏区域不得被 DraggableIconNSView 遮挡")
+
+        let bottomView = try XCTUnwrap(
+            findLowestControlView(in: contentView),
+            "窗口视图树中未找到底部操作控件: \(describeHierarchy(in: contentView))"
+        )
+        let bottomControlRect = bottomView.convert(bottomView.bounds, to: nil)
+        XCTAssertGreaterThanOrEqual(bottomControlRect.minY, 8, "底部操作栏不应贴边裁切（rect=\(bottomControlRect)）")
+        XCTAssertLessThanOrEqual(bottomControlRect.minY, 28, "底部操作栏应贴近窗口底边，不得出现标题栏高度的多余留白（rect=\(bottomControlRect)）")
     }
 
     func testPasteboardWriterProvidesFileURLAndFilenames() {
@@ -142,5 +158,36 @@ final class FDAGuideTests: XCTestCase {
             }
         }
         return nil
+    }
+
+    /// SwiftUI 在新版 macOS 上会直接绘制原生控件并仅暴露焦点环视图或 NSButton，
+    /// 取最靠底部的交互控件用于校验底部留白，避免强依赖内部私有视图类名。
+    private func findLowestControlView(in view: NSView) -> NSView? {
+        var candidates: [NSView] = []
+        collectControlCandidates(in: view, into: &candidates)
+        return candidates.min { lhs, rhs in
+            lhs.convert(lhs.bounds, to: nil).minY < rhs.convert(rhs.bounds, to: nil).minY
+        }
+    }
+
+    private func collectControlCandidates(in view: NSView, into out: inout [NSView]) {
+        if view is NSButton || String(describing: type(of: view)).contains("FocusRingView") {
+            out.append(view)
+        }
+        for subview in view.subviews {
+            collectControlCandidates(in: subview, into: &out)
+        }
+    }
+
+    private func describeHierarchy(in view: NSView, depth: Int = 0) -> String {
+        let indent = String(repeating: " ", count: depth * 2)
+        let title = (view as? NSButton)?.title ?? ""
+        let axLabel = view.accessibilityLabel() ?? ""
+        let rect = view.convert(view.bounds, to: nil)
+        var line = "\(indent)\(type(of: view)) rect=\(rect) title=\(title) ax=\(axLabel)"
+        for sub in view.subviews {
+            line += "\n" + describeHierarchy(in: sub, depth: depth + 1)
+        }
+        return line
     }
 }

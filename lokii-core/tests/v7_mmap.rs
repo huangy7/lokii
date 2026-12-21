@@ -196,6 +196,7 @@ fn v7_roundtrip_edge_cases_and_1024_plus_extensions() {
         exclude_sensitive: true,
         sensitive_names: vec![".ssh".into()],
         has_fda: true,
+        granted_protected_dirs: vec![],
     };
     let cp = Checkpoint {
         event_id: 987_654,

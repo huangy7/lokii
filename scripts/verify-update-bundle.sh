@@ -16,6 +16,9 @@ public_key="$(read_plist SUPublicEDKey)"
 [[ $(read_plist SUUpdateCheckInterval) == 86400 ]]
 [[ $(read_plist LSMinimumSystemVersion) == 13.0 ]]
 [[ -n "$(read_plist NSAppleEventsUsageDescription)" ]]
+[[ -n "$(read_plist NSDesktopFolderUsageDescription)" ]]
+[[ -n "$(read_plist NSDocumentsFolderUsageDescription)" ]]
+[[ -n "$(read_plist NSDownloadsFolderUsageDescription)" ]]
 entitlements_xml="$(codesign -d --entitlements - --xml "$bundle" 2>/dev/null || true)"
 apple_events_entitlement="$(plutil -extract 'com\.apple\.security\.automation\.apple-events' raw -o - - <<<"$entitlements_xml" 2>/dev/null || true)"
 if [[ "$apple_events_entitlement" != true ]]; then

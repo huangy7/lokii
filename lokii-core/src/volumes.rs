@@ -724,6 +724,15 @@ pub fn partition_index_paths(
     manifest: &VolumeManifest,
     mounts: &[MountedFsInfo],
 ) -> PathPartition {
+    partition_index_paths_with_protected(config, manifest, mounts, &[])
+}
+
+pub(crate) fn partition_index_paths_with_protected(
+    config: &AppConfig,
+    manifest: &VolumeManifest,
+    mounts: &[MountedFsInfo],
+    active_protected: &[PathBuf],
+) -> PathPartition {
     let mut primary_candidates: Vec<PathBuf> = Vec::new();
     let mut mounted_candidates: Vec<MountedPathTarget> = Vec::new();
 
@@ -813,8 +822,10 @@ pub fn partition_index_paths(
             });
         } else if let Some(m) = best_mount {
             if is_system_local_mount(&m.mount_point, &path_str) {
-                // System local root: keep if exists on disk
-                if expanded.exists() {
+                // 未授权受保护路径绝不调用 exists()，避免被动触盘弹窗或因 EPERM 被静默丢弃。
+                if crate::scanner::is_protected_or_descendant(&expanded, active_protected)
+                    || expanded.exists()
+                {
                     primary_candidates.push(expanded);
                 }
             }

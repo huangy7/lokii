@@ -247,12 +247,9 @@ struct FDAGuideView: View {
         }
         .padding(.horizontal, 22)
         .padding(.bottom, 16)
-        .frame(
-            width: FDAGuideWindowController.contentSize.width,
-            height: FDAGuideWindowController.contentSize.height
-        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
-        // 在外层固定尺寸之上忽略顶部容器安全区，确保 topInset 精确从窗口顶边计算且不会在各系统版本引发高度膨胀或双倍留白
+        // 忽略顶部容器安全区使背景与 topInset 精确对齐窗口顶边，配合控制器固定内容尺寸杜绝底部多余留白
         .ignoresSafeArea(.container, edges: .top)
         .onAppear {
             dontShowAgain = FDAGuideWindowController.isPromptDismissed

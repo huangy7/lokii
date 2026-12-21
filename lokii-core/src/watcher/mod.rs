@@ -2,8 +2,8 @@ use crate::config::{AppConfig, ConfigStore, IndexConfig};
 use crate::filter::{CompiledFilter, ScopeDecision};
 use crate::indexer::{FileEntry, IndexStore};
 use crate::metrics::WatcherMetrics;
-use crate::path_utils::paths_equal_ci;
-use crate::permissions::has_full_disk_access;
+use crate::path_utils::{path_starts_with_ci, paths_equal_ci};
+use crate::permissions::{check_disk_access, ProtectedFolderKind};
 use crate::scanner;
 use crate::scope_diff::{diff_primary_scope_runtime, PrimaryScopeAction, PrimaryScopeSnapshot};
 use parking_lot::RwLock;
@@ -27,7 +27,10 @@ mod tests;
 pub use batch::{file_entry_from_path, is_hidden, process_event_batch, EventBatch};
 pub(crate) use batch::{apply_batch, resolve_changes, Change};
 use batch::*;
-pub(crate) use service::{primary_scope_inputs, primary_scope_inputs_with};
+pub(crate) use service::{
+    primary_scope_inputs, primary_scope_inputs_with_and_protected,
+    primary_scope_inputs_with_protected,
+};
 use service::*;
 
 // ── Index Service ──────────────────────────────────────────────────────────
@@ -112,6 +115,8 @@ pub(in crate::watcher) enum Control {
     Replace(Box<ReplaceCommand>),
     /// 非阻塞配置刷新唤醒：消除 500ms 轮询延迟。
     RefreshScope,
+    /// 非阻塞权限复检唤醒：授权或切换回应用后立即重检 FDA 与目录权限。
+    RefreshPermissions,
 }
 
 /// 运行中的索引服务。
@@ -149,6 +154,14 @@ impl WatcherHandle {
     /// 非阻塞唤醒 watcher 立即执行范围 Diff 对账（同步发送空批次打断 500ms 等待，亚毫秒级生效）。
     pub fn request_scope_refresh(&self) {
         let _ = self.control.send(Control::RefreshScope);
+        if let Some(tx) = self.wake_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(Vec::new());
+        }
+    }
+
+    /// 非阻塞唤醒 watcher 立即复检系统权限（绕过周期轮询节流）。
+    pub fn request_permission_refresh(&self) {
+        let _ = self.control.send(Control::RefreshPermissions);
         if let Some(tx) = self.wake_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.send(Vec::new());
         }

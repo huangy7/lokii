@@ -1,0 +1,4 @@
+"NSAppleEventsUsageDescription" = "Lokii uses AppleScript to display file information in Finder.";
+"NSDesktopFolderUsageDescription" = "Lokii indexes files in your Desktop folder so you can search them instantly.";
+"NSDocumentsFolderUsageDescription" = "Lokii indexes files in your Documents folder so you can search them instantly.";
+"NSDownloadsFolderUsageDescription" = "Lokii indexes files in your Downloads folder so you can search them instantly.";

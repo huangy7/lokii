@@ -50,8 +50,124 @@ struct PreferencesPrivacyPane: View {
                 }
                 .padding(.vertical, 4)
             }
+
+            if !viewModel.hasFullDiskAccess {
+                Section {
+                    ForEach(viewModel.folderAccessEntries, id: \.kind) { entry in
+                        folderAccessRow(entry)
+                    }
+                } header: {
+                    Text(L("prefs.privacy.folders.sectionTitle"))
+                } footer: {
+                    Text(L("prefs.privacy.folders.footer"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .formStyle(.grouped)
+        .onAppear {
+            viewModel.updateFDAStatus()
+        }
+        .task(id: viewModel.hasFullDiskAccess) {
+            // 用户常将系统设置并排打开切换开关而暂未切回 Lokii；仅在隐私页可见且未获完全磁盘访问权限时每 2 秒轮询一次刷新状态。
+            guard !viewModel.hasFullDiskAccess else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { break }
+                if viewModel.requestingFolders.isEmpty {
+                    viewModel.updateFDAStatus()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func folderAccessRow(_ entry: FfiFolderAccessEntry) -> some View {
+        let isRequesting = viewModel.requestingFolders.contains(entry.kind)
+        LabeledContent {
+            switch entry.status {
+            case .granted:
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 8, height: 8)
+                    Text(L("prefs.privacy.badge.granted"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.green)
+                }
+            case .notDetermined:
+                Button {
+                    viewModel.requestFolderAccess(entry.kind)
+                } label: {
+                    HStack(spacing: 6) {
+                        if isRequesting {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(L("prefs.privacy.folders.request"))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isRequesting)
+            case .denied:
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(L("prefs.privacy.folders.denied"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.orange)
+                    }
+                    Button(L("prefs.privacy.openSettings")) {
+                        FDAGuideWindowController.openFilesAndFoldersSettingsPage()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: folderSymbol(entry.kind))
+                    .foregroundStyle(.secondary)
+                    .font(.system(size: 14))
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(folderTitle(entry.kind))
+                        .font(.system(size: 13))
+                    Text(folderDisplayPath(entry.kind))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func folderSymbol(_ kind: FfiProtectedFolderKind) -> String {
+        switch kind {
+        case .desktop: return "menubar.dock.rectangle"
+        case .documents: return "doc.text"
+        case .downloads: return "arrow.down.circle"
+        }
+    }
+
+    private func folderTitle(_ kind: FfiProtectedFolderKind) -> String {
+        switch kind {
+        case .desktop: return L("prefs.privacy.folder.desktop")
+        case .documents: return L("prefs.privacy.folder.documents")
+        case .downloads: return L("prefs.privacy.folder.downloads")
+        }
+    }
+
+    private func folderDisplayPath(_ kind: FfiProtectedFolderKind) -> String {
+        switch kind {
+        case .desktop: return "~/Desktop"
+        case .documents: return "~/Documents"
+        case .downloads: return "~/Downloads"
+        }
     }
 }
 

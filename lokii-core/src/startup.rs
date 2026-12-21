@@ -205,12 +205,15 @@ pub(crate) fn initialize_primary_index_deferred_persist(
     on_progress: &mut dyn FnMut(&str, u64),
     cache_path: &Path,
 ) -> Result<(StartupMode, Option<(cache::Checkpoint, PrimaryScopeSnapshot)>), InitError> {
-    let has_fda = crate::permissions::has_full_disk_access();
-    let current_snapshot = PrimaryScopeSnapshot::from_inputs(
+    let access = crate::permissions::check_disk_access();
+    let has_fda = access.has_fda;
+    let granted_protected_dirs = access.granted_protected_dirs();
+    let current_snapshot = PrimaryScopeSnapshot::from_inputs_with_granted(
         config,
         primary_roots,
         excluded_mount_roots,
         has_fda,
+        &granted_protected_dirs,
     );
 
     if primary_roots.is_empty() {
@@ -283,9 +286,11 @@ pub(crate) fn initialize_primary_index_deferred_persist(
                 } else {
                     Vec::new()
                 };
-                // 旧缓存只应用过精确名称规则。新通配规则交由监听器执行增量裁剪。
+                // 旧缓存只应用过精确名称规则且未记录单独授权的受保护目录。
+                // 新通配规则与已获单独授权目录交由监听器执行增量裁剪/补扫。
                 let mut saved_snapshot = current_snapshot;
                 saved_snapshot.exclude_globs.clear();
+                saved_snapshot.granted_protected_dirs.clear();
                 let claimed_cp = cache::Checkpoint {
                     event_id: cp.event_id,
                     fingerprint: saved_snapshot.fingerprint_fnv1a(),

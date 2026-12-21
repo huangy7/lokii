@@ -871,6 +871,11 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func cancelVolumeScan(pathOrId: String) throws  -> Bool
     
     /**
+     * Query full disk access and per-folder TCC permissions without prompting.
+     */
+    func checkDiskAccess()  -> FfiDiskAccessState
+    
+    /**
      * Check if macOS Full Disk Access is granted.
      */
     func checkFda()  -> Bool
@@ -987,6 +992,17 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
      * Blocking — call from a background thread.
      */
     func rebuildPrimaryIndex(eventHandler: EventHandler)  -> Bool
+    
+    /**
+     * Wake the primary watcher to re-check disk permissions immediately, bypassing polling throttle.
+     */
+    func refreshPermissions() 
+    
+    /**
+     * Trigger the native macOS permission prompt for a single folder (only when undetermined)
+     * and immediately wake the watcher to re-check permissions.
+     */
+    func requestFolderAccess(kind: FfiProtectedFolderKind)  -> FfiFolderAccessStatus
     
     /**
      * Trigger an atomic background rescan for a mounted volume slot.
@@ -1118,6 +1134,16 @@ open func cancelVolumeScan(pathOrId: String)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
     uniffi_lokii_core_fn_method_lokiicore_cancel_volume_scan(self.uniffiClonePointer(),
         FfiConverterString.lower(pathOrId),$0
+    )
+})
+}
+    
+    /**
+     * Query full disk access and per-folder TCC permissions without prompting.
+     */
+open func checkDiskAccess() -> FfiDiskAccessState  {
+    return try!  FfiConverterTypeFfiDiskAccessState_lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_check_disk_access(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1354,6 +1380,27 @@ open func rebuildPrimaryIndex(eventHandler: EventHandler) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_lokii_core_fn_method_lokiicore_rebuild_primary_index(self.uniffiClonePointer(),
         FfiConverterTypeEventHandler_lower(eventHandler),$0
+    )
+})
+}
+    
+    /**
+     * Wake the primary watcher to re-check disk permissions immediately, bypassing polling throttle.
+     */
+open func refreshPermissions()  {try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_refresh_permissions(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+    /**
+     * Trigger the native macOS permission prompt for a single folder (only when undetermined)
+     * and immediately wake the watcher to re-check permissions.
+     */
+open func requestFolderAccess(kind: FfiProtectedFolderKind) -> FfiFolderAccessStatus  {
+    return try!  FfiConverterTypeFfiFolderAccessStatus_lift(try! rustCall() {
+    uniffi_lokii_core_fn_method_lokiicore_request_folder_access(self.uniffiClonePointer(),
+        FfiConverterTypeFfiProtectedFolderKind_lower(kind),$0
     )
 })
 }
@@ -1621,6 +1668,154 @@ public func FfiConverterTypeFfiAppConfig_lift(_ buf: RustBuffer) throws -> FfiAp
 #endif
 public func FfiConverterTypeFfiAppConfig_lower(_ value: FfiAppConfig) -> RustBuffer {
     return FfiConverterTypeFfiAppConfig.lower(value)
+}
+
+
+public struct FfiDiskAccessState {
+    public var hasFda: Bool
+    public var folders: [FfiFolderAccessEntry]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(hasFda: Bool, folders: [FfiFolderAccessEntry]) {
+        self.hasFda = hasFda
+        self.folders = folders
+    }
+}
+
+#if compiler(>=6)
+extension FfiDiskAccessState: Sendable {}
+#endif
+
+
+extension FfiDiskAccessState: Equatable, Hashable {
+    public static func ==(lhs: FfiDiskAccessState, rhs: FfiDiskAccessState) -> Bool {
+        if lhs.hasFda != rhs.hasFda {
+            return false
+        }
+        if lhs.folders != rhs.folders {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(hasFda)
+        hasher.combine(folders)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDiskAccessState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDiskAccessState {
+        return
+            try FfiDiskAccessState(
+                hasFda: FfiConverterBool.read(from: &buf), 
+                folders: FfiConverterSequenceTypeFfiFolderAccessEntry.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDiskAccessState, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.hasFda, into: &buf)
+        FfiConverterSequenceTypeFfiFolderAccessEntry.write(value.folders, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDiskAccessState_lift(_ buf: RustBuffer) throws -> FfiDiskAccessState {
+    return try FfiConverterTypeFfiDiskAccessState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDiskAccessState_lower(_ value: FfiDiskAccessState) -> RustBuffer {
+    return FfiConverterTypeFfiDiskAccessState.lower(value)
+}
+
+
+public struct FfiFolderAccessEntry {
+    public var kind: FfiProtectedFolderKind
+    public var path: String
+    public var status: FfiFolderAccessStatus
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: FfiProtectedFolderKind, path: String, status: FfiFolderAccessStatus) {
+        self.kind = kind
+        self.path = path
+        self.status = status
+    }
+}
+
+#if compiler(>=6)
+extension FfiFolderAccessEntry: Sendable {}
+#endif
+
+
+extension FfiFolderAccessEntry: Equatable, Hashable {
+    public static func ==(lhs: FfiFolderAccessEntry, rhs: FfiFolderAccessEntry) -> Bool {
+        if lhs.kind != rhs.kind {
+            return false
+        }
+        if lhs.path != rhs.path {
+            return false
+        }
+        if lhs.status != rhs.status {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(path)
+        hasher.combine(status)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiFolderAccessEntry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiFolderAccessEntry {
+        return
+            try FfiFolderAccessEntry(
+                kind: FfiConverterTypeFfiProtectedFolderKind.read(from: &buf), 
+                path: FfiConverterString.read(from: &buf), 
+                status: FfiConverterTypeFfiFolderAccessStatus.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiFolderAccessEntry, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiProtectedFolderKind.write(value.kind, into: &buf)
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterTypeFfiFolderAccessStatus.write(value.status, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFolderAccessEntry_lift(_ buf: RustBuffer) throws -> FfiFolderAccessEntry {
+    return try FfiConverterTypeFfiFolderAccessEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFolderAccessEntry_lower(_ value: FfiFolderAccessEntry) -> RustBuffer {
+    return FfiConverterTypeFfiFolderAccessEntry.lower(value)
 }
 
 
@@ -3812,6 +4007,83 @@ extension FfiFileType: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum FfiFolderAccessStatus {
+    
+    case granted
+    case denied
+    case notDetermined
+}
+
+
+#if compiler(>=6)
+extension FfiFolderAccessStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiFolderAccessStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiFolderAccessStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiFolderAccessStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .granted
+        
+        case 2: return .denied
+        
+        case 3: return .notDetermined
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiFolderAccessStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .granted:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .denied:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notDetermined:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFolderAccessStatus_lift(_ buf: RustBuffer) throws -> FfiFolderAccessStatus {
+    return try FfiConverterTypeFfiFolderAccessStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFolderAccessStatus_lower(_ value: FfiFolderAccessStatus) -> RustBuffer {
+    return FfiConverterTypeFfiFolderAccessStatus.lower(value)
+}
+
+
+extension FfiFolderAccessStatus: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum FfiManualUpdateReason {
     
     case networkShare
@@ -4167,6 +4439,83 @@ public func FfiConverterTypeFfiPrimaryScopeAction_lower(_ value: FfiPrimaryScope
 
 
 extension FfiPrimaryScopeAction: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum FfiProtectedFolderKind {
+    
+    case desktop
+    case documents
+    case downloads
+}
+
+
+#if compiler(>=6)
+extension FfiProtectedFolderKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProtectedFolderKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiProtectedFolderKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProtectedFolderKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .desktop
+        
+        case 2: return .documents
+        
+        case 3: return .downloads
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiProtectedFolderKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .desktop:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .documents:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .downloads:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProtectedFolderKind_lift(_ buf: RustBuffer) throws -> FfiProtectedFolderKind {
+    return try FfiConverterTypeFfiProtectedFolderKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProtectedFolderKind_lower(_ value: FfiProtectedFolderKind) -> RustBuffer {
+    return FfiConverterTypeFfiProtectedFolderKind.lower(value)
+}
+
+
+extension FfiProtectedFolderKind: Equatable, Hashable {}
 
 
 
@@ -4955,6 +5304,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiFolderAccessEntry: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiFolderAccessEntry]
+
+    public static func write(_ value: [FfiFolderAccessEntry], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiFolderAccessEntry.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiFolderAccessEntry] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiFolderAccessEntry]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiFolderAccessEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiLargeFileItem: FfiConverterRustBuffer {
     typealias SwiftType = [FfiLargeFileItem]
 
@@ -5165,6 +5539,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_method_lokiicore_cancel_volume_scan() != 64884) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_lokii_core_checksum_method_lokiicore_check_disk_access() != 35972) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_lokii_core_checksum_method_lokiicore_check_fda() != 35374) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5229,6 +5606,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_rebuild_primary_index() != 41589) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_lokiicore_refresh_permissions() != 40025) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_method_lokiicore_request_folder_access() != 5230) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_rescan_volume() != 38967) {

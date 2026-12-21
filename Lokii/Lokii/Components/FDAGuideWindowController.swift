@@ -79,7 +79,11 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
                 self?.handleOpenSettings(dontShowAgain: dontShowAgain)
             }
         )
-        window.contentView = NSHostingView(rootView: guideView)
+        let hostingView = NSHostingView(rootView: guideView)
+        // 禁用 NSHostingView 自动按安全区扩展窗口固有尺寸，避免 .fullSizeContentView 下窗口高度叠加标题栏高度导致底部多出空白
+        hostingView.sizingOptions = []
+        window.contentView = hostingView
+        window.setContentSize(Self.contentSize)
     }
 
     required init?(coder: NSCoder) {
@@ -115,9 +119,17 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
     }
 
     static func openSystemSettingsPage() {
+        openPrivacySettings(anchor: "Privacy_AllFiles")
+    }
+
+    static func openFilesAndFoldersSettingsPage() {
+        openPrivacySettings(anchor: "Privacy_FilesAndFolders")
+    }
+
+    static func openPrivacySettings(anchor: String) {
         let urls = [
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(anchor)",
+            "x-apple.systempreferences:com.apple.preference.security?\(anchor)",
         ]
 
         for rawValue in urls {

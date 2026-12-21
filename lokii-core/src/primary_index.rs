@@ -50,7 +50,17 @@ pub(crate) fn scan(
         event_id: crate::fsevents::current_event_id(),
         fingerprint: snapshot.fingerprint_fnv1a(),
     };
-    let index = crate::scanner::scan_compact(roots, filter, include_hidden, progress)?;
+    let skip_paths = crate::scanner::active_protected_paths(
+        snapshot.has_fda,
+        &snapshot.granted_protected_dirs,
+    );
+    let index = crate::scanner::scan_compact_with_skip_paths(
+        roots,
+        filter,
+        include_hidden,
+        &skip_paths,
+        progress,
+    )?;
     Ok(PrimaryScan {
         index,
         checkpoint,
@@ -59,6 +69,7 @@ pub(crate) fn scan(
 }
 
 /// 由配置与主索引根推导范围快照与过滤器后扫盘。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan_config(
     config: &AppConfig,
     primary_roots: &[PathBuf],
@@ -66,8 +77,31 @@ pub(crate) fn scan_config(
     has_fda: bool,
     progress: Arc<AtomicUsize>,
 ) -> Result<PrimaryScan, IndexError> {
-    let snapshot =
-        PrimaryScopeSnapshot::from_inputs(config, primary_roots, excluded_mount_roots, has_fda);
+    scan_config_with_granted(
+        config,
+        primary_roots,
+        excluded_mount_roots,
+        has_fda,
+        &[],
+        progress,
+    )
+}
+
+pub(crate) fn scan_config_with_granted(
+    config: &AppConfig,
+    primary_roots: &[PathBuf],
+    excluded_mount_roots: &[PathBuf],
+    has_fda: bool,
+    granted_protected_dirs: &[String],
+    progress: Arc<AtomicUsize>,
+) -> Result<PrimaryScan, IndexError> {
+    let snapshot = PrimaryScopeSnapshot::from_inputs_with_granted(
+        config,
+        primary_roots,
+        excluded_mount_roots,
+        has_fda,
+        granted_protected_dirs,
+    );
     let filter = Arc::new(CompiledFilter::from_primary_config(
         config,
         primary_roots,
