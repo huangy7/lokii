@@ -951,6 +951,7 @@ mod tests {
 
         let snapshot = crate::scope_diff::PrimaryScopeSnapshot {
             schema_version: crate::scope_diff::PRIMARY_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: crate::scope_diff::FILTER_RULES_VERSION,
             primary_roots: vec!["/Applications".into(), "/Users/dev".into()],
             shallow_app_roots: vec!["/Applications".into()],
             excluded_mount_roots: vec!["/Volumes/Disk".into()],

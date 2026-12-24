@@ -1,4 +1,6 @@
 use super::*;
+use crate::scanner::{self, PathResolution};
+use std::path::{Path, PathBuf};
 
 /// 校验证伪隐式扩展名（含正/负向长扩展名候选）在当前索引中是否存在；
 /// 若不存在则移出扩展名过滤并归还至正向检索词元或否定排除词元。
@@ -132,19 +134,21 @@ pub(super) fn try_posix_colon_fallback(
     (!results.is_empty()).then_some((results, fallback_cs))
 }
 
-/// 判断单层实时目录列举兜底是否会被未授权受保护目录拦截（纯词法校验，不触发文件系统访问）。
-fn is_dir_blocked_for_live_fallback(
-    dir: &std::path::Path,
-    has_fda: bool,
-    granted_protected_dirs: &[String],
-    home: Option<&std::path::Path>,
-) -> bool {
-    let blocked = crate::scanner::active_protected_paths_with_home(
-        has_fda,
-        granted_protected_dirs,
-        home,
-    );
-    crate::scanner::is_protected_or_descendant(dir, &blocked)
+fn resolve_live_fallback_dir(
+    dir: &Path,
+    all_protected: &[PathBuf],
+    active_protected: impl FnOnce() -> Vec<PathBuf>,
+) -> Option<PathBuf> {
+    match scanner::resolve_path_for_access(dir, all_protected) {
+        PathResolution::Resolved(path) => Some(path),
+        PathResolution::Protected => {
+            match scanner::resolve_path_for_access(dir, &active_protected()) {
+                PathResolution::Resolved(path) => Some(path),
+                _ => None,
+            }
+        }
+        PathResolution::Missing | PathResolution::Inaccessible | PathResolution::SymlinkLoop => None,
+    }
 }
 
 /// 未索引绝对路径目录的单层实时兜底列举（`std::fs::read_dir`），仅用于补齐系统目录或外挂卷等尚未建库路径。
@@ -170,12 +174,12 @@ pub(super) fn fallback_read_dir(
         return Vec::new();
     };
 
-    let (dir_disk, parent) = if raw_dir == "/" {
-        ("/".to_string(), "/".to_string())
+    let dir_disk = if raw_dir == "/" {
+        raw_dir
     } else {
-        let trimmed = raw_dir.trim_end_matches('/');
-        (trimmed.to_string(), format!("{trimmed}/"))
+        raw_dir.trim_end_matches('/')
     };
+    let parent = format!("{}/", dir_disk.trim_end_matches('/'));
 
     if !path_query.scope_candidates.is_empty() {
         let parent_folded = crate::cjk::fold_cow(&parent);
@@ -186,17 +190,16 @@ pub(super) fn fallback_read_dir(
         }
     }
 
-    let dir_path = std::path::Path::new(&dir_disk);
-    if crate::scanner::is_under_any_protected_path(dir_path) {
-        let access = crate::permissions::check_disk_access();
-        let granted = access.granted_protected_dirs();
-        let home = dirs::home_dir();
-        if is_dir_blocked_for_live_fallback(dir_path, access.has_fda, &granted, home.as_deref()) {
-            return Vec::new();
-        }
-    }
+    let Some(dir_path) =
+        resolve_live_fallback_dir(Path::new(dir_disk), scanner::all_protected_paths(), || {
+            let access = crate::permissions::check_disk_access();
+            scanner::active_protected_paths(access.has_fda, &access.granted_protected_dirs())
+        })
+    else {
+        return Vec::new();
+    };
 
-    let Ok(read_dir) = std::fs::read_dir(&dir_disk) else {
+    let Ok(read_dir) = std::fs::read_dir(&dir_path) else {
         return Vec::new();
     };
 
@@ -1081,80 +1084,75 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
 
     #[test]
     fn live_fallback_blocks_ungranted_protected_dirs_and_respects_grants() {
-        let home = Path::new("/Users/tester");
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let downloads = home.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(home.join("Work/deep")).unwrap();
+        symlink(&downloads, home.join("alias")).unwrap();
+        symlink(home.join("Work/deep"), home.join("hop")).unwrap();
+        let all = scanner::active_protected_paths_with_home(false, &[], Some(&home));
+        for path in ["Downloads", "alias", "hop/../../Downloads"] {
+            assert_eq!(
+                resolve_live_fallback_dir(&home.join(path), &all, || all.clone()),
+                None
+            );
+            assert_eq!(
+                resolve_live_fallback_dir(&home.join(path), &all, || {
+                    scanner::active_protected_paths_with_home(
+                        false,
+                        &[downloads.to_string_lossy().into_owned()],
+                        Some(&home),
+                    )
+                }),
+                Some(downloads.clone()),
+            );
+        }
+        assert_eq!(
+            resolve_live_fallback_dir(&home.join("hop/.."), &all, || panic!(
+                "unexpected access probe"
+            )),
+            Some(home.join("Work"))
+        );
+        assert_eq!(
+            resolve_live_fallback_dir(&home.join("missing"), &all, || panic!(
+                "unexpected access probe"
+            )),
+            None
+        );
+    }
 
-        assert!(is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Desktop"),
-            false,
-            &[],
-            Some(home),
-        ));
-        assert!(is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Documents"),
-            false,
-            &[],
-            Some(home),
-        ));
-        assert!(is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Downloads"),
-            false,
-            &[],
-            Some(home),
-        ));
-        assert!(is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Pictures"),
-            false,
-            &[],
-            Some(home),
-        ));
-        assert!(is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Library/Mail"),
-            false,
-            &[],
-            Some(home),
-        ));
-        assert!(is_dir_blocked_for_live_fallback(
-            Path::new("/System/Volumes/Data/Users/tester/Desktop"),
-            false,
-            &[],
-            Some(home),
-        ));
-        assert!(!is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Projects"),
-            false,
-            &[],
-            Some(home),
-        ));
+    #[test]
+    fn live_fallback_lists_allowed_symlinks_and_physical_parents_under_the_requested_path() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let folder = root.join("target");
+        fs::create_dir_all(folder.join("deep")).unwrap();
+        fs::write(folder.join("note.txt"), "text").unwrap();
+        symlink(&folder, root.join("alias")).unwrap();
+        symlink(folder.join("deep"), root.join("hop")).unwrap();
 
-        let granted = vec!["/Users/tester/Downloads".to_string()];
-        assert!(!is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Downloads"),
-            false,
-            &granted,
-            Some(home),
-        ));
-        assert!(!is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Downloads/sub"),
-            false,
-            &granted,
-            Some(home),
-        ));
-        assert!(is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Desktop"),
-            false,
-            &granted,
-            Some(home),
-        ));
-
-        assert!(!is_dir_blocked_for_live_fallback(
-            Path::new("/Users/tester/Desktop"),
-            true,
-            &[],
-            Some(home),
-        ));
+        for relative in ["alias", "hop/.."] {
+            let dir = root.join(relative);
+            let query = path_query::PathQuery::parse(&format!("{}/", dir.display())).unwrap();
+            let results = fallback_read_dir(
+                &query,
+                &CompiledRecordFilter::default(),
+                20,
+                false,
+                false,
+                SearchMode::Auto,
+                SearchSort::Relevance,
+            );
+            assert!(results
+                .iter()
+                .any(|result| result.entry.path == dir.join("note.txt").to_string_lossy()));
+        }
     }
 }

@@ -1,5 +1,11 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_SWAP_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// 当前配置决定的监听范围。
 pub(in crate::watcher) struct Scope {
     pub(in crate::watcher) snapshot: PrimaryScopeSnapshot,
@@ -947,7 +953,7 @@ where
     }
 
     /// 换入一份扫描于 `checkpoint.event_id` 之后、按 `snapshot` 范围扫描的完整索引。
-    /// 检查点先降再替换、指纹与快照替换后再升：任何时刻持锁读到的组合都不会比索引内容新。
+    /// 索引内容与检查点在同一写锁下提交，避免退出保存时读取到不同代的数据。
     pub(in crate::watcher) fn swap_in(
         &mut self,
         index: crate::compact_index::CompactIndex,
@@ -955,13 +961,23 @@ where
         snapshot: PrimaryScopeSnapshot,
     ) {
         let from = checkpoint.event_id;
-        self.applied.store(from, Ordering::Release);
-        self.store.replace_compact(index);
+        self.store.replace_compact_and_commit(index, || {
+            #[cfg(test)]
+            BEFORE_SWAP_COMMIT.with(|slot| {
+                if let Some(hook) = slot.take() {
+                    hook();
+                }
+            });
+            self.applied.store(from, Ordering::Release);
+            *self.applied_snapshot.write() = snapshot;
+            self.fingerprint
+                .store(checkpoint.fingerprint, Ordering::Release);
+            self.pending_prune = false;
+            self.pending_snapshot = None;
+            self.pending_scope_seq = None;
+            self.pending_snapshot_active.store(false, Ordering::Release);
+        });
         self.last_mutation_at = Instant::now();
-        *self.applied_snapshot.write() = snapshot;
-        self.fingerprint.store(checkpoint.fingerprint, Ordering::Release);
-        self.pending_prune = false;
-        self.set_pending_snapshot(None, None);
         self.resync(from);
     }
 

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 pub const PRIMARY_SCOPE_SCHEMA_VERSION: u32 = 1;
 /// 外置卷/网络卷结构化范围快照协议版本。
 pub const VOLUME_SCOPE_SCHEMA_VERSION: u32 = 1;
+pub const FILTER_RULES_VERSION: u32 = 1;
 
 /// 外置卷/网络卷进入待确认状态的原因，按严格优先级排序：
 /// `InitialScan > SchemaUpgrade > JournalInvalidated > FilterWidened`。
@@ -231,6 +232,8 @@ fn fnv1a_feed_granted_protected_dirs(hash: &mut u64, has_fda: bool, dirs: &[Stri
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimaryScopeSnapshot {
     pub schema_version: u32,
+    #[serde(default)]
+    pub filter_rules_version: u32,
     pub primary_roots: Vec<String>,
     pub shallow_app_roots: Vec<String>,
     pub excluded_mount_roots: Vec<String>,
@@ -301,6 +304,7 @@ impl PrimaryScopeSnapshot {
 
         Self {
             schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: FILTER_RULES_VERSION,
             primary_roots: normalized_primary,
             shallow_app_roots,
             excluded_mount_roots: normalized_mounts,
@@ -381,6 +385,8 @@ pub fn extract_volume_exclude_subpaths(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeScopeSnapshot {
     pub schema_version: u32,
+    #[serde(default)]
+    pub filter_rules_version: u32,
     pub exclude_subpaths: Vec<String>,
     pub exclude: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -398,6 +404,7 @@ impl VolumeScopeSnapshot {
     ) -> Self {
         Self {
             schema_version: VOLUME_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: FILTER_RULES_VERSION,
             exclude_subpaths: extract_volume_exclude_subpaths(
                 config,
                 configured_path,
@@ -427,6 +434,7 @@ impl VolumeScopeSnapshot {
 
     pub fn semantically_eq(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version
+            && self.filter_rules_version == other.filter_rules_version
             && self.include_hidden == other.include_hidden
             && self.exclude_sensitive == other.exclude_sensitive
             && self.exclude == other.exclude
@@ -463,6 +471,11 @@ pub fn diff_volume_scope(
     dirty_upper_bound: bool,
 ) -> VolumeScopeAction {
     if old.schema_version != new.schema_version {
+        return VolumeScopeAction::FullRebuild {
+            reason: VolumeConfirmReason::SchemaUpgrade,
+        };
+    }
+    if old.filter_rules_version > new.filter_rules_version {
         return VolumeScopeAction::FullRebuild {
             reason: VolumeConfirmReason::SchemaUpgrade,
         };
@@ -652,7 +665,12 @@ pub fn diff_primary_scope_with_access(
         })
     });
 
-    if hidden_widened || sensitive_widened || exclude_name_removed || exclude_path_removed {
+    if hidden_widened
+        || sensitive_widened
+        || exclude_name_removed
+        || exclude_path_removed
+        || old.filter_rules_version > new.filter_rules_version
+    {
         return PrimaryScopeAction::FullRebuild;
     }
 
@@ -722,17 +740,26 @@ pub fn diff_primary_scope_with_access(
     }
 
     // 3c. 新解锁受保护目录（单独授权或升级 FDA）：仅补扫先前受阻且如今在新范围内可读的目录
-    for p in newly_unlocked_candidates {
-        let under_new_primary = new
-            .primary_roots
-            .iter()
-            .any(|r| path_starts_with_ci(p, Path::new(r)));
-        if under_new_primary
-            && new_filter.evaluate_with_hidden(p, true, new.include_hidden)
-                != ScopeDecision::HardDrop
-            && path_exists(p)
-        {
-            push_unique_root(&mut scan_roots, p.clone());
+    for path in newly_unlocked_candidates {
+        let alias = scanner::macos_data_volume_alias(path);
+        let mut candidates = std::iter::once(path.as_path()).chain(alias.as_deref());
+        if candidates.clone().any(|candidate| {
+            scan_roots
+                .iter()
+                .any(|root| paths_equal_ci(root, candidate))
+        }) {
+            continue;
+        }
+        if let Some(candidate) = candidates.find(|candidate| {
+            new.primary_roots
+                .iter()
+                .any(|root| path_starts_with_ci(candidate, Path::new(root)))
+                && !scanner::is_protected_or_descendant(candidate, new_protected)
+                && new_filter.evaluate_with_hidden(candidate, true, new.include_hidden)
+                    != ScopeDecision::HardDrop
+                && path_exists(candidate)
+        }) {
+            push_unique_root(&mut scan_roots, candidate.to_path_buf());
         }
     }
 
@@ -780,7 +807,8 @@ pub fn diff_primary_scope_with_access(
     let has_narrowing = root_removed_or_downgraded
         || mount_exclude_added
         || protection_narrowed
-        || regular_filter_changed;
+        || regular_filter_changed
+        || old.filter_rules_version < new.filter_rules_version;
 
     if !scan_roots.is_empty() {
         PrimaryScopeAction::IncrementalUpdate {
@@ -801,6 +829,7 @@ mod tests {
     fn base_primary_snapshot() -> PrimaryScopeSnapshot {
         PrimaryScopeSnapshot {
             schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: FILTER_RULES_VERSION,
             primary_roots: vec!["/Users/dev".into()],
             shallow_app_roots: vec![],
             excluded_mount_roots: vec![],
@@ -818,6 +847,7 @@ mod tests {
     fn base_volume_snapshot() -> VolumeScopeSnapshot {
         VolumeScopeSnapshot {
             schema_version: VOLUME_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: FILTER_RULES_VERSION,
             exclude_subpaths: vec!["Cache".into()],
             exclude: vec!["Contents".into(), "node_modules".into()],
             exclude_globs: vec![],
@@ -825,6 +855,71 @@ mod tests {
             exclude_sensitive: true,
             sensitive_names: vec![".aws".into(), ".ssh".into()],
         }
+    }
+
+    #[test]
+    fn legacy_filter_rules_prune_without_changing_fingerprints() {
+        fn legacy_json<T: Serialize>(snapshot: &T) -> serde_json::Value {
+            let mut value = serde_json::to_value(snapshot).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("filter_rules_version");
+            value
+        }
+
+        let current = base_primary_snapshot();
+        let legacy: PrimaryScopeSnapshot = serde_json::from_value(legacy_json(&current)).unwrap();
+        let home = Path::new("/Users/dev");
+        let diff = |old: &PrimaryScopeSnapshot, new: &PrimaryScopeSnapshot| {
+            diff_primary_scope_with_access_and_home(old, new, Some(home), |_| true)
+        };
+        assert_eq!(legacy.fingerprint_fnv1a(), current.fingerprint_fnv1a());
+        assert_eq!(diff(&legacy, &current), PrimaryScopeAction::PruneOnly);
+        assert_eq!(diff(&current, &legacy), PrimaryScopeAction::FullRebuild);
+
+        let mut granted = current.clone();
+        let documents = home.join("Documents");
+        granted.granted_protected_dirs = vec![documents.to_string_lossy().into_owned()];
+        assert_eq!(
+            diff(&legacy, &granted),
+            PrimaryScopeAction::IncrementalUpdate {
+                prune_first: true,
+                scan_roots: vec![documents],
+            }
+        );
+        let mut widened = current;
+        widened.include_hidden = true;
+        assert_eq!(diff(&legacy, &widened), PrimaryScopeAction::FullRebuild);
+
+        let current = base_volume_snapshot();
+        let legacy: VolumeScopeSnapshot = serde_json::from_value(legacy_json(&current)).unwrap();
+        assert_eq!(legacy.fingerprint_fnv1a(), current.fingerprint_fnv1a());
+        assert_eq!(
+            diff_volume_scope(&legacy, &current, false),
+            VolumeScopeAction::PruneOnly
+        );
+        assert_eq!(
+            diff_volume_scope(&current, &legacy, false),
+            VolumeScopeAction::FullRebuild {
+                reason: VolumeConfirmReason::SchemaUpgrade
+            }
+        );
+        let mut widened = current.clone();
+        widened.include_hidden = true;
+        assert_eq!(
+            diff_volume_scope(&legacy, &widened, false),
+            VolumeScopeAction::FullRebuild {
+                reason: VolumeConfirmReason::FilterWidened
+            }
+        );
+        widened.filter_rules_version = legacy.filter_rules_version;
+        assert_eq!(
+            diff_volume_scope(&current, &widened, false),
+            VolumeScopeAction::FullRebuild {
+                reason: VolumeConfirmReason::SchemaUpgrade
+            }
+        );
     }
 
     #[test]
@@ -1058,6 +1153,7 @@ mod tests {
         // 10. 主根为 `/` 时移除落在新 excluded_mount_roots 下的外置卷子排除路径，不得误判主索引 FullRebuild
         let root_old = PrimaryScopeSnapshot {
             schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: FILTER_RULES_VERSION,
             primary_roots: vec!["/".into()],
             shallow_app_roots: vec![],
             exclude_paths: vec!["/Volumes/ExtDisk/Cache".into()],
@@ -1119,11 +1215,16 @@ sensitive_names = []
         let volume = VolumeScopeSnapshot::from_config(&legacy_config, volume_root, volume_root);
         assert_eq!(primary.fingerprint_fnv1a(), 0x3c69_fded_045e_4a59);
         assert_eq!(volume.fingerprint_fnv1a(), 0x23c0_8dd1_8da6_f5fc);
+        assert_eq!(old_primary.fingerprint_fnv1a(), primary.fingerprint_fnv1a());
+        assert_eq!(old_volume.fingerprint_fnv1a(), volume.fingerprint_fnv1a());
         assert_eq!(
             diff_primary_scope_lexical(&old_primary, &primary),
-            PrimaryScopeAction::NoOp
+            PrimaryScopeAction::PruneOnly
         );
-        assert_eq!(diff_volume_scope(&old_volume, &volume, false), VolumeScopeAction::NoOp);
+        assert_eq!(
+            diff_volume_scope(&old_volume, &volume, false),
+            VolumeScopeAction::PruneOnly
+        );
 
         let mut new_config = legacy_config;
         new_config.index.exclude_globs = vec!["backup{old".into()];
@@ -1141,6 +1242,7 @@ sensitive_names = []
     fn test_primary_and_volume_scope_diff_on_wildcard_exclude_changes() {
         let old = PrimaryScopeSnapshot {
             schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: FILTER_RULES_VERSION,
             primary_roots: vec!["/Users/dev/Documents".into()],
             shallow_app_roots: vec![],
             exclude_paths: vec![],
@@ -1178,6 +1280,7 @@ sensitive_names = []
 
         let vol_old = VolumeScopeSnapshot {
             schema_version: VOLUME_SCOPE_SCHEMA_VERSION,
+            filter_rules_version: FILTER_RULES_VERSION,
             exclude_subpaths: vec![],
             exclude: vec!["node_modules".into()],
             exclude_globs: vec![],
@@ -1195,6 +1298,44 @@ sensitive_names = []
             diff_volume_scope(&vol_added, &vol_old, false),
             VolumeScopeAction::FullRebuild { .. }
         ));
+    }
+
+    #[test]
+    fn protected_grants_scan_only_one_admitted_data_volume_representation() {
+        let home = Path::new("/Users/dev");
+        let normal = home.join("Documents");
+        let data_home = Path::new("/System/Volumes/Data/Users/dev");
+        let data = data_home.join("Documents");
+        for (roots, fda, expected) in [
+            (vec![home], false, &normal),
+            (vec![data_home], false, &data),
+            (vec![data_home], true, &data),
+            (vec![Path::new("/")], false, &normal),
+            (vec![data.as_path()], false, &data),
+            (vec![Path::new("/"), data.as_path()], false, &data),
+        ] {
+            let mut old = base_primary_snapshot();
+            old.primary_roots = roots
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            old.exclude_paths.clear();
+            let mut new = old.clone();
+            new.has_fda = fda;
+            if !fda {
+                new.granted_protected_dirs = vec![normal.to_string_lossy().into_owned()];
+            }
+            assert_eq!(
+                diff_primary_scope_with_access_and_home(&old, &new, Some(home), |path| path
+                    == normal
+                    || path == data),
+                PrimaryScopeAction::IncrementalUpdate {
+                    prune_first: false,
+                    scan_roots: vec![expected.clone()]
+                },
+                "roots={roots:?}, fda={fda}"
+            );
+        }
     }
 
     #[test]
