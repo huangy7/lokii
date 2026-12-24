@@ -812,3 +812,64 @@ fn hybrid_raw_path_record_computes_parent_highlights() {
         &res[0].parent_match_positions,
     );
 }
+
+#[test]
+fn unescaped_space_in_pasted_absolute_path_matches() {
+    use lokii_core::search::{search_store, SearchRequest, SearchSort};
+
+    let target = "/Users/huangy/Library/Application Support/com.claudia.app/data/model-catalog-monitor.json";
+    let store = build_store(vec![
+        make_file(target, 120),
+        make_file(
+            "/Users/huangy/Library/Application Support/com.claudia.app/data/other.json",
+            120,
+        ),
+        make_file(
+            "/Users/huangy/Library/ApplicationSupport/com.claudia.app/data/model-catalog-monitor.json",
+            120,
+        ),
+    ]);
+
+    for query in [
+        target,
+        "file:///Users/huangy/Library/Application Support/com.claudia.app/data/model-catalog-monitor.json",
+    ] {
+        let (res, err) = dispatch(&store, query, SearchMode::Auto, 10);
+        assert!(err.is_none(), "query {query:?} error: {err:?}");
+        let paths: Vec<&str> = res.iter().map(|r| r.entry.path.as_str()).collect();
+        assert_eq!(paths, vec![target], "query {query:?} should match exact target");
+
+        let outcome = search_store(
+            &store,
+            &SearchRequest {
+                query,
+                mode: SearchMode::Auto,
+                filter: QueryFilter::default(),
+                case_sensitivity: CaseSensitivity::Auto,
+                max_results: 10,
+                sort: SearchSort::Relevance,
+                match_path: true,
+            },
+        );
+        assert!(outcome.error.is_none(), "query {query:?} error: {:?}", outcome.error);
+        let paths: Vec<&str> = outcome.results.iter().map(|r| r.entry.path.as_str()).collect();
+        assert_eq!(paths, vec![target], "match_path query {query:?} should match exact target");
+    }
+
+    let (res, err) = dispatch(
+        &store,
+        "/Users/huangy/Library/Application Support/com.claudia.app/data/",
+        SearchMode::Auto,
+        10,
+    );
+    assert!(err.is_none());
+    let mut paths: Vec<&str> = res.iter().map(|r| r.entry.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "/Users/huangy/Library/Application Support/com.claudia.app/data/model-catalog-monitor.json",
+            "/Users/huangy/Library/Application Support/com.claudia.app/data/other.json",
+        ]
+    );
+}

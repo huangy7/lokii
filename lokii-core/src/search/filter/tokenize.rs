@@ -21,6 +21,11 @@ pub(super) fn is_file_uri(s: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
 }
 
+#[inline]
+fn is_posix_abs_path(s: &str) -> bool {
+    s.starts_with('/') && s.len() > 1
+}
+
 /// 仅当内部明确以文件 URI、绝对 `/` 或 `~/` 开头，且不触发行内 `/.../` 正则语法糖时，
 /// 才允许剥离外部粘贴引号，避免破坏 `"foo/bar"`、`"hello world"` 与 `"/a\s+b/"` 等字面查询。
 pub(super) fn has_pasted_path_signature(inner: &str) -> bool {
@@ -31,7 +36,7 @@ pub(super) fn has_pasted_path_signature(inner: &str) -> bool {
     if is_file_uri(trimmed) || trimmed.starts_with("~/") {
         return true;
     }
-    if trimmed.starts_with('/') && trimmed.len() > 1 {
+    if is_posix_abs_path(trimmed) {
         let no_trailing = trimmed.strip_suffix('/').unwrap_or(trimmed);
         let multi_segment_without_backslash =
             no_trailing[1..].contains('/') && !trimmed.contains('\\');
@@ -243,6 +248,33 @@ pub(super) fn token_can_unescape_posix_shell_escapes(rest: &str) -> bool {
     saw_slash
 }
 
+/// 判断空白后的词是否仍属于同一条粘贴路径：过滤指令、否定词、引号、正则/绝对路径开头均视为新词元边界。
+fn pasted_path_continues(word: &str) -> bool {
+    if word.is_empty() || word.starts_with(['/', '"', '\'', '!', '|']) {
+        return false;
+    }
+    const DIRECTIVE_PREFIXES: &[&str] = &[
+        "type:",
+        "ext:",
+        "size:",
+        "mtime:",
+        "modified:",
+        "regex:",
+        "in:",
+    ];
+    !DIRECTIVE_PREFIXES
+        .iter()
+        .any(|prefix| word.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
+}
+
+/// 从 `from` 处的空白继续向后寻找粘贴路径的下一词区间；不延续时返回 `None`。
+fn pasted_path_continuation_end(input: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    let after = input[from..].trim_start();
+    let next = input.len() - after.len();
+    let word_end = next + after.find(char::is_whitespace).unwrap_or(after.len());
+    pasted_path_continues(&input[next..word_end]).then_some(next..word_end)
+}
+
 /// 使用状态机扫描查询字符串，支持成对双引号 `"..."`、路径特征单双引号解包、URI/shell 转义清洗与正则透传保护。
 ///
 /// - 仅在内部具备明确粘贴路径或 URI 特征时剥离外层成对引号，普通 `"foo/bar"`、`"hello world"`、`"README's"` 与 `"/a\s+b/"` 保持字面语义；
@@ -366,11 +398,19 @@ pub fn tokenize_query(input: &str) -> Vec<QueryToken> {
                 if !is_file_uri(rest) {
                     return None;
                 }
-                let ws_end = rest
+                let mut ws_end = rest
                     .char_indices()
                     .find(|(_, c)| c.is_whitespace())
                     .map(|(pos, _)| pos)
                     .unwrap_or(rest.len());
+                if prefix.is_empty() {
+                    while !rest[..ws_end].ends_with('/') {
+                        let Some(continuation) = pasted_path_continuation_end(rest, ws_end) else {
+                            break;
+                        };
+                        ws_end = continuation.end;
+                    }
+                }
                 // 未加引号的 in: 负载若含管道符 `|`，交回常规解析以保留并集切分语义
                 if !prefix.is_empty() && rest[..ws_end].contains('|') {
                     return None;
@@ -400,6 +440,7 @@ pub fn tokenize_query(input: &str) -> Vec<QueryToken> {
         }
 
         let allow_posix_shell_escapes = token_can_unescape_posix_shell_escapes(body_rest);
+        let absorb_path_space = is_posix_abs_path(body_rest) || body_rest.starts_with("~/");
         let mut text = String::new();
         let mut started_with_quote = false;
         let mut has_unquoted_content = false;
@@ -409,6 +450,14 @@ pub fn tokenize_query(input: &str) -> Vec<QueryToken> {
         while i < len {
             let ch = input[i..].chars().next().unwrap();
             if ch.is_whitespace() {
+                if absorb_path_space && !text.ends_with('/') {
+                    if let Some(continuation) = pasted_path_continuation_end(input, i) {
+                        text.push_str(&input[i..continuation.start]);
+                        i = continuation.start;
+                        was_sanitized_pasted_path = true;
+                        continue;
+                    }
+                }
                 break;
             }
 
