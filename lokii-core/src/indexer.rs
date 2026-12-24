@@ -227,6 +227,16 @@ impl IndexStore {
         *write = entries;
     }
 
+    pub(crate) fn replace_compact_and_commit(
+        &self,
+        entries: crate::compact_index::CompactIndex,
+        commit: impl FnOnce(),
+    ) {
+        let mut write = self.write();
+        *write = entries;
+        commit();
+    }
+
     pub fn len(&self) -> usize {
         self.entries.read().len()
     }
@@ -241,6 +251,13 @@ impl IndexStore {
 
     pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, crate::compact_index::CompactIndex> {
         self.entries.read()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_read(
+        &self,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, crate::compact_index::CompactIndex>> {
+        self.entries.try_read()
     }
 
     pub(crate) fn write(

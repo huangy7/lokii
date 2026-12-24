@@ -734,6 +734,93 @@ fn swap_in_only_clears_reconcile_demands_its_scan_covers() {
 }
 
 #[test]
+fn swap_in_pairs_the_persisted_index_and_checkpoint_even_without_scope_changes() {
+    use crate::cache::{load_compact_with_snapshot, Checkpoint};
+    use crate::compact_index::CompactIndex;
+
+    let dir = TempDir::new().unwrap();
+    for change_scope in [false, true] {
+        let store = IndexStore::new();
+        store.replace(vec![make_entry("old.txt", "/old.txt", false)]);
+        let mut service = idle_service(&store, dir.path());
+        let old_snapshot = service.applied_snapshot.read().clone();
+        let old_checkpoint = Checkpoint {
+            event_id: 5,
+            fingerprint: old_snapshot.fingerprint_fnv1a(),
+        };
+        let mut snapshot = old_snapshot.clone();
+        snapshot.include_hidden ^= change_scope;
+        let checkpoint = Checkpoint {
+            event_id: 42,
+            fingerprint: snapshot.fingerprint_fnv1a(),
+        };
+        let expected_snapshot = snapshot.clone();
+        let index =
+            CompactIndex::from_entries(vec![make_entry("new.txt", "/new.txt", false)]).unwrap();
+        let handle = WatcherHandle {
+            control: mpsc::channel().0,
+            wake_tx: service.wake_tx.clone(),
+            applied: service.applied.clone(),
+            fingerprint: service.fingerprint.clone(),
+            applied_snapshot: service.applied_snapshot.clone(),
+            pending_snapshot_active: service.pending_snapshot_active.clone(),
+            scope_dirty_seq: service.scope_dirty_seq.clone(),
+            applied_scope_seq: service.applied_scope_seq.clone(),
+        };
+        let path = dir.path().join("shutdown.cache");
+        handle.persist_v7(&store, &path);
+        let (saved_index, saved_checkpoint, saved_snapshot) =
+            load_compact_with_snapshot(&path).unwrap();
+        assert_eq!(saved_index.iter().next().unwrap().1.name, "old.txt");
+        assert_eq!(saved_checkpoint, Some(old_checkpoint));
+        assert_eq!(saved_snapshot, Some(old_snapshot));
+
+        if change_scope {
+            service.pending_prune = true;
+            service.set_pending_snapshot(Some(snapshot.clone()), Some(9));
+        }
+        std::thread::scope(|threads| {
+            let (swapped, swapped_rx) = mpsc::channel();
+            let (commit, commit_rx) = mpsc::channel();
+            let writer = threads.spawn(move || {
+                BEFORE_SWAP_COMMIT.with(|slot| {
+                    slot.set(Some(Box::new(move || {
+                        swapped.send(()).unwrap();
+                        commit_rx.recv().unwrap();
+                    })))
+                });
+                service.swap_in(index, checkpoint, snapshot);
+                assert!(!service.pending_prune);
+                assert!(service.pending_snapshot.is_none());
+                assert!(service.pending_scope_seq.is_none());
+            });
+            swapped_rx.recv().unwrap();
+            let read_is_blocked = store.try_read().is_none();
+            let (persist_started, persist_started_rx) = mpsc::channel();
+            let store_ref = &store;
+            let path_ref = &path;
+            let reader = threads.spawn(move || {
+                persist_started.send(()).unwrap();
+                handle.persist_v7(store_ref, path_ref);
+            });
+            persist_started_rx.recv().unwrap();
+            commit.send(()).unwrap();
+            writer.join().unwrap();
+            reader.join().unwrap();
+            assert!(
+                read_is_blocked,
+                "persist must not see the swap before checkpoint commit"
+            );
+        });
+        let (saved_index, saved_checkpoint, saved_snapshot) =
+            load_compact_with_snapshot(&path).unwrap();
+        assert_eq!(saved_index.iter().next().unwrap().1.name, "new.txt");
+        assert_eq!(saved_checkpoint, Some(checkpoint));
+        assert_eq!(saved_snapshot, Some(expected_snapshot));
+    }
+}
+
+#[test]
 fn files_under_hidden_directories_are_not_admitted_when_hidden_is_off() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().canonicalize().unwrap();

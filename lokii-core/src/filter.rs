@@ -1108,125 +1108,168 @@ pub fn diagnose_path_runtime_with_access(
 ) -> PathDiagnosis {
     let cleaned = clean_diagnostic_path_input(raw_path);
     let expanded = expand_tilde(&cleaned);
-    let normalized = crate::path_utils::normalize_lexical(&expanded);
     let home = dirs::home_dir();
     let active_protected =
         crate::scanner::active_protected_paths_with_home(has_fda, granted_protected_dirs, home.as_deref());
-
-    if is_offline_volume(&normalized) {
-        let is_dir = normalized.extension().is_none();
-        return diagnose_path_lexical_with(
-            &normalized,
-            is_dir,
-            config,
-            has_fda,
-            &active_protected,
-            home.as_deref(),
-        );
-    }
-
-    let protected_skip =
-        !has_fda && crate::scanner::is_protected_or_descendant(&normalized, &active_protected);
-    let (exists_on_disk, is_dir) = if protected_skip {
-        (None, normalized.extension().is_none())
-    } else {
-        match std::fs::metadata(&normalized) {
-            Ok(meta) => (Some(true), meta.is_dir()),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                (None, normalized.extension().is_none())
-            }
-            Err(_) => (Some(false), normalized.extension().is_none()),
-        }
-    };
-
-    let mut diag = diagnose_path_lexical_with(
-        &normalized,
-        is_dir,
+    diagnose_path_runtime_with_protection(
+        &expanded,
         config,
         has_fda,
         &active_protected,
         home.as_deref(),
+        is_offline_volume,
+    )
+}
+
+fn diagnose_path_runtime_with_protection(
+    expanded: &Path,
+    config: &AppConfig,
+    has_fda: bool,
+    active_protected: &[PathBuf],
+    home: Option<&Path>,
+    is_offline_volume: impl Fn(&Path) -> bool,
+) -> PathDiagnosis {
+    use crate::scanner::{self, PathResolution};
+
+    let normalized = crate::path_utils::normalize_lexical(expanded);
+    let has_parent = expanded
+        .components()
+        .any(|part| part == Component::ParentDir);
+    let guessed_dir = normalized.extension().is_none();
+    if is_offline_volume(&normalized) || (has_parent && is_offline_volume(expanded)) {
+        return diagnose_path_lexical_with(
+            &normalized,
+            guessed_dir,
+            config,
+            has_fda,
+            active_protected,
+            home,
+        );
+    }
+
+    let mut lexical_prefix = PathBuf::new();
+    let mut dir_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut crossed_link_parent = false;
+    let mut is_dir = guessed_dir;
+    let resolution = scanner::resolve_path_for_access_with(
+        expanded,
+        active_protected,
+        |component, physical_prefix, metadata, followed_link| {
+            match component {
+                Component::ParentDir => {
+                    crossed_link_parent |= dir_links
+                        .last()
+                        .is_some_and(|(source, _)| source == &lexical_prefix);
+                    lexical_prefix.pop();
+                }
+                Component::CurDir => {}
+                _ => lexical_prefix.push(component.as_os_str()),
+            }
+            is_dir = metadata.is_dir();
+            if followed_link && is_dir {
+                dir_links.push((lexical_prefix.clone(), physical_prefix.to_path_buf()));
+            }
+        },
     );
+
+    let exists_on_disk = match &resolution {
+        PathResolution::Resolved(_) => Some(true),
+        PathResolution::Missing => Some(false),
+        PathResolution::Protected | PathResolution::Inaccessible | PathResolution::SymlinkLoop => {
+            None
+        }
+    };
+    let PathResolution::Resolved(physical_path) = resolution else {
+        let mut diag = diagnose_path_lexical_with(
+            &normalized,
+            guessed_dir,
+            config,
+            has_fda,
+            active_protected,
+            home,
+        );
+        if has_parent {
+            // 未完成解析时保留原路径，折叠后的路径可能指向另一个条目。
+            diag.normalized_path = expanded.to_string_lossy().into_owned();
+        }
+        diag.exists_on_disk = exists_on_disk;
+        if resolution == PathResolution::Protected && !has_fda {
+            diag.also_requires_fda |= diag.status != PathDiagnosisStatus::ProtectedByFda;
+        }
+        return diag;
+    };
+
+    let policy = IndexScopePolicy::from_config_lexical(config);
+    let matched_root =
+        deepest_matching_prefix(&policy.include_roots, &normalized.to_string_lossy());
+    let link = dir_links
+        .iter()
+        .enumerate()
+        .find_map(|(idx, (source, target))| {
+            let root = if crossed_link_parent {
+                deepest_matching_prefix(&policy.include_roots, &source.to_string_lossy())
+            } else {
+                matched_root
+            }?;
+            (path_starts_with_ci(source, &root.raw) && !paths_equal_ci(source, &root.raw))
+                .then_some((idx, source, target, root))
+        });
+
+    // 经符号链接解析 `..` 时，词法折叠可能命中其他路径的过滤规则。
+    let (attribution_path, attribution_is_dir) = if crossed_link_parent {
+        link.map_or((physical_path.as_path(), is_dir), |(_, source, _, _)| {
+            (source.as_path(), true)
+        })
+    } else {
+        (normalized.as_path(), is_dir)
+    };
+    let mut diag = diagnose_path_lexical_with(
+        attribution_path,
+        attribution_is_dir,
+        config,
+        has_fda,
+        active_protected,
+        home,
+    );
+    diag.normalized_path = collapse_home_tilde_with(&physical_path, home);
     diag.exists_on_disk = exists_on_disk;
 
-    if diag.status == PathDiagnosisStatus::Indexed && exists_on_disk == Some(true) {
-        let policy = IndexScopePolicy::from_config_lexical(config);
-        let path_str = normalized.to_string_lossy();
-        if let Some(matched_root) = deepest_matching_prefix(&policy.include_roots, &path_str) {
-            let in_depth = matched_root.depth;
-            let all_comps: Vec<Component<'_>> = normalized.components().collect();
-            let mut prefix_path = PathBuf::new();
-            for comp in &all_comps[..in_depth.min(all_comps.len())] {
-                prefix_path.push(comp.as_os_str());
-            }
-
-            // 扫描器对非根目录启用 O_NOFOLLOW，仅在匹配根之后出现目录级符号链接时进行穿透复检；
-            // 先 read_link 解析目标并校验权限，避免 metadata 跟随软链接进入未授权目录触发系统弹窗。
-            for idx in in_depth..all_comps.len() {
-                prefix_path.push(all_comps[idx].as_os_str());
-                let is_symlink = std::fs::symlink_metadata(&prefix_path)
-                    .is_ok_and(|m| m.file_type().is_symlink());
-                if !is_symlink {
-                    continue;
-                }
-                let has_next = idx + 1 < all_comps.len();
-
-                let target_raw = std::fs::read_link(&prefix_path)
-                    .map(|link_target| {
-                        let joined = if link_target.is_absolute() {
-                            link_target
-                        } else {
-                            prefix_path
-                                .parent()
-                                .unwrap_or_else(|| Path::new("/"))
-                                .join(link_target)
-                        };
-                        crate::path_utils::normalize_lexical(&joined)
-                    })
-                    .unwrap_or_else(|_| prefix_path.clone());
-
-                let mut resolved_full = target_raw.clone();
-                for suffix_comp in &all_comps[(idx + 1)..] {
-                    resolved_full.push(suffix_comp.as_os_str());
-                }
-                resolved_full = crate::path_utils::normalize_lexical(&resolved_full);
-
-                let target_blocked = !has_fda
-                    && crate::scanner::is_protected_or_descendant(&resolved_full, &active_protected);
-                if !has_next && !target_blocked {
-                    let points_to_dir =
-                        std::fs::metadata(&prefix_path).is_ok_and(|m| m.is_dir());
-                    if !points_to_dir {
-                        break;
-                    }
-                }
-
-                let target_diag = diagnose_path_lexical_with(
-                    &resolved_full,
-                    is_dir,
-                    config,
-                    has_fda,
-                    &active_protected,
-                    home.as_deref(),
-                );
-                let target_display = collapse_home_tilde_with(&target_raw, home.as_deref());
-                if target_diag.status == PathDiagnosisStatus::Indexed {
-                    diag.symlink_target = Some(target_display);
-                } else {
-                    diag.status = PathDiagnosisStatus::SymlinkNotFollowed;
-                    diag.matched_rule =
-                        Some(collapse_home_tilde_with(&prefix_path, home.as_deref()));
-                    diag.symlink_target = Some(target_display);
-                    diag.suggested_index_path = compute_piercing_suggestion(
-                        &resolved_full,
-                        is_dir,
-                        home.as_deref(),
-                        &policy.excluded_prefixes,
-                        0,
-                    );
-                }
-                break;
-            }
+    if let Some((idx, source, target, root)) =
+        link.filter(|_| diag.status == PathDiagnosisStatus::Indexed)
+    {
+        // 扫描从配置根开始，根及其祖先的别名仍是过滤规则使用的路径。
+        let display_path = |path: &Path| {
+            dir_links[..idx]
+                .iter()
+                .rev()
+                .filter(|(alias, _)| path_starts_with_ci(&root.raw, alias))
+                .find_map(|(alias, physical)| {
+                    path.strip_prefix(physical)
+                        .ok()
+                        .map(|suffix| alias.join(suffix))
+                })
+                .unwrap_or_else(|| path.to_path_buf())
+        };
+        let target_path = display_path(&physical_path);
+        let target_diag = diagnose_path_lexical_with(
+            &target_path,
+            is_dir,
+            config,
+            has_fda,
+            active_protected,
+            home,
+        );
+        diag.symlink_target = Some(collapse_home_tilde_with(&display_path(target), home));
+        if target_diag.status != PathDiagnosisStatus::Indexed {
+            diag.status = PathDiagnosisStatus::SymlinkNotFollowed;
+            diag.matched_rule = Some(collapse_home_tilde_with(source, home));
+            diag.suggested_index_path = compute_piercing_suggestion(
+                &target_path,
+                is_dir,
+                home,
+                &policy.excluded_prefixes,
+                0,
+            );
         }
     }
 
@@ -2126,6 +2169,152 @@ mod tests {
         );
         assert_eq!(diag_outside.status, PathDiagnosisStatus::OutsideIndexRoots);
         assert_eq!(diag_outside.suggested_index_path.as_deref(), Some("~/Work"));
+    }
+
+    #[test]
+    fn test_runtime_diagnosis_does_not_probe_protected_physical_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let protected = root.join("storage/restricted");
+        fs::create_dir_all(&protected).unwrap();
+        fs::create_dir_all(root.join("storage/deep")).unwrap();
+        fs::write(protected.join("note.txt"), "text").unwrap();
+        symlink(&protected, root.join("alias")).unwrap();
+        symlink(root.join("storage/deep"), root.join("hop")).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.index.index_paths = vec![root.to_string_lossy().into_owned()];
+        for (path, target) in [
+            ("alias/note.txt", protected.clone()),
+            ("hop/../restricted/note.txt", root.join("storage/deep")),
+        ] {
+            let input = root.join(path);
+            let blocked = diagnose_path_runtime_with_protection(
+                &input,
+                &cfg,
+                false,
+                std::slice::from_ref(&protected),
+                None,
+                |_| false,
+            );
+            assert_eq!(blocked.exists_on_disk, None);
+            assert_eq!(blocked.status, PathDiagnosisStatus::Indexed);
+            assert!(blocked.also_requires_fda);
+            assert!(blocked.symlink_target.is_none());
+            let allowed =
+                diagnose_path_runtime_with_protection(&input, &cfg, false, &[], None, |_| false);
+            assert_eq!(allowed.status, PathDiagnosisStatus::Indexed);
+            assert_eq!(allowed.exists_on_disk, Some(true));
+            assert_eq!(
+                allowed.normalized_path,
+                protected.join("note.txt").to_str().unwrap()
+            );
+            assert_eq!(allowed.matched_root.as_deref(), root.to_str());
+            assert_eq!(allowed.symlink_target.as_deref(), target.to_str());
+        }
+        cfg.index.exclude_paths = vec![root.join("restricted").to_string_lossy().into_owned()];
+        let via_parent = diagnose_path_runtime_with_protection(
+            &root.join("hop/../restricted/note.txt"),
+            &cfg,
+            false,
+            &[],
+            None,
+            |_| false,
+        );
+        assert_eq!(via_parent.status, PathDiagnosisStatus::Indexed);
+
+        let missing = diagnose_path_runtime_with_protection(
+            &root.join("alias/missing.txt"),
+            &cfg,
+            false,
+            &[],
+            None,
+            |_| false,
+        );
+        assert_eq!(missing.exists_on_disk, Some(false));
+
+        let missing_before_parent = root.join("absent/../storage/restricted/note.txt");
+        let diag = diagnose_path_runtime_with_protection(
+            &missing_before_parent,
+            &cfg,
+            false,
+            &[],
+            None,
+            |_| false,
+        );
+        assert_eq!(diag.exists_on_disk, Some(false));
+        assert_eq!(
+            diag.normalized_path,
+            missing_before_parent.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_runtime_diagnosis_resolves_relative_links_under_a_symlink_root() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let indexed = root.join("storage/indexed");
+        let archived = indexed.join("archive/sub");
+        let outside = root.join("storage/outside");
+        let index_alias = root.join("index");
+        fs::create_dir_all(indexed.join("work")).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(archived.join("note.txt"), "text").unwrap();
+        fs::write(outside.join("note.txt"), "text").unwrap();
+        symlink(&indexed, &index_alias).unwrap();
+        symlink("../archive/sub", indexed.join("work/archive-link")).unwrap();
+        symlink("../../outside", indexed.join("work/outside-link")).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.index.index_paths = vec![index_alias.to_string_lossy().into_owned()];
+        cfg.index.exclude_paths = vec![index_alias.join("archive").to_string_lossy().into_owned()];
+        for (link, physical, displayed) in [
+            ("archive-link", archived, index_alias.join("archive/sub")),
+            ("outside-link", outside.clone(), outside),
+        ] {
+            let source_link = index_alias.join("work").join(link);
+            let input = source_link.join("note.txt");
+            let diag =
+                diagnose_path_runtime_with_protection(&input, &cfg, true, &[], None, |_| false);
+
+            assert_eq!(diag.status, PathDiagnosisStatus::SymlinkNotFollowed);
+            assert_eq!(diag.exists_on_disk, Some(true));
+            assert_eq!(
+                diag.normalized_path,
+                physical.join("note.txt").to_str().unwrap()
+            );
+            assert_eq!(diag.matched_root.as_deref(), index_alias.to_str());
+            assert_eq!(diag.matched_rule.as_deref(), source_link.to_str());
+            assert_eq!(diag.symlink_target.as_deref(), displayed.to_str());
+            assert_eq!(diag.suggested_index_path.as_deref(), displayed.to_str());
+        }
+    }
+
+    #[test]
+    fn test_runtime_diagnosis_leaves_inaccessible_existence_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let locked = tmp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let file = locked.join("note.txt");
+        fs::write(&file, "text").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.index.index_paths = vec![tmp.path().to_string_lossy().into_owned()];
+        let permissions = fs::metadata(&locked).unwrap().permissions();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let diag = diagnose_path_runtime_with_protection(&file, &cfg, true, &[], None, |_| false);
+        fs::set_permissions(&locked, permissions).unwrap();
+
+        assert_eq!(diag.exists_on_disk, None);
     }
 
     #[test]

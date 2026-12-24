@@ -7,7 +7,9 @@ use lokii_core::cache::{
 };
 use lokii_core::compact_index::{CompactIndex, EntryId};
 use lokii_core::indexer::{FileEntry, IndexStore};
-use lokii_core::scope_diff::{PrimaryScopeSnapshot, PRIMARY_SCOPE_SCHEMA_VERSION};
+use lokii_core::scope_diff::{
+    PrimaryScopeSnapshot, FILTER_RULES_VERSION, PRIMARY_SCOPE_SCHEMA_VERSION,
+};
 use lokii_core::search::{
     search_store, CaseSensitivity, QueryFilter, SearchMode, SearchRequest, SearchSort,
 };
@@ -186,6 +188,7 @@ fn v7_roundtrip_edge_cases_and_1024_plus_extensions() {
 
     let snap = PrimaryScopeSnapshot {
         schema_version: PRIMARY_SCOPE_SCHEMA_VERSION,
+        filter_rules_version: FILTER_RULES_VERSION,
         primary_roots: vec!["/Applications".into(), "/Users/dev".into(), "/ext_bucket".into()],
         shallow_app_roots: vec!["/Applications".into()],
         excluded_mount_roots: vec!["/Volumes/Backup".into()],

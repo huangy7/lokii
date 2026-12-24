@@ -1,8 +1,11 @@
 use crate::cache;
+use crate::compact_index::CompactIndex;
 use crate::config::AppConfig;
+use crate::filter::{CompiledFilter, ScopeDecision};
 use crate::indexer::IndexStore;
 use crate::path_utils::{path_starts_with_ci, paths_equal_ci};
-use crate::scope_diff::PrimaryScopeSnapshot;
+use crate::scanner;
+use crate::scope_diff::{diff_primary_scope_runtime, PrimaryScopeAction, PrimaryScopeSnapshot};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -21,7 +24,7 @@ pub enum StartupMode {
         saved_snapshot: Option<PrimaryScopeSnapshot>,
         /// Optional one-shot directory rescans triggered by v5 -> v6 upgrade claim (e.g. non-shallow `.app` bundles).
         upgrade_rescans: Vec<PathBuf>,
-        /// True when a v5 cache was claimed and should be persisted as v6 on next save.
+        /// True when the cache or its applied scope needs to be saved again.
         needs_v6_persist: bool,
     },
     /// No cache available, performed full scan.
@@ -144,6 +147,49 @@ fn collect_v5_non_shallow_app_dirs(
     app_dirs
 }
 
+fn prepare_hot_cache(
+    entries: &mut CompactIndex,
+    checkpoint: &mut Option<cache::Checkpoint>,
+    saved_snapshot: &mut Option<PrimaryScopeSnapshot>,
+    current: &PrimaryScopeSnapshot,
+) -> bool {
+    let action = saved_snapshot.as_ref().map(|saved| {
+        if saved == current {
+            PrimaryScopeAction::NoOp
+        } else {
+            diff_primary_scope_runtime(saved, current)
+        }
+    });
+    let advance_scope = action == Some(PrimaryScopeAction::PruneOnly);
+    let apply_filter = advance_scope;
+    if apply_filter || (action.is_none() && !current.has_fda) {
+        let protected =
+            scanner::active_protected_paths(current.has_fda, &current.granted_protected_dirs);
+        let filter = apply_filter.then(|| CompiledFilter::from_primary_snapshot(current));
+        let mut keep = |path: &str, is_dir| {
+            let path = Path::new(path);
+            filter.as_ref().is_none_or(|filter| {
+                filter.evaluate_with_hidden(path, is_dir, current.include_hidden)
+                    != ScopeDecision::HardDrop
+            }) && !scanner::is_protected_or_descendant(path, &protected)
+        };
+        match entries.try_build_pruned_mmap_v7(&mut keep) {
+            Some((Some(pruned), _)) => *entries = pruned,
+            Some((None, _)) => {}
+            None => {
+                entries.retain_paths(keep);
+            }
+        }
+    }
+    if advance_scope {
+        *saved_snapshot = Some(current.clone());
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.fingerprint = current.fingerprint_fnv1a();
+        }
+    }
+    advance_scope || !entries.is_mmap_v7() || saved_snapshot.is_none()
+}
+
 /// Initialize the primary index: try cache first, fall back to full scan.
 pub fn initialize_primary_index(
     store: &IndexStore,
@@ -249,74 +295,51 @@ pub(crate) fn initialize_primary_index_deferred_persist(
     }
 
     match cache::load_compact_with_snapshot(cache_path) {
-        Ok((entries, saved_cp, Some(saved_snapshot))) => {
+        Ok((mut entries, mut checkpoint, mut saved_snapshot)) => {
+            let mut claimed_legacy = false;
+            if saved_snapshot.is_none() {
+                let legacy_fp = legacy_primary_scope_fingerprint_with_fda(
+                    config,
+                    primary_roots,
+                    excluded_mount_roots,
+                    has_fda,
+                );
+                checkpoint = checkpoint.filter(|cp| cp.fingerprint == legacy_fp);
+                if let Some(cp) = &mut checkpoint {
+                    let mut legacy = current_snapshot.clone();
+                    legacy.filter_rules_version = 0;
+                    legacy.exclude_globs.clear();
+                    legacy.granted_protected_dirs.clear();
+                    cp.fingerprint = legacy.fingerprint_fnv1a();
+                    saved_snapshot = Some(legacy);
+                    claimed_legacy = true;
+                }
+            }
+            let needs_v6_persist = prepare_hot_cache(
+                &mut entries,
+                &mut checkpoint,
+                &mut saved_snapshot,
+                &current_snapshot,
+            );
             let count = entries.len();
-            let needs_v7_upgrade = !entries.is_mmap_v7();
             progress.store(count, std::sync::atomic::Ordering::Relaxed);
             store.replace_compact(entries);
             on_progress("cached", count as u64);
+            let upgrade_rescans = if claimed_legacy && config.index.index_apps {
+                collect_v5_non_shallow_app_dirs(store, &current_snapshot)
+            } else {
+                Vec::new()
+            };
             Ok((
                 StartupMode::HotStart {
                     cached_count: count,
-                    checkpoint: saved_cp,
-                    saved_snapshot: Some(saved_snapshot),
-                    upgrade_rescans: Vec::new(),
-                    needs_v6_persist: needs_v7_upgrade,
+                    checkpoint,
+                    saved_snapshot,
+                    upgrade_rescans,
+                    needs_v6_persist,
                 },
                 None,
             ))
-        }
-        Ok((entries, saved_cp, None)) => {
-            let count = entries.len();
-            progress.store(count, std::sync::atomic::Ordering::Relaxed);
-            store.replace_compact(entries);
-            on_progress("cached", count as u64);
-
-            // v5 缓存平滑升级认领：使用旧 DefaultHasher 指纹校验，匹配则免全量重扫并升级落盘为 v6
-            let legacy_fp = legacy_primary_scope_fingerprint_with_fda(
-                config,
-                primary_roots,
-                excluded_mount_roots,
-                has_fda,
-            );
-            let claimed = saved_cp.filter(|cp| cp.fingerprint == legacy_fp);
-            if let Some(cp) = claimed {
-                let upgrade_rescans = if config.index.index_apps {
-                    collect_v5_non_shallow_app_dirs(store, &current_snapshot)
-                } else {
-                    Vec::new()
-                };
-                // 旧缓存只应用过精确名称规则且未记录单独授权的受保护目录。
-                // 新通配规则与已获单独授权目录交由监听器执行增量裁剪/补扫。
-                let mut saved_snapshot = current_snapshot;
-                saved_snapshot.exclude_globs.clear();
-                saved_snapshot.granted_protected_dirs.clear();
-                let claimed_cp = cache::Checkpoint {
-                    event_id: cp.event_id,
-                    fingerprint: saved_snapshot.fingerprint_fnv1a(),
-                };
-                Ok((
-                    StartupMode::HotStart {
-                        cached_count: count,
-                        checkpoint: Some(claimed_cp),
-                        saved_snapshot: Some(saved_snapshot),
-                        upgrade_rescans,
-                        needs_v6_persist: true,
-                    },
-                    None,
-                ))
-            } else {
-                Ok((
-                    StartupMode::HotStart {
-                        cached_count: count,
-                        checkpoint: None,
-                        saved_snapshot: None,
-                        upgrade_rescans: Vec::new(),
-                        needs_v6_persist: true,
-                    },
-                    None,
-                ))
-            }
         }
         Err(_) => {
             let filter = Arc::new(crate::filter::CompiledFilter::from_primary_config(
@@ -503,9 +526,10 @@ mod tests {
         let cache_dir = TempDir::new().unwrap();
         let cache_file = cache_dir.path().join("index.cache");
         let mut config = make_test_config(scan_dir.path());
+        config.index.include_hidden = false;
         init(&IndexStore::new(), &config, &cache_file);
 
-        config.index.include_hidden = false;
+        config.index.include_hidden = true;
         let volumes_dir = cache_dir.path().join("volumes");
         let (roots, excluded) = crate::watcher::primary_scope_inputs(&config, &volumes_dir);
         let current = PrimaryScopeSnapshot::from_inputs(
@@ -521,10 +545,143 @@ mod tests {
             } => assert_ne!(
                 saved.fingerprint_fnv1a(),
                 current.fingerprint_fnv1a(),
-                "范围已变化时返回旧快照，由 watcher 依据差异决定裁剪、补扫或重建"
+                "范围宽化仍交由 watcher 重建"
             ),
             other => panic!("Expected HotStart with saved snapshot, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn hot_cache_prunes_revoked_paths_without_losing_replay_or_pending_scans() {
+        let home = dirs::home_dir().unwrap();
+        let documents = home.join("Documents");
+        let downloads = home.join("Downloads");
+        let tmp = TempDir::new().unwrap();
+        let cfg = make_test_config(&home);
+        let roots = [home.clone(), downloads.clone()];
+        let granted = PrimaryScopeSnapshot::from_inputs_with_granted(
+            &cfg,
+            &roots,
+            &[],
+            false,
+            &[documents.to_string_lossy().into_owned()],
+        );
+        let revoked = PrimaryScopeSnapshot::from_inputs(&cfg, &roots, &[], false);
+        let expanded = PrimaryScopeSnapshot::from_inputs_with_granted(
+            &cfg,
+            &roots,
+            &[],
+            false,
+            &[
+                documents.to_string_lossy().into_owned(),
+                downloads.to_string_lossy().into_owned(),
+            ],
+        );
+        let mixed = PrimaryScopeSnapshot::from_inputs_with_granted(
+            &cfg,
+            &roots,
+            &[],
+            false,
+            &[downloads.to_string_lossy().into_owned()],
+        );
+        let rebuild = PrimaryScopeSnapshot {
+            schema_version: granted.schema_version + 1,
+            ..revoked.clone()
+        };
+        assert!(matches!(
+            diff_primary_scope_runtime(&granted, &mixed),
+            PrimaryScopeAction::IncrementalUpdate {
+                prune_first: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            diff_primary_scope_runtime(&granted, &rebuild),
+            PrimaryScopeAction::FullRebuild
+        );
+        let mut entries = make_entries(2);
+        entries[0].path = documents
+            .join(&entries[0].name)
+            .to_string_lossy()
+            .into_owned();
+        entries[1].path = home.join(&entries[1].name).to_string_lossy().into_owned();
+        let index = CompactIndex::from_entries(entries).unwrap();
+        let path = tmp.path().join("index.cache");
+        let old_checkpoint = cache::Checkpoint {
+            event_id: 77,
+            fingerprint: granted.fingerprint_fnv1a(),
+        };
+        cache::save_compact_with_snapshot(&index, old_checkpoint, &granted, &path).unwrap();
+
+        for (current, applied, pruned) in [
+            (&granted, &granted, false),
+            (&expanded, &granted, false),
+            (&revoked, &revoked, true),
+            (&mixed, &granted, false),
+            (&rebuild, &granted, false),
+        ] {
+            let (mut index, mut checkpoint, mut snapshot) =
+                cache::load_compact_with_snapshot(&path).unwrap();
+            assert_eq!(
+                prepare_hot_cache(&mut index, &mut checkpoint, &mut snapshot, current),
+                pruned
+            );
+            assert_eq!(index.is_mmap_v7(), !pruned);
+            let names: Vec<_> = index
+                .iter()
+                .map(|(_, entry)| entry.name.to_string())
+                .collect();
+            if pruned {
+                assert_eq!(names, ["file_1.txt"]);
+            } else {
+                assert_eq!(names, ["file_0.txt", "file_1.txt"]);
+            }
+            assert_eq!(snapshot.as_ref(), Some(applied));
+            assert_eq!(
+                checkpoint.unwrap(),
+                cache::Checkpoint {
+                    event_id: 77,
+                    fingerprint: applied.fingerprint_fnv1a()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn hot_cache_rule_migration_keeps_the_media_bundle_but_drops_its_contents() {
+        let root = PathBuf::from("/media");
+        let current =
+            PrimaryScopeSnapshot::from_inputs(&make_test_config(&root), &[root], &[], true);
+        let legacy = PrimaryScopeSnapshot {
+            filter_rules_version: 0,
+            ..current.clone()
+        };
+        let mut entries = make_entries(2);
+        entries[0].name = "Library.musiclibrary".into();
+        entries[0].path = "/media/Library.musiclibrary".into();
+        entries[0].is_dir = true;
+        entries[0].extension = "musiclibrary".into();
+        entries[1].path = "/media/Library.musiclibrary/file_1.txt".into();
+        let mut index = CompactIndex::from_entries(entries).unwrap();
+        let original_checkpoint = cache::Checkpoint {
+            event_id: 77,
+            fingerprint: legacy.fingerprint_fnv1a(),
+        };
+        let mut checkpoint = Some(original_checkpoint);
+        let mut saved = Some(legacy);
+        assert!(prepare_hot_cache(
+            &mut index,
+            &mut checkpoint,
+            &mut saved,
+            &current
+        ));
+        let names: Vec<_> = index
+            .iter()
+            .map(|(_, entry)| entry.name.to_string())
+            .collect();
+        assert_eq!(names, ["Library.musiclibrary"]);
+        assert_eq!(checkpoint, Some(original_checkpoint));
+        assert_eq!(saved, Some(current));
     }
 
     /// v5 时代的单域范围指纹参考实现，用于校验旧缓存认领逻辑的兼容性
@@ -613,11 +770,14 @@ mod tests {
                 assert_eq!(cached_count, 1);
                 assert_eq!(checkpoint.map(|c| c.event_id), Some(77));
                 let saved_snapshot = saved_snapshot.expect("legacy scope was claimed");
-                assert!(saved_snapshot.exclude_globs.is_empty());
-                let target = PrimaryScopeSnapshot::from_inputs(&cfg, &primary_roots, &[], has_fda);
+                assert_eq!(saved_snapshot.exclude_globs, ["*.tmp"]);
                 assert_eq!(
-                    crate::scope_diff::diff_primary_scope_runtime(&saved_snapshot, &target),
-                    crate::scope_diff::PrimaryScopeAction::PruneOnly
+                    saved_snapshot.filter_rules_version,
+                    crate::scope_diff::FILTER_RULES_VERSION
+                );
+                assert_eq!(
+                    checkpoint.unwrap().fingerprint,
+                    saved_snapshot.fingerprint_fnv1a()
                 );
                 assert!(needs_v6_persist);
                 assert_eq!(upgrade_rescans, vec![app_dir]);

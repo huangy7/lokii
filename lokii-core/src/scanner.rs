@@ -1,7 +1,9 @@
 use crate::indexer::FileEntry;
 use crate::path_utils::{path_starts_with_ci, paths_equal_ci};
 
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -98,24 +100,20 @@ pub(crate) fn protected_paths() -> Vec<PathBuf> {
     active_protected_paths(false, &[])
 }
 
+pub(crate) fn macos_data_volume_alias(path: &Path) -> Option<PathBuf> {
+    if path.starts_with("/Users") || path.starts_with("/Library") {
+        return Some(Path::new("/System/Volumes/Data").join(path.strip_prefix("/").ok()?));
+    }
+    None
+}
+
 fn with_macos_data_volume_aliases(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let users_prefix = Path::new("/Users");
-    let lib_prefix = Path::new("/Library");
-    let users_data_prefix = Path::new("/System/Volumes/Data/Users");
-    let lib_data_prefix = Path::new("/System/Volumes/Data/Library");
-
     let mut out = Vec::with_capacity(paths.len() * 2);
-    for p in paths {
-        out.push(p.clone());
-
-        if let Ok(rest) = p.strip_prefix(users_prefix) {
-            out.push(users_data_prefix.join(rest));
-            continue;
+    for path in paths {
+        if let Some(alias) = macos_data_volume_alias(&path) {
+            out.push(alias);
         }
-
-        if let Ok(rest) = p.strip_prefix(lib_prefix) {
-            out.push(lib_data_prefix.join(rest));
-        }
+        out.push(path);
     }
 
     out.sort();
@@ -129,11 +127,103 @@ pub(crate) fn is_protected_or_descendant(path: &Path, protected: &[PathBuf]) -> 
         .any(|p| paths_equal_ci(path, p) || path_starts_with_ci(path, p))
 }
 
-/// 词法判断路径是否落在受保护目录全集（含 macOS Data 卷别名）之内，供检索兜底分支快速剪枝。
-pub(crate) fn is_under_any_protected_path(path: &Path) -> bool {
+pub(crate) fn all_protected_paths() -> &'static [PathBuf] {
     static ALL_PROTECTED: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
-    let all = ALL_PROTECTED.get_or_init(|| active_protected_paths(false, &[]));
-    is_protected_or_descendant(path, all)
+    ALL_PROTECTED.get_or_init(|| active_protected_paths(false, &[]))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PathResolution {
+    Resolved(PathBuf),
+    Protected,
+    Inaccessible,
+    Missing,
+    SymlinkLoop,
+}
+
+impl PathResolution {
+    fn from_access_error(error: std::io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::PermissionDenied => Self::Inaccessible,
+            _ => Self::Missing,
+        }
+    }
+}
+
+pub(crate) fn resolve_path_for_access(path: &Path, protected: &[PathBuf]) -> PathResolution {
+    resolve_path_for_access_with(path, protected, |_, _, _, _| {})
+}
+
+// 只回传输入路径的组件，避免把链接目标内部的组件当成索引路径的一部分。
+pub(crate) fn resolve_path_for_access_with(
+    path: &Path,
+    protected: &[PathBuf],
+    mut on_component: impl FnMut(Component<'_>, &Path, &std::fs::Metadata, bool),
+) -> PathResolution {
+    const MAX_SYMLINKS: usize = 40;
+    let absolute;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return PathResolution::Missing;
+        };
+        absolute = cwd.join(path);
+        &absolute
+    };
+    let mut components = path.components().peekable();
+    let mut target_components = VecDeque::new();
+    let mut resolved = PathBuf::new();
+    let mut symlinks = 0;
+    while let Some(component) = components.next() {
+        let mut part = component.as_os_str().to_owned();
+        let mut followed_link = false;
+        loop {
+            match Path::new(&part).components().next() {
+                Some(Component::ParentDir) => {
+                    resolved.pop();
+                }
+                Some(Component::CurDir) | None => {}
+                _ => resolved.push(part),
+            }
+            if is_protected_or_descendant(&resolved, protected) {
+                return PathResolution::Protected;
+            }
+            let metadata = match std::fs::symlink_metadata(&resolved) {
+                Ok(metadata) => metadata,
+                Err(error) => return PathResolution::from_access_error(error),
+            };
+            if metadata.file_type().is_symlink() {
+                if symlinks == MAX_SYMLINKS {
+                    return PathResolution::SymlinkLoop;
+                }
+                symlinks += 1;
+                followed_link = true;
+                let target = match std::fs::read_link(&resolved) {
+                    Ok(target) => target,
+                    Err(error) => return PathResolution::from_access_error(error),
+                };
+                if target.is_absolute() {
+                    resolved.clear();
+                } else {
+                    resolved.pop();
+                }
+                for part in target.components().rev() {
+                    target_components.push_front(part.as_os_str().to_owned());
+                }
+            } else if (!target_components.is_empty() || components.peek().is_some())
+                && !metadata.is_dir()
+            {
+                return PathResolution::Missing;
+            }
+            let Some(next) = target_components.pop_front() else {
+                on_component(component, &resolved, &metadata, followed_link);
+                break;
+            };
+            part = next;
+        }
+    }
+    PathResolution::Resolved(resolved)
 }
 
 #[cfg(test)]
@@ -2109,6 +2199,80 @@ mod tests {
     }
 
     #[test]
+    fn access_resolution_respects_physical_parents_protection_and_link_limits() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = make_temp_dir();
+        let root = tmp.path().canonicalize().unwrap();
+        let deep = root.join("target/deep");
+        let sibling = root.join("target/sibling");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        symlink(&deep, root.join("link")).unwrap();
+        symlink("target/deep", root.join("relative")).unwrap();
+        symlink("loop_second", root.join("loop_first")).unwrap();
+        symlink("loop_first", root.join("loop_second")).unwrap();
+
+        for path in [
+            "target/deep/../sibling",
+            "link/../sibling",
+            "relative/../sibling",
+        ] {
+            assert_eq!(
+                resolve_path_for_access(&root.join(path), &[]),
+                PathResolution::Resolved(sibling.clone())
+            );
+        }
+        assert_eq!(
+            resolve_path_for_access(&root.join("link"), &[]),
+            PathResolution::Resolved(deep)
+        );
+        assert_eq!(
+            resolve_path_for_access(&root.join("link/../sibling"), &[sibling]),
+            PathResolution::Protected
+        );
+        let absent = root.join("absent");
+        symlink(&absent, root.join("dangling")).unwrap();
+        assert_eq!(
+            resolve_path_for_access(&root.join("dangling/sub"), &[]),
+            PathResolution::Missing
+        );
+        assert_eq!(
+            resolve_path_for_access(&root.join("dangling/sub"), &[absent]),
+            PathResolution::Protected
+        );
+        assert_eq!(
+            resolve_path_for_access(&root.join("loop_first"), &[]),
+            PathResolution::SymlinkLoop
+        );
+        fs::write(root.join("file"), "not a directory").unwrap();
+        assert_eq!(
+            resolve_path_for_access(&root.join("file/../target"), &[]),
+            PathResolution::Missing
+        );
+    }
+
+    #[test]
+    fn access_resolution_distinguishes_permission_denied_from_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = make_temp_dir();
+        let locked = tmp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let file = locked.join("note.txt");
+        fs::write(&file, "text").unwrap();
+        let permissions = fs::metadata(&locked).unwrap().permissions();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let resolution = resolve_path_for_access(&file, &[]);
+        fs::set_permissions(&locked, permissions).unwrap();
+
+        assert_eq!(resolution, PathResolution::Inaccessible);
+    }
+
+    #[test]
     fn test_scan_basic() {
         let tmp = make_temp_dir();
         fs::write(tmp.path().join("file1.txt"), "hello").unwrap();
@@ -2187,6 +2351,7 @@ mod tests {
             let filter = if shallow_root {
                 let snap = crate::scope_diff::PrimaryScopeSnapshot {
                     schema_version: crate::scope_diff::PRIMARY_SCOPE_SCHEMA_VERSION,
+                    filter_rules_version: crate::scope_diff::FILTER_RULES_VERSION,
                     primary_roots: vec![tmp.path().to_string_lossy().into_owned()],
                     shallow_app_roots: vec![tmp.path().to_string_lossy().into_owned()],
                     excluded_mount_roots: vec![],

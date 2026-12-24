@@ -505,6 +505,7 @@ pub(in crate::volume_manager) fn resolve_record_scope_on_load(
             Path::new(&rec.configured_path),
             Path::new(active_configured_path),
         );
+        claimed.filter_rules_version = 0;
         // 旧指纹只能证明精确名称规则已经应用；新增通配规则仍需裁剪。
         claimed.exclude_globs.clear();
         (Some(claimed), false, rec.pending_confirm_reason, true)

@@ -500,7 +500,7 @@ fn fda_only_flip_does_not_rescan_external_volume() {
 }
 
 #[test]
-fn legacy_zero_fingerprint_upgrades_without_spurious_rescan_and_persists_snapshot() {
+fn legacy_v5_zero_fingerprint_prunes_media_children_without_rescan() {
     let cache_dir = TempDir::new().unwrap();
     let volumes_dir = cache_dir.path().join("volumes");
     let mounts_parent = TempDir::new().unwrap();
@@ -525,50 +525,84 @@ fn legacy_zero_fingerprint_upgrades_without_spurious_rescan_and_persists_snapsho
         last_sync_at: Some(1_700_000_000),
         last_event_id: Some(123),
         journal_uuid: None,
-        entry_count: 1,
+        entry_count: 3,
         scope_snapshot: None,
         dirty_upper_bound: false,
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
     };
-    let compact = CompactIndex::from_entries(vec![make_entry(
-        "legacy_file.txt",
-        &format!("{disk_str}/legacy_file.txt"),
-        false,
-    )])
+    let compact = CompactIndex::from_entries([
+        make_entry(
+            "legacy_file.txt",
+            &format!("{disk_str}/legacy_file.txt"),
+            false,
+        ),
+        make_entry(
+            "Album.musiclibrary",
+            &format!("{disk_str}/Album.musiclibrary"),
+            true,
+        ),
+        make_entry(
+            "legacy_track.aac",
+            &format!("{disk_str}/Album.musiclibrary/legacy_track.aac"),
+            false,
+        ),
+    ])
     .unwrap();
-    cache::save_compact(
-        &compact,
+    let cache_path = volumes_dir.join(format!("{}.cache", record.volume_id));
+    cache::save_encoded_compact(
+        &cache::encode_compact(&compact),
         Some(cache::Checkpoint {
             event_id: 123,
             fingerprint: 0,
         }),
-        &volumes_dir.join(format!("{}.cache", record.volume_id)),
+        &cache_path,
     )
     .unwrap();
     let mut manifest = VolumeManifest::default();
-    manifest.upsert(record.clone());
+    manifest.upsert(record);
     manifest.save_atomic(&volumes_dir).unwrap();
 
     let mut config = AppConfig::default();
     config.index.index_paths = vec![disk_str.clone()];
-    let expected_snap =
-        VolumeScopeSnapshot::from_config(&config, &disk_root, &disk_root);
+    let expected_snap = VolumeScopeSnapshot::from_config(&config, &disk_root, &disk_root);
 
-    let coord = VolumeCoordinator::with_mount_and_fda_lister(
-        cache_dir.path().to_path_buf(),
-        Arc::new(base_mounts),
-        Arc::new(|| true),
-    );
-    coord.initialize(&config, Arc::new(|| {}));
-    assert_eq!(coord.prunes_committed(), 0);
-    assert_eq!(coord.scans_dispatched(), 0);
-    assert_eq!(coord.statuses()[0].state, VolumeState::Offline);
+    for expected_prunes in [1, 0] {
+        let coord = VolumeCoordinator::with_mount_and_fda_lister(
+            cache_dir.path().to_path_buf(),
+            Arc::new(base_mounts),
+            Arc::new(|| true),
+        );
+        coord.initialize(&config, Arc::new(|| {}));
+        assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
+        assert_eq!(coord.scans_dispatched(), 0);
+        assert_eq!(coord.statuses()[0].state, VolumeState::Offline);
 
-    let upgraded = VolumeManifest::load_from_dir(&volumes_dir);
-    assert_eq!(upgraded.records[0].scope_snapshot, Some(expected_snap));
-    assert_eq!(upgraded.records[0].pending_confirm_reason, None);
+        let primary = IndexStore::new();
+        for (query, expected_hits) in [
+            ("legacy_track.aac", 0),
+            ("Album.musiclibrary", 1),
+            ("legacy_file.txt", 1),
+        ] {
+            let (hits, _, _, _) = coord.search(
+                &primary,
+                query,
+                SearchMode::Auto,
+                CaseSensitivity::Auto,
+                10,
+                true,
+            );
+            assert_eq!(hits.len(), expected_hits, "offline search for {query}");
+        }
+        assert_eq!(coord.prunes_committed(), expected_prunes);
+        let (persisted, checkpoint) = cache::load_compact(&cache_path).unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(checkpoint.unwrap().event_id, 123);
+        let upgraded = VolumeManifest::load_from_dir(&volumes_dir);
+        assert_eq!(upgraded.records[0].scope_snapshot.as_ref(), Some(&expected_snap));
+        assert_eq!(upgraded.records[0].pending_confirm_reason, None);
+    }
     // 新版 manifest.json 不再写出旧 dirty_filter / filter_fingerprint 字段
     let raw_json = std::fs::read_to_string(volumes_dir.join("manifest.json")).unwrap();
     assert!(!raw_json.contains("\"dirty_filter\""));
@@ -1743,10 +1777,17 @@ fn legacy_manifest_upgrade_and_corrupt_manifest_boundary_cases() {
             Arc::new(|| true),
         );
         coord.initialize(&cfg, Arc::new(|| {}));
+        assert!(coord.wait_for_workers_idle(Duration::from_secs(5)));
         assert_eq!(coord.scans_dispatched(), 0);
-        assert_eq!(coord.prunes_committed(), 0);
+        assert_eq!(coord.prunes_committed(), 1);
         let saved = VolumeManifest::load_from_dir(&volumes_dir);
-        assert!(saved.records[0].scope_snapshot.is_some());
+        let expected_snap = VolumeScopeSnapshot::from_config(
+            &cfg,
+            Path::new(root_str),
+            Path::new(root_str),
+        );
+        assert_eq!(saved.records[0].scope_snapshot.as_ref(), Some(&expected_snap));
+        assert_eq!(saved.records[0].entry_count, 1);
         assert_eq!(saved.records[0].pending_confirm_reason, None);
         let raw = std::fs::read_to_string(volumes_dir.join("manifest.json")).unwrap();
         assert!(!raw.contains("\"dirty_filter\""));
