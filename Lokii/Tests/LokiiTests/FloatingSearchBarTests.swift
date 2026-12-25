@@ -836,6 +836,7 @@ final class FloatingSearchBarTests: XCTestCase {
     func testFloatingBarShowDoesNotScaleContentLayerAndRestoresOpacityOnReopen() throws {
         _ = NSApplication.shared
         let controller = FloatingSearchWindowController(engine: SearchEngine())
+        controller.shouldReduceMotion = { false }
         let panel = try XCTUnwrap(controller.window)
         defer { panel.orderOut(nil) }
 
@@ -854,6 +855,25 @@ final class FloatingSearchBarTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
 
         XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
+    }
+
+    func testFloatingBarRespectsReduceMotionOnShowAndHide() throws {
+        _ = NSApplication.shared
+        let controller = FloatingSearchWindowController(engine: SearchEngine())
+        controller.shouldReduceMotion = { true }
+        let panel = try XCTUnwrap(controller.window)
+        defer { panel.orderOut(nil) }
+
+        controller.showWindow(anchorRect: nil)
+
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
+        XCTAssertTrue(CATransform3DIsIdentity(controller.contentContainer.layer?.transform ?? CATransform3DIdentity))
+
+        controller.hideWindow(animated: true)
+
+        XCTAssertFalse(panel.isVisible)
         XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
     }
 }

@@ -53,6 +53,10 @@ final class FloatingSearchWindowController: NSWindowController {
     var isApplyingProgrammaticFrame = false
 
     var hideAnimationToken: UInt64 = 0
+    /// 读取系统「减弱动态效果」无障碍设置；默认查询 NSWorkspace，单测可覆写以稳定覆盖动画与零动画路径。
+    var shouldReduceMotion: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
     /// 悬浮条隐藏空闲超过阈值后清空结果缓冲，重新唤起时按需补搜。
     static var idleBufferTrimDelay: TimeInterval = 300
     private var idleTrimWorkItem: DispatchWorkItem?
@@ -175,7 +179,7 @@ final class FloatingSearchWindowController: NSWindowController {
         guard let panel = window as? FloatingSearchPanel else { return }
         hideAnimationToken &+= 1
         let isFirstAppear = !panel.isVisible
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = shouldReduceMotion()
 
         if isFirstAppear {
             let anchorScreen: NSScreen? = anchorRect.flatMap { rect in
@@ -251,7 +255,7 @@ final class FloatingSearchWindowController: NSWindowController {
         hideAnimationToken &+= 1
         let token = hideAnimationToken
 
-        guard animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        guard animated && !shouldReduceMotion() else {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0
                 panel.animator().alphaValue = 1.0
@@ -312,7 +316,7 @@ final class FloatingSearchWindowController: NSWindowController {
         guard let panel = window else { return }
         isApplyingProgrammaticFrame = true
         defer { isApplyingProgrammaticFrame = false }
-        let shouldAnimate = animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let shouldAnimate = animate && !shouldReduceMotion()
         panel.setFrame(frame, display: display, animate: shouldAnimate)
     }
 
@@ -935,7 +939,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
         isSnappingScroll = true
         let targetOrigin = NSPoint(x: 0, y: targetY)
-        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if animated && !shouldReduceMotion() {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.12
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
