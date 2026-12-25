@@ -25,11 +25,13 @@ pub(crate) struct ProgressPoller {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+type ProgressCallback = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 impl ProgressPoller {
     pub(crate) fn start(
         phase: &'static str,
         progress: Arc<AtomicUsize>,
-        on_progress: Arc<dyn Fn(&str, u64) + Send + Sync>,
+        on_progress: ProgressCallback,
     ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let poll_done = Arc::clone(&done);
@@ -75,7 +77,7 @@ pub(crate) fn rebuild_and_publish(
     scope: &PrimaryScope,
     cache_path: &Path,
     watcher_slot: &std::sync::Mutex<Option<WatcherHandle>>,
-    on_progress: Arc<dyn Fn(&str, u64) + Send + Sync>,
+    on_progress: ProgressCallback,
 ) -> Result<PublishedRebuild, IndexError> {
     let progress = Arc::new(AtomicUsize::new(0));
     let poller = ProgressPoller::start("rebuilding", Arc::clone(&progress), on_progress);

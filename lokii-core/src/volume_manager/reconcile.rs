@@ -930,6 +930,7 @@ pub(in crate::volume_manager) fn claim_or_create_slot(
 }
 
 /// 卷已挂载：认领挂载身份（必要时换卷或重定位挂载根），再按缓存与范围差异决定在线、待确认、裁剪或扫描
+#[allow(clippy::too_many_arguments)]
 pub(in crate::volume_manager) fn decide_mounted(
     inner: &mut CoordinatorInner,
     slot: &mut VolumeSlot,

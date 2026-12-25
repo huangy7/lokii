@@ -927,6 +927,28 @@ final class IndexConfigTests: XCTestCase {
                 currentBundleId: nil
             )
         )
+
+        XCTAssertEqual(
+            SingleInstanceGuard.lockPath(
+                environment: ["LOKII_CONFIG_DIR": "/tmp/lokii-isolated"],
+                homeDirectory: "/Users/tester"
+            ),
+            "/tmp/lokii-isolated/lokii.lock"
+        )
+        XCTAssertEqual(
+            SingleInstanceGuard.lockPath(
+                environment: ["LOKII_CONFIG_DIR": "   "],
+                homeDirectory: "/Users/tester"
+            ),
+            "/Users/tester/.config/lokii/lokii.lock"
+        )
+        XCTAssertEqual(
+            SingleInstanceGuard.lockPath(
+                environment: [:],
+                homeDirectory: "/Users/tester"
+            ),
+            "/Users/tester/.config/lokii/lokii.lock"
+        )
     }
 
     func testStaticWiringInvariants() throws {

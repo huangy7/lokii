@@ -251,7 +251,7 @@ pub(crate) fn eval_overlay_relevance<'a, S, R>(
             targets_hidden,
             rank_ctx,
             top,
-            |ord, hot, n| record_filter(ord, hot, n),
+            &record_filter,
         );
     }
 }
@@ -414,7 +414,7 @@ where
             targets_hidden,
             rank_ctx,
             &mut top,
-            |ord, hot, n| record_filter(ord, hot, n),
+            &record_filter,
         );
     }
 
@@ -508,7 +508,7 @@ where
                         targets_hidden,
                         rank_ctx,
                         &mut local,
-                        |ord, hot, n| record_filter(ord, hot, n),
+                        &record_filter,
                     );
                     if let Some(worst) = local.worst() {
                         if worst.score.0 > floor_cache {
@@ -648,7 +648,7 @@ where
                 targets_hidden,
                 rank_ctx,
                 &mut top,
-                |ord, hot, n| record_filter(ord, hot, n),
+                &record_filter,
             );
         }
     }
@@ -762,7 +762,7 @@ where
                             targets_hidden,
                             rank_ctx,
                             &mut local,
-                            |ord, hot, n| record_filter(ord, hot, n),
+                            &record_filter,
                         );
                         if let Some(worst) = local.worst() {
                             if worst.score.0 > floor_cache {

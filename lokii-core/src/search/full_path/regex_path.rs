@@ -74,9 +74,7 @@ fn anchored_start_literal_prefix(raw_pat: &str, base_case_sensitive: bool) -> Op
     let mut s = raw_pat.trim();
     let mut ci = !base_case_sensitive;
     while let Some(rest) = s.strip_prefix("(?") {
-        let Some(close_idx) = rest.find(')') else {
-            return None;
-        };
+        let close_idx = rest.find(')')?;
         let flags = &rest[..close_idx];
         // 若包含捕获组/非纯旗标（含 `:`, `<`, `=`, `!`, `P`）或多行/空白模式（`m`, `x`），直接放弃静态提取
         if flags.contains(':')
@@ -101,13 +99,7 @@ fn anchored_start_literal_prefix(raw_pat: &str, base_case_sensitive: bool) -> Op
         s = &rest[close_idx + 1..];
     }
 
-    let after_anchor = if let Some(rest) = s.strip_prefix('^') {
-        rest
-    } else if let Some(rest) = s.strip_prefix(r"\A") {
-        rest
-    } else {
-        return None;
-    };
+    let after_anchor = s.strip_prefix('^').or_else(|| s.strip_prefix(r"\A"))?;
 
     // 检查剩余模式是否存在顶层 `|` 分支，若存在则无法抽出单一必选首前缀
     {

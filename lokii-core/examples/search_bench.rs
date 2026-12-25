@@ -295,7 +295,7 @@ fn generate_synthetic_entries(count: usize, shape: BenchShape) -> Vec<FileEntry>
 
         let parent_path = match shape {
             BenchShape::Unique => {
-                let pid = if ordinal >= 10_000 && ordinal < 10_250 {
+                let pid = if (10_000..10_250).contains(&ordinal) {
                     // 确保目标目录含约 250 条记录，稳定衡量小目录 in: 延迟
                     1234
                 } else {
@@ -312,7 +312,7 @@ fn generate_synthetic_entries(count: usize, shape: BenchShape) -> Vec<FileEntry>
                 }
             }
             BenchShape::Mixed => {
-                let pid = if ordinal >= 20_000 && ordinal < 20_250 {
+                let pid = if (20_000..20_250).contains(&ordinal) {
                     1234
                 } else {
                     (ordinal / 100) % parent_buckets
@@ -320,7 +320,7 @@ fn generate_synthetic_entries(count: usize, shape: BenchShape) -> Vec<FileEntry>
                 format!("/synthetic/developer/project_{pid:07}/src/long_directory_component/")
             }
             BenchShape::Realistic => {
-                let pid = if ordinal >= 10_000 && ordinal < 10_240 {
+                let pid = if (10_000..10_240).contains(&ordinal) {
                     1234
                 } else {
                     rng.next_usize(parent_buckets)

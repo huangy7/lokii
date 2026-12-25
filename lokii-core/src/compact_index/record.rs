@@ -84,7 +84,7 @@ impl<'a> RecordStore<'a> {
         match self {
             Self::Heap(records) => records
                 .get(ordinal)
-                .map_or(true, CompactRecord::is_tombstone),
+                .is_none_or(CompactRecord::is_tombstone),
             Self::MmapV7(state) => state.is_tombstone(ordinal),
         }
     }

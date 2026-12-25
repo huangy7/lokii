@@ -67,12 +67,14 @@ jobs:
       - name: check and test
         run: |
           make check ARCH=arm64
+          make clippy ARCH=arm64
           make test ARCH=arm64
 
       - name: build and smoke release bundle
         run: |
           make release ARCH=arm64
           ./scripts/smoke-app.sh output/Lokii.app arm64
+          ./scripts/smoke-cold-start.sh output/Lokii.app
 
       - name: search benchmark summary (50k entries)
         run: |

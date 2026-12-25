@@ -818,7 +818,7 @@ fn ranked_index_stays_consistent_across_all_write_operations() {
     assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());
     let r2 = index.heap().ranked_index();
     assert_eq!(index.heap().names.find("alpha.rs"), None);
-    assert!(!r2.exact_bucket(crate::string_pool::hash_ascii_lower_64(b"alpha")).is_empty() == false);
+    assert!(r2.exact_bucket(crate::string_pool::hash_ascii_lower_64(b"alpha")).is_empty());
 
     index.rebase_mount_root("/beta.rs", "/Volumes/Disk/beta.rs").unwrap();
     assert!(index.heap().query_index.get().unwrap().ranked.lock().unwrap().is_none());

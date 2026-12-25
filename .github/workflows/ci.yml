@@ -84,6 +84,9 @@ jobs:
       - name: check (arm64)
         run: make check ARCH=arm64
 
+      - name: clippy (arm64)
+        run: make clippy ARCH=arm64
+
       - name: test (arm64)
         run: make test ARCH=arm64
 
@@ -113,6 +116,9 @@ jobs:
       # ── x86_64 阶段 ──
       - name: check (x86_64)
         run: make check ARCH=x86_64
+
+      - name: clippy (x86_64)
+        run: make clippy ARCH=x86_64
 
       - name: test (x86_64)
         run: make test ARCH=x86_64

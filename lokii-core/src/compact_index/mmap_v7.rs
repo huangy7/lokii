@@ -98,7 +98,7 @@ impl MmapV7State {
         } else {
             self.delta_records
                 .get(ordinal - r0)
-                .map_or(true, CompactRecord::is_tombstone)
+                .is_none_or(CompactRecord::is_tombstone)
         }
     }
 
@@ -539,9 +539,9 @@ impl MmapV7State {
         let e0 = self.base.ext_count();
         let e_delta = self.delta_extensions.slot_len();
         let mut out = vec![false; e0 + e_delta];
-        for id in 0..e0 {
+        for (id, slot) in out[..e0].iter_mut().enumerate() {
             if let Some(s) = self.base.ext_text(id as u32) {
-                out[id] = predicate(s);
+                *slot = predicate(s);
             }
         }
         if e_delta > 0 {
@@ -555,9 +555,9 @@ impl MmapV7State {
         let n0 = self.base.name_count();
         let n_delta = self.delta_names.slot_len();
         let mut out = vec![false; n0 + n_delta];
-        for id in 0..n0 {
+        for (id, slot) in out[..n0].iter_mut().enumerate() {
             if let Some(s) = self.base.name_text(id as u32) {
-                out[id] = predicate(s);
+                *slot = predicate(s);
             }
         }
         if n_delta > 0 {
@@ -571,9 +571,9 @@ impl MmapV7State {
         let w0 = self.base.raw_path_count();
         let w_delta = self.delta_raw_paths.slot_len();
         let mut out = vec![false; w0 + w_delta];
-        for id in 0..w0 {
+        for (id, slot) in out[..w0].iter_mut().enumerate() {
             if let Some(s) = self.base.raw_path_text(id as u32) {
-                out[id] = predicate(s);
+                *slot = predicate(s);
             }
         }
         if w_delta > 0 {
