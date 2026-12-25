@@ -19,6 +19,7 @@ NAS_MOUNT="/Volumes/${NAS_NAME}"
 NAS_PORT_FILE="${SIM_ROOT}/webdav.port"
 NAS_PID_FILE="${SIM_ROOT}/webdav.pid"
 NAS_LOG_FILE="${SIM_ROOT}/webdav.log"
+NAS_MODE_FILE="${SIM_ROOT}/webdav_mode.json"
 NAS_SERVER_SCRIPT="${SIM_ROOT}/webdav_server.py"
 DEFAULT_APP="output/Lokii.app"
 
@@ -27,12 +28,16 @@ usage() {
 用法: $0 <命令> [参数]
 
 命令:
-  up                        创建并挂载全部模拟卷 (${SSD_MOUNT} / ${USB_MOUNT} / ${NAS_MOUNT})
-  offline [ssd|usb|nas|all] 卸载指定模拟卷（默认 all）以验证离线状态
-  online  [ssd|usb|nas|all] 重新挂载指定模拟卷（默认 all）以验证恢复在线
-  status                    查看模拟卷挂载状态与 WebDAV 服务状态
-  launch [app_path]         使用隔离配置 LOKII_CONFIG_DIR 启动 Lokii（默认 ${DEFAULT_APP}）
-  down                      卸载全部模拟卷、停止 WebDAV 服务并清理 ${SIM_ROOT}
+  up                                创建并挂载全部模拟卷 (${SSD_MOUNT} / ${USB_MOUNT} / ${NAS_MOUNT})
+  offline [ssd|usb|nas|all]         卸载指定模拟卷（默认 all）以验证离线状态
+  online  [ssd|usb|nas|all]         重新挂载指定模拟卷（默认 all）以验证恢复在线
+  nas-mode normal                   正常无密码秒连（若服务已停，沿用原端口自动拉起）
+  nas-mode slow [seconds]           慢连接模式（默认 4 秒延迟，如 slow 15 可测 10 秒超时）
+  nas-mode auth [user] [pass]       Basic 密码认证模式（默认 admin / lokii123，测原生登录窗）
+  nas-mode stop                     仅停止 WebDAV 服务进程（保留端口，模拟 NAS 关机/断网）
+  status                            查看模拟卷挂载状态与 WebDAV 服务状态
+  launch [app_path]                 使用隔离配置 LOKII_CONFIG_DIR 启动 Lokii（默认 ${DEFAULT_APP}）
+  down                              卸载全部模拟卷、停止 WebDAV 服务并清理 ${SIM_ROOT}
 EOF
 }
 
@@ -56,17 +61,38 @@ write_webdav_server() {
 #!/usr/bin/env python3
 """轻量只读 WebDAV 服务（纯标准库），供本地挂载模拟群晖 NAS 网络卷。"""
 
+import base64
 import email.utils
 import http.server
+import json
 import mimetypes
 import os
 import posixpath
 import sys
+import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 ROOT_DIR = ""
+MODE_FILE = ""
+SLOW_LOCK = threading.Lock()
+LAST_SLOW_HANDSHAKE = 0.0
+LAST_MODE_MTIME = 0.0
+
+
+def load_mode():
+    if not MODE_FILE or not os.path.exists(MODE_FILE):
+        return {"mode": "normal"}
+    try:
+        with open(MODE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {"mode": "normal"}
 
 
 def format_http_date(ts: float) -> str:
@@ -166,7 +192,60 @@ class ReadOnlyWebDAVHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _apply_mode_gate(self) -> bool:
+        """按 webdav_mode.json 动态模拟慢连接延迟与 HTTP Basic 鉴权。返回 False 表示已发送响应。"""
+        cfg = load_mode()
+        mode = cfg.get("mode", "normal")
+        if mode == "slow":
+            delay = float(cfg.get("delay", 4.0))
+            if delay > 0 and self.command == "OPTIONS":
+                should_delay = False
+                global LAST_SLOW_HANDSHAKE, LAST_MODE_MTIME
+                try:
+                    mode_mtime = os.path.getmtime(MODE_FILE) if MODE_FILE else 0.0
+                except OSError:
+                    mode_mtime = 0.0
+                with SLOW_LOCK:
+                    now = time.monotonic()
+                    if mode_mtime != LAST_MODE_MTIME:
+                        LAST_MODE_MTIME = mode_mtime
+                        LAST_SLOW_HANDSHAKE = 0.0
+                    # 单次 WebDAV 挂载会连发多条 OPTIONS/PROPFIND；仅对握手首包注入一次延迟，
+                    # 确保 `slow N` 的真实挂载耗时贴近 N 秒而非成倍叠加。
+                    if now - LAST_SLOW_HANDSHAKE >= delay + 2.0:
+                        LAST_SLOW_HANDSHAKE = now
+                        should_delay = True
+                if should_delay:
+                    time.sleep(delay)
+            return True
+        if mode == "auth":
+            expected_user = str(cfg.get("user", "admin"))
+            expected_pass = str(cfg.get("password", "lokii123"))
+            auth_header = self.headers.get("Authorization") or ""
+            authorized = False
+            if auth_header.startswith("Basic "):
+                try:
+                    raw = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+                    if ":" in raw:
+                        user, password = raw.split(":", 1)
+                        authorized = (user == expected_user and password == expected_pass)
+                except (ValueError, UnicodeDecodeError):
+                    authorized = False
+            if not authorized:
+                self._read_request_body()
+                self._send_empty(
+                    401,
+                    {
+                        "WWW-Authenticate": 'Basic realm="SynologyNAS"',
+                        "DAV": "1, 2",
+                    },
+                )
+                return False
+        return True
+
     def do_OPTIONS(self):
+        if not self._apply_mode_gate():
+            return
         self._read_request_body()
         self._send_empty(
             200,
@@ -179,6 +258,8 @@ class ReadOnlyWebDAVHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def do_PROPFIND(self):
+        if not self._apply_mode_gate():
+            return
         body_in = self._read_request_body()
         rel, full = self._resolve_path()
         if full is None or not os.path.exists(full):
@@ -226,6 +307,8 @@ class ReadOnlyWebDAVHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def _serve_file(self, send_body: bool):
+        if not self._apply_mode_gate():
+            return
         rel, full = self._resolve_path()
         if full is None or not os.path.exists(full):
             self._send_empty(404)
@@ -262,9 +345,10 @@ class ThreadingWebDAVServer(http.server.ThreadingHTTPServer):
 
 
 def main():
-    global ROOT_DIR
+    global ROOT_DIR, MODE_FILE
     port = int(sys.argv[1])
     ROOT_DIR = sys.argv[2]
+    MODE_FILE = sys.argv[3] if len(sys.argv) > 3 else ""
     server = ThreadingWebDAVServer(("127.0.0.1", port), ReadOnlyWebDAVHandler)
     try:
         server.serve_forever()
@@ -315,18 +399,39 @@ is_webdav_running() {
 }
 
 start_webdav() {
+    local prev_hash=""
+    if [[ -f "${NAS_SERVER_SCRIPT}" ]]; then
+        prev_hash="$(cksum "${NAS_SERVER_SCRIPT}" | awk '{print $1":"$2}')"
+    fi
     write_webdav_server
+    local new_hash
+    new_hash="$(cksum "${NAS_SERVER_SCRIPT}" | awk '{print $1":"$2}')"
     populate_nas_fixtures
+    if [[ ! -f "${NAS_MODE_FILE}" ]]; then
+        printf '{"mode":"normal"}\n' > "${NAS_MODE_FILE}"
+    fi
+    # 若服务端脚本内容变更（例如更新了模拟逻辑），保留原端口自动重启以保证已持久化 mount_url 不变
+    if is_webdav_running && [[ "${prev_hash}" != "${new_hash}" ]]; then
+        stop_webdav
+    fi
     if is_webdav_running && [[ -f "${NAS_PORT_FILE}" ]]; then
         return 0
     fi
     local port
-    port="$(pick_free_port)"
-    echo "${port}" > "${NAS_PORT_FILE}"
-    nohup python3 "${NAS_SERVER_SCRIPT}" "${port}" "${NAS_ROOT_DIR}" >"${NAS_LOG_FILE}" 2>&1 &
+    if [[ -f "${NAS_PORT_FILE}" ]]; then
+        port="$(cat "${NAS_PORT_FILE}")"
+    else
+        port="$(pick_free_port)"
+        echo "${port}" > "${NAS_PORT_FILE}"
+    fi
+    nohup python3 "${NAS_SERVER_SCRIPT}" "${port}" "${NAS_ROOT_DIR}" "${NAS_MODE_FILE}" >"${NAS_LOG_FILE}" 2>&1 &
     echo $! > "${NAS_PID_FILE}"
 
     for _ in $(seq 1 30); do
+        if ! is_webdav_running; then
+            echo "错误: WebDAV 服务进程已退出（可能端口 ${port} 被占用），请查看 ${NAS_LOG_FILE}" >&2
+            exit 1
+        fi
         if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', ${port}), 0.2); s.close()" 2>/dev/null; then
             return 0
         fi
@@ -334,6 +439,57 @@ start_webdav() {
     done
     echo "错误: WebDAV 服务启动超时，请查看 ${NAS_LOG_FILE}" >&2
     exit 1
+}
+
+write_mode_json() {
+    local mode="$1"
+    shift || true
+    mkdir -p "${SIM_ROOT}"
+    python3 - "${NAS_MODE_FILE}" "${mode}" "$@" <<'PY'
+import json, sys
+path, mode = sys.argv[1], sys.argv[2]
+payload = {"mode": mode}
+if mode == "slow":
+    payload["delay"] = float(sys.argv[3]) if len(sys.argv) > 3 else 4.0
+elif mode == "auth":
+    payload["user"] = sys.argv[3] if len(sys.argv) > 3 else "admin"
+    payload["password"] = sys.argv[4] if len(sys.argv) > 4 else "lokii123"
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(payload, f)
+    f.write("\n")
+PY
+}
+
+cmd_nas_mode() {
+    local mode="${1:-}"
+    case "${mode}" in
+        normal)
+            write_mode_json normal
+            start_webdav
+            echo "NAS 模式已切换: normal (无密码秒连, port=$(cat "${NAS_PORT_FILE}"))"
+            ;;
+        slow)
+            local delay="${2:-4}"
+            write_mode_json slow "${delay}"
+            start_webdav
+            echo "NAS 模式已切换: slow (每次请求延迟 ${delay}s, port=$(cat "${NAS_PORT_FILE}"))"
+            ;;
+        auth)
+            local user="${2:-admin}"
+            local pass="${3:-lokii123}"
+            write_mode_json auth "${user}" "${pass}"
+            start_webdav
+            echo "NAS 模式已切换: auth (账号=${user}, 密码=${pass}, port=$(cat "${NAS_PORT_FILE}"))"
+            ;;
+        stop)
+            stop_webdav
+            echo "NAS 服务已停止（保留原端口 $(cat "${NAS_PORT_FILE}" 2>/dev/null || echo unknown)，模拟断网/关机）"
+            ;;
+        *)
+            usage
+            exit 1
+            ;;
+    esac
 }
 
 stop_webdav() {
@@ -434,7 +590,7 @@ mount_nas() {
 
 unmount_nas() {
     local matched
-    matched="$(mount | awk -v name="${NAS_NAME}" '$0 ~ "on /Volumes/" name " " {print $3}' | head -n 1 || true)"
+    matched="$(mount | awk -v name="${NAS_NAME}" '$0 ~ "on /Volumes/" name "(-[0-9]+)? " {print $3}' | head -n 1 || true)"
     if [[ -n "${matched}" ]]; then
         umount "${matched}" 2>/dev/null || diskutil unmount force "${matched}" >/dev/null 2>&1 || umount -f "${matched}"
         echo "模拟群晖 NAS 已离线: ${matched}"
@@ -464,7 +620,11 @@ print_status() {
         echo "NAS (${NAS_MOUNT}): 离线"
     fi
     if is_webdav_running; then
-        echo "WebDAV 服务: 运行中 (pid=$(cat "${NAS_PID_FILE}"), port=$(cat "${NAS_PORT_FILE}" 2>/dev/null || echo unknown))"
+        local mode_desc="normal"
+        if [[ -f "${NAS_MODE_FILE}" ]]; then
+            mode_desc="$(cat "${NAS_MODE_FILE}")"
+        fi
+        echo "WebDAV 服务: 运行中 (pid=$(cat "${NAS_PID_FILE}"), port=$(cat "${NAS_PORT_FILE}" 2>/dev/null || echo unknown), mode=${mode_desc})"
     else
         echo "WebDAV 服务: 未运行"
     fi
@@ -511,6 +671,10 @@ case "${cmd}" in
             all) mount_ssd; mount_usb; mount_nas ;;
             *) usage; exit 1 ;;
         esac
+        ;;
+    nas-mode)
+        shift || true
+        cmd_nas_mode "$@"
         ;;
     status)
         print_status

@@ -95,6 +95,7 @@ pub(super) fn make_network_record(
         pending_confirm_reason: None,
         dirty_filter,
         filter_fingerprint: None,
+        mount_url: None,
     }
 }
 

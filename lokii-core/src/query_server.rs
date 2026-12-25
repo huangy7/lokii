@@ -460,6 +460,7 @@ mod tests {
             pending_confirm_reason: None,
             dirty_filter: false,
             filter_fingerprint: None,
+            mount_url: None,
         };
         let compact = CompactIndex::from_entries(vec![entry("report.rs", "/Volumes/Docs/report.rs")]).unwrap();
         cache::save_compact(&compact, None, &volumes_dir.join(format!("{}.cache", record.volume_id))).unwrap();

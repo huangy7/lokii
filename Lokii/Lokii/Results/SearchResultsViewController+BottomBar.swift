@@ -158,7 +158,8 @@ extension SearchResultsViewController {
         statusFeedbackCapsule.isHidden = true
         statusFeedbackCapsule.alphaValue = 0.0
         statusFeedbackCapsule.onClick = { [weak self] in
-            self?.rebuildButtonClicked()
+            guard let self, self.temporaryStatusKind == .backgroundIndexing else { return }
+            self.rebuildButtonClicked()
         }
         bottomBar.addSubview(statusFeedbackCapsule)
 
@@ -398,9 +399,11 @@ extension SearchResultsViewController {
 
     /// 取消临时状态展示并立即恢复最新持久状态
     func cancelTemporaryStatus() {
+        temporaryStatusGeneration &+= 1
         temporaryStatusWorkItem?.cancel()
         temporaryStatusWorkItem = nil
-        isShowingTemporaryStatus = false
+        temporaryStatusKind = .none
+        statusFeedbackCapsule.isInteractive = false
         statusFeedbackCapsule.stopSpin()
         statusFeedbackCapsule.isHidden = true
         statusFeedbackCapsule.alphaValue = 0.0
@@ -414,7 +417,9 @@ extension SearchResultsViewController {
     /// filesystem operation is blocked, then automatically restore persisted status.
     func showBlockedActionFeedback(_ message: String? = nil) {
         let displayMessage = message ?? L("search.offline.actionBlocked")
-        isShowingTemporaryStatus = true
+        temporaryStatusGeneration &+= 1
+        temporaryStatusKind = .blockedAction
+        statusFeedbackCapsule.isInteractive = false
         statusFeedbackCapsule.stopSpin()
         statusFeedbackCapsule.isHidden = true
         statusFeedbackCapsule.alphaValue = 0.0
@@ -431,14 +436,37 @@ extension SearchResultsViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: workItem)
     }
 
+    /// Display a persistent spinning indicator in the status bar while an offline network volume reconnects.
+    func showProgressActionFeedback(_ message: String, volumeName: String? = nil) {
+        temporaryStatusGeneration &+= 1
+        temporaryStatusWorkItem?.cancel()
+        temporaryStatusWorkItem = nil
+        temporaryStatusKind = .reconnecting(volumeName: volumeName)
+        statusFeedbackCapsule.isInteractive = false
+        statusFeedbackCapsule.label.stringValue = message
+        statusFeedbackCapsule.isHidden = false
+        statusFeedbackCapsule.alphaValue = 1.0
+        statusFeedbackCapsule.startSpin()
+        statusLabel.alphaValue = 0.0
+        statusLabel.stringValue = message
+        rebuildContainer.alphaValue = 0.0
+    }
+
     /// 当后台正在增量索引或扫描时，点击刷新按钮触发的状态栏微反馈
     func notifyBackgroundIndexingActive() {
+        if case .reconnecting = temporaryStatusKind {
+            return
+        }
+        temporaryStatusGeneration &+= 1
+        let gen = temporaryStatusGeneration
+
         // 1. 同步底层无障碍与持久语义状态
         statusLabel.stringValue = L("search.backgroundRefresh")
         statusLabel.textColor = .controlAccentColor
 
         // 2. 配置轻量微气泡与持续旋转微动效
-        isShowingTemporaryStatus = true
+        temporaryStatusKind = .backgroundIndexing
+        statusFeedbackCapsule.isInteractive = true
         statusFeedbackCapsule.label.stringValue = L("search.backgroundRefresh")
         statusFeedbackCapsule.isHidden = false
         statusFeedbackCapsule.startSpin()
@@ -455,15 +483,17 @@ extension SearchResultsViewController {
         // 3. 取消前序计时器并重新调度 2.0 秒平滑恢复
         temporaryStatusWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            self.isShowingTemporaryStatus = false
+            guard let self, self.temporaryStatusGeneration == gen else { return }
+            self.temporaryStatusKind = .none
+            self.statusFeedbackCapsule.isInteractive = false
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 self.statusFeedbackCapsule.animator().alphaValue = 0.0
                 self.statusLabel.animator().alphaValue = 1.0
                 self.rebuildContainer.animator().alphaValue = 1.0
-            }, completionHandler: {
+            }, completionHandler: { [weak self] in
+                guard let self, self.temporaryStatusGeneration == gen else { return }
                 self.statusFeedbackCapsule.isHidden = true
                 self.statusFeedbackCapsule.stopSpin()
             })
@@ -493,7 +523,11 @@ extension SearchResultsViewController {
     /// 控制索引重建按钮旋转微动效
     func setRebuildSpinning(_ spinning: Bool) {
         if spinning {
-            cancelTemporaryStatus()
+            if case .reconnecting = temporaryStatusKind {
+                // 保持重连提示不被后台重建覆盖
+            } else {
+                cancelTemporaryStatus()
+            }
             startRebuildButtonAnimation()
         } else {
             stopRebuildButtonAnimation()

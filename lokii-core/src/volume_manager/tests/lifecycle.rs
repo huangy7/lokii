@@ -208,6 +208,10 @@ fn remount_dash_one_drift_rebases_in_place_without_rescan() {
         statuses[0].active_path.as_deref(),
         Some("/Volumes/Share-1/Projects")
     );
+    assert_eq!(
+        statuses[0].mount_url.as_deref(),
+        Some("smb://bob@NAS.LOCAL/share")
+    );
 
     let primary = IndexStore::new();
     let (hits, _, _, _) = coord.search(
@@ -235,6 +239,18 @@ fn remount_dash_one_drift_rebases_in_place_without_rescan() {
     *mounts.lock() = base_mounts();
     coord.notify_volume_did_unmount(Path::new("/Volumes/Share-1"));
     assert_eq!(coord.statuses()[0].state, VolumeState::Offline);
+    assert_eq!(
+        coord.statuses()[0].mount_url.as_deref(),
+        Some("smb://bob@NAS.LOCAL/share")
+    );
+    let manifest_raw = std::fs::read_to_string(volumes_dir.join("manifest.json")).unwrap();
+    assert!(manifest_raw.contains("smb://bob@NAS.LOCAL/share"), "manifest={manifest_raw}");
+    assert!(!manifest_raw.contains("bob:pass"), "manifest={manifest_raw}");
+    let reloaded_manifest = VolumeManifest::load_from_dir(&volumes_dir);
+    assert_eq!(
+        reloaded_manifest.records[0].mount_url.as_deref(),
+        Some("smb://bob@NAS.LOCAL/share")
+    );
 
     let mut restored_mounts = base_mounts();
     restored_mounts.push(MountedFsInfo {
@@ -307,6 +323,7 @@ fn will_unmount_sets_cancel_token_preserves_cache_and_goes_offline() {
         pending_confirm_reason: Some(VolumeConfirmReason::FilterWidened),
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     let sentinel_path = format!("{disk_str}/prior_snapshot.txt");
     seed_volume_cache(
@@ -487,6 +504,7 @@ fn volume_swap_at_same_configured_path_resets_old_cache_and_scans_new_volume() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -946,6 +964,7 @@ fn initialize_same_path_swap_counts_only_active_volume_preloaded_entries() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -1649,6 +1668,7 @@ fn local_fallback_replug_drift_rebases_cached_slot_without_rescan() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -1848,6 +1868,7 @@ fn failed_scan_fallback_to_missing_and_offline_prunes_dirty_cache() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -2142,5 +2163,91 @@ fn transition_effects_delete_skips_reclaimed_volume_cache() {
     assert!(
         !cache_path.exists(),
         "TransitionEffects::execute must unlink cache once absent from slots and manifest"
+    );
+}
+
+#[test]
+fn legacy_manifest_backfills_mount_url_on_online_noop_and_preserves_offline() {
+    let cache_dir = TempDir::new().unwrap();
+    let volumes_dir = cache_dir.path().join("volumes");
+    std::fs::create_dir_all(&volumes_dir).unwrap();
+
+    let nas_dir = TempDir::new().unwrap();
+    let nas_root = nas_dir.path().to_path_buf();
+    let nas_str = nas_root.to_string_lossy().to_string();
+
+    let mut config = AppConfig::default();
+    config.index.index_paths = vec![nas_str.clone()];
+    config.index.include_hidden = true;
+
+    let mut rec = make_network_record(
+        &nas_str,
+        &nas_str,
+        None,
+        "",
+        "LegacyNAS",
+        "//nas.local/Share",
+        1,
+        false,
+    );
+    rec.mount_url = None;
+    rec.scope_snapshot = Some(VolumeScopeSnapshot::from_config(
+        &config,
+        Path::new(&nas_str),
+        Path::new(&nas_str),
+    ));
+    seed_volume_cache(
+        &volumes_dir,
+        &rec,
+        vec![make_entry("report.pdf", &format!("{nas_str}/report.pdf"), false)],
+    );
+    let mut manifest = VolumeManifest::default();
+    manifest.upsert(rec);
+    manifest.save_atomic(&volumes_dir).unwrap();
+
+    let mut mounts_online = base_mounts();
+    mounts_online.push(MountedFsInfo {
+        mount_point: nas_str.clone(),
+        fstype: "smbfs".to_string(),
+        from_name: "//bob:secret@nas.local/Share/".to_string(),
+        is_local: false,
+        uuid: None,
+        total_bytes: 1_000_000,
+        volume_name: "LegacyNAS".to_string(),
+    });
+    let mounts_state = Arc::new(Mutex::new(mounts_online));
+    let mounts_read = Arc::clone(&mounts_state);
+    let coord = VolumeCoordinator::with_mount_lister(
+        cache_dir.path().to_path_buf(),
+        Arc::new(move || mounts_read.lock().clone()),
+    );
+
+    coord.initialize(&config, Arc::new(|| {}));
+    assert_eq!(coord.statuses()[0].state, VolumeState::Online);
+    assert_eq!(
+        coord.statuses()[0].mount_url.as_deref(),
+        Some("smb://bob@nas.local/Share")
+    );
+
+    let loaded_online = VolumeManifest::load_from_dir(&volumes_dir);
+    assert_eq!(
+        loaded_online.records[0].mount_url.as_deref(),
+        Some("smb://bob@nas.local/Share")
+    );
+    let raw_online = std::fs::read_to_string(volumes_dir.join("manifest.json")).unwrap();
+    assert!(!raw_online.contains("bob:secret"));
+
+    *mounts_state.lock() = base_mounts();
+    coord.notify_volume_did_unmount(&nas_root);
+    assert_eq!(coord.statuses()[0].state, VolumeState::Offline);
+    assert_eq!(
+        coord.statuses()[0].mount_url.as_deref(),
+        Some("smb://bob@nas.local/Share")
+    );
+
+    let loaded_offline = VolumeManifest::load_from_dir(&volumes_dir);
+    assert_eq!(
+        loaded_offline.records[0].mount_url.as_deref(),
+        Some("smb://bob@nas.local/Share")
     );
 }

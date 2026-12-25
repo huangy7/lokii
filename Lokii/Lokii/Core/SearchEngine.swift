@@ -547,6 +547,59 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         core.refreshPermissions()
     }
 
+    /// 仅用于单元测试注入卷状态快照
+    func setVolumeStatusesForTesting(_ statuses: [FfiVolumeStatus]) {
+        statusLock.lock()
+        statusSequence &+= 1
+        cachedVolumeStatuses = statuses
+        cachedHasOfflineStatus = statuses.contains { $0.state == .offline || $0.state == .missing }
+        statusLock.unlock()
+        volumeStatuses = statuses
+    }
+
+    /// Notify the Rust volume coordinator that a network volume was just mounted manually/via reconnect.
+    func notifyVolumeMounted(mountPath: String) {
+        volumeEventQueue.async { [weak self] in
+            guard let self else { return }
+            self.core.notifyVolumeMounted(mountPath: mountPath)
+            self.refreshVolumeStatusesSync()
+        }
+    }
+
+    /// Pure in-memory lookup of volume reconnect metadata for an offline path (zero disk I/O).
+    func offlineReconnectDescriptor(forPath path: String) -> OfflineVolumeDescriptor? {
+        guard let status = SettingsPathStatusResolver.matchVolumeStatus(forPath: path, in: getVolumeStatuses()) else {
+            return nil
+        }
+        let name = status.displayName.isEmpty
+            ? (status.configuredPath as NSString).lastPathComponent
+            : status.displayName
+        return OfflineVolumeDescriptor(
+            displayName: name,
+            configuredPath: status.configuredPath,
+            kind: status.kind,
+            mountUrl: status.mountUrl
+        )
+    }
+
+    /// Build a clear user-facing message when an offline volume cannot be auto-reconnected.
+    func offlineUnavailableMessage(
+        for descriptor: OfflineVolumeDescriptor?,
+        fallbackVolumeName: String?
+    ) -> String {
+        let name = descriptor?.displayName ?? fallbackVolumeName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let descriptor else {
+            if let name, !name.isEmpty {
+                return String(format: L("search.offline.reconnect.localPrompt"), name)
+            }
+            return L("search.offline.actionBlocked")
+        }
+        if descriptor.kind == "network" {
+            return String(format: L("search.offline.reconnect.missingUrl"), descriptor.displayName)
+        }
+        return String(format: L("search.offline.reconnect.localPrompt"), descriptor.displayName)
+    }
+
     /// Open file off the main thread so hung network mounts or `open` subprocess execution never freeze UI.
     func openFileAsync(path: String, completion: ((FileActionOutcome) -> Void)? = nil) {
         volumeEventQueue.async { [weak self] in

@@ -243,7 +243,9 @@ extension SearchWindow: PresentationSurface {
 
     var isOnScreen: Bool { window?.isVisible == true }
 
-    var hidesOnResign: Bool { !isPinned && hideOnBlurEnabled }
+    var hidesOnResign: Bool {
+        !isPinned && hideOnBlurEnabled && !isReconnectingOrConfirming && window?.attachedSheet == nil
+    }
 
     func present(anchorRect: NSRect?) { showWindow(nil) }
 
@@ -268,7 +270,9 @@ extension FloatingSearchWindowController: PresentationSurface {
 
     var isOnScreen: Bool { window?.isVisible == true }
 
-    var hidesOnResign: Bool { !isDraggingOut }
+    var hidesOnResign: Bool {
+        !isDraggingOut && !isReconnectingOrConfirming && window?.attachedSheet == nil
+    }
 
     func present(anchorRect: NSRect?) { showWindow(anchorRect: anchorRect) }
 

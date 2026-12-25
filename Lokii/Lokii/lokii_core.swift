@@ -3645,10 +3645,11 @@ public struct FfiVolumeStatus {
     public var supportsPersistentJournal: Bool
     public var updateMode: FfiVolumeUpdateMode
     public var networkLiveWatchState: FfiNetworkLiveWatchState
+    public var mountUrl: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(volumeId: String, configuredPath: String, activePath: String?, displayName: String, kind: String, state: FfiVolumeState, entryCount: UInt64, lastSyncAt: UInt64?, isRemounted: Bool, hasCache: Bool, confirmReason: FfiVolumeConfirmReason?, scannedCount: UInt64, supportsPersistentJournal: Bool, updateMode: FfiVolumeUpdateMode, networkLiveWatchState: FfiNetworkLiveWatchState) {
+    public init(volumeId: String, configuredPath: String, activePath: String?, displayName: String, kind: String, state: FfiVolumeState, entryCount: UInt64, lastSyncAt: UInt64?, isRemounted: Bool, hasCache: Bool, confirmReason: FfiVolumeConfirmReason?, scannedCount: UInt64, supportsPersistentJournal: Bool, updateMode: FfiVolumeUpdateMode, networkLiveWatchState: FfiNetworkLiveWatchState, mountUrl: String?) {
         self.volumeId = volumeId
         self.configuredPath = configuredPath
         self.activePath = activePath
@@ -3664,6 +3665,7 @@ public struct FfiVolumeStatus {
         self.supportsPersistentJournal = supportsPersistentJournal
         self.updateMode = updateMode
         self.networkLiveWatchState = networkLiveWatchState
+        self.mountUrl = mountUrl
     }
 }
 
@@ -3719,6 +3721,9 @@ extension FfiVolumeStatus: Equatable, Hashable {
         if lhs.networkLiveWatchState != rhs.networkLiveWatchState {
             return false
         }
+        if lhs.mountUrl != rhs.mountUrl {
+            return false
+        }
         return true
     }
 
@@ -3738,6 +3743,7 @@ extension FfiVolumeStatus: Equatable, Hashable {
         hasher.combine(supportsPersistentJournal)
         hasher.combine(updateMode)
         hasher.combine(networkLiveWatchState)
+        hasher.combine(mountUrl)
     }
 }
 
@@ -3764,7 +3770,8 @@ public struct FfiConverterTypeFfiVolumeStatus: FfiConverterRustBuffer {
                 scannedCount: FfiConverterUInt64.read(from: &buf), 
                 supportsPersistentJournal: FfiConverterBool.read(from: &buf), 
                 updateMode: FfiConverterTypeFfiVolumeUpdateMode.read(from: &buf), 
-                networkLiveWatchState: FfiConverterTypeFfiNetworkLiveWatchState.read(from: &buf)
+                networkLiveWatchState: FfiConverterTypeFfiNetworkLiveWatchState.read(from: &buf), 
+                mountUrl: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -3784,6 +3791,7 @@ public struct FfiConverterTypeFfiVolumeStatus: FfiConverterRustBuffer {
         FfiConverterBool.write(value.supportsPersistentJournal, into: &buf)
         FfiConverterTypeFfiVolumeUpdateMode.write(value.updateMode, into: &buf)
         FfiConverterTypeFfiNetworkLiveWatchState.write(value.networkLiveWatchState, into: &buf)
+        FfiConverterOptionString.write(value.mountUrl, into: &buf)
     }
 }
 

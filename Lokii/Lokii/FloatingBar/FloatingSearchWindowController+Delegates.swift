@@ -190,9 +190,29 @@ extension FloatingSearchWindowController: NSMenuItemValidation {
         }
         guard let item = currentSelectedResult else { return false }
         switch menuItem.action {
-        case #selector(contextOpenItem),
-             #selector(contextRevealItem),
-             #selector(contextOpenInTerminal),
+        case #selector(contextOpenItem):
+            if isResultOffline(item) {
+                if engine.offlineReconnectDescriptor(forPath: item.path)?.canAutoReconnect == true {
+                    menuItem.title = L("search.ctx.reconnectAndOpen")
+                    return true
+                }
+                menuItem.title = L("search.ctx.open")
+                return false
+            }
+            menuItem.title = L("search.ctx.open")
+            return true
+        case #selector(contextRevealItem):
+            if isResultOffline(item) {
+                if engine.offlineReconnectDescriptor(forPath: item.path)?.canAutoReconnect == true {
+                    menuItem.title = L("search.ctx.reconnectAndReveal")
+                    return true
+                }
+                menuItem.title = L("search.ctx.revealInFinder")
+                return false
+            }
+            menuItem.title = L("search.ctx.revealInFinder")
+            return true
+        case #selector(contextOpenInTerminal),
              #selector(contextQuickLook):
             return !isResultOffline(item)
         case #selector(contextCopyPath),

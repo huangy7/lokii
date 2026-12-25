@@ -117,6 +117,7 @@ fn dirty_offline_volume_rescans_with_new_filters_when_mounted() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -351,6 +352,7 @@ fn runtime_exclude_evicts_offline_volume_cache_immediately() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -531,6 +533,7 @@ fn legacy_v5_zero_fingerprint_prunes_media_children_without_rescan() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     let compact = CompactIndex::from_entries([
         make_entry(
@@ -796,6 +799,7 @@ fn repeated_reconciles_do_not_reprune_and_mounted_confirm_scan_skips_prune() {
         pending_confirm_reason: Some(VolumeConfirmReason::FilterWidened),
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &mounted_vols,
@@ -1191,6 +1195,7 @@ fn drifted_mount_rescan_keeps_configured_exclude_paths_excluded() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -1416,6 +1421,7 @@ fn cross_volume_isolation_and_online_drifted_prune() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -1534,6 +1540,7 @@ fn needs_confirmation_priority_aba_rollback_and_lossless_cancel() {
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     seed_volume_cache(
         &volumes_dir,
@@ -1829,6 +1836,7 @@ fn legacy_manifest_upgrade_and_corrupt_manifest_boundary_cases() {
             pending_confirm_reason: None,
             dirty_filter: false,
             filter_fingerprint: Some(0xDEAD_BEEF_1234_5678),
+            mount_url: None,
         };
         seed_volume_cache(
             &volumes_dir,

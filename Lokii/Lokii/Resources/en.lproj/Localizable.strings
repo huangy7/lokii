@@ -462,6 +462,18 @@
 /* Mounted Volumes & Offline Search */
 "search.result.offline" = "Offline";
 "search.offline.actionBlocked" = "Volume is disconnected; file operation unavailable";
+"search.ctx.reconnectAndOpen" = "Reconnect and Open";
+"search.ctx.reconnectAndReveal" = "Reconnect and Reveal in Finder";
+"search.offline.reconnecting" = "Reconnecting to “%@”...";
+"search.offline.reconnect.timeout" = "Timed out connecting to “%@”. Check your network or device.";
+"search.offline.reconnect.failed" = "Couldn’t connect to “%@”: %@";
+"search.offline.reconnect.localPrompt" = "Reconnect external drive “%@” to open this item";
+"search.offline.reconnect.missingUrl" = "Network volume “%@” is disconnected. Mount it once in Finder to enable one-click reconnect.";
+"search.offline.reconnect.confirmTitle" = "Reconnect to “%@”?";
+"search.offline.reconnect.confirmOpenMessage" = "This network volume is currently offline (%@). Confirm to reconnect and open “%@”.";
+"search.offline.reconnect.confirmRevealMessage" = "This network volume is currently offline (%@). Confirm to reconnect and reveal “%@” in Finder.";
+"search.offline.reconnect.confirmButton" = "Reconnect";
+"search.offline.reconnect.cancelButton" = "Cancel";
 "search.offline.openFailedTitle" = "Unable to Open Item";
 "search.getInfo.notFound" = "Selected item was not found on disk";
 "search.getInfo.failed" = "Unable to open Finder Get Info window";
@@ -478,6 +490,9 @@
 "prefs.volume.kind.network" = "Network";
 "prefs.volume.rescan" = "Rescan";
 "prefs.volume.clearCache" = "Clear Cache";
+"prefs.volume.reconnect" = "Reconnect";
+"prefs.volume.reconnecting" = "Connecting...";
+"prefs.volume.reconnectConfirm.message" = "Lokii will try to remount this network volume (%@) so you can access files and update its index.";
 "prefs.volume.clearCacheConfirm.title" = "Clear Offline Index Cache?";
 "prefs.volume.clearCacheConfirm.message" = "Clearing the cached index for \"%@\" will remove its offline search entries until the volume is reconnected and rescanned.";
 "prefs.volume.clearCacheConfirm.confirm" = "Clear Cache";

@@ -275,6 +275,7 @@ fn seed_volume_cache(
         pending_confirm_reason: None,
         dirty_filter: false,
         filter_fingerprint: None,
+        mount_url: None,
     };
     let mut manifest = VolumeManifest::load_from_dir(volumes_dir);
     manifest.upsert(record.clone());
@@ -1706,6 +1707,7 @@ fn rebuild_primary_index_leaves_external_volumes_untouched_and_needs_confirmatio
         supports_persistent_journal: true,
         update_mode: crate::volume_manager::VolumeUpdateMode::Live,
         network_live_watch_state: crate::volume_manager::NetworkLiveWatchState::Disabled,
+        mount_url: None,
     };
     assert!(matches!(
         check_volume_guard_with(

@@ -61,6 +61,8 @@ struct ManagedVolumeRow: View {
     let onCancelScan: () -> Void
     let onClearCache: () -> Void
     let onSetRescan: (FfiVolumeRescanSetting) -> Void
+    var isReconnecting: Bool = false
+    var onReconnect: () -> Void = {}
 
     @State private var isCustomRescanSheetPresented = false
 
@@ -356,14 +358,36 @@ struct ManagedVolumeRow: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .fixedSize()
-            case .offline where status.entryCount > 0:
-                Button(L("prefs.volume.clearCache"), action: onClearCache)
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-            default:
-                EmptyView()
+            case .offline, .missing:
+                let canReconnect = status.kind == "network"
+                    && VolumeReconnectService.parseMountURL(status.mountUrl) != nil
+                HStack(spacing: 8) {
+                    if isReconnecting {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(L("prefs.volume.reconnecting"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .fixedSize()
+                    } else if canReconnect {
+                        Button(L("prefs.volume.reconnect"), action: onReconnect)
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                            .help(status.mountUrl ?? status.configuredPath)
+                    }
+                    if status.entryCount > 0 {
+                        Button(L("prefs.volume.clearCache"), action: onClearCache)
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                            .disabled(isReconnecting)
+                    }
+                }
             }
         }
     }

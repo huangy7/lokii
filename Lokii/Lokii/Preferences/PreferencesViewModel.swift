@@ -238,6 +238,13 @@ class PreferencesViewModel: ObservableObject {
     @Published var localPathAvailability: [String: Bool] = [:]
     /// 最近一次卷重扫或缓存清理失败提示
     @Published var volumeActionErrorMessage: String? = nil
+    @Published private(set) var reconnectingVolumeIds: Set<String> = []
+    var volumeReconnectService: VolumeReconnectService = .shared {
+        didSet {
+            guard volumeReconnectService !== oldValue else { return }
+            bindReconnectService()
+        }
+    }
     /// 索引配置保存失败提示
     @Published var indexSaveErrorMessage: String? = nil
     /// 后台主索引重建进行中标记与实时扫描计数，用于设置页底部闭环反馈
@@ -251,6 +258,7 @@ class PreferencesViewModel: ObservableObject {
     var volumeStatusObserver: NSObjectProtocol?
     var indexStatusSubscriptions: Set<AnyCancellable> = []
     var volumeStatusSubscription: AnyCancellable?
+    private var reconnectStateSubscription: AnyCancellable?
     var workspaceVolumeObservers: [NSObjectProtocol] = []
     let pathProbeQueue = DispatchQueue(label: "com.lokii.prefs.pathProbe", qos: .utility)
     let mountedVolumeProbeQueue = DispatchQueue(label: "com.lokii.prefs.mountedVolumes", qos: .utility)
@@ -328,6 +336,7 @@ class PreferencesViewModel: ObservableObject {
         volumeStatusSubscription = engine.$volumeStatuses.dropFirst().sink { [weak self] statuses in
             self?.volumeStatuses = statuses
         }
+        bindReconnectService()
         volumeStatusObserver = NotificationCenter.default.addObserver(
             forName: SearchEngine.volumeStatusesChangedNotification,
             object: nil,
@@ -390,6 +399,23 @@ class PreferencesViewModel: ObservableObject {
             }
             workspaceVolumeObservers.append(obs)
         }
+    }
+
+    private func bindReconnectService() {
+        reconnectStateSubscription = volumeReconnectService.$activeVolumePaths
+            .sink { [weak self] paths in
+                guard let self else { return }
+                if Thread.isMainThread {
+                    if self.reconnectingVolumeIds != paths {
+                        self.reconnectingVolumeIds = paths
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.reconnectingVolumeIds != paths else { return }
+                        self.reconnectingVolumeIds = paths
+                    }
+                }
+            }
     }
 
     deinit {
