@@ -104,6 +104,17 @@ extension FloatingSearchWindowController {
         }
     }
 
+    func applyIndexingEmptyState() {
+        let isHotLoading = engine.indexStatus.phase == .initializing && !engine.indexStatus.isColdStart
+        emptyStateView.apply(.init(
+            symbolName: "magnifyingglass",
+            title: L(isHotLoading ? "search.empty.loading.title" : "search.buildingIndex"),
+            subtitle: L(isHotLoading ? "search.empty.loading.subtitle" : "search.scanningFiles"),
+            actionTitle: nil,
+            onAction: nil
+        ))
+    }
+
     func configureMessageView(for response: FfiSearchResponse) {
         if let error = response.error {
             emptyStateView.apply(.init(
@@ -133,13 +144,7 @@ extension FloatingSearchWindowController {
         }
 
         if isIndexingActive && !engine.stats.isReady {
-            emptyStateView.apply(.init(
-                symbolName: "magnifyingglass",
-                title: L("search.buildingIndex"),
-                subtitle: L("search.scanningFiles"),
-                actionTitle: nil,
-                onAction: nil
-            ))
+            applyIndexingEmptyState()
             return
         }
 

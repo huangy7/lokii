@@ -112,6 +112,8 @@ final class FloatingSearchWindowController: NSWindowController {
         setupContextMenu()
         setupNotifications()
         refreshLocalization()
+        isIndexingActive = engine.indexStatus.hasStarted && engine.indexStatus.isBusy
+        updateIndexingSpinner()
         applyExpansionState(.collapsed, animate: false)
 
         volumeStatusCancellable = engine.$volumeStatuses
@@ -976,7 +978,13 @@ final class FloatingSearchWindowController: NSWindowController {
     /// 悬浮条只以检索图标位的转圈指示后台建库 / 重建，阶段结束后按当前输入刷新结果
     func render(_ effect: IndexStatusEffect) {
         switch effect {
-        case .startup, .rebuildStarted, .progress:
+        case .startup, .rebuildStarted:
+            isIndexingActive = true
+            updateIndexingSpinner()
+            if expansionState == .message && !engine.stats.isReady {
+                applyIndexingEmptyState()
+            }
+        case .progress:
             isIndexingActive = true
             updateIndexingSpinner()
         case .finished, .refreshResults:

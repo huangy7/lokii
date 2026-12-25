@@ -51,8 +51,12 @@ final class FilterGrammarParityTests: XCTestCase {
 
         XCTAssertNil(FilterQuerySyncCoordinator.parseSizeToken(">10m garbage"))
         XCTAssertNil(FilterQuerySyncCoordinator.parseSizeToken(">10m size:<50m"))
+        XCTAssertNil(FilterQuerySyncCoordinator.parseSizeToken("10m...50m"))
+        XCTAssertNil(FilterQuerySyncCoordinator.parseSizeToken("...50m"))
+        XCTAssertEqual(FilterQuerySyncCoordinator.parseSizeToken("\n>10m\n")?.min, 10_000_000)
 
         XCTAssertEqual(FilterQuerySyncCoordinator.modifiedTimePreset(forPayload: "<7d"), .last7Days)
+        XCTAssertEqual(FilterQuerySyncCoordinator.modifiedTimePreset(forPayload: "\n<7d\n"), .last7Days)
         XCTAssertNil(FilterQuerySyncCoordinator.modifiedTimePreset(forPayload: "<7d extra"))
     }
 }

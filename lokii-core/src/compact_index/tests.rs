@@ -1283,3 +1283,174 @@ fn materialize_to_heap_preserves_base_delta_and_raw_paths_with_dir_map() {
         ]
     );
 }
+
+#[test]
+fn mmap_v7_retain_paths_uses_tombstones_for_small_prunes_and_materializes_for_large_prunes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("prune.cache");
+
+    // 1. 小规模剔除：保持 MmapV7 零拷贝形态，隐藏墓碑条目，并在落盘重写后恢复干净基线。
+    let small_entries: Vec<FileEntry> = (0..12)
+        .map(|i| FileEntry {
+            name: format!("item_{i}.txt"),
+            path: format!("/small/item_{i}.txt"),
+            is_dir: false,
+            size: i as u64 + 1,
+            modified: 1_700_000_000,
+            created_at: 0,
+            extension: "txt".into(),
+        })
+        .collect();
+    let small_heap = CompactIndex::from_entries(small_entries).unwrap();
+    crate::cache::save_compact_with_snapshot(
+        &small_heap,
+        crate::cache::Checkpoint {
+            event_id: 1,
+            fingerprint: 1,
+        },
+        &crate::scope_diff::PrimaryScopeSnapshot::from_inputs(
+            &crate::config::AppConfig::default(),
+            &[],
+            &[],
+            true,
+        ),
+        &cache_path,
+    )
+    .unwrap();
+    let (mut mmap_small, _, _) = crate::cache::load_compact_with_snapshot(&cache_path).unwrap();
+    assert!(mmap_small.is_mmap_v7());
+    let removed = mmap_small.retain_paths(|path, _| !path.ends_with("item_2.txt") && !path.ends_with("item_9.txt"));
+    assert_eq!(removed, 2);
+    assert!(mmap_small.is_mmap_v7());
+    assert!(mmap_small.should_remmap_after_persist());
+    assert_eq!(mmap_small.len(), 10);
+    assert!(mmap_small.iter().all(|(_, v)| v.name != "item_2.txt" && v.name != "item_9.txt"));
+
+    let compacted_path = dir.path().join("prune_compacted.cache");
+    crate::cache::save_compact_with_snapshot(
+        &mmap_small,
+        crate::cache::Checkpoint {
+            event_id: 2,
+            fingerprint: 1,
+        },
+        &crate::scope_diff::PrimaryScopeSnapshot::from_inputs(
+            &crate::config::AppConfig::default(),
+            &[],
+            &[],
+            true,
+        ),
+        &compacted_path,
+    )
+    .unwrap();
+    let (reloaded, _, _) = crate::cache::load_compact_with_snapshot(&compacted_path).unwrap();
+    assert!(reloaded.is_mmap_v7());
+    assert!(!reloaded.should_remmap_after_persist());
+    assert_eq!(reloaded.len(), 10);
+
+    // 1b. 高频同名文件在 base 与已有 overlay 桶内批量打墓碑，仅隐藏被删兄弟条目。
+    let shared_entries: Vec<FileEntry> = (0..8)
+        .map(|i| FileEntry {
+            name: "shared.txt".into(),
+            path: format!("/shared/dir_{i}/shared.txt"),
+            is_dir: false,
+            size: i as u64 + 1,
+            modified: 1_700_000_000,
+            created_at: 0,
+            extension: "txt".into(),
+        })
+        .collect();
+    let shared_heap = CompactIndex::from_entries(shared_entries).unwrap();
+    let shared_path = dir.path().join("shared_prune.cache");
+    crate::cache::save_compact_with_snapshot(
+        &shared_heap,
+        crate::cache::Checkpoint {
+            event_id: 1,
+            fingerprint: 1,
+        },
+        &crate::scope_diff::PrimaryScopeSnapshot::from_inputs(
+            &crate::config::AppConfig::default(),
+            &[],
+            &[],
+            true,
+        ),
+        &shared_path,
+    )
+    .unwrap();
+    let (mut mmap_shared, _, _) = crate::cache::load_compact_with_snapshot(&shared_path).unwrap();
+    assert!(mmap_shared.is_mmap_v7());
+    // 先删 1 个触发 overlay 构建，再批量删 4 个验证已有 overlay 桶单遍 retain，同时覆盖 delta 记录。
+    assert_eq!(
+        mmap_shared.retain_paths(|path, _| !path.contains("/dir_0/")),
+        1
+    );
+    mmap_shared
+        .add_entries(vec![FileEntry {
+            name: "shared.txt".into(),
+            path: "/shared/dir_delta/shared.txt".into(),
+            is_dir: false,
+            size: 99,
+            modified: 1_700_000_000,
+            created_at: 0,
+            extension: "txt".into(),
+        }])
+        .unwrap();
+    let removed_shared = mmap_shared.retain_paths(|path, _| {
+        !path.contains("/dir_1/")
+            && !path.contains("/dir_3/")
+            && !path.contains("/dir_5/")
+            && !path.contains("/dir_delta/")
+    });
+    assert_eq!(removed_shared, 4);
+    assert!(mmap_shared.is_mmap_v7());
+    let mut kept_shared: Vec<String> = mmap_shared
+        .iter()
+        .map(|(_, v)| v.materialize().path)
+        .collect();
+    kept_shared.sort();
+    assert_eq!(
+        kept_shared,
+        vec![
+            "/shared/dir_2/shared.txt",
+            "/shared/dir_4/shared.txt",
+            "/shared/dir_6/shared.txt",
+            "/shared/dir_7/shared.txt",
+        ]
+    );
+
+    // 2. 超出 overlay 名字桶预算的大规模剔除：自动回退为物化堆索引。
+    let big_count = super::mmap_v7::MMAP_DELTA_MAX_OVERLAY_NAMES + 32;
+    let big_entries: Vec<FileEntry> = (0..big_count)
+        .map(|i| FileEntry {
+            name: format!("uniq_name_{i}.bin"),
+            path: format!("/big/uniq_name_{i}.bin"),
+            is_dir: false,
+            size: i as u64,
+            modified: 1_700_000_000,
+            created_at: 0,
+            extension: "bin".into(),
+        })
+        .collect();
+    let big_heap = CompactIndex::from_entries(big_entries).unwrap();
+    let big_path = dir.path().join("big_prune.cache");
+    crate::cache::save_compact_with_snapshot(
+        &big_heap,
+        crate::cache::Checkpoint {
+            event_id: 3,
+            fingerprint: 1,
+        },
+        &crate::scope_diff::PrimaryScopeSnapshot::from_inputs(
+            &crate::config::AppConfig::default(),
+            &[],
+            &[],
+            true,
+        ),
+        &big_path,
+    )
+    .unwrap();
+    let (mut mmap_big, _, _) = crate::cache::load_compact_with_snapshot(&big_path).unwrap();
+    assert!(mmap_big.is_mmap_v7());
+    let removed_big = mmap_big.retain_paths(|path, _| path.ends_with("uniq_name_0.bin"));
+    assert_eq!(removed_big, big_count - 1);
+    assert!(!mmap_big.is_mmap_v7());
+    assert_eq!(mmap_big.len(), 1);
+}

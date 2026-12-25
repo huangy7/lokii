@@ -842,6 +842,7 @@ final class SearchWindow: NSWindowController {
             } else {
                 statusText = .key("search.loadingIndex")
             }
+            updateEmptyState()
 
         case .rebuildStarted:
             syncRebuildButtonState()

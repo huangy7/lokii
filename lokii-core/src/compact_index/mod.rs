@@ -300,6 +300,12 @@ impl Default for CompactIndex {
     }
 }
 
+pub(crate) enum MmapV7PrunePlan {
+    NoChange,
+    Tombstones(Vec<usize>),
+    MaterializedHeap(Box<HeapIndex>, usize),
+}
+
 impl CompactIndex {
     pub fn new() -> Self {
         Self::default()
@@ -796,31 +802,44 @@ impl CompactIndex {
             .apply_event_batch(renames, excluded, removes, creates)
     }
 
-    pub fn retain_paths(&mut self, keep: impl FnMut(&str, bool) -> bool) -> usize {
-        self.as_heap_mut().retain_paths(keep)
+    pub fn retain_paths(&mut self, mut keep: impl FnMut(&str, bool) -> bool) -> usize {
+        match &mut self.backing {
+            IndexBacking::Heap(h) => h.retain_paths(keep),
+            IndexBacking::MmapV7(s) => match s.plan_prune(&mut keep).expect("valid v7 index prune") {
+                MmapV7PrunePlan::NoChange => 0,
+                MmapV7PrunePlan::Tombstones(ordinals) => s.apply_tombstones(&ordinals),
+                MmapV7PrunePlan::MaterializedHeap(heap, removed) => {
+                    self.backing = IndexBacking::Heap(heap);
+                    removed
+                }
+            },
+        }
     }
 
-    /// 供调用方在持有读锁期间完成 mmap 索引的非阻塞预裁剪。
-    /// 返回 `None` 表示当前已是堆态索引；返回 `Some((None, 0))` 表示无需剔除任何条目。
-    pub(crate) fn try_build_pruned_mmap_v7(
+    pub(crate) fn from_heap(heap: Box<HeapIndex>) -> Self {
+        Self {
+            backing: IndexBacking::Heap(heap),
+        }
+    }
+
+    /// 供调用方在持有读锁期间规划 `MmapV7` 索引裁剪：
+    /// 无剔除保持零写锁；小规模剔除走原地墓碑位图；超出增量层预算才物化新堆索引。
+    /// 返回 `None` 表示当前已是堆态索引。
+    pub(crate) fn plan_mmap_v7_prune(
         &self,
         keep: &mut impl FnMut(&str, bool) -> bool,
-    ) -> Option<(Option<Self>, usize)> {
+    ) -> Option<MmapV7PrunePlan> {
         let IndexBacking::MmapV7(s) = &self.backing else {
             return None;
         };
-        match s
-            .build_pruned_heap(keep)
-            .expect("valid v7 index prune materialization")
-        {
-            None => Some((None, 0)),
-            Some((heap, removed)) => Some((
-                Some(Self {
-                    backing: IndexBacking::Heap(Box::new(heap)),
-                }),
-                removed,
-            )),
-        }
+        Some(s.plan_prune(keep).expect("valid v7 index prune"))
+    }
+
+    pub(crate) fn apply_mmap_v7_tombstones(&mut self, ordinals: &[usize]) -> Option<usize> {
+        let IndexBacking::MmapV7(s) = &mut self.backing else {
+            return None;
+        };
+        Some(s.apply_tombstones(ordinals))
     }
 
     pub fn has_children(&self, dir: &str) -> bool {

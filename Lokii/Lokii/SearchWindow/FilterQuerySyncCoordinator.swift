@@ -229,22 +229,23 @@ public final class FilterQuerySyncCoordinator {
 
     /// 解析大小表达式负载（先规整区间/比较符两侧可选空白，再委托 Rust 核心单次解析并校验无残留多词）
     public static func parseSizeToken(_ payload: String) -> (min: UInt64?, max: UInt64?)? {
-        let trimmed = payload.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return nil }
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("...") else { return nil }
 
         let compact: String
         if let dotRange = trimmed.range(of: "..") {
-            let left = String(trimmed[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-            let right = String(trimmed[dotRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            let left = String(trimmed[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(trimmed[dotRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !(left.isEmpty && right.isEmpty),
                   !left.contains(where: \.isWhitespace),
                   !right.contains(where: \.isWhitespace),
-                  !right.contains("..") else {
+                  !right.contains(".."),
+                  !right.hasPrefix(".") else {
                 return nil
             }
             compact = "\(left)..\(right)"
         } else if let op = [">=", "<=", ">", "<", "="].first(where: { trimmed.hasPrefix($0) }) {
-            let rest = String(trimmed.dropFirst(op.count)).trimmingCharacters(in: .whitespaces)
+            let rest = String(trimmed.dropFirst(op.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rest.isEmpty, !rest.contains(where: \.isWhitespace) else { return nil }
             compact = "\(op)\(rest)"
         } else {
@@ -302,7 +303,7 @@ public final class FilterQuerySyncCoordinator {
     }
 
     public static func modifiedTimePreset(forPayload payload: String) -> ModifiedTimePreset? {
-        let trimmed = payload.trimmingCharacters(in: .whitespaces)
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
         let analysis = analyzeQuery(query: "mtime:\(trimmed)", mode: .auto)
         guard analysis.keyword.isEmpty, analysis.highlightSpans.count == 1 else { return nil }

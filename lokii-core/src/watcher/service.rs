@@ -270,6 +270,7 @@ where
                     self.state.set_applied_snapshot(saved.clone());
                     match diff_primary_scope_runtime(&saved, &self.scope.snapshot) {
                         PrimaryScopeAction::NoOp => {
+                            eprintln!("[Lokii] watcher resume: NoOp (event_id={event_id}, upgrade_rescans={})", upgrade_rescans.len());
                             self.catching_up = true;
                             self.restart(event_id);
                             if !upgrade_rescans.is_empty() {
@@ -285,6 +286,7 @@ where
                             }
                         }
                         PrimaryScopeAction::PruneOnly => {
+                            eprintln!("[Lokii] watcher resume: PruneOnly (async background prune, event_id={event_id}, upgrade_rescans={})", upgrade_rescans.len());
                             // 裁剪前先置位 pending_snapshot_active，阻断并发退出 persist_index 写出“已裁索引 + 旧快照”
                             self.state.set_pending_snapshot_active(true);
                             self.store.retain_paths(|path, is_dir| {
@@ -308,6 +310,10 @@ where
                             prune_first,
                             scan_roots,
                         } => {
+                            eprintln!(
+                                "[Lokii] watcher resume: IncrementalUpdate (event_id={event_id}, prune_first={prune_first}, scan_roots={})",
+                                scan_roots.len()
+                            );
                             self.catching_up = true;
                             self.restart(event_id);
                             self.scope_rescans = scan_roots;
@@ -321,11 +327,13 @@ where
                             self.batch.restart_window();
                         }
                         PrimaryScopeAction::FullRebuild => {
+                            eprintln!("[Lokii] watcher resume: FullRebuild (event_id={event_id})");
                             self.state.set_applied(0);
                             self.reconcile_all();
                         }
                     }
                 } else {
+                    eprintln!("[Lokii] watcher resume: NoSnapshot (event_id={event_id})");
                     self.catching_up = true;
                     self.restart(event_id);
                     if !upgrade_rescans.is_empty() {
@@ -340,6 +348,7 @@ where
             }
             // 事件 ID 比系统当前还新或无检查点：先全量对账。
             _ => {
+                eprintln!("[Lokii] watcher resume: Verify/OutOfOrder -> reconcile_all");
                 self.state.set_applied(0);
                 self.reconcile_all();
             }
@@ -361,7 +370,7 @@ where
                     true
                 }
             };
-            if self.batch.is_due(quiet) || (quiet && self.reconcile_pending()) {
+            if self.batch.is_due(quiet) || self.history_done || (quiet && self.reconcile_pending()) {
                 self.flush_inner(quiet, false);
             }
             self.persist_if_due();

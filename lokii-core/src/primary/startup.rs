@@ -159,10 +159,14 @@ fn prepare_hot_cache(
             diff_primary_scope_runtime(saved, current)
         }
     });
-    let advance_scope = action == Some(PrimaryScopeAction::PruneOnly);
-    let apply_filter = advance_scope;
-    if apply_filter || (action.is_none() && !current.has_fda) {
-        let pruned_scope = apply_filter.then(|| PrimaryScope::from_snapshot(current.clone()));
+    // 仅在系统权限收窄（撤回 FDA / 取消受保护目录授权）或无快照且无 FDA 时于首屏解锁前同步预裁剪；
+    // 纯过滤规则升级或排除项收窄留给后台 watcher 异步裁剪并落盘，确保版本升级零拷贝秒开。
+    let permission_narrowed = saved_snapshot
+        .as_ref()
+        .is_some_and(|saved| crate::scope_diff::primary_protection_narrowed(saved, current));
+    let advance_scope = action == Some(PrimaryScopeAction::PruneOnly) && permission_narrowed;
+    if advance_scope || (action.is_none() && !current.has_fda) {
+        let pruned_scope = advance_scope.then(|| PrimaryScope::from_snapshot(current.clone()));
         let protected = if pruned_scope.is_none() {
             crate::permissions::active_protected_paths(
                 current.has_fda,
@@ -178,13 +182,7 @@ fn prepare_hot_cache(
                 None => !crate::permissions::is_protected_or_descendant(path, &protected),
             }
         };
-        match entries.try_build_pruned_mmap_v7(&mut keep) {
-            Some((Some(pruned), _)) => *entries = pruned,
-            Some((None, _)) => {}
-            None => {
-                entries.retain_paths(keep);
-            }
-        }
+        entries.retain_paths(&mut keep);
     }
     if advance_scope {
         *saved_snapshot = Some(current.clone());
@@ -347,8 +345,12 @@ pub(crate) fn initialize_primary_index_with_scope_deferred_persist(
                 &mut checkpoint,
                 &mut saved_snapshot,
                 &current_snapshot,
-            );
+            ) || claimed_legacy;
+            let is_mmap_v7 = entries.is_mmap_v7();
             let count = entries.len();
+            eprintln!(
+                "[Lokii] hot start: entries={count}, mmap_v7={is_mmap_v7}, claimed_legacy={claimed_legacy}, needs_persist={needs_v6_persist}"
+            );
             progress.store(count, std::sync::atomic::Ordering::Relaxed);
             store.replace_compact(entries);
             on_progress("cached", count as u64);
@@ -368,7 +370,7 @@ pub(crate) fn initialize_primary_index_with_scope_deferred_persist(
                 None,
             ))
         }
-        Err(_) => {
+        Err(error) => {
             let filter = Arc::new(crate::filter::CompiledFilter::from_primary_config(
                 config,
                 primary_roots,
@@ -383,6 +385,7 @@ pub(crate) fn initialize_primary_index_with_scope_deferred_persist(
             )
             .map_err(InitError::Index)?;
             let count = scanned.index.len();
+            eprintln!("[Lokii] cold start ({error}): scanned={count}");
             on_progress("scanned", count as u64);
             store.replace_compact(scanned.index);
             Ok((
@@ -653,7 +656,9 @@ mod tests {
                 prepare_hot_cache(&mut index, &mut checkpoint, &mut snapshot, current),
                 pruned
             );
-            assert_eq!(index.is_mmap_v7(), !pruned);
+            // 小规模撤权裁剪走 MmapV7 墓碑快路径：保持零拷贝 mmap 形态，并标记待落盘压缩。
+            assert!(index.is_mmap_v7());
+            assert_eq!(index.should_remmap_after_persist(), pruned);
             let names: Vec<_> = index
                 .iter()
                 .map(|(_, entry)| entry.name.to_string())
@@ -675,7 +680,8 @@ mod tests {
     }
 
     #[test]
-    fn hot_cache_rule_migration_keeps_the_media_bundle_but_drops_its_contents() {
+    fn hot_cache_rule_migration_defers_to_watcher_and_tombstones_media_contents() {
+        let tmp = TempDir::new().unwrap();
         let root = PathBuf::from("/media");
         let current =
             PrimaryScopeSnapshot::from_inputs(&make_test_config(&root), &[root], &[], true);
@@ -689,26 +695,41 @@ mod tests {
         entries[0].is_dir = true;
         entries[0].extension = "musiclibrary".into();
         entries[1].path = "/media/Library.musiclibrary/file_1.txt".into();
-        let mut index = CompactIndex::from_entries(entries).unwrap();
+        let index = CompactIndex::from_entries(entries).unwrap();
+        let cache_path = tmp.path().join("index.cache");
         let original_checkpoint = cache::Checkpoint {
             event_id: 77,
             fingerprint: legacy.fingerprint_fnv1a(),
         };
-        let mut checkpoint = Some(original_checkpoint);
-        let mut saved = Some(legacy);
-        assert!(prepare_hot_cache(
-            &mut index,
+        cache::save_compact_with_snapshot(&index, original_checkpoint, &legacy, &cache_path)
+            .unwrap();
+
+        let (mut loaded, mut checkpoint, mut saved) =
+            cache::load_compact_with_snapshot(&cache_path).unwrap();
+        assert!(loaded.is_mmap_v7());
+        // 纯过滤规则升级不阻塞首屏启动：保持 MmapV7 零拷贝直开并保留旧快照交由 watcher 异步裁剪。
+        assert!(!prepare_hot_cache(
+            &mut loaded,
             &mut checkpoint,
             &mut saved,
             &current
         ));
-        let names: Vec<_> = index
+        assert!(loaded.is_mmap_v7());
+        assert!(!loaded.should_remmap_after_persist());
+        assert_eq!(saved, Some(legacy));
+        assert_eq!(checkpoint, Some(original_checkpoint));
+
+        // 后台 watcher 应用 PruneOnly 时原地打墓碑保留包本身并剔除包内子项。
+        let scope = PrimaryScope::from_snapshot(current.clone());
+        let removed = loaded.retain_paths(|path, is_dir| scope.retains_entry(Path::new(path), is_dir));
+        assert_eq!(removed, 1);
+        assert!(loaded.is_mmap_v7());
+        assert!(loaded.should_remmap_after_persist());
+        let names: Vec<_> = loaded
             .iter()
             .map(|(_, entry)| entry.name.to_string())
             .collect();
         assert_eq!(names, ["Library.musiclibrary"]);
-        assert_eq!(checkpoint, Some(original_checkpoint));
-        assert_eq!(saved, Some(current));
     }
 
     /// v5 时代的单域范围指纹参考实现，用于校验旧缓存认领逻辑的兼容性
@@ -797,11 +818,8 @@ mod tests {
                 assert_eq!(cached_count, 1);
                 assert_eq!(checkpoint.map(|c| c.event_id), Some(77));
                 let saved_snapshot = saved_snapshot.expect("legacy scope was claimed");
-                assert_eq!(saved_snapshot.exclude_globs, ["*.tmp"]);
-                assert_eq!(
-                    saved_snapshot.filter_rules_version,
-                    crate::scope_diff::FILTER_RULES_VERSION
-                );
+                assert!(saved_snapshot.exclude_globs.is_empty());
+                assert_eq!(saved_snapshot.filter_rules_version, 0);
                 assert_eq!(
                     checkpoint.unwrap().fingerprint,
                     saved_snapshot.fingerprint_fnv1a()

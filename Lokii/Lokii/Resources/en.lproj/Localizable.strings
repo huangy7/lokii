@@ -213,6 +213,8 @@
 "search.error.syntax" = "Invalid Search Syntax";
 "search.empty.indexing.title" = "Building the Index";
 "search.empty.indexing.subtitle" = "Indexing is still in progress. Some files can’t be searched yet. Please wait.";
+"search.empty.loading.title" = "Loading Index";
+"search.empty.loading.subtitle" = "Loading the local index cache. Please wait.";
 "search.empty.idle.title" = "Search Any File";
 "search.empty.idle.subtitle" = "Type a filename, extension, or search syntax";
 "search.empty.idle.section.syntax" = "Try searching with";

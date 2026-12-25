@@ -581,6 +581,27 @@ fn diff_primary_scope_with_access_and_home(
     )
 }
 
+/// 判定新快照的有效受保护目录集合是否相对旧快照发生收窄（例如撤回 FDA 或取消某个 TCC 目录授权）。
+pub(crate) fn primary_protection_narrowed(
+    old: &PrimaryScopeSnapshot,
+    new: &PrimaryScopeSnapshot,
+) -> bool {
+    let home = dirs::home_dir();
+    let old_protected = crate::permissions::active_protected_paths_with_home(
+        old.has_fda,
+        &old.granted_protected_dirs,
+        home.as_deref(),
+    );
+    let new_protected = crate::permissions::active_protected_paths_with_home(
+        new.has_fda,
+        &new.granted_protected_dirs,
+        home.as_deref(),
+    );
+    new_protected
+        .iter()
+        .any(|p| !old_protected.iter().any(|op| paths_equal_ci(p, op)))
+}
+
 /// 主索引三分法 Diff（纯词法预览版，不触碰磁盘 `exists()`）。
 pub fn diff_primary_scope_lexical(
     old: &PrimaryScopeSnapshot,

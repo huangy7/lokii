@@ -25,10 +25,18 @@ struct CommandLineToolInstaller {
         self.runPrivilegedShell = runPrivilegedShell
     }
 
+    private func escapeForAppleScript(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
     static func defaultAppleScriptRunner(shellCommand: String) -> PrivilegedOutcome {
         let script = "do shell script \(shellCommand) with administrator privileges"
+        guard let appleScript = NSAppleScript(source: script) else {
+            return .failed(detail: "Failed to initialize AppleScript")
+        }
         var errorInfo: NSDictionary?
-        NSAppleScript(source: script)?.executeAndReturnError(&errorInfo)
+        appleScript.executeAndReturnError(&errorInfo)
         guard let errorInfo else { return .success }
         if (errorInfo[NSAppleScript.errorNumber] as? Int) == -128 {
             return .cancelled
@@ -76,10 +84,6 @@ struct CommandLineToolInstaller {
             try fileManager.createSymbolicLink(atPath: target, withDestinationPath: source)
             return .installed
         } catch {
-            func escapeForAppleScript(_ value: String) -> String {
-                value.replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "\"", with: "\\\"")
-            }
             let escapedSource = escapeForAppleScript(source)
             let escapedTarget = escapeForAppleScript(target)
             let escapedDir = escapeForAppleScript(targetDir.isEmpty ? "/" : targetDir)
@@ -121,7 +125,8 @@ struct CommandLineToolInstaller {
             try fileManager.removeItem(atPath: target)
             return .notInstalled
         } catch {
-            switch runPrivilegedShell("\"rm -f \(target)\"") {
+            let escapedTarget = escapeForAppleScript(target)
+            switch runPrivilegedShell("\"rm -f \" & quoted form of \"\(escapedTarget)\"") {
             case .success:
                 return .notInstalled
             case .cancelled:
