@@ -1,8 +1,11 @@
 use super::*;
+pub(crate) use super::text_match::{map_norm_span_to_orig, map_norm_span_with_graphemes};
 
 /// 计算各关键词在 `name` 或拼音转写中的字节区间，供前端高亮。
 /// 非 ASCII 文件名禁止直接复用原始字节切片索引，避免在 NFD 组合字符中间撕裂或遗漏，
 /// 统一经 Unicode NFC/繁简归一化串定位后通过 `map_norm_span_to_orig` 按组合字符簇反投回原始字节边界。
+/// 当前实现保留每关键词“原始大小写优先、否则折叠”的首个命中及拼音回退，
+/// 与 `text_match::find_needle_spans` 的全量折叠区间语义不同，故仅共享区间映射。
 pub(crate) fn find_positions<'a>(
     name: &str,
     name_lower: &str,
@@ -65,88 +68,6 @@ pub(crate) fn find_positions<'a>(
     positions.sort_by_key(|&(s, e)| (s, e));
     positions.dedup();
     positions
-}
-
-/// 将归一化或大小写折叠后字符串中的字节区间，按 UAX #29 扩展组合字符簇（grapheme cluster）
-/// 反投影为原字符串的安全 UTF-8 字节区间。
-///
-/// 仅当原串与目标串均为纯 ASCII 且长度相同时直接复用字节坐标；
-/// 任何非 ASCII 文本（如 `İ` -> `i\u{0307}`、NFD `e\u{0301}` -> `é`、Hangul Jamo -> 音节块）
-/// 都会映射到完整覆盖重叠字符簇的原串字节范围，绝不在组合附加符号中间截断。
-pub(crate) fn map_norm_span_to_orig(
-    orig: &str,
-    norm: &str,
-    norm_start: usize,
-    norm_end: usize,
-) -> Option<(usize, usize)> {
-    if norm_start >= norm_end || norm_end > norm.len() {
-        return None;
-    }
-    if orig.is_ascii() && norm.is_ascii() && orig.len() == norm.len() {
-        return Some((norm_start, norm_end));
-    }
-
-    use unicode_segmentation::UnicodeSegmentation;
-    let orig_graphemes: Vec<(usize, &str)> = orig.grapheme_indices(true).collect();
-    let norm_graphemes: Vec<(usize, &str)> = norm.grapheme_indices(true).collect();
-
-    if orig_graphemes.len() == norm_graphemes.len() {
-        let mut mapped_start = None;
-        let mut mapped_end = 0usize;
-        for ((og_start, og), (ng_start, ng)) in orig_graphemes.iter().zip(norm_graphemes.iter()) {
-            let ng_end = ng_start + ng.len();
-            if ng_end > norm_start && *ng_start < norm_end {
-                if mapped_start.is_none() {
-                    mapped_start = Some(*og_start);
-                }
-                mapped_end = og_start + og.len();
-            }
-        }
-        return mapped_start.map(|s| (s, mapped_end));
-    }
-
-    // 当极少数 Unicode 大写字符折叠后裂变为多个基本字母簇（如 'ẞ' -> "ss"）时，按每簇折叠长度步进投影
-    map_norm_span_with_graphemes(&orig_graphemes, norm, norm_start, norm_end)
-}
-
-/// 复用已切分的 `orig_graphemes` 将归一化/折叠串字节区间按字符簇步进投影回原串，
-/// 避免批量高亮映射（如 `fuzzy` 逐索引投影）在循环内重复分配字素簇数组。
-pub(crate) fn map_norm_span_with_graphemes(
-    orig_graphemes: &[(usize, &str)],
-    norm: &str,
-    norm_start: usize,
-    norm_end: usize,
-) -> Option<(usize, usize)> {
-    if norm_start >= norm_end || norm_end > norm.len() {
-        return None;
-    }
-    let mut mapped_start = None;
-    let mut mapped_end = 0usize;
-    let mut norm_cursor = 0usize;
-    for &(og_start, og) in orig_graphemes {
-        let adv = if norm[norm_cursor..].starts_with(og) {
-            og.len()
-        } else {
-            let folded = crate::cjk::fold_cow(og);
-            if norm[norm_cursor..].starts_with(folded.as_ref()) {
-                folded.len()
-            } else {
-                crate::cjk::normalize_nfc_cow(og).len()
-            }
-        };
-        let seg_end = (norm_cursor + adv).min(norm.len());
-        if seg_end > norm_start && norm_cursor < norm_end {
-            if mapped_start.is_none() {
-                mapped_start = Some(og_start);
-            }
-            mapped_end = og_start + og.len();
-        }
-        norm_cursor = seg_end;
-        if norm_cursor >= norm_end && mapped_start.is_some() {
-            break;
-        }
-    }
-    mapped_start.map(|s| (s, mapped_end))
 }
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};

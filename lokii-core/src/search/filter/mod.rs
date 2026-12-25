@@ -6,6 +6,7 @@ use crate::compact_index::{CompactIndex, CompactRecord, EntryView};
 mod compile;
 mod parse;
 mod tokenize;
+mod ui_analysis;
 
 #[cfg(test)]
 mod tests;
@@ -13,9 +14,14 @@ mod tests;
 pub use compile::CompiledRecordFilter;
 pub use parse::{is_dotfile_query, parse_query_filter, parse_query_structured};
 pub(crate) use parse::{parse_modified_token, parse_size_bytes};
-pub use tokenize::{sanitize_path_fragment, sanitize_path_input, tokenize_query};
+pub use tokenize::{
+    sanitize_diagnostic_input, sanitize_path_fragment, sanitize_path_input, tokenize_query,
+};
 pub(crate) use tokenize::{find_closing_quote, path_matches_excluded_subpath, text_contains_excluded_term};
 use tokenize::normalize_exclude_path_pattern;
+pub use ui_analysis::{
+    analyze_query_for_ui, FilterHighlightSpan, ModifiedTimePreset, QueryAnalysis,
+};
 
 /// 将用户或过滤规则中的扩展名规范化为 NFC 小写形态。
 /// 纯 ASCII 仅做 ASCII 小写化，非 ASCII 经 Unicode NFC 与大小写折叠消除 NFD/NFC 差异。

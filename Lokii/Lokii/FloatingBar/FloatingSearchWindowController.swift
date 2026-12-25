@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 
 /// 无标题栏、空输入自动收折、液态玻璃质感、用完即走的悬浮快速搜索条控制器
 final class FloatingSearchWindowController: NSWindowController {
-    private let engine: SearchEngine
+    let engine: SearchEngine
     let positionStore = FloatingBarPositionStore.shared
 
     var onRequestSwitchToStandardWindow: ((SearchHandoffState) -> Void)?
@@ -17,69 +17,67 @@ final class FloatingSearchWindowController: NSWindowController {
     var results: [FfiSearchResult] = []
     /// 检索意图、防抖与代际淘汰统一由检索会话持有，本悬浮条只负责渲染
     let session: SearchSession
-    private var hasAppliedFilterSyntaxHighlighting = false
-    private var isIndexingActive: Bool = false
-    private var indexStatusCancellable: AnyCancellable?
-    private var expansionState: FloatingSearchBarLayout.ExpansionState = .collapsed
+    var hasAppliedFilterSyntaxHighlighting = false
+    var isIndexingActive: Bool = false
+    var indexStatusCancellable: AnyCancellable?
+    var expansionState: FloatingSearchBarLayout.ExpansionState = .collapsed
 
     var shouldRememberWindowPosition = false
     var isApplyingProgrammaticFrame = false
 
-    private var hideAnimationToken: UInt64 = 0
-    private var temporaryStatusWorkItem: DispatchWorkItem?
-    private var isLiveScrolling = false
-    private var isSnappingScroll = false
-    private var scrollSnapWorkItem: DispatchWorkItem?
+    var hideAnimationToken: UInt64 = 0
+    var temporaryStatusWorkItem: DispatchWorkItem?
+    var isLiveScrolling = false
+    var isSnappingScroll = false
+    var scrollSnapWorkItem: DispatchWorkItem?
 
     // MARK: - Glass Surface & Views
-    private let glassHostView = NSView()
-    private let contentContainer = NSView()
-    private let reduceTransparencyBackingView = FloatingBarReduceTransparencyBackingView()
-    private var glassEffectViewRef: AnyObject?
-    private var fallbackEffectView: NSVisualEffectView?
-    private var fallbackSpecularRimView: FloatingBarSpecularRimView?
+    let glassHostView = NSView()
+    let contentContainer = NSView()
+    let reduceTransparencyBackingView = FloatingBarReduceTransparencyBackingView()
+    var glassEffectViewRef: AnyObject?
+    var fallbackEffectView: NSVisualEffectView?
+    var fallbackSpecularRimView: FloatingBarSpecularRimView?
 
     let inputBarContainer = NSView()
-    private let searchIconButton = NSButton()
-    private let indexingSpinner = NSProgressIndicator()
+    let searchIconButton = NSButton()
+    let indexingSpinner = NSProgressIndicator()
     var searchField: NSSearchField!
-    private let selectedPreviewIconButton = NSButton()
-    private var selectedPreviewPath: String?
+    let selectedPreviewIconButton = NSButton()
+    var selectedPreviewPath: String?
     let clearButton = NSButton()
-    private let caseSensitivityButton = CaseSensitivityButton()
-    private let fuzzyModeButton = FuzzyModeButton()
-    private let regexModeButton = RegexModeButton()
-    private let matchPathButton = MatchPathButton()
-    private let modeDivider = NSBox()
-    private let filterButton = FilterTriggerButton()
-    private let expandWindowButton = NSButton()
-    private let filterCoordinator = FilterQuerySyncCoordinator()
+    let caseSensitivityButton = CaseSensitivityButton()
+    let fuzzyModeButton = FuzzyModeButton()
+    let regexModeButton = RegexModeButton()
+    let matchPathButton = MatchPathButton()
+    let modeDivider = NSBox()
+    let filterButton = FilterTriggerButton()
+    let expandWindowButton = NSButton()
+    let filterCoordinator = FilterQuerySyncCoordinator()
     let recentSearchDropdownController = RecentSearchDropdownController()
-    private var isFilterBarExpanded = false
-    private var needsSearchRefreshOnShow = false
+    var isFilterBarExpanded = false
+    var needsSearchRefreshOnShow = false
 
-    private let topDivider = FloatingBarHairlineDividerView()
-    private let inlineFilterBar = FloatingInlineFilterBarView()
-    private let bodyContainer = NSView()
-    private let tableScrollView = NSScrollView()
+    let topDivider = FloatingBarHairlineDividerView()
+    let inlineFilterBar = FloatingInlineFilterBarView()
+    let bodyContainer = NSView()
+    let tableScrollView = NSScrollView()
     let tableView = FloatingResultsTableView()
-    private let emptyStateView = FloatingGlassEmptyStateView()
+    let emptyStateView = FloatingGlassEmptyStateView()
     var emptyStateViewForTesting: FloatingGlassEmptyStateView { emptyStateView }
 
-    private var topDividerHeightConstraint: NSLayoutConstraint!
-    private var inlineFilterBarHeightConstraint: NSLayoutConstraint!
-    private var bodyTopConstraint: NSLayoutConstraint!
-    private var bodyBottomConstraint: NSLayoutConstraint!
+    var topDividerHeightConstraint: NSLayoutConstraint!
+    var inlineFilterBarHeightConstraint: NSLayoutConstraint!
+    var bodyTopConstraint: NSLayoutConstraint!
+    var bodyBottomConstraint: NSLayoutConstraint!
 
-    private let transientToastView = NSView()
-    private let transientToastLabel = NSTextField(labelWithString: "")
+    let transientToastView = NSView()
+    let transientToastLabel = NSTextField(labelWithString: "")
 
-    // MARK: - Icon Cache
-    private var typeIconCache: [String: NSImage] = [:]
-    private let iconCache = NSCache<NSString, NSImage>()
-    private let iconLoadQueue = DispatchQueue(label: "com.lokii.floatingBar.iconLoad", qos: .utility)
+    // MARK: - Icon Cache (shared with main results list)
+    let iconResolver = FileIconResolver.shared
 
-    private var volumeStatusCancellable: AnyCancellable?
+    var volumeStatusCancellable: AnyCancellable?
 
     init(engine: SearchEngine) {
         self.engine = engine
@@ -109,7 +107,6 @@ final class FloatingSearchWindowController: NSWindowController {
         panel.onCommandT = { [weak self] in self?.openSelectedInTerminalAndDismiss() }
         panel.onQuickLookShortcut = { [weak self] in self?.toggleQuickLook() }
 
-        iconCache.countLimit = 256
         reloadWindowBehavior()
         setupUI()
         setupContextMenu()
@@ -265,7 +262,7 @@ final class FloatingSearchWindowController: NSWindowController {
         panel.invalidateShadow()
     }
 
-    private func applyProgrammaticFrame(_ frame: NSRect, display: Bool, animate: Bool) {
+    func applyProgrammaticFrame(_ frame: NSRect, display: Bool, animate: Bool) {
         guard let panel = window else { return }
         isApplyingProgrammaticFrame = true
         defer { isApplyingProgrammaticFrame = false }
@@ -273,12 +270,12 @@ final class FloatingSearchWindowController: NSWindowController {
         panel.setFrame(frame, display: display, animate: shouldAnimate)
     }
 
-    private func reloadWindowBehavior() {
+    func reloadWindowBehavior() {
         shouldRememberWindowPosition = engine.getConfig()?.window.rememberPosition ?? false
     }
 
     /// 用完即走收起：归档有效历史检索词，清空输入框与结果并重置回 58pt 单行收折态
-    private func dismissAfterAction() {
+    func dismissAfterAction() {
         recordCurrentSearchQueryIfNeeded()
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
@@ -290,7 +287,7 @@ final class FloatingSearchWindowController: NSWindowController {
         resetToCollapsedIdleState(animate: false)
     }
 
-    private func resetToCollapsedIdleState(animate: Bool) {
+    func resetToCollapsedIdleState(animate: Bool) {
         needsSearchRefreshOnShow = false
         session.invalidate()
         scrollSnapWorkItem?.cancel()
@@ -350,7 +347,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - UI Setup
 
-    private func setupUI() {
+    func setupUI() {
         guard let panel = window else { return }
 
         // 使用纯透明、连续圆角裁剪的宿主视图包裹原生玻璃视图，裁除激活态玻璃着色器溢出的四角微弱通道，同时完整保留外层窗口阴影
@@ -429,7 +426,7 @@ final class FloatingSearchWindowController: NSWindowController {
         updateControlVisualOpacity()
     }
 
-    private func setupInputBar() {
+    func setupInputBar() {
         inputBarContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(inputBarContainer)
 
@@ -620,12 +617,12 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    private func setupDividers() {
+    func setupDividers() {
         topDivider.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(topDivider)
     }
 
-    private func setupBodyContainer() {
+    func setupBodyContainer() {
         inlineFilterBar.translatesAutoresizingMaskIntoConstraints = false
         inlineFilterBar.isHidden = true
         contentContainer.addSubview(inlineFilterBar)
@@ -706,7 +703,7 @@ final class FloatingSearchWindowController: NSWindowController {
         ])
     }
 
-    private func setupTransientToast() {
+    func setupTransientToast() {
         transientToastView.translatesAutoresizingMaskIntoConstraints = false
         transientToastView.wantsLayer = true
         transientToastView.layer?.cornerRadius = 11
@@ -735,7 +732,7 @@ final class FloatingSearchWindowController: NSWindowController {
         ])
     }
 
-    private func updateControlVisualOpacity() {
+    func updateControlVisualOpacity() {
         caseSensitivityButton.alphaValue = (caseSensitivityButton.visualState == .inactive) ? 0.72 : 1.0
         fuzzyModeButton.alphaValue = (fuzzyModeButton.visualState == .inactive) ? 0.72 : 1.0
         regexModeButton.alphaValue = (regexModeButton.visualState == .inactive) ? 0.72 : 1.0
@@ -744,7 +741,7 @@ final class FloatingSearchWindowController: NSWindowController {
         expandWindowButton.alphaValue = 0.72
     }
 
-    private func setupContextMenu() {
+    func setupContextMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = true
         menu.addItem(makeCtxItem(key: "search.ctx.open", action: #selector(contextOpenItem), keyEquivalent: ""))
@@ -759,7 +756,7 @@ final class FloatingSearchWindowController: NSWindowController {
         tableView.rowContextMenu = menu
     }
 
-    private func makeCtxItem(key: String, action: Selector, keyEquivalent: String) -> NSMenuItem {
+    func makeCtxItem(key: String, action: Selector, keyEquivalent: String) -> NSMenuItem {
         let item = NSMenuItem(localizedKey: key, action: action, keyEquivalent: keyEquivalent)
         item.target = self
         return item
@@ -767,7 +764,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Expansion, Glass Morphing & Frame Transitions
 
-    private func updateGlassCornerRadius(for state: FloatingSearchBarLayout.ExpansionState) {
+    func updateGlassCornerRadius(for state: FloatingSearchBarLayout.ExpansionState) {
         let radius = FloatingSearchBarLayout.cornerRadius(for: state, filterBarExpanded: isFilterBarExpanded)
         glassHostView.layer?.cornerRadius = radius
         contentContainer.layer?.cornerRadius = radius
@@ -779,7 +776,7 @@ final class FloatingSearchWindowController: NSWindowController {
         fallbackSpecularRimView?.cornerRadius = radius
     }
 
-    private func applyExpansionState(_ newState: FloatingSearchBarLayout.ExpansionState, animate: Bool) {
+    func applyExpansionState(_ newState: FloatingSearchBarLayout.ExpansionState, animate: Bool) {
         expansionState = newState
         let hasBody = (newState != .collapsed)
         let showTopDivider = hasBody || isFilterBarExpanded
@@ -853,18 +850,18 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Scroll Row Snapping
 
-    @objc private func onWillStartLiveScroll(_ note: Notification) {
+    @objc func onWillStartLiveScroll(_ note: Notification) {
         isLiveScrolling = true
         scrollSnapWorkItem?.cancel()
         scrollSnapWorkItem = nil
     }
 
-    @objc private func onDidEndLiveScroll(_ note: Notification) {
+    @objc func onDidEndLiveScroll(_ note: Notification) {
         isLiveScrolling = false
         snapScrollToRowBoundary(animated: true)
     }
 
-    @objc private func onScrollClipBoundsChanged(_ note: Notification) {
+    @objc func onScrollClipBoundsChanged(_ note: Notification) {
         guard !isLiveScrolling, !isSnappingScroll, results.count > 0 else { return }
         scrollSnapWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
@@ -911,7 +908,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     // MARK: - Notifications & Localization
 
-    private func setupNotifications() {
+    func setupNotifications() {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(refreshLocalization), name: L10n.languageChangedNotification, object: nil)
         indexStatusCancellable = engine.indexStatus.effects
@@ -933,11 +930,11 @@ final class FloatingSearchWindowController: NSWindowController {
         )
     }
 
-    @objc private func onAccessibilityDisplayOptionsChanged() {
+    @objc func onAccessibilityDisplayOptionsChanged() {
         reduceTransparencyBackingView.needsDisplay = true
     }
 
-    @objc private func onConfigReloaded() {
+    @objc func onConfigReloaded() {
         reloadWindowBehavior()
         if !shouldRememberWindowPosition {
             positionStore.clearTopLeft()
@@ -958,7 +955,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    @objc private func refreshLocalization() {
+    @objc func refreshLocalization() {
         FloatingSearchResultCellView.clearLocalizationCaches()
         searchField.placeholderString = L("floatingBar.placeholder")
         searchIconButton.toolTip = L("search.history.title")
@@ -977,7 +974,7 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     /// 悬浮条只以检索图标位的转圈指示后台建库 / 重建，阶段结束后按当前输入刷新结果
-    private func render(_ effect: IndexStatusEffect) {
+    func render(_ effect: IndexStatusEffect) {
         switch effect {
         case .startup, .rebuildStarted, .progress:
             isIndexingActive = true
@@ -997,11 +994,11 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    @objc private func onVolumeStatusesChanged() {
+    @objc func onVolumeStatusesChanged() {
         refreshVisibleRowsAfterVolumeChange()
     }
 
-    private func refreshVisibleRowsAfterVolumeChange() {
+    func refreshVisibleRowsAfterVolumeChange() {
         let query = searchField.stringValue
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             performSearch(query: query)
@@ -1010,7 +1007,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    private func updateIndexingSpinner() {
+    func updateIndexingSpinner() {
         searchIconButton.isHidden = isIndexingActive
         indexingSpinner.isHidden = !isIndexingActive
         if isIndexingActive {
@@ -1020,688 +1017,4 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    // MARK: - Search Execution
-
-    @objc func searchChanged() {
-        let fieldEditor = searchField.currentEditor() as? NSTextView
-        if fieldEditor?.hasMarkedText() != true,
-           filterCoordinator.flushPendingStateIfNeeded(searchField: searchField, performSearch: { [weak self] newQuery in
-               guard let self else { return }
-               self.session.adoptQuery(newQuery)
-               self.clearButton.isHidden = newQuery.isEmpty
-               self.updateFilterButtonState(forQuery: newQuery)
-               self.applyQuerySyntaxHighlighting()
-               self.evaluateQueryAndSearch(query: newQuery)
-           }) {
-            return
-        }
-        let query = searchField.stringValue
-        clearButton.isHidden = query.isEmpty
-        if fieldEditor?.hasMarkedText() != true && filterCoordinator.pendingState == nil {
-            filterCoordinator.updateUIFromQuery(query: query) { [weak self] state in
-                self?.inlineFilterBar.update(state: state)
-                self?.updateFilterButton(state: state)
-            }
-        } else {
-            updateFilterButtonState(forQuery: query)
-        }
-        guard session.noteQuery(query) else { return }
-        evaluateQueryAndSearch(query: query)
-    }
-
-    func evaluateQueryAndSearch(query: String) {
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            session.invalidate()
-            results = []
-            updateCaseSensitivityButtonState()
-            updateRegexModeButtonState()
-            updateMatchPathButtonState()
-            tableView.reloadData()
-            applyExpansionState(.collapsed, animate: true)
-            return
-        }
-
-        performSearch(query: query, debounce: true)
-    }
-
-    private func performSearch(query: String, debounce: Bool = false) {
-        needsSearchRefreshOnShow = false
-        session.run(session.request(for: query), debounce: debounce) { [weak self] response in
-            guard let self else { return }
-            self.results = response.results
-            self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
-            self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
-            self.updateMatchPathButtonState()
-            self.tableView.reloadData()
-
-            if response.results.isEmpty {
-                self.configureMessageView(for: response)
-                self.applyExpansionState(.message, animate: true)
-            } else {
-                self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                self.tableView.scrollRowToVisible(0)
-                self.updateSelectedPreviewBadge(for: response.results.first)
-                self.applyExpansionState(.results(count: response.results.count), animate: true)
-            }
-            if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-                QLPreviewPanel.shared().reloadData()
-            }
-        }
-    }
-
-    func updateSelectedPreviewBadge(for result: FfiSearchResult?) {
-        guard let result else {
-            selectedPreviewPath = nil
-            selectedPreviewIconButton.image = nil
-            selectedPreviewIconButton.isHidden = true
-            return
-        }
-        let offline = isResultOffline(result)
-        selectedPreviewPath = result.path
-        selectedPreviewIconButton.image = iconForFile(
-            at: result.path,
-            isDir: result.isDir,
-            isOffline: offline,
-            fileExtension: result.extension
-        )
-        selectedPreviewIconButton.alphaValue = offline ? 0.55 : 1.0
-        selectedPreviewIconButton.toolTip = result.name
-        selectedPreviewIconButton.isHidden = false
-
-        guard !offline,
-              !engine.isPathOffline(result.path),
-              !SettingsPathStatusResolver.isUnderVolumesNamespace(result.path),
-              SearchResultsViewController.needsCustomBundleIcon(path: result.path),
-              iconCache.object(forKey: result.path as NSString) == nil else {
-            return
-        }
-        let targetPath = result.path
-        iconLoadQueue.async { [weak self] in
-            let loaded = NSWorkspace.shared.icon(forFile: targetPath)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.iconCache.setObject(loaded, forKey: targetPath as NSString)
-                if self.selectedPreviewPath == targetPath {
-                    self.selectedPreviewIconButton.image = loaded
-                }
-            }
-        }
-    }
-
-    func configureMessageView(for response: FfiSearchResponse) {
-        if let error = response.error {
-            emptyStateView.apply(.init(
-                symbolName: "exclamationmark.triangle",
-                title: L("search.error.syntax"),
-                subtitle: error,
-                actionTitle: nil,
-                onAction: nil
-            ))
-            return
-        }
-
-        if let hint = response.hint {
-            emptyStateView.apply(.init(
-                symbolName: "folder.badge.minus",
-                title: L("search.empty.excluded.title"),
-                subtitle: "\(L("search.empty.excluded.tag")): \(hint)",
-                actionTitle: L("search.empty.manageRules"),
-                onAction: { [weak self] in
-                    guard let self else { return }
-                    let pathHint = SearchSession.diagnosticPathCandidate(from: self.searchField.stringValue)
-                    self.hideWindow(animated: false)
-                    self.onOpenIndexPreferences?(pathHint)
-                }
-            ))
-            return
-        }
-
-        if isIndexingActive && !engine.stats.isReady {
-            emptyStateView.apply(.init(
-                symbolName: "magnifyingglass",
-                title: L("search.buildingIndex"),
-                subtitle: L("search.scanningFiles"),
-                actionTitle: nil,
-                onAction: nil
-            ))
-            return
-        }
-
-        let currentFilterState = FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue).state
-        if !currentFilterState.isUnconstrained {
-            emptyStateView.apply(.init(
-                symbolName: "magnifyingglass",
-                title: L("floatingBar.noMatches"),
-                subtitle: L("floatingBar.noMatches.filteredHint"),
-                actionTitle: L("floatingBar.clearFilters"),
-                onAction: { [weak self] in
-                    self?.inlineFilterBar.clearAllFilters()
-                    self?.focusSearchField()
-                }
-            ))
-            return
-        }
-
-        let rawQuery = searchField.stringValue
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isMultiWord = trimmed.split(whereSeparator: \.isWhitespace).count >= 2
-
-        if session.mode == .fuzzy {
-            emptyStateView.apply(.init(
-                symbolName: "magnifyingglass",
-                title: L("floatingBar.noMatches"),
-                subtitle: L("floatingBar.noMatches.genericHint"),
-                actionTitle: L("floatingBar.enableMatchPath"),
-                onAction: { [weak self] in
-                    self?.enableMatchPathFromEmptyState()
-                    self?.focusSearchField()
-                }
-            ))
-            return
-        }
-
-        if session.matchPath {
-            emptyStateView.apply(.init(
-                symbolName: "magnifyingglass",
-                title: L("floatingBar.noMatches"),
-                subtitle: L("floatingBar.noMatches.pathHint"),
-                actionTitle: L("floatingBar.enableFuzzy"),
-                onAction: { [weak self] in
-                    self?.toggleMode(.fuzzy)
-                    self?.focusSearchField()
-                }
-            ))
-            return
-        }
-
-        if isMultiWord {
-            emptyStateView.apply(.init(
-                symbolName: "magnifyingglass",
-                title: L("floatingBar.noMatches"),
-                subtitle: L("floatingBar.noMatches.multiWordHint"),
-                actionTitle: L("floatingBar.enableMatchPath"),
-                onAction: { [weak self] in
-                    self?.enableMatchPathFromEmptyState()
-                    self?.focusSearchField()
-                },
-                secondaryActionTitle: L("floatingBar.enableFuzzy"),
-                onSecondaryAction: { [weak self] in
-                    self?.toggleMode(.fuzzy)
-                    self?.focusSearchField()
-                }
-            ))
-            return
-        }
-
-        emptyStateView.apply(.init(
-            symbolName: "magnifyingglass",
-            title: L("floatingBar.noMatches"),
-            subtitle: L("floatingBar.noMatches.fuzzyHint"),
-            actionTitle: L("floatingBar.enableFuzzy"),
-            onAction: { [weak self] in
-                self?.toggleMode(.fuzzy)
-                self?.focusSearchField()
-            },
-            secondaryActionTitle: L("floatingBar.enableMatchPath"),
-            onSecondaryAction: { [weak self] in
-                self?.enableMatchPathFromEmptyState()
-                self?.focusSearchField()
-            }
-        ))
-    }
-
-    private func showTransientNotice(_ message: String) {
-        temporaryStatusWorkItem?.cancel()
-        transientToastLabel.stringValue = message
-        transientToastView.isHidden = false
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.14
-            transientToastView.animator().alphaValue = 1.0
-        }
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.18
-                self.transientToastView.animator().alphaValue = 0.0
-            }, completionHandler: {
-                self.transientToastView.isHidden = true
-            })
-        }
-        temporaryStatusWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
-    }
-
-    // MARK: - Actions & Keyboard Control
-
-    @objc private func clearButtonClicked() {
-        resetToCollapsedIdleState(animate: true)
-        focusSearchField()
-    }
-
-    @objc private func selectedPreviewClicked() {
-        openSelectedAndDismiss()
-    }
-
-    @objc private func tableViewDoubleClicked() {
-        let clickedRow = tableView.clickedRow
-        if clickedRow >= 0, clickedRow < results.count {
-            tableView.selectRowIndexes(IndexSet(integer: clickedRow), byExtendingSelection: false)
-        }
-        openSelectedAndDismiss()
-    }
-
-    var currentSelectedResult: FfiSearchResult? {
-        let row = tableView.selectedRow
-        guard row >= 0, row < results.count else { return nil }
-        return results[row]
-    }
-
-    func isResultOffline(_ result: FfiSearchResult) -> Bool {
-        result.isOffline || engine.isPathOffline(result.path)
-    }
-
-    func openSelectedAndDismiss() {
-        guard let item = currentSelectedResult else { return }
-        if isResultOffline(item) {
-            showTransientNotice(L("search.offline.actionBlocked"))
-            return
-        }
-        engine.openFileAsync(path: item.path) { [weak self] outcome in
-            guard let self, !outcome.succeeded else { return }
-            let message = outcome.errorMessage ?? L("search.offline.actionBlocked")
-            self.showTransientNotice(message)
-        }
-        dismissAfterAction()
-    }
-
-    func revealSelectedAndDismiss() {
-        guard let item = currentSelectedResult else { return }
-        if isResultOffline(item) {
-            showTransientNotice(L("search.offline.actionBlocked"))
-            return
-        }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
-        dismissAfterAction()
-    }
-
-    private func copySelectedPathAndDismiss() {
-        guard let item = currentSelectedResult else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(item.path, forType: .string)
-        dismissAfterAction()
-    }
-
-    private func openSelectedInTerminalAndDismiss() {
-        guard let item = currentSelectedResult else { return }
-        if isResultOffline(item) {
-            showTransientNotice(L("search.offline.actionBlocked"))
-            return
-        }
-        TerminalLauncher.openBatch(
-            at: [URL(fileURLWithPath: item.path)],
-            preferredIdentifier: engine.getConfig()?.general.terminalBundleId
-        )
-        dismissAfterAction()
-    }
-
-    private func toggleQuickLook() {
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
-            return
-        }
-        guard let item = currentSelectedResult else { return }
-        if isResultOffline(item) {
-            showTransientNotice(L("search.offline.actionBlocked"))
-            return
-        }
-        let panel = QLPreviewPanel.shared()
-        panel?.makeKeyAndOrderFront(nil)
-        panel?.reloadData()
-    }
-
-    // MARK: - Context Menu Actions
-
-    @objc func contextOpenItem() { openSelectedAndDismiss() }
-    @objc func contextRevealItem() { revealSelectedAndDismiss() }
-    @objc func contextOpenInTerminal() { openSelectedInTerminalAndDismiss() }
-    @objc func contextQuickLook() { toggleQuickLook() }
-    @objc func contextCopyPath() { copySelectedPathAndDismiss() }
-
-    @objc func contextCopyName() {
-        guard let item = currentSelectedResult else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(item.name, forType: .string)
-        dismissAfterAction()
-    }
-
-    // MARK: - Mode Toggles & Filter Popover
-
-    @objc private func caseSensitivityButtonClicked() {
-        session.cycleCaseSensitivity()
-        updateCaseSensitivityButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
-
-    func updateCaseSensitivityButtonState(responseCaseSensitive: Bool? = nil) {
-        caseSensitivityButton.visualState = session.caseIndicator(
-            query: searchField?.stringValue ?? "",
-            responseCaseSensitive: responseCaseSensitive
-        )
-        updateControlVisualOpacity()
-    }
-
-    @objc private func fuzzyModeButtonClicked() { toggleMode(.fuzzy) }
-    @objc private func regexModeButtonClicked() { toggleMode(.regex) }
-
-    private func toggleMode(_ mode: FfiSearchMode) {
-        session.toggleMode(mode)
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
-
-    private func updateFuzzyModeButtonState() {
-        fuzzyModeButton.visualState = session.fuzzyIndicator
-        updateControlVisualOpacity()
-    }
-
-    func updateRegexModeButtonState(effectiveMode: FfiSearchMode? = nil) {
-        regexModeButton.visualState = session.regexIndicator(
-            query: searchField?.stringValue ?? "",
-            effectiveMode: effectiveMode
-        )
-        updateControlVisualOpacity()
-    }
-
-    @objc private func matchPathButtonClicked() { toggleMatchPath() }
-
-    @objc func toggleMatchPath() {
-        session.toggleMatchPath()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
-
-    private func enableMatchPathFromEmptyState() {
-        session.enableMatchPathForSearch()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
-
-    var isMatchPathEffectivelyActive: Bool {
-        session.matchPath && session.mode != .fuzzy
-    }
-
-    func toggleMatchPathFromExternalMenu() {
-        session.toggleMatchPath()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        if window?.isVisible == true {
-            needsSearchRefreshOnShow = false
-            performSearch(query: query)
-        } else {
-            needsSearchRefreshOnShow = true
-        }
-    }
-
-    @objc private func onMatchPathDidChange(_ notification: Notification) {
-        guard notification.object as AnyObject !== session else { return }
-        let prevMode = session.mode
-        let changed = session.syncMatchPathFromStore()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        guard (changed || prevMode != session.mode),
-              (session.mode != .fuzzy || prevMode == .fuzzy) else {
-            return
-        }
-        let query = searchField.stringValue
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        if window?.isVisible == true {
-            needsSearchRefreshOnShow = false
-            performSearch(query: query)
-        } else {
-            needsSearchRefreshOnShow = true
-        }
-    }
-
-    func updateMatchPathButtonState() {
-        matchPathButton.visualState = session.matchPathIndicator(
-            query: searchField?.stringValue ?? ""
-        )
-        updateControlVisualOpacity()
-    }
-
-    @objc private func filterButtonClicked() {
-        toggleFilterBar()
-    }
-
-    private func toggleFilterBar() {
-        isFilterBarExpanded.toggle()
-        if isFilterBarExpanded {
-            let state = FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue).state
-            inlineFilterBar.update(state: state)
-        }
-        applyExpansionState(expansionState, animate: true)
-        focusSearchField()
-    }
-
-    private func updateFilterButtonState(forQuery query: String) {
-        let (_, state) = FilterQuerySyncCoordinator.deserialize(query: query)
-        updateFilterButton(state: state)
-    }
-
-    private func updateFilterButton(state: FilterState) {
-        let count = state.activeCount
-        filterButton.activeCount = count
-        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        filterButton.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: L("filter.title"))?
-            .withSymbolConfiguration(config)
-        if count > 0 {
-            filterButton.title = "\(count)"
-            filterButton.contentTintColor = .controlAccentColor
-            filterButton.state = .on
-            let template = L("filter.button.tooltip.active")
-            filterButton.toolTip = template == "filter.button.tooltip.active"
-                ? "\(L("filter.title")): \(count) (⌥F)"
-                : String(format: template, count)
-        } else {
-            filterButton.title = ""
-            filterButton.contentTintColor = .secondaryLabelColor
-            filterButton.state = .off
-            let tooltip = L("filter.button.tooltip")
-            filterButton.toolTip = tooltip == "filter.button.tooltip"
-                ? "\(L("filter.title")) (⌥F)"
-                : tooltip
-        }
-        filterButton.needsDisplay = true
-        updateControlVisualOpacity()
-    }
-
-    // MARK: - Recent Searches Dropdown
-
-    @objc private func toggleRecentSearchesDropdown(_ sender: NSButton) {
-        recentSearchDropdownController.toggle(
-            relativeTo: inputBarContainer,
-            horizontalInset: 10,
-            entries: session.history.entries
-        )
-    }
-
-    private func selectRecentSearch(_ query: String) {
-        searchField.stringValue = query
-        session.adoptQuery(query)
-        clearButton.isHidden = query.isEmpty
-        applyQuerySyntaxHighlighting()
-        updateCaseSensitivityButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        focusSearchField()
-        evaluateQueryAndSearch(query: query)
-    }
-
-    private func removeRecentSearch(_ query: String) {
-        session.history.remove(query)
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.update(entries: session.history.entries)
-        }
-    }
-
-    private func clearRecentSearches() {
-        session.history.clear()
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.update(entries: [])
-        }
-    }
-
-    func recordCurrentSearchQueryIfNeeded() {
-        guard session.history.record(searchField.stringValue, hasResults: !results.isEmpty) else { return }
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.update(entries: session.history.entries)
-        }
-    }
-
-    // MARK: - Syntax Highlighting & Escape / Focus
-
-    func applyQuerySyntaxHighlighting() {
-        guard let fieldEditor = searchField.currentEditor() as? NSTextView,
-              !fieldEditor.hasMarkedText(),
-              let storage = fieldEditor.textStorage else {
-            return
-        }
-        let query = fieldEditor.string
-        let hasFilterSyntax = FilterQuerySyncCoordinator.containsFilterSyntax(query)
-        if !hasFilterSyntax && !hasAppliedFilterSyntaxHighlighting {
-            return
-        }
-        PillLayoutManager.ensureInstalled(on: fieldEditor)
-        let baseFont = searchField.font ?? .systemFont(ofSize: 20)
-        let formatted = FilterQuerySyncCoordinator.formatQuerySyntax(query, baseFont: baseFont)
-        hasAppliedFilterSyntaxHighlighting = hasFilterSyntax
-        guard formatted.length == storage.length else { return }
-        let fullRange = NSRange(location: 0, length: storage.length)
-        let savedRange = fieldEditor.selectedRange
-        storage.beginEditing()
-        formatted.enumerateAttributes(in: fullRange) { attributes, range, _ in
-            storage.setAttributes(attributes, range: range)
-        }
-        storage.endEditing()
-        fieldEditor.selectedRange = savedRange
-        fieldEditor.typingAttributes = [
-            .font: baseFont,
-            .foregroundColor: NSColor.labelColor,
-        ]
-    }
-
-    func handleEscape() {
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.close()
-            return
-        }
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
-            return
-        }
-        if isFilterBarExpanded {
-            isFilterBarExpanded = false
-            applyExpansionState(expansionState, animate: true)
-            focusSearchField()
-            return
-        }
-        let filterState = FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue).state
-        if !searchField.stringValue.isEmpty || !filterState.isUnconstrained {
-            resetToCollapsedIdleState(animate: true)
-            focusSearchField()
-            return
-        }
-        hideWindow(animated: true)
-    }
-
-    func focusSearchField(selectAll: Bool = false) {
-        guard let window, let searchField else { return }
-        window.makeFirstResponder(searchField)
-        if let editor = searchField.currentEditor() as? NSTextView {
-            let length = (searchField.stringValue as NSString).length
-            let targetRange = selectAll ? NSRange(location: 0, length: length) : NSRange(location: length, length: 0)
-            editor.selectedRange = targetRange
-            editor.scrollRangeToVisible(targetRange)
-        }
-        applyQuerySyntaxHighlighting()
-    }
-
-    // MARK: - Safe Icon Loading
-
-    func iconForFile(at path: String, isDir: Bool, isOffline: Bool, fileExtension: String?) -> NSImage {
-        if !isOffline && !engine.isPathOffline(path),
-           !SettingsPathStatusResolver.isUnderVolumesNamespace(path),
-           SearchResultsViewController.needsCustomBundleIcon(path: path),
-           let cached = iconCache.object(forKey: path as NSString) {
-            return cached
-        }
-        return nonBlockingTypeIcon(for: path, isDir: isDir, fileExtension: fileExtension)
-    }
-
-    private func nonBlockingTypeIcon(for path: String, isDir: Bool, fileExtension: String?) -> NSImage {
-        let isBundleDir = isDir && (SearchResultsViewController.needsCustomBundleIcon(path: path) || SearchResultsViewController.isPackageBundle(path: path))
-        if isDir && !isBundleDir {
-            let key = "__dir__"
-            if let cached = typeIconCache[key] { return cached }
-            let icon = NSWorkspace.shared.icon(for: .folder)
-            typeIconCache[key] = icon
-            return icon
-        }
-        let ext = (fileExtension?.isEmpty == false ? fileExtension!.lowercased() : (path as NSString).pathExtension.lowercased())
-        let key = isBundleDir ? "__pkg_\(ext)" : "__ext_\(ext)"
-        if let cached = typeIconCache[key] { return cached }
-        let utType = SearchResultsViewController.resolvedUTType(forExtension: ext, isBundleDir: isBundleDir)
-        let icon = NSWorkspace.shared.icon(for: utType)
-        typeIconCache[key] = icon
-        return icon
-    }
-
-    func loadCustomBundleIconIfNeeded(for result: FfiSearchResult, isOffline: Bool, into cell: FloatingSearchResultCellView) {
-        let path = result.path
-        cell.representedPath = path
-        guard !isOffline,
-              !engine.isPathOffline(path),
-              !SettingsPathStatusResolver.isUnderVolumesNamespace(path),
-              SearchResultsViewController.needsCustomBundleIcon(path: path),
-              iconCache.object(forKey: path as NSString) == nil else {
-            return
-        }
-        iconLoadQueue.async { [weak self, weak cell] in
-            let loaded = NSWorkspace.shared.icon(forFile: path)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.iconCache.setObject(loaded, forKey: path as NSString)
-                if let cell, cell.representedPath == path {
-                    cell.iconView.image = loaded
-                }
-            }
-        }
-    }
 }
-

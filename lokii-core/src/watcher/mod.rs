@@ -4,12 +4,12 @@ use crate::indexer::{FileEntry, IndexStore};
 use crate::metrics::WatcherMetrics;
 use crate::path_utils::{path_starts_with_ci, paths_equal_ci};
 use crate::permissions::{check_disk_access, ProtectedFolderKind};
+use crate::primary_scope::PrimaryScope;
 use crate::scanner;
 use crate::scope_diff::{diff_primary_scope_runtime, PrimaryScopeAction, PrimaryScopeSnapshot};
-use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ pub(crate) use crate::event_session::DEFAULT_DEBOUNCE_MS;
 use crate::event_session::{EventBatcher, GapDecision, GapReplay, GAP_QUIET};
 
 mod batch;
+mod checkpoint;
 mod service;
 
 #[cfg(test)]
@@ -27,10 +28,7 @@ mod tests;
 pub use batch::{file_entry_from_path, is_hidden, process_event_batch, EventBatch};
 pub(crate) use batch::{apply_batch, resolve_changes, Change};
 use batch::*;
-pub(crate) use service::{
-    primary_scope_inputs, primary_scope_inputs_with_and_protected,
-    primary_scope_inputs_with_protected,
-};
+pub(in crate::watcher) use checkpoint::PrimaryCheckpointState;
 use service::*;
 
 // ── Index Service ──────────────────────────────────────────────────────────
@@ -125,30 +123,19 @@ pub struct WatcherHandle {
     control: mpsc::Sender<Control>,
     /// 指向当前活跃事件通道的唤醒发送端：投递空批次可立刻打断 `recv_timeout(500ms)` 轮询等待。
     wake_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<Vec<crate::fsevents::Event>>>>>,
-    /// 已完整写入索引的最大事件 ID（0 表示尚无可信检查点）。
-    pub applied: Arc<AtomicU64>,
-    /// 索引内容所对应的索引范围指纹（不一定是当前配置的）。
-    fingerprint: Arc<AtomicU64>,
-    /// 索引当前已完整对齐的结构化范围快照。
-    applied_snapshot: Arc<RwLock<PrimaryScopeSnapshot>>,
-    /// 存在待补扫快照（未 flush 的增量更新）时置 true，禁止半途存盘写出过期快照。
-    pending_snapshot_active: Arc<AtomicBool>,
-    /// 外部配置更新前递增的脏序号；与 `applied_scope_seq` 不等期间禁止存盘写出过期快照。
-    scope_dirty_seq: Arc<AtomicU64>,
-    applied_scope_seq: Arc<AtomicU64>,
+    /// 与监听线程共享的检查点及范围同步状态。
+    pub(in crate::watcher) state: Arc<PrimaryCheckpointState>,
 }
 
 impl WatcherHandle {
     /// 当前是否允许安全落盘（无未完成补扫且无未对账的配置更新）。
     pub fn is_persist_safe(&self) -> bool {
-        !self.pending_snapshot_active.load(Ordering::Acquire)
-            && self.scope_dirty_seq.load(Ordering::Acquire)
-                == self.applied_scope_seq.load(Ordering::Acquire)
+        self.state.is_persist_safe()
     }
 
     /// 在配置写入前递增脏序号，防止并发 `persist_now()` 或退出 `persist_index()` 写出旧快照。
     pub fn mark_scope_dirty(&self) -> u64 {
-        self.scope_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1
+        self.state.mark_scope_dirty()
     }
 
     /// 非阻塞唤醒 watcher 立即执行范围 Diff 对账（同步发送空批次打断 500ms 等待，亚毫秒级生效）。
@@ -169,67 +156,28 @@ impl WatcherHandle {
 
     /// 读取当前索引已完整对齐的结构化范围快照，供 `preview_primary_scope_action` 比对。
     pub fn current_applied_snapshot(&self) -> PrimaryScopeSnapshot {
-        self.applied_snapshot.read().clone()
+        self.state.current_applied_snapshot()
     }
 
     /// 当前索引的回放检查点。存在半途补扫或未对账预裁时返回 `None`，阻止退出存盘破坏一致性。
     pub fn checkpoint(&self) -> Option<crate::cache::Checkpoint> {
-        if !self.is_persist_safe() {
-            return None;
-        }
-        let event_id = self.applied.load(Ordering::Acquire);
-        (event_id != 0).then(|| crate::cache::Checkpoint {
-            event_id,
-            fingerprint: self.fingerprint.load(Ordering::Acquire),
-        })
+        self.state.checkpoint()
     }
 
     /// 连同结构化快照一起读取当前可安全落盘的 v6 检查点。
     pub fn checkpoint_with_snapshot(&self) -> Option<(crate::cache::Checkpoint, PrimaryScopeSnapshot)> {
-        if !self.is_persist_safe() {
-            return None;
-        }
-        let event_id = self.applied.load(Ordering::Acquire);
-        if event_id == 0 {
-            return None;
-        }
-        let snapshot = self.applied_snapshot.read().clone();
-        let checkpoint = crate::cache::Checkpoint {
-            event_id,
-            fingerprint: self.fingerprint.load(Ordering::Acquire),
-        };
-        if !self.is_persist_safe() {
-            return None;
-        }
-        Some((checkpoint, snapshot))
-    }
-
-    /// 在索引读锁内取检查点与快照并完成内存编码，编码后二次校验无并发预裁或半途补扫。
-    /// 返回 `None` 表示当前不可安全落盘；调用方随后可在完全无锁状态下写盘。
-    pub fn encode_persistable(
-        &self,
-        store: &IndexStore,
-    ) -> Option<(Vec<u8>, crate::cache::Checkpoint, PrimaryScopeSnapshot)> {
-        let payload = {
-            let index = store.read();
-            self.checkpoint_with_snapshot()
-                .map(|(checkpoint, snapshot)| (crate::cache::encode_compact(&index), checkpoint, snapshot))
-        }?;
-        self.is_persist_safe().then_some(payload)
+        self.state.checkpoint_with_snapshot()
     }
 
     /// 仅在退出存盘时调用：在 `path_write_lock` 与 `store.read()` 下原子抓取检查点与索引内容，
     /// 跳过退出前的冗余重映射（`usize::MAX`），并容忍 `sync_data()` 期间前向推进的 `applied`。
     pub fn persist_v7(&self, store: &IndexStore, path: &std::path::Path) {
-        if let Err(error) = store.persist_v7_with_locked_snapshot(
+        if let Err(error) = crate::store_persist::persist_locked_snapshot(
+            store,
             path,
             usize::MAX,
-            || self.checkpoint_with_snapshot(),
-            |cp| {
-                self.is_persist_safe()
-                    && self.applied.load(Ordering::Acquire) >= cp.event_id
-                    && self.fingerprint.load(Ordering::Acquire) == cp.fingerprint
-            },
+            || self.state.checkpoint_with_snapshot(),
+            |cp| self.state.is_commit_valid_for(cp),
         ) {
             eprintln!("[Lokii] index cache save failed: {error}");
         }
@@ -353,10 +301,10 @@ where
     P: Fn(&[u8], crate::cache::Checkpoint, &PrimaryScopeSnapshot) + Send + 'static,
 {
     let (control_tx, control) = mpsc::channel();
-    let applied = Arc::new(AtomicU64::new(match &resume {
+    let initial_applied = match &resume {
         Resume::From { event_id, .. } => *event_id,
         Resume::Verify => 0,
-    }));
+    };
     let initial_config = config_store.read().clone();
     let (
         primary_volumes_dir,
@@ -389,22 +337,16 @@ where
         } => saved.clone(),
         _ => scope.snapshot.clone(),
     };
-    let fingerprint = Arc::new(AtomicU64::new(initial_applied_snapshot.fingerprint_fnv1a()));
-    let applied_snapshot = Arc::new(RwLock::new(initial_applied_snapshot));
-    let pending_snapshot_active = Arc::new(AtomicBool::new(false));
-    let scope_dirty_seq = Arc::new(AtomicU64::new(0));
-    let applied_scope_seq = Arc::new(AtomicU64::new(0));
+    let state = Arc::new(PrimaryCheckpointState::new(
+        initial_applied,
+        initial_applied_snapshot,
+    ));
     let (init_event_tx, init_event_rx) = mpsc::channel();
     let wake_tx = Arc::new(std::sync::Mutex::new(Some(init_event_tx)));
     let handle = WatcherHandle {
         control: control_tx,
         wake_tx: Arc::clone(&wake_tx),
-        applied: Arc::clone(&applied),
-        fingerprint: Arc::clone(&fingerprint),
-        applied_snapshot: Arc::clone(&applied_snapshot),
-        pending_snapshot_active: Arc::clone(&pending_snapshot_active),
-        scope_dirty_seq: Arc::clone(&scope_dirty_seq),
-        applied_scope_seq: Arc::clone(&applied_scope_seq),
+        state: Arc::clone(&state),
     };
     std::thread::spawn(move || {
         let service = Service {
@@ -422,14 +364,9 @@ where
             events: init_event_rx,
             wake_tx,
             control,
-            applied,
-            fingerprint,
-            applied_snapshot,
+            state,
             pending_snapshot: None,
             pending_prune: false,
-            pending_snapshot_active,
-            scope_dirty_seq,
-            applied_scope_seq,
             pending_scope_seq: None,
             missing_root_since: Vec::new(),
             batch: EventBatcher::default(),

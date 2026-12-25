@@ -823,7 +823,7 @@ pub(crate) fn partition_index_paths_with_protected(
         } else if let Some(m) = best_mount {
             if is_system_local_mount(&m.mount_point, &path_str) {
                 // 未授权受保护路径绝不调用 exists()，避免被动触盘弹窗或因 EPERM 被静默丢弃。
-                if crate::scanner::is_protected_or_descendant(&expanded, active_protected)
+                if crate::permissions::is_protected_or_descendant(&expanded, active_protected)
                     || expanded.exists()
                 {
                     primary_candidates.push(expanded);

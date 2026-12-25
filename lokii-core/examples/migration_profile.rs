@@ -1,8 +1,16 @@
 use lokii_core::{cjk, pinyin};
 
+#[allow(dead_code, unused_imports)]
+#[path = "../src/compact_index/mod.rs"]
+mod compact_index;
+
 #[allow(dead_code)]
-mod compact_index {
-    include!("../src/compact_index.rs");
+mod compact_index_profile {
+    use std::collections::HashSet;
+
+    use crate::compact_index::{
+        BorrowedFileEntry, CacheIndex, CompactIndex, CompactRecord, IndexError,
+    };
 
     pub(crate) fn shrink_slots(index: &mut CompactIndex) {
         index.shrink_slots_for_profile();
@@ -105,22 +113,18 @@ mod compact_index {
         CompactIndex::from_reserved_entries_for_profile(entries, capacities)
     }
 }
-#[allow(dead_code)]
-mod v7_format {
-    include!("../src/v7_format.rs");
-}
-#[allow(dead_code)]
-mod memory {
-    include!("../src/memory.rs");
-}
-#[allow(dead_code)]
-mod dir_tree {
-    include!("../src/dir_tree.rs");
-}
-#[allow(dead_code)]
-mod string_pool {
-    include!("../src/string_pool.rs");
-}
+#[allow(dead_code, unused_imports)]
+#[path = "../src/v7_format/mod.rs"]
+mod v7_format;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/platform/memory.rs"]
+mod memory;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/dir_tree.rs"]
+mod dir_tree;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/string_pool.rs"]
+mod string_pool;
 
 mod indexer {
     pub use lokii_core::indexer::FileEntry;
@@ -213,19 +217,19 @@ fn main() {
             phase(|| bitcode::decode::<Vec<BorrowedFileEntry<'_>>>(&data[8..]).unwrap());
         let (capacities, prepare) = phase(|| {
             if counted {
-                Some(compact_index::unique_counts(&entries))
+                Some(compact_index_profile::unique_counts(&entries))
             } else {
                 capacities
             }
         });
         let (mut index, intern, build_tables) = if tables {
-            let (cache, build) = phase(|| compact_index::build_tables(entries).unwrap());
+            let (cache, build) = phase(|| compact_index_profile::build_tables(entries).unwrap());
             let (index, restore) = phase(|| CompactIndex::from_cache(cache).unwrap());
             (index, restore, Some(build))
         } else {
             let (index, intern) = phase(|| match capacities {
                 Some(capacities) => {
-                    compact_index::with_reserved_lookups(entries, capacities).unwrap()
+                    compact_index_profile::with_reserved_lookups(entries, capacities).unwrap()
                 }
                 None => CompactIndex::from_borrowed_entries(entries).unwrap(),
             });
@@ -236,7 +240,7 @@ fn main() {
         let memory_before_shrink = index.memory_stats();
         let (_, shrink_time) = phase(|| {
             if shrink {
-                compact_index::shrink_slots(&mut index);
+                compact_index_profile::shrink_slots(&mut index);
             }
         });
         let memory = index.memory_stats();
@@ -281,7 +285,7 @@ mod tests {
             .collect();
         let mut index = CompactIndex::from_entries(originals.clone()).unwrap();
         let before = index.memory_stats().total_estimated_bytes;
-        compact_index::shrink_slots(&mut index);
+        compact_index_profile::shrink_slots(&mut index);
         assert!(index.memory_stats().total_estimated_bytes < before);
         for (ordinal, original) in originals.iter().enumerate() {
             assert_eq!(
@@ -319,9 +323,9 @@ mod tests {
         .collect();
         let payload = bitcode::encode(&originals);
         let entries: Vec<BorrowedFileEntry<'_>> = bitcode::decode(&payload).unwrap();
-        let counts = compact_index::unique_counts(&entries);
+        let counts = compact_index_profile::unique_counts(&entries);
         assert_eq!(counts, [3, 1, 1, 2]);
-        let index = compact_index::with_reserved_lookups(entries, counts).unwrap();
+        let index = compact_index_profile::with_reserved_lookups(entries, counts).unwrap();
         assert_eq!(index.len(), 4);
         index.validate().unwrap();
         for (ordinal, original) in originals.iter().enumerate() {
@@ -355,7 +359,7 @@ mod tests {
         .collect();
         let payload = bitcode::encode(&originals);
         let entries = bitcode::decode::<Vec<BorrowedFileEntry<'_>>>(&payload).unwrap();
-        let cache = compact_index::build_tables(entries).unwrap();
+        let cache = compact_index_profile::build_tables(entries).unwrap();
         let index = CompactIndex::from_cache(cache).unwrap();
         assert_eq!(index.len(), originals.len());
         for (ordinal, original) in originals.iter().enumerate() {

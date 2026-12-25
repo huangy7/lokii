@@ -552,10 +552,26 @@ void uniffi_lokii_core_fn_method_lokiicore_start_watcher(void*_Nonnull ptr, void
 int8_t uniffi_lokii_core_fn_method_lokiicore_update_config(void*_Nonnull ptr, RustBuffer config, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_ANALYZE_QUERY
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_ANALYZE_QUERY
+RustBuffer uniffi_lokii_core_fn_func_analyze_query(RustBuffer query, RustBuffer mode, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_DEFAULT_APP_CONFIG
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_DEFAULT_APP_CONFIG
 RustBuffer uniffi_lokii_core_fn_func_default_app_config(RustCallStatus *_Nonnull out_status
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_DEFAULT_APP_INDEX_ROOTS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_DEFAULT_APP_INDEX_ROOTS
+RustBuffer uniffi_lokii_core_fn_func_default_app_index_roots(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
+int8_t uniffi_lokii_core_fn_func_is_path_under_blocked_protected_folder(RustBuffer path, int8_t has_fda, RustBuffer granted_protected_dirs, RustBuffer home_override, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_VALID_EXCLUDE_GLOB
@@ -581,6 +597,11 @@ RustBuffer uniffi_lokii_core_fn_func_parse_filter_size_bytes(RustBuffer raw, Rus
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_PREVIEW_QUERY_FLAGS
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_PREVIEW_QUERY_FLAGS
 RustBuffer uniffi_lokii_core_fn_func_preview_query_flags(RustBuffer query, RustBuffer mode, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_SANITIZE_DIAGNOSTIC_PATH
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_SANITIZE_DIAGNOSTIC_PATH
+RustBuffer uniffi_lokii_core_fn_func_sanitize_diagnostic_path(RustBuffer raw, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_LOKII_CORE_RUSTBUFFER_ALLOC
@@ -863,9 +884,27 @@ void ffi_lokii_core_rust_future_free_void(uint64_t handle
 void ffi_lokii_core_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_ANALYZE_QUERY
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_ANALYZE_QUERY
+uint16_t uniffi_lokii_core_checksum_func_analyze_query(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_DEFAULT_APP_CONFIG
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_DEFAULT_APP_CONFIG
 uint16_t uniffi_lokii_core_checksum_func_default_app_config(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_DEFAULT_APP_INDEX_ROOTS
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_DEFAULT_APP_INDEX_ROOTS
+uint16_t uniffi_lokii_core_checksum_func_default_app_index_roots(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
+uint16_t uniffi_lokii_core_checksum_func_is_path_under_blocked_protected_folder(void
     
 );
 #endif
@@ -896,6 +935,12 @@ uint16_t uniffi_lokii_core_checksum_func_parse_filter_size_bytes(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_PREVIEW_QUERY_FLAGS
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_PREVIEW_QUERY_FLAGS
 uint16_t uniffi_lokii_core_checksum_func_preview_query_flags(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_SANITIZE_DIAGNOSTIC_PATH
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_SANITIZE_DIAGNOSTIC_PATH
+uint16_t uniffi_lokii_core_checksum_func_sanitize_diagnostic_path(void
     
 );
 #endif

@@ -1179,3 +1179,40 @@ fn test_server_sort_top_k_across_engines_and_multi_shard() {
         vec!["beta_gamma.bin", "gamma.bin"]
     );
 }
+
+#[test]
+fn test_find_positions_exact_first_semantics() {
+    let mixed = "Foo foo";
+    let mixed_folded = crate::cjk::fold_str(mixed);
+    assert_eq!(
+        find_positions(mixed, mixed_folded.as_ref(), &[("foo", "foo")]),
+        vec![(4, 7)],
+        "名字模式先找原始大小写命中，再回退折叠形式；不能换成全量折叠区间"
+    );
+
+    let readme = "README.md";
+    let readme_folded = crate::cjk::fold_str(readme);
+    assert_eq!(
+        find_positions(readme, readme_folded.as_ref(), &[("readme", "readme")]),
+        vec![(0, 6)]
+    );
+}
+
+#[test]
+fn test_find_positions_cjk_span_and_pinyin_fallback() {
+    let text = "開發指南";
+    let folded = crate::cjk::fold_str(text);
+    assert_eq!(
+        find_positions(text, folded.as_ref(), &[("开发", "开发")]),
+        vec![(0, 6)]
+    );
+
+    let pinyin_text = "作业.docx";
+    let pinyin_folded = crate::cjk::fold_str(pinyin_text);
+    let spans = find_positions(pinyin_text, pinyin_folded.as_ref(), &[("zuoye", "zuoye")]);
+    assert!(!spans.is_empty(), "非 ASCII 名字无字面命中时走拼音回退");
+    for &(s, e) in &spans {
+        assert!(s < e && e <= pinyin_text.len());
+        assert!(pinyin_text.is_char_boundary(s) && pinyin_text.is_char_boundary(e));
+    }
+}

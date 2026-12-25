@@ -58,26 +58,6 @@ pub(super) fn percent_decode_utf8_or_verbatim(s: &str) -> Cow<'_, str> {
     }
 }
 
-pub(super) fn collapse_slashes_cow(s: &str) -> String {
-    if !s.contains("//") {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut prev_slash = false;
-    for ch in s.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-            }
-            prev_slash = true;
-        } else {
-            out.push(ch);
-            prev_slash = false;
-        }
-    }
-    out
-}
-
 pub(super) fn unescape_posix_shell_chars(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
@@ -137,17 +117,75 @@ pub fn sanitize_path_fragment(input: &str) -> String {
 
     if uri_stripped {
         let decoded = percent_decode_utf8_or_verbatim(curr);
-        return collapse_slashes_cow(decoded.as_ref());
+        return crate::search::path_query::collapse_consecutive_slashes(decoded.as_ref());
     }
 
     if !curr.starts_with("regex:")
         && crate::search::regex_sugar::parse_regex_sugar(curr).is_none()
         && (curr.contains('/') || curr.starts_with("~/"))
     {
-        return collapse_slashes_cow(&unescape_posix_shell_chars(curr));
+        return crate::search::path_query::collapse_consecutive_slashes(&unescape_posix_shell_chars(curr));
     }
 
     curr.to_string()
+}
+
+/// 清洗设置页路径/规则诊断输入：无条件解包外层成对引号，补全两斜杠 `file://` URI 前导斜杠并还原空格转义。
+pub fn sanitize_diagnostic_input(input: &str) -> String {
+    let mut curr = input.trim();
+    if curr.is_empty() {
+        return String::new();
+    }
+
+    for _ in 0..2 {
+        let mut unwrapped = None;
+        for quote in ['"', '\''] {
+            if let Some(inner) = curr
+                .strip_prefix(quote)
+                .and_then(|rest| rest.strip_suffix(quote))
+            {
+                unwrapped = Some(inner.trim());
+                break;
+            }
+        }
+        match unwrapped {
+            Some(next) => curr = next,
+            None => break,
+        }
+    }
+    if curr.is_empty() {
+        return String::new();
+    }
+
+    let mut uri_stripped = false;
+    if curr
+        .as_bytes()
+        .get(..16)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://localhost"))
+        && curr.as_bytes().get(16) == Some(&b'/')
+    {
+        curr = &curr[16..];
+        uri_stripped = true;
+    } else if is_file_uri(curr) {
+        curr = &curr[7..];
+        uri_stripped = true;
+    }
+
+    if uri_stripped {
+        let decoded = percent_decode_utf8_or_verbatim(curr);
+        let normalized = if decoded.starts_with('/') {
+            decoded
+        } else {
+            Cow::Owned(format!("/{decoded}"))
+        };
+        return crate::search::path_query::collapse_consecutive_slashes(normalized.as_ref());
+    }
+
+    if curr.contains('/') || curr.starts_with("~/") {
+        return crate::search::path_query::collapse_consecutive_slashes(&unescape_posix_shell_chars(curr));
+    }
+
+    curr.replace("\\ ", " ")
 }
 
 /// 清洗粘贴的输入文本；单路径/URI 片段直接就地清洗，普通多词查询按分词边界分别保留与清洗。
@@ -535,7 +573,7 @@ pub fn tokenize_query(input: &str) -> Vec<QueryToken> {
         }
 
         if was_sanitized_pasted_path {
-            text = collapse_slashes_cow(&text);
+            text = crate::search::path_query::collapse_consecutive_slashes(&text);
         }
 
         let quoted = started_with_quote && !has_unquoted_content;

@@ -156,6 +156,49 @@ pub struct FfiQueryPreview {
     pub has_path_syntax: bool,
 }
 
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiModifiedTimePreset {
+    Last7Days,
+    Last30Days,
+    OlderThan90Days,
+    OlderThan180Days,
+    OlderThan1Year,
+}
+
+impl From<crate::search::filter::ModifiedTimePreset> for FfiModifiedTimePreset {
+    fn from(preset: crate::search::filter::ModifiedTimePreset) -> Self {
+        use crate::search::filter::ModifiedTimePreset;
+        match preset {
+            ModifiedTimePreset::Last7Days => Self::Last7Days,
+            ModifiedTimePreset::Last30Days => Self::Last30Days,
+            ModifiedTimePreset::OlderThan90Days => Self::OlderThan90Days,
+            ModifiedTimePreset::OlderThan180Days => Self::OlderThan180Days,
+            ModifiedTimePreset::OlderThan1Year => Self::OlderThan1Year,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FfiFilterHighlightSpan {
+    pub key_start_utf16: u32,
+    pub key_len_utf16: u32,
+    pub value_start_utf16: u32,
+    pub value_len_utf16: u32,
+}
+
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct FfiQueryAnalysis {
+    pub preview: FfiQueryPreview,
+    pub keyword: String,
+    pub selected_types: Vec<FfiFileType>,
+    pub min_size_bytes: Option<u64>,
+    pub max_size_bytes: Option<u64>,
+    pub modified_preset: Option<FfiModifiedTimePreset>,
+    pub custom_modified_tokens: Vec<String>,
+    pub highlight_spans: Vec<FfiFilterHighlightSpan>,
+    pub diagnostic_path_candidate: Option<String>,
+}
+
 /// macOS Dock icon visibility policy exposed via UniFFI.
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FfiDockIconMode {

@@ -1741,6 +1741,92 @@ public func FfiConverterTypeFfiDiskAccessState_lower(_ value: FfiDiskAccessState
 }
 
 
+public struct FfiFilterHighlightSpan {
+    public var keyStartUtf16: UInt32
+    public var keyLenUtf16: UInt32
+    public var valueStartUtf16: UInt32
+    public var valueLenUtf16: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(keyStartUtf16: UInt32, keyLenUtf16: UInt32, valueStartUtf16: UInt32, valueLenUtf16: UInt32) {
+        self.keyStartUtf16 = keyStartUtf16
+        self.keyLenUtf16 = keyLenUtf16
+        self.valueStartUtf16 = valueStartUtf16
+        self.valueLenUtf16 = valueLenUtf16
+    }
+}
+
+#if compiler(>=6)
+extension FfiFilterHighlightSpan: Sendable {}
+#endif
+
+
+extension FfiFilterHighlightSpan: Equatable, Hashable {
+    public static func ==(lhs: FfiFilterHighlightSpan, rhs: FfiFilterHighlightSpan) -> Bool {
+        if lhs.keyStartUtf16 != rhs.keyStartUtf16 {
+            return false
+        }
+        if lhs.keyLenUtf16 != rhs.keyLenUtf16 {
+            return false
+        }
+        if lhs.valueStartUtf16 != rhs.valueStartUtf16 {
+            return false
+        }
+        if lhs.valueLenUtf16 != rhs.valueLenUtf16 {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(keyStartUtf16)
+        hasher.combine(keyLenUtf16)
+        hasher.combine(valueStartUtf16)
+        hasher.combine(valueLenUtf16)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiFilterHighlightSpan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiFilterHighlightSpan {
+        return
+            try FfiFilterHighlightSpan(
+                keyStartUtf16: FfiConverterUInt32.read(from: &buf), 
+                keyLenUtf16: FfiConverterUInt32.read(from: &buf), 
+                valueStartUtf16: FfiConverterUInt32.read(from: &buf), 
+                valueLenUtf16: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiFilterHighlightSpan, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.keyStartUtf16, into: &buf)
+        FfiConverterUInt32.write(value.keyLenUtf16, into: &buf)
+        FfiConverterUInt32.write(value.valueStartUtf16, into: &buf)
+        FfiConverterUInt32.write(value.valueLenUtf16, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFilterHighlightSpan_lift(_ buf: RustBuffer) throws -> FfiFilterHighlightSpan {
+    return try FfiConverterTypeFfiFilterHighlightSpan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFilterHighlightSpan_lower(_ value: FfiFilterHighlightSpan) -> RustBuffer {
+    return FfiConverterTypeFfiFilterHighlightSpan.lower(value)
+}
+
+
 public struct FfiFolderAccessEntry {
     public var kind: FfiProtectedFolderKind
     public var path: String
@@ -2964,6 +3050,132 @@ public func FfiConverterTypeFfiPathDiagnosis_lower(_ value: FfiPathDiagnosis) ->
 }
 
 
+public struct FfiQueryAnalysis {
+    public var preview: FfiQueryPreview
+    public var keyword: String
+    public var selectedTypes: [FfiFileType]
+    public var minSizeBytes: UInt64?
+    public var maxSizeBytes: UInt64?
+    public var modifiedPreset: FfiModifiedTimePreset?
+    public var customModifiedTokens: [String]
+    public var highlightSpans: [FfiFilterHighlightSpan]
+    public var diagnosticPathCandidate: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(preview: FfiQueryPreview, keyword: String, selectedTypes: [FfiFileType], minSizeBytes: UInt64?, maxSizeBytes: UInt64?, modifiedPreset: FfiModifiedTimePreset?, customModifiedTokens: [String], highlightSpans: [FfiFilterHighlightSpan], diagnosticPathCandidate: String?) {
+        self.preview = preview
+        self.keyword = keyword
+        self.selectedTypes = selectedTypes
+        self.minSizeBytes = minSizeBytes
+        self.maxSizeBytes = maxSizeBytes
+        self.modifiedPreset = modifiedPreset
+        self.customModifiedTokens = customModifiedTokens
+        self.highlightSpans = highlightSpans
+        self.diagnosticPathCandidate = diagnosticPathCandidate
+    }
+}
+
+#if compiler(>=6)
+extension FfiQueryAnalysis: Sendable {}
+#endif
+
+
+extension FfiQueryAnalysis: Equatable, Hashable {
+    public static func ==(lhs: FfiQueryAnalysis, rhs: FfiQueryAnalysis) -> Bool {
+        if lhs.preview != rhs.preview {
+            return false
+        }
+        if lhs.keyword != rhs.keyword {
+            return false
+        }
+        if lhs.selectedTypes != rhs.selectedTypes {
+            return false
+        }
+        if lhs.minSizeBytes != rhs.minSizeBytes {
+            return false
+        }
+        if lhs.maxSizeBytes != rhs.maxSizeBytes {
+            return false
+        }
+        if lhs.modifiedPreset != rhs.modifiedPreset {
+            return false
+        }
+        if lhs.customModifiedTokens != rhs.customModifiedTokens {
+            return false
+        }
+        if lhs.highlightSpans != rhs.highlightSpans {
+            return false
+        }
+        if lhs.diagnosticPathCandidate != rhs.diagnosticPathCandidate {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(preview)
+        hasher.combine(keyword)
+        hasher.combine(selectedTypes)
+        hasher.combine(minSizeBytes)
+        hasher.combine(maxSizeBytes)
+        hasher.combine(modifiedPreset)
+        hasher.combine(customModifiedTokens)
+        hasher.combine(highlightSpans)
+        hasher.combine(diagnosticPathCandidate)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiQueryAnalysis: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiQueryAnalysis {
+        return
+            try FfiQueryAnalysis(
+                preview: FfiConverterTypeFfiQueryPreview.read(from: &buf), 
+                keyword: FfiConverterString.read(from: &buf), 
+                selectedTypes: FfiConverterSequenceTypeFfiFileType.read(from: &buf), 
+                minSizeBytes: FfiConverterOptionUInt64.read(from: &buf), 
+                maxSizeBytes: FfiConverterOptionUInt64.read(from: &buf), 
+                modifiedPreset: FfiConverterOptionTypeFfiModifiedTimePreset.read(from: &buf), 
+                customModifiedTokens: FfiConverterSequenceString.read(from: &buf), 
+                highlightSpans: FfiConverterSequenceTypeFfiFilterHighlightSpan.read(from: &buf), 
+                diagnosticPathCandidate: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiQueryAnalysis, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiQueryPreview.write(value.preview, into: &buf)
+        FfiConverterString.write(value.keyword, into: &buf)
+        FfiConverterSequenceTypeFfiFileType.write(value.selectedTypes, into: &buf)
+        FfiConverterOptionUInt64.write(value.minSizeBytes, into: &buf)
+        FfiConverterOptionUInt64.write(value.maxSizeBytes, into: &buf)
+        FfiConverterOptionTypeFfiModifiedTimePreset.write(value.modifiedPreset, into: &buf)
+        FfiConverterSequenceString.write(value.customModifiedTokens, into: &buf)
+        FfiConverterSequenceTypeFfiFilterHighlightSpan.write(value.highlightSpans, into: &buf)
+        FfiConverterOptionString.write(value.diagnosticPathCandidate, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiQueryAnalysis_lift(_ buf: RustBuffer) throws -> FfiQueryAnalysis {
+    return try FfiConverterTypeFfiQueryAnalysis.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiQueryAnalysis_lower(_ value: FfiQueryAnalysis) -> RustBuffer {
+    return FfiConverterTypeFfiQueryAnalysis.lower(value)
+}
+
+
 /**
  * Real-time query semantic preview flags for frontend toolbar badges.
  */
@@ -4154,6 +4366,97 @@ extension FfiManualUpdateReason: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum FfiModifiedTimePreset {
+    
+    case last7Days
+    case last30Days
+    case olderThan90Days
+    case olderThan180Days
+    case olderThan1Year
+}
+
+
+#if compiler(>=6)
+extension FfiModifiedTimePreset: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiModifiedTimePreset: FfiConverterRustBuffer {
+    typealias SwiftType = FfiModifiedTimePreset
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiModifiedTimePreset {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .last7Days
+        
+        case 2: return .last30Days
+        
+        case 3: return .olderThan90Days
+        
+        case 4: return .olderThan180Days
+        
+        case 5: return .olderThan1Year
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiModifiedTimePreset, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .last7Days:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .last30Days:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .olderThan90Days:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .olderThan180Days:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .olderThan1Year:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiModifiedTimePreset_lift(_ buf: RustBuffer) throws -> FfiModifiedTimePreset {
+    return try FfiConverterTypeFfiModifiedTimePreset.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiModifiedTimePreset_lower(_ value: FfiModifiedTimePreset) -> RustBuffer {
+    return FfiConverterTypeFfiModifiedTimePreset.lower(value)
+}
+
+
+extension FfiModifiedTimePreset: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum FfiNetworkLiveWatchState {
     
     case disabled
@@ -5255,6 +5558,30 @@ fileprivate struct FfiConverterOptionTypeFfiFileType: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiModifiedTimePreset: FfiConverterRustBuffer {
+    typealias SwiftType = FfiModifiedTimePreset?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiModifiedTimePreset.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiModifiedTimePreset.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiVolumeConfirmReason: FfiConverterRustBuffer {
     typealias SwiftType = FfiVolumeConfirmReason?
 
@@ -5296,6 +5623,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiFilterHighlightSpan: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiFilterHighlightSpan]
+
+    public static func write(_ value: [FfiFilterHighlightSpan], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiFilterHighlightSpan.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiFilterHighlightSpan] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiFilterHighlightSpan]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiFilterHighlightSpan.read(from: &buf))
         }
         return seq
     }
@@ -5425,6 +5777,42 @@ fileprivate struct FfiConverterSequenceTypeFfiVolumeStatus: FfiConverterRustBuff
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiFileType: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiFileType]
+
+    public static func write(_ value: [FfiFileType], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiFileType.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiFileType] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiFileType]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiFileType.read(from: &buf))
+        }
+        return seq
+    }
+}
+/**
+ * 单次分析查询字符串，统一输出工具栏预览标志、过滤条件、UTF-16 高亮区间与诊断路径候选。
+ */
+public func analyzeQuery(query: String, mode: FfiSearchMode) -> FfiQueryAnalysis  {
+    return try!  FfiConverterTypeFfiQueryAnalysis_lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_analyze_query(
+        FfiConverterString.lower(query),
+        FfiConverterTypeFfiSearchMode_lower(mode),$0
+    )
+})
+}
 /**
  * Return `AppConfig::default()` as a strongly-typed UniFFI record so the frontend
  * shares Rust's single source of truth with compile-time schema verification.
@@ -5432,6 +5820,28 @@ fileprivate struct FfiConverterSequenceTypeFfiVolumeStatus: FfiConverterRustBuff
 public func defaultAppConfig() -> FfiAppConfig  {
     return try!  FfiConverterTypeFfiAppConfig_lift(try! rustCall() {
     uniffi_lokii_core_fn_func_default_app_config($0
+    )
+})
+}
+/**
+ * 导出系统应用索引根列表，避免前端硬编码副本与核心漂移。
+ */
+public func defaultAppIndexRoots() -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_default_app_index_roots($0
+    )
+})
+}
+/**
+ * 判定给定路径在当前权限状态下是否仍被 macOS TCC 保护列表拦截（含 `/System/Volumes/Data` 别名）。
+ */
+public func isPathUnderBlockedProtectedFolder(path: String, hasFda: Bool, grantedProtectedDirs: [String], homeOverride: String?) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_is_path_under_blocked_protected_folder(
+        FfiConverterString.lower(path),
+        FfiConverterBool.lower(hasFda),
+        FfiConverterSequenceString.lower(grantedProtectedDirs),
+        FfiConverterOptionString.lower(homeOverride),$0
     )
 })
 }
@@ -5484,6 +5894,16 @@ public func previewQueryFlags(query: String, mode: FfiSearchMode) -> FfiQueryPre
     )
 })
 }
+/**
+ * 清洗设置页路径诊断输入（引号、file:// URI、百分号编码与 shell 空格转义）。
+ */
+public func sanitizeDiagnosticPath(raw: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_sanitize_diagnostic_path(
+        FfiConverterString.lower(raw),$0
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -5500,7 +5920,16 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_lokii_core_checksum_func_analyze_query() != 59826) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_lokii_core_checksum_func_default_app_config() != 14390) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_default_app_index_roots() != 22103) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_is_path_under_blocked_protected_folder() != 36821) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_func_is_valid_exclude_glob() != 9947) {
@@ -5516,6 +5945,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_func_preview_query_flags() != 27255) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_sanitize_diagnostic_path() != 14846) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_eventhandler_on_index_progress() != 43913) {

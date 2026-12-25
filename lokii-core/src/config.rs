@@ -471,6 +471,17 @@ pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     crate::path_utils::expand_tilde_with(raw, Some(home)).unwrap_or_else(|| PathBuf::from(raw))
 }
 
+fn config_dir_from(env_override: Option<std::ffi::OsString>, home: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) =
+        env_override.filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
+    {
+        return PathBuf::from(dir);
+    }
+    home.unwrap_or_else(|| PathBuf::from("/"))
+        .join(".config")
+        .join("lokii")
+}
+
 impl AppConfig {
     /// Resolve index paths, expanding "~" to the user's home directory.
     /// Silently skips paths that don't exist on disk.
@@ -486,7 +497,7 @@ impl AppConfig {
             .iter()
             .filter_map(|p| {
                 let resolved = expand_tilde(p);
-                if crate::scanner::is_protected_or_descendant(&resolved, active_protected)
+                if crate::permissions::is_protected_or_descendant(&resolved, active_protected)
                     || resolved.exists()
                 {
                     Some(resolved)
@@ -599,10 +610,7 @@ impl AppConfig {
     /// Return the configuration directory path (~/.config/lokii/).
     /// Creates the directory if it does not exist.
     pub fn config_dir() -> PathBuf {
-        let dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("/"))
-            .join(".config")
-            .join("lokii");
+        let dir = config_dir_from(std::env::var_os("LOKII_CONFIG_DIR"), dirs::home_dir());
         if !dir.exists() {
             let _ = std::fs::create_dir_all(&dir);
         }
@@ -1787,5 +1795,27 @@ default_sort = "invalid_sort"
             .expect("invalid TOML should trigger on_error");
         assert!(err_msg.contains("Config parse error"), "unexpected error: {err_msg}");
         assert_eq!(store.read().index.max_results, 777);
+    }
+
+    #[test]
+    fn config_dir_from_prefers_non_empty_env_override() {
+        let home = Some(PathBuf::from("/Users/demo"));
+        assert_eq!(
+            config_dir_from(Some(std::ffi::OsString::from("/tmp/lokii-custom")), home.clone()),
+            PathBuf::from("/tmp/lokii-custom")
+        );
+        assert_eq!(
+            config_dir_from(Some(std::ffi::OsString::new()), home.clone()),
+            PathBuf::from("/Users/demo/.config/lokii")
+        );
+        assert_eq!(
+            config_dir_from(Some(std::ffi::OsString::from("   ")), home.clone()),
+            PathBuf::from("/Users/demo/.config/lokii")
+        );
+        assert_eq!(
+            config_dir_from(None, home),
+            PathBuf::from("/Users/demo/.config/lokii")
+        );
+        assert_eq!(config_dir_from(None, None), PathBuf::from("/.config/lokii"));
     }
 }
