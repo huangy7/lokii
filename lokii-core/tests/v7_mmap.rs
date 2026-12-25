@@ -156,17 +156,17 @@ fn v7_roundtrip_edge_cases_and_1024_plus_extensions() {
 
     // 3. CJK / Traditional-Simplified / NFD-NFC / .app bundle / raw_path / >1024 extensions
     let mut rich = vec![
-        make_entry("開發規範.md", "/Users/dev/docs/開發規範.md", false, 4096, 1700_000_010, 1700_000_000),
-        make_entry("性能测试.txt", "/Users/dev/docs/性能测试.txt", false, u64::MAX, u32::MAX as u64, 1700_000_001),
-        make_entry("cafe\u{0301}.txt", "/Users/dev/Notes/cafe\u{0301}.txt", false, 2048, 1700_000_020, 1700_000_002),
-        make_entry("Lokii.app", "/Applications/Lokii.app", true, 0, 1700_000_030, 1700_000_003),
+        make_entry("開發規範.md", "/Users/dev/docs/開發規範.md", false, 4096, 1_700_000_010, 1_700_000_000),
+        make_entry("性能测试.txt", "/Users/dev/docs/性能测试.txt", false, u64::MAX, u32::MAX as u64, 1_700_000_001),
+        make_entry("cafe\u{0301}.txt", "/Users/dev/Notes/cafe\u{0301}.txt", false, 2048, 1_700_000_020, 1_700_000_002),
+        make_entry("Lokii.app", "/Applications/Lokii.app", true, 0, 1_700_000_030, 1_700_000_003),
         FileEntry {
             name: "raw_alias".into(),
             path: "/Users/dev/raw_actual_file".into(),
             is_dir: false,
             size: 99,
-            modified: 1700_000_040,
-            created_at: 1700_000_004,
+            modified: 1_700_000_040,
+            created_at: 1_700_000_004,
             extension: String::new(),
         },
     ];
@@ -179,8 +179,8 @@ fn v7_roundtrip_edge_cases_and_1024_plus_extensions() {
             path,
             is_dir: false,
             size: (i as u64) * 1024,
-            modified: 1700_001_000 + i as u64,
-            created_at: 1700_000_500 + i as u64,
+            modified: 1_700_001_000 + i as u64,
+            created_at: 1_700_000_500 + i as u64,
             extension: ext,
         });
     }
@@ -219,24 +219,24 @@ fn v7_roundtrip_edge_cases_and_1024_plus_extensions() {
 
 fn corpus_for_equivalence() -> Vec<FileEntry> {
     let mut entries = vec![
-        make_entry("Applications", "/Applications", true, 0, 1700_000_010, 100),
-        make_entry("Lokii.app", "/Applications/Lokii.app", true, 0, 1700_000_020, 200),
-        make_entry("Info.plist", "/Applications/Lokii.app/Contents/Info.plist", false, 1024, 1700_000_030, 300),
-        make_entry("report.md", "/Users/dev/report.md", false, 8192, 1700_000_100, 400),
-        make_entry("report.md", "/Users/dev/deep/a/b/report.md", false, 4096, 1700_000_050, 500),
-        make_entry("report.md", "/Users/dev/.git/report.md", false, 512, 1700_000_200, 600),
-        make_entry(".gitignore", "/Users/dev/project/.gitignore", false, 128, 1700_000_300, 700),
-        make_entry("開發規範.md", "/Users/dev/docs/開發規範.md", false, 16_384, 1700_000_400, 800),
-        make_entry("性能测试.txt", "/Users/dev/docs/性能测试.txt", false, 32_768, 1700_000_500, 900),
-        make_entry("cafe\u{0301}.txt", "/Users/dev/Notes/cafe\u{0301}.txt", false, 2048, 1700_000_600, 1000),
+        make_entry("Applications", "/Applications", true, 0, 1_700_000_010, 100),
+        make_entry("Lokii.app", "/Applications/Lokii.app", true, 0, 1_700_000_020, 200),
+        make_entry("Info.plist", "/Applications/Lokii.app/Contents/Info.plist", false, 1024, 1_700_000_030, 300),
+        make_entry("report.md", "/Users/dev/report.md", false, 8192, 1_700_000_100, 400),
+        make_entry("report.md", "/Users/dev/deep/a/b/report.md", false, 4096, 1_700_000_050, 500),
+        make_entry("report.md", "/Users/dev/.git/report.md", false, 512, 1_700_000_200, 600),
+        make_entry(".gitignore", "/Users/dev/project/.gitignore", false, 128, 1_700_000_300, 700),
+        make_entry("開發規範.md", "/Users/dev/docs/開發規範.md", false, 16_384, 1_700_000_400, 800),
+        make_entry("性能测试.txt", "/Users/dev/docs/性能测试.txt", false, 32_768, 1_700_000_500, 900),
+        make_entry("cafe\u{0301}.txt", "/Users/dev/Notes/cafe\u{0301}.txt", false, 2048, 1_700_000_600, 1000),
         make_entry("main.rs", "/Users/dev/src/main.rs", false, u64::MAX, u32::MAX as u64, u32::MAX as u64),
-        make_entry("Cargo.toml", "/Users/dev/src/Cargo.toml", false, 1024, 1700_000_700, 1100),
+        make_entry("Cargo.toml", "/Users/dev/src/Cargo.toml", false, 1024, 1_700_000_700, 1100),
         FileEntry {
             name: "raw_alias".into(),
             path: "/Users/dev/custom/raw_report_target".into(),
             is_dir: false,
             size: 777,
-            modified: 1700_000_800,
+            modified: 1_700_000_800,
             created_at: 1200,
             extension: "md".into(),
         },
@@ -249,17 +249,24 @@ fn corpus_for_equivalence() -> Vec<FileEntry> {
             &format!("{dir}/{name}"),
             false,
             ((i + 1) as u64) * 512,
-            1700_000_000 + (i as u64) * 10,
+            1_700_000_000 + (i as u64) * 10,
             5000 + i as u64,
         ));
     }
     entries
 }
 
-fn snapshot_results(
-    store: &IndexStore,
-    req: &SearchRequest<'_>,
-) -> Vec<(String, String, u64, u64, u64, Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+type ResultSnapshot = (
+    String,
+    String,
+    u64,
+    u64,
+    u64,
+    Vec<(usize, usize)>,
+    Vec<(usize, usize)>,
+);
+
+fn snapshot_results(store: &IndexStore, req: &SearchRequest<'_>) -> Vec<ResultSnapshot> {
     search_store(store, req)
         .results
         .into_iter()
@@ -377,9 +384,9 @@ fn v7_delta_layer_mutations_and_rematerialize_match_heap() {
     )];
     let batch_removes = vec!["/Users/dev/deep/a/b/report.md".to_string()];
     let batch_creates = vec![
-        make_entry("BrandNewOverlay.rs", "/Users/dev/new/BrandNewOverlay.rs", false, 4096, 1800_000_000, 2000),
-        make_entry("report.md", "/Users/dev/new/report.md", false, 9000, 1800_000_010, 2001),
-        make_entry("report.md", "/Users/dev/report.md", false, 12_345, 1800_000_020, 2002),
+        make_entry("BrandNewOverlay.rs", "/Users/dev/new/BrandNewOverlay.rs", false, 4096, 1_800_000_000, 2000),
+        make_entry("report.md", "/Users/dev/new/report.md", false, 9000, 1_800_000_010, 2001),
+        make_entry("report.md", "/Users/dev/report.md", false, 12_345, 1_800_000_020, 2002),
     ];
     let res_h = heap_idx
         .apply_event_batch(&batch_renames, &[], &batch_removes, batch_creates.clone())
@@ -403,7 +410,7 @@ fn v7_delta_layer_mutations_and_rematerialize_match_heap() {
         "/Users/dev/docs/OverlayAdded.md",
         false,
         2222,
-        1800_000_030,
+        1_800_000_030,
         2003,
     )];
     heap_store.add_entries(extra.clone());
@@ -444,7 +451,7 @@ fn v7_delta_layer_mutations_and_rematerialize_match_heap() {
                 &format!("/Users/dev/spill/spill_{i:05}.log"),
                 false,
                 i as u64,
-                1800_001_000 + i as u64,
+                1_800_001_000 + i as u64,
                 3000,
             )
         })
@@ -724,7 +731,7 @@ fn v7_delta_name_slot_reuse_recomputes_signature_and_folded() {
         "/Users/dev/codes/workspace/flystone-slim/docs/design/existing.md",
         false,
         128,
-        1800_000_000,
+        1_800_000_000,
         1000,
     ));
 
@@ -735,7 +742,7 @@ fn v7_delta_name_slot_reuse_recomputes_signature_and_folded() {
 
     // 周期 1：释放含繁体折叠缓存的增量名槽位，再由新创建的中文+ASCII 文件名复用该槽位。
     let temp_folded_path = "/Users/dev/tmp/Temp_繁體_ABC.tmp";
-    let temp_folded_entry = make_entry("Temp_繁體_ABC.tmp", temp_folded_path, false, 64, 1800_000_001, 1001);
+    let temp_folded_entry = make_entry("Temp_繁體_ABC.tmp", temp_folded_path, false, 64, 1_800_000_001, 1001);
     heap.apply_event_batch(&[], &[], &[], vec![temp_folded_entry.clone()])
         .unwrap();
     mmap.apply_event_batch(&[], &[], &[], vec![temp_folded_entry])
@@ -755,7 +762,7 @@ fn v7_delta_name_slot_reuse_recomputes_signature_and_folded() {
         report_path,
         false,
         39_000,
-        1800_000_002,
+        1_800_000_002,
         1002,
     );
     heap.apply_event_batch(&[], &[], &[], vec![report_entry.clone()])
@@ -817,7 +824,7 @@ fn v7_delta_name_slot_reuse_recomputes_signature_and_folded() {
 
     // 周期 2：释放纯 ASCII 增量名槽位，再由需要繁简与大小写折叠的新文件名复用，确认 delta_folded 同步重建。
     let ascii_tmp = "/Users/dev/tmp/ephemeral_slot.tmp";
-    let ascii_entry = make_entry("ephemeral_slot.tmp", ascii_tmp, false, 16, 1800_000_003, 1003);
+    let ascii_entry = make_entry("ephemeral_slot.tmp", ascii_tmp, false, 16, 1_800_000_003, 1003);
     heap_store.add_entries(vec![ascii_entry.clone()]);
     mmap_store.add_entries(vec![ascii_entry]);
     let mut rm2 = HashSet::new();
@@ -831,7 +838,7 @@ fn v7_delta_name_slot_reuse_recomputes_signature_and_folded() {
         trad_path,
         false,
         512,
-        1800_000_004,
+        1_800_000_004,
         1004,
     );
     heap_store.add_entries(vec![trad_entry.clone()]);
@@ -853,7 +860,7 @@ fn v7_delta_name_slot_reuse_recomputes_signature_and_folded() {
     mmap_store.remove_paths(&rm3);
 
     let plain_path = "/Users/dev/codes/workspace/flystone-slim/docs/design/plain_reused.rs";
-    let plain_entry = make_entry("plain_reused.rs", plain_path, false, 256, 1800_000_005, 1005);
+    let plain_entry = make_entry("plain_reused.rs", plain_path, false, 256, 1_800_000_005, 1005);
     heap_store.add_entries(vec![plain_entry.clone()]);
     mmap_store.add_entries(vec![plain_entry]);
     assert!(mmap_store.read().v7_section_sizes().is_some(), "cycle 3 must stay on MmapV7");

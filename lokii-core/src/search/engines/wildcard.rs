@@ -35,6 +35,7 @@ pub(crate) fn required_signature_for_glob(pattern: &str) -> NameSignature {
 /// - 单词元或全部词元均不含通配元字符时，沿用整体 `glob_match` 全名匹配；
 /// - 多词元且至少一词含通配元字符（如 `report *2026*.pdf`）时，含通配符的词元执行 `glob_match`，
 ///   普通词元执行子串包含（AND 交集），避免空格被误作必含字面量。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn matches_wildcard_terms(
     name: &str,
     folded: Option<&str>,
@@ -685,7 +686,7 @@ fn scan_wildcard_custom_sort(
             },
         );
         let mut merged = super::super::top_k::TopK::new(max_results);
-        for cand in candidates.into_iter().chain(extra.into_iter()) {
+        for cand in candidates.into_iter().chain(extra) {
             if let Some(view) = read.view(crate::compact_index::EntryId(cand.ordinal)) {
                 merged.offer_path(cand.ordinal, cand.score, view);
             }

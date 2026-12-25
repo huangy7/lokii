@@ -55,6 +55,7 @@ pub(in crate::watcher) const MISSING_ROOT_GRACE: Duration = Duration::from_secs(
 
 /// 索引服务从哪里接上。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Resume {
     /// 从该事件 ID 起流：先执行可选启动期范围 Diff/补扫与历史回放，再转入实时监听。
     From {

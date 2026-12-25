@@ -117,6 +117,7 @@ impl<'a> ParentRef<'a> {
     }
 
     #[inline]
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_cow(&self) -> Cow<'a, str> {
         match *self {
             Self::Slice(s) => Cow::Borrowed(s),
@@ -530,10 +531,7 @@ impl DirTree {
         let mut extra: Vec<u32> = Vec::new();
         let mut has_leading_slash = false;
 
-        loop {
-            let Some(node) = self.nodes.get(cur_id as usize) else {
-                break;
-            };
+        while let Some(node) = self.nodes.get(cur_id as usize) {
             if !node.is_live() {
                 break;
             }
@@ -584,10 +582,7 @@ impl DirTree {
         let mut cur_id = dir_id;
         let mut has_leading_slash = false;
 
-        loop {
-            let Some(node) = self.nodes.get(cur_id as usize) else {
-                break;
-            };
+        while let Some(node) = self.nodes.get(cur_id as usize) {
             if !node.is_live() {
                 break;
             }

@@ -424,8 +424,8 @@ fn scan_substring_channel2a_partial<'a>(
     if partial_total_records <= ADAPTIVE_NAME_FIRST_THRESHOLD {
         scan_partial_dir_driven(&partial_dirs, top_rel, top_sort, path_buf);
     } else {
-        let mut by_missing: HashMap<u64, (usize, Vec<(u32, DirTermEval, usize, bool)>)> =
-            HashMap::new();
+        type MissingDirGroup = (usize, Vec<(u32, DirTermEval, usize, bool)>);
+        let mut by_missing: HashMap<u64, MissingDirGroup> = HashMap::new();
         for item in partial_dirs {
             let missing_mask = all_mask & !item.1.matched_mask;
             let cnt = read.parent_ref_count(item.0);

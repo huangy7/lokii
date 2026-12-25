@@ -33,8 +33,21 @@ final class SingleInstanceGuard {
 
     var fileDescriptor: Int32 { fd }
 
+    /// Resolves the single-instance lock path, honoring `LOKII_CONFIG_DIR` so isolated
+    /// test/smoke launches never collide with a running desktop instance.
+    static func lockPath(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        if let raw = environment["LOKII_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return (raw as NSString).appendingPathComponent("lokii.lock")
+        }
+        return (homeDirectory as NSString).appendingPathComponent(".config/lokii/lokii.lock")
+    }
+
     static var defaultLockPath: String {
-        (NSHomeDirectory() as NSString).appendingPathComponent(".config/lokii/lokii.lock")
+        lockPath()
     }
 
     static func tryAcquire(at lockPath: String) -> AcquireResult {

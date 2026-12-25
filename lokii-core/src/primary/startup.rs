@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 /// Result of index initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum StartupMode {
     /// Loaded from cache, user can search immediately; the index service
     /// catches up from `checkpoint` (or runs incremental diff / verification).

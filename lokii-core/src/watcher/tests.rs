@@ -2348,7 +2348,7 @@ fn watcher_handle_persist_v7_tolerates_forward_applied_and_aborts_on_reset_or_fi
     store.replace(items);
 
     let cfg = scoped_config(&root);
-    let snap = PrimaryScopeSnapshot::from_inputs(&cfg, &[root.clone()], &[], true);
+    let snap = PrimaryScopeSnapshot::from_inputs(&cfg, std::slice::from_ref(&root), &[], true);
     let fp = snap.fingerprint_fnv1a();
     let applied = Arc::new(AtomicU64::new(100));
     let fingerprint = Arc::new(AtomicU64::new(fp));

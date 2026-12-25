@@ -189,12 +189,10 @@ impl MmapV7Base {
             let folded = crate::cjk::fold_cow(name);
             hash_str_64(folded.as_ref())
         };
-        for &id in self.exact_bucket(hash) {
-            if self.name_text(id) == Some(name) {
-                return Some(id);
-            }
-        }
-        None
+        self.exact_bucket(hash)
+            .iter()
+            .find(|&&id| self.name_text(id) == Some(name))
+            .copied()
     }
 
     #[inline(always)]
@@ -253,14 +251,12 @@ impl MmapV7Base {
         let words = self.col_words;
         let mut lo = 0u64;
         let mut hi = 0u64;
-        for b in 0..64usize {
-            let s = slots[b];
+        for (b, &s) in slots[..64].iter().enumerate() {
             if s != u16::MAX && (planes[(s as usize) * words + w] & bit_mask) != 0 {
                 lo |= 1u64 << b;
             }
         }
-        for b in 0..64usize {
-            let s = slots[64 + b];
+        for (b, &s) in slots[64..].iter().enumerate() {
             if s != u16::MAX && (planes[(s as usize) * words + w] & bit_mask) != 0 {
                 hi |= 1u64 << b;
             }

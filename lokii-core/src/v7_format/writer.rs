@@ -342,7 +342,7 @@ pub(crate) fn stream_v7_payload<W: Write>(
     let meta_bytes = unsafe {
         std::slice::from_raw_parts(
             p.name_meta.as_ptr() as *const u8,
-            p.name_meta.len() * std::mem::size_of::<NameStaticMeta>(),
+            std::mem::size_of_val(p.name_meta),
         )
     };
     writer.write_all(meta_bytes)?;

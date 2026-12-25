@@ -59,7 +59,7 @@ pub(super) struct CacheIndexRef<'a> {
     pub(super) records: Vec<CompactRecord>,
 }
 
-/// 紧凑池无空洞时的四表借用视图：保留 `CacheIndexRef` 复用。
+// 紧凑池无空洞时的四表借用视图：保留 `CacheIndexRef` 复用。
 
 /// 与 [`CacheIndex`] 线格式完全一致的零拷贝解码视图：直接借用原始文件缓冲中的字符串切片，
 /// 交由 [`StringPool::from_cache`] 一步转入 `Box<str>`，消除热启动期数十万次临时 `String` 堆分配。

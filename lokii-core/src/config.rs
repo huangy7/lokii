@@ -473,7 +473,7 @@ pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
 
 fn config_dir_from(env_override: Option<std::ffi::OsString>, home: Option<PathBuf>) -> PathBuf {
     if let Some(dir) =
-        env_override.filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
+        env_override.filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
     {
         return PathBuf::from(dir);
     }

@@ -806,6 +806,7 @@ impl CompiledRecordFilter {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn matches_record_core<'a>(
         &self,
         index: Option<&CompactIndex>,

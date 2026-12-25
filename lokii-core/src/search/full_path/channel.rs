@@ -416,13 +416,15 @@ pub(super) fn find_substring_spans(text: &str, terms: &[TermSpec], case_sensitiv
     merge_highlight_spans(spans, text.len())
 }
 
+pub(super) type HighlightSpanPair = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
 /// 针对普通词元与含 `/` 跨边界变体，分别提取父路径与文件名的 UTF-8 安全高亮区间。
 pub(super) fn compute_full_path_highlights(
     parent: &str,
     name: &str,
     terms: &[TermSpec],
     case_sensitive: bool,
-) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+) -> HighlightSpanPair {
     let p_disp = parent_display(parent);
     let plain_terms: Vec<TermSpec> = terms.iter().filter(|t| !t.has_slash).cloned().collect();
     let mut name_spans = find_substring_spans(name, &plain_terms, case_sensitive);

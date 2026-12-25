@@ -310,7 +310,7 @@ fn expand_wildcard_token_patterns(
             prepared = drift.rewrite_exact_case(&prepared);
         }
     }
-    vec![(prepared, if explicit_lock { true } else { false })]
+    vec![(prepared, explicit_lock)]
 }
 
 struct WildTerm {
