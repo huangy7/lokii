@@ -1,6 +1,7 @@
 name: Lokii
 options:
   bundleIdPrefix: com.lokii
+  xcodeVersion: "16.0"
   deploymentTarget:
     macOS: "13.0"
   createIntermediateGroups: true
