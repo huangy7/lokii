@@ -221,20 +221,8 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(actionDispatched)
         XCTAssertTrue(target.sidebarToggled)
 
-        let swSource = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/SearchWindow/SearchWindow.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindow+Search.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindow+Delegates.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
-        ])
-        let rvSource = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/Results/SearchResultsViewController.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+Actions.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+BottomBar.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+Columns.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+Delegates.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+EmptyState.swift",
-        ])
+        let swSource = try TestFixture.readRepoSwiftFiles(inDirectory: "Lokii/Lokii/SearchWindow")
+        let rvSource = try TestFixture.readRepoSwiftFiles(inDirectory: "Lokii/Lokii/Results")
 
         XCTAssertFalse(swSource.contains("toggleInspector"))
         XCTAssertFalse(swSource.contains("toggleInfoPanel"))
@@ -259,10 +247,7 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(swSource.contains("allowsDisplayModeCustomization = false"))
 
         let dropdownSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/RecentSearchDropdownController.swift")
-        let floatingSource = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
-        ])
+        let floatingSource = try TestFixture.readRepoSwiftFiles(inDirectory: "Lokii/Lokii/FloatingBar")
         XCTAssertEqual(RecentSearchHistory.capacity, 8)
         XCTAssertFalse(swSource.contains("searchModeSelected"))
         XCTAssertTrue(swSource.contains("RecentSearchDropdownController"))

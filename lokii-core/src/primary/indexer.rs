@@ -205,7 +205,7 @@ impl IndexStore {
         self.mutation_epoch.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_mmap_v7(&self) -> bool {
+    pub fn is_mmap_v7(&self) -> bool {
         self.entries.read().is_mmap_v7()
     }
 

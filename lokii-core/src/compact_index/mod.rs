@@ -318,7 +318,7 @@ impl CompactIndex {
     }
 
     #[inline]
-    pub(crate) fn is_mmap_v7(&self) -> bool {
+    pub fn is_mmap_v7(&self) -> bool {
         matches!(self.backing, IndexBacking::MmapV7(_))
     }
 

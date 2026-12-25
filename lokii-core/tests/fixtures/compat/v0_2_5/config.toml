@@ -1,0 +1,20 @@
+[general]
+language = "zh-Hans"
+dock_icon_mode = "when_open"
+show_menu_bar_icon = true
+terminal_bundle_id = "com.googlecode.iterm2"
+hide_results_when_empty = true
+default_sort = "relevance"
+
+[index]
+index_paths = ["/lokii_compat_fixture/v0_2_5"]
+index_apps = false
+exclude = ["node_modules", ".git", ".DS_Store"]
+exclude_paths = ["/System", "/Library"]
+include_hidden = true
+exclude_sensitive = true
+sensitive_names = [".ssh", ".gnupg"]
+max_results = 200
+network_live_watch = true
+network_rescan_enabled = false
+network_rescan_minutes = 60
