@@ -245,6 +245,31 @@ impl IndexStore {
     pub fn warm_query_index(&self) {
         self.entries.read().warm_query_index();
     }
+
+    /// 无阻塞预热主本地索引的应用与顶层系统目录本地化别名表。
+    /// 先在短读锁内采集候选，释放读锁后再读取应用包 plist 资源，最后回填内存别名表。
+    pub fn warm_localized_aliases(&self) {
+        let resolver = crate::localized_names::SystemLocalizedNameResolver::new();
+        let candidates = {
+            let guard = self.entries.read();
+            if guard.has_derived_cache() {
+                return;
+            }
+            crate::search::query::alias_index::collect_alias_candidates(
+                &guard,
+                crate::localized_names::LocalizedNameResolver::home_dir(&resolver),
+            )
+        };
+        crate::search::query::alias_index::prewarm_candidates_cache(&candidates);
+        let guard = self.entries.read();
+        let _ = crate::search::query::alias_index::localized_aliases_for_with(&guard, &resolver);
+    }
+
+    /// 统一预热主本地索引的查询加速结构与本地化别名表。
+    pub fn warm_primary_indexes(&self) {
+        self.warm_query_index();
+        self.warm_localized_aliases();
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.read().is_empty()
     }

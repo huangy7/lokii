@@ -52,16 +52,16 @@ final class FloatingSearchResultCellView: NSTableCellView {
     var representedPath: String?
     private(set) var isRowSelected = false
 
-    private var nameString = ""
-    private var nameRanges: [NSRange] = []
-    private var pathString = ""
-    private var pathRanges: [NSRange] = []
+    private var resolvedTitle: SearchResultTitleFormatter.ResolvedTitle = .empty
+    private var resolvedPathTitle: SearchResultTitleFormatter.ResolvedTitle = .empty
     private var isOfflineItem = false
     private var textContainerTrailingToCell: NSLayoutConstraint?
     private var textContainerTrailingToBadge: NSLayoutConstraint?
 
     private static let nameFont = NSFont.systemFont(ofSize: 14.5, weight: .regular)
     private static let nameBoldFont = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
+    private static let secondaryNameFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+    private static let secondaryNameBoldFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
     private static let pathFont = NSFont.systemFont(ofSize: 12, weight: .regular)
     private static let pathBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     private static let badgeFont = NSFont.systemFont(ofSize: 11, weight: .medium)
@@ -121,15 +121,18 @@ final class FloatingSearchResultCellView: NSTableCellView {
 
         iconView.image = icon
 
-        nameString = result.name
-        nameRanges = SearchHighlightCellView.nsRanges(
-            in: result.name,
-            byteRanges: result.matchPositions.map { (Int($0.start), Int($0.end)) }
+        resolvedTitle = SearchResultTitleFormatter.resolve(
+            diskName: result.name,
+            diskMatchPositions: result.matchPositions,
+            displayName: result.displayName,
+            displayMatchPositions: result.displayMatchPositions
         )
 
         let (metadataLine, mappedParentRanges) = buildMetadataLine(for: result)
-        pathString = metadataLine
-        pathRanges = SearchHighlightCellView.nsRanges(in: metadataLine, byteRanges: mappedParentRanges)
+        resolvedPathTitle = SearchResultTitleFormatter.resolve(
+            primary: metadataLine,
+            primaryByteRanges: mappedParentRanges
+        )
 
         let volumeName = Self.resolvedVolumeName(for: result)
         let shouldShowBadge = (volumeName != nil) || isOffline
@@ -167,7 +170,11 @@ final class FloatingSearchResultCellView: NSTableCellView {
         pathLabel.alphaValue = alpha
         volumeBadgeView.alphaValue = isOffline ? 0.95 : 1.0
 
-        toolTip = result.path
+        toolTip = SearchResultTitleFormatter.toolTip(
+            diskName: result.name,
+            displayName: result.displayName,
+            path: result.path
+        )
         renderText()
     }
 
@@ -381,63 +388,28 @@ final class FloatingSearchResultCellView: NSTableCellView {
         volumeBadgeIconView.contentTintColor = badgeForegroundColor
         volumeBadgeLabel.textColor = badgeForegroundColor
 
-        applyHighlightedText(
-            to: nameLabel,
-            text: nameString,
-            ranges: nameRanges,
-            regularFont: Self.nameFont,
-            boldFont: Self.nameBoldFont,
-            baseColor: nameBaseColor,
+        let titleStyle = SearchResultTitleFormatter.RenderStyle(
+            primaryFont: Self.nameFont,
+            primaryBoldFont: Self.nameBoldFont,
+            primaryColor: nameBaseColor,
+            secondaryFont: Self.secondaryNameFont,
+            secondaryBoldFont: Self.secondaryNameBoldFont,
+            secondaryColor: pathBaseColor,
             highlightColor: nameHighlightColor,
             paragraphStyle: Self.tailTruncateStyle
         )
+        SearchResultTitleFormatter.apply(to: nameLabel, title: resolvedTitle, style: titleStyle)
 
-        applyHighlightedText(
-            to: pathLabel,
-            text: pathString,
-            ranges: pathRanges,
-            regularFont: Self.pathFont,
-            boldFont: Self.pathBoldFont,
-            baseColor: pathBaseColor,
+        let pathStyle = SearchResultTitleFormatter.RenderStyle(
+            primaryFont: Self.pathFont,
+            primaryBoldFont: Self.pathBoldFont,
+            primaryColor: pathBaseColor,
+            secondaryFont: Self.pathFont,
+            secondaryBoldFont: Self.pathBoldFont,
+            secondaryColor: pathBaseColor,
             highlightColor: pathHighlightColor,
             paragraphStyle: Self.tailTruncateStyle
         )
-    }
-
-    private func applyHighlightedText(
-        to label: NSTextField,
-        text: String,
-        ranges: [NSRange],
-        regularFont: NSFont,
-        boldFont: NSFont,
-        baseColor: NSColor,
-        highlightColor: NSColor,
-        paragraphStyle: NSParagraphStyle
-    ) {
-        guard !text.isEmpty else {
-            label.stringValue = ""
-            return
-        }
-        if ranges.isEmpty {
-            label.font = regularFont
-            label.textColor = baseColor
-            label.stringValue = text
-            return
-        }
-        let attributed = NSMutableAttributedString(
-            string: text,
-            attributes: [
-                .font: regularFont,
-                .foregroundColor: baseColor,
-                .paragraphStyle: paragraphStyle,
-            ]
-        )
-        for range in ranges {
-            attributed.addAttributes([
-                .font: boldFont,
-                .foregroundColor: highlightColor,
-            ], range: range)
-        }
-        label.attributedStringValue = attributed
+        SearchResultTitleFormatter.apply(to: pathLabel, title: resolvedPathTitle, style: pathStyle)
     }
 }

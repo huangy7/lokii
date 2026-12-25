@@ -108,10 +108,14 @@ fn main() {
                     } else {
                         e.path.clone()
                     };
+                    let title = match response.display_names.get(&idx) {
+                        Some(dn) => format!("{dn} ({})", e.name),
+                        None => e.name.clone(),
+                    };
                     let mut item = serde_json::json!({
                         "uid": e.path,
                         "type": "file",
-                        "title": e.name,
+                        "title": title,
                         "subtitle": subtitle,
                         "arg": e.path,
                         // Alfred 勾选"过滤结果"时按此字段二次匹配；title 只有文件名，路径/fuzzy 查询会被滤空

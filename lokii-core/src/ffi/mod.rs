@@ -268,7 +268,7 @@ impl LokiiCore {
         let warm_volume_stores = self.volumes.loaded_stores();
         std::thread::spawn(move || {
             let need_release = warm_store.len() >= 65_536;
-            warm_store.warm_query_index();
+            warm_store.warm_primary_indexes();
             for volume_store in warm_volume_stores {
                 volume_store.warm_query_index();
             }

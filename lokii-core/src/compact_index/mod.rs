@@ -288,15 +288,20 @@ enum IndexBacking {
     MmapV7(Box<MmapV7State>),
 }
 
+/// 挂载于 [`CompactIndex`] 上的检索派生缓存接缝，隔离上层检索/系统依赖并由索引写路径自动失效。
+pub(crate) trait DerivedAliasCache: Send + Sync + std::any::Any {
+    fn path_may_affect(&self, path: &str) -> bool;
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
 pub struct CompactIndex {
     backing: IndexBacking,
+    derived_cache: std::sync::OnceLock<Box<dyn DerivedAliasCache>>,
 }
 
 impl Default for CompactIndex {
     fn default() -> Self {
-        Self {
-            backing: IndexBacking::Heap(Box::default()),
-        }
+        Self::with_backing(IndexBacking::Heap(Box::default()))
     }
 }
 
@@ -307,14 +312,55 @@ pub(crate) enum MmapV7PrunePlan {
 }
 
 impl CompactIndex {
+    fn with_backing(backing: IndexBacking) -> Self {
+        Self {
+            backing,
+            derived_cache: std::sync::OnceLock::new(),
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
 
     pub(crate) fn from_v7(base: std::sync::Arc<crate::v7_format::MmapV7Base>) -> Self {
-        Self {
-            backing: IndexBacking::MmapV7(Box::new(MmapV7State::from_base(base))),
+        Self::with_backing(IndexBacking::MmapV7(Box::new(MmapV7State::from_base(base))))
+    }
+
+    #[inline]
+    pub(crate) fn derived_cache_or_init<T: DerivedAliasCache + 'static>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> &T {
+        let boxed = self.derived_cache.get_or_init(|| Box::new(init()));
+        boxed
+            .as_any()
+            .downcast_ref::<T>()
+            .expect("derived alias cache type mismatch")
+    }
+
+    #[inline]
+    pub(crate) fn has_derived_cache(&self) -> bool {
+        self.derived_cache.get().is_some()
+    }
+
+    #[inline]
+    fn invalidate_derived(&mut self) {
+        self.derived_cache.take();
+    }
+
+    #[inline]
+    fn invalidate_derived_if(&mut self, changed: bool) {
+        if changed {
+            self.derived_cache.take();
         }
+    }
+
+    #[inline]
+    fn path_affects_derived(&self, path: &str) -> bool {
+        self.derived_cache
+            .get()
+            .is_some_and(|cache| cache.path_may_affect(path))
     }
 
     #[inline]
@@ -348,17 +394,14 @@ impl CompactIndex {
     }
 
     pub fn from_entries(entries: impl IntoIterator<Item = FileEntry>) -> Result<Self, IndexError> {
-        HeapIndex::from_entries(entries).map(|heap| Self {
-            backing: IndexBacking::Heap(Box::new(heap)),
-        })
+        HeapIndex::from_entries(entries).map(|heap| Self::with_backing(IndexBacking::Heap(Box::new(heap))))
     }
 
     pub(crate) fn from_borrowed_entries<'a>(
         entries: impl IntoIterator<Item = BorrowedFileEntry<'a>>,
     ) -> Result<Self, IndexError> {
-        HeapIndex::from_borrowed_entries(entries).map(|heap| Self {
-            backing: IndexBacking::Heap(Box::new(heap)),
-        })
+        HeapIndex::from_borrowed_entries(entries)
+            .map(|heap| Self::with_backing(IndexBacking::Heap(Box::new(heap))))
     }
 
     fn as_heap_mut(&mut self) -> &mut HeapIndex {
@@ -367,6 +410,7 @@ impl CompactIndex {
                 .materialize_to_heap()
                 .expect("valid v7 index materialization");
             self.backing = IndexBacking::Heap(Box::new(heap));
+            self.invalidate_derived();
         }
         match &mut self.backing {
             IndexBacking::Heap(h) => h,
@@ -548,14 +592,16 @@ impl CompactIndex {
     }
 
     pub fn push(&mut self, entry: FileEntry) -> Result<(), IndexError> {
+        let affects = entry.is_dir && self.path_affects_derived(&entry.path);
         match &mut self.backing {
-            IndexBacking::Heap(h) => h.push(entry),
+            IndexBacking::Heap(h) => h.push(entry)?,
             IndexBacking::MmapV7(s) => {
                 s.push(entry)?;
                 self.maybe_materialize_delta();
-                Ok(())
             }
         }
+        self.invalidate_derived_if(affects);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -570,9 +616,12 @@ impl CompactIndex {
         extension: &str,
         hints: &mut InternHints,
     ) -> Result<(), IndexError> {
-        self.as_heap_mut().push_borrowed_with_hints(
+        let affects = is_dir && self.path_affects_derived(path);
+        let res = self.as_heap_mut().push_borrowed_with_hints(
             name, path, is_dir, size, modified, created_at, extension, hints,
-        )
+        );
+        self.invalidate_derived_if(res.is_ok() && affects);
+        res
     }
 
     pub fn len(&self) -> usize {
@@ -730,32 +779,43 @@ impl CompactIndex {
     }
 
     pub fn remove_matching(&mut self, predicate: impl FnMut(EntryView<'_>) -> bool) -> usize {
-        self.as_heap_mut().remove_matching(predicate)
+        let removed = self.as_heap_mut().remove_matching(predicate);
+        self.invalidate_derived_if(removed > 0);
+        removed
     }
 
     pub fn remove_exact_paths(&mut self, paths: &HashSet<String>) -> usize {
-        match &mut self.backing {
+        let removed = match &mut self.backing {
             IndexBacking::Heap(h) => h.remove_exact_paths(paths),
             IndexBacking::MmapV7(s) => {
                 let removed = s.remove_exact_paths(paths);
                 self.maybe_materialize_delta();
                 removed
             }
-        }
+        };
+        self.invalidate_derived_if(removed > 0);
+        removed
     }
 
     pub fn add_entries(&mut self, entries: Vec<FileEntry>) -> Result<(), IndexError> {
+        let affects = self.has_derived_cache()
+            && entries
+                .iter()
+                .any(|e| e.is_dir && self.path_affects_derived(&e.path));
         match &mut self.backing {
-            IndexBacking::Heap(h) => h.add_entries(entries),
+            IndexBacking::Heap(h) => h.add_entries(entries)?,
             IndexBacking::MmapV7(s) => {
                 if entries.len() + s.delta_records.len() + s.tombstone_count >= MMAP_DELTA_MAX_RECORDS {
-                    return self.as_heap_mut().add_entries(entries);
+                    self.as_heap_mut().add_entries(entries)?;
+                    self.invalidate_derived();
+                    return Ok(());
                 }
                 s.add_entries(entries)?;
                 self.maybe_materialize_delta();
-                Ok(())
             }
         }
+        self.invalidate_derived_if(affects);
+        Ok(())
     }
 
     pub fn upsert_batch(
@@ -763,24 +823,31 @@ impl CompactIndex {
         entries: Vec<FileEntry>,
         predicate: impl FnMut(EntryView<'_>) -> bool,
     ) -> Result<usize, IndexError> {
-        self.as_heap_mut().upsert_batch(entries, predicate)
+        let res = self.as_heap_mut().upsert_batch(entries, predicate);
+        self.invalidate_derived();
+        res
     }
 
     pub fn rename_prefix(&mut self, old: &str, new: &str) -> Result<usize, IndexError> {
-        match &mut self.backing {
-            IndexBacking::Heap(h) => h.rename_prefix(old, new),
+        let count = match &mut self.backing {
+            IndexBacking::Heap(h) => h.rename_prefix(old, new)?,
             IndexBacking::MmapV7(s) => {
                 if let Some(count) = s.rename_prefix(old, new)? {
                     self.maybe_materialize_delta();
-                    return Ok(count);
+                    count
+                } else {
+                    self.as_heap_mut().rename_prefix(old, new)?
                 }
-                self.as_heap_mut().rename_prefix(old, new)
             }
-        }
+        };
+        self.invalidate_derived_if(count > 0);
+        Ok(count)
     }
 
     pub fn rebase_mount_root(&mut self, old_root: &str, new_root: &str) -> Result<usize, IndexError> {
-        self.as_heap_mut().rebase_mount_root(old_root, new_root)
+        let count = self.as_heap_mut().rebase_mount_root(old_root, new_root)?;
+        self.invalidate_derived_if(count > 0);
+        Ok(count)
     }
 
     pub fn apply_event_batch(
@@ -790,20 +857,43 @@ impl CompactIndex {
         removes: &[String],
         creates: Vec<FileEntry>,
     ) -> Result<(usize, usize), IndexError> {
-        let res = match &mut self.backing {
-            IndexBacking::Heap(h) => return h.apply_event_batch(renames, excluded, removes, creates),
-            IndexBacking::MmapV7(s) => s.apply_event_batch(renames, excluded, removes, creates.clone())?,
+        let before_slots = self.record_store().len();
+        let before_is_mmap = self.is_mmap_v7();
+        let alias_touched = self.has_derived_cache()
+            && (renames
+                .iter()
+                .any(|(o, n)| self.path_affects_derived(o) || self.path_affects_derived(n))
+                || excluded.iter().any(|p| self.path_affects_derived(p))
+                || removes.iter().any(|p| self.path_affects_derived(p))
+                || creates
+                    .iter()
+                    .any(|e| e.is_dir && self.path_affects_derived(&e.path)));
+
+        let counts = match &mut self.backing {
+            IndexBacking::Heap(h) => h.apply_event_batch(renames, excluded, removes, creates)?,
+            IndexBacking::MmapV7(s) => {
+                match s.apply_event_batch(renames, excluded, removes, creates.clone())? {
+                    Some(counts) => {
+                        self.maybe_materialize_delta();
+                        counts
+                    }
+                    None => self
+                        .as_heap_mut()
+                        .apply_event_batch(renames, excluded, removes, creates)?,
+                }
+            }
         };
-        if let Some(counts) = res {
-            self.maybe_materialize_delta();
-            return Ok(counts);
-        }
-        self.as_heap_mut()
-            .apply_event_batch(renames, excluded, removes, creates)
+
+        let stale = self.has_derived_cache()
+            && (alias_touched
+                || before_is_mmap != self.is_mmap_v7()
+                || self.record_store().len() < before_slots);
+        self.invalidate_derived_if(stale);
+        Ok(counts)
     }
 
     pub fn retain_paths(&mut self, mut keep: impl FnMut(&str, bool) -> bool) -> usize {
-        match &mut self.backing {
+        let removed = match &mut self.backing {
             IndexBacking::Heap(h) => h.retain_paths(keep),
             IndexBacking::MmapV7(s) => match s.plan_prune(&mut keep).expect("valid v7 index prune") {
                 MmapV7PrunePlan::NoChange => 0,
@@ -813,13 +903,13 @@ impl CompactIndex {
                     removed
                 }
             },
-        }
+        };
+        self.invalidate_derived_if(removed > 0);
+        removed
     }
 
     pub(crate) fn from_heap(heap: Box<HeapIndex>) -> Self {
-        Self {
-            backing: IndexBacking::Heap(heap),
-        }
+        Self::with_backing(IndexBacking::Heap(heap))
     }
 
     /// 供调用方在持有读锁期间规划 `MmapV7` 索引裁剪：
@@ -839,7 +929,9 @@ impl CompactIndex {
         let IndexBacking::MmapV7(s) = &mut self.backing else {
             return None;
         };
-        Some(s.apply_tombstones(ordinals))
+        let removed = s.apply_tombstones(ordinals);
+        self.invalidate_derived_if(removed > 0);
+        Some(removed)
     }
 
     pub fn has_children(&self, dir: &str) -> bool {
@@ -919,15 +1011,13 @@ impl CompactIndex {
 
     #[allow(dead_code)]
     pub(crate) fn from_cache(cache: CacheIndex) -> Result<Self, IndexError> {
-        HeapIndex::from_cache(cache).map(|heap| Self {
-            backing: IndexBacking::Heap(Box::new(heap)),
-        })
+        HeapIndex::from_cache(cache)
+            .map(|heap| Self::with_backing(IndexBacking::Heap(Box::new(heap))))
     }
 
     pub(crate) fn from_borrowed_cache(cache: BorrowedCacheIndex<'_>) -> Result<Self, IndexError> {
-        HeapIndex::from_borrowed_cache(cache).map(|heap| Self {
-            backing: IndexBacking::Heap(Box::new(heap)),
-        })
+        HeapIndex::from_borrowed_cache(cache)
+            .map(|heap| Self::with_backing(IndexBacking::Heap(Box::new(heap))))
     }
 
     #[allow(dead_code)]
@@ -955,9 +1045,7 @@ impl CompactIndex {
             let record = h.acquire_borrowed_with_hints(&entry, &mut hints)?;
             h.records.push(record);
         }
-        Ok(Self {
-            backing: IndexBacking::Heap(Box::new(h)),
-        })
+        Ok(Self::with_backing(IndexBacking::Heap(Box::new(h))))
     }
 
     #[cfg(test)]

@@ -738,13 +738,13 @@ fn materialize_disjunction_results(
             merge_highlight_spans(parent_spans, parent.len())
         };
 
-        results.push(AdvancedSearchResult {
-            entry: view.materialize(),
+        results.push(AdvancedSearchResult::from_disk_hit(
+            view.materialize(),
             score,
             match_positions,
             parent_match_positions,
-            search_mode: SearchMode::Substring,
-        });
+            SearchMode::Substring,
+        ));
     }
 
     results

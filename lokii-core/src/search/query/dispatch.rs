@@ -327,13 +327,13 @@ pub(super) fn fallback_read_dir(
 
         matched.push((
             rank_score,
-            AdvancedSearchResult {
-                entry: view.materialize(),
-                score: rank_score.to_f64(),
+            AdvancedSearchResult::from_disk_hit(
+                view.materialize(),
+                rank_score.to_f64(),
                 match_positions,
-                parent_match_positions: parent_match_positions.clone(),
-                search_mode: SearchMode::Substring,
-            },
+                parent_match_positions.clone(),
+                SearchMode::Substring,
+            ),
         ));
     }
 
@@ -570,6 +570,7 @@ pub(super) fn execute_plan_on_shard(
     run_fuzzy_jump: bool,
 ) -> (Vec<AdvancedSearchResult>, bool, Option<String>) {
     let drift = shard_drift_rewrite(shard_context);
+    let alias_overlay = super::localized_alias::AliasOverlay::new(read, shard_context);
     if let Some(disjunction_query) = &plan.disjunction {
         if disjunction_query.is_empty() {
             return (Vec::new(), false, None);
@@ -591,7 +592,7 @@ pub(super) fn execute_plan_on_shard(
             .collect();
         let fallback_filter =
             CompiledRecordFilter::compile_with_case(read, &plan.base_filter, plan.is_case_sensitive);
-        let results = if plan.full_path_active {
+        let mut results = if plan.full_path_active {
             full_path::search_disjunction_full_path(
                 read,
                 disjunction_query,
@@ -612,6 +613,14 @@ pub(super) fn execute_plan_on_shard(
                 plan.effective_sort,
             )
         };
+        alias_overlay.apply_disjunction(
+            &mut results,
+            plan,
+            disjunction_query,
+            &fallback_filter,
+            &clause_compiled_filters,
+            max_results,
+        );
         return (results, plan.is_case_sensitive, None);
     }
 
@@ -629,7 +638,7 @@ pub(super) fn execute_plan_on_shard(
             Some(drift) => base_path_query.apply_drift(drift),
             None => base_path_query.clone(),
         };
-        let results = path_search::search_index_with_sort(
+        let mut results = path_search::search_index_with_sort(
             read,
             &path_query,
             &compiled_filter,
@@ -638,10 +647,17 @@ pub(super) fn execute_plan_on_shard(
             plan.explicit_lock,
             plan.effective_sort,
         );
+        alias_overlay.apply_path_query(
+            &mut results,
+            plan,
+            &path_query,
+            &compiled_filter,
+            max_results,
+        );
         if !results.is_empty() || max_results == 0 {
             return (results, plan.is_case_sensitive, None);
         }
-        let (fallback, fallback_cs) = try_path_fallbacks(
+        let (mut fallback, fallback_cs) = try_path_fallbacks(
             read,
             plan,
             &path_query,
@@ -651,6 +667,7 @@ pub(super) fn execute_plan_on_shard(
             ranking::RecordRankContext::default(),
         )
         .unwrap_or_else(|| (Vec::new(), plan.is_case_sensitive));
+        alias_overlay.decorate(&mut fallback);
         return (fallback, fallback_cs, None);
     }
 
@@ -676,7 +693,7 @@ pub(super) fn execute_plan_on_shard(
                         if let Some(drift) = drift.as_ref() {
                             path_query = path_query.apply_drift(drift);
                         }
-                        if let Some((fallback_res, fallback_cs)) = try_path_fallbacks(
+                        if let Some((mut fallback_res, fallback_cs)) = try_path_fallbacks(
                             read,
                             plan,
                             &path_query,
@@ -686,6 +703,7 @@ pub(super) fn execute_plan_on_shard(
                             ranking::RecordRankContext::full_path(),
                         ) {
                             if fallback_cs != plan.is_case_sensitive {
+                                alias_overlay.decorate(&mut fallback_res);
                                 return (fallback_res, fallback_cs, None);
                             }
                             if !fallback_res.is_empty() {
@@ -800,6 +818,15 @@ pub(super) fn execute_plan_on_shard(
         }
     };
 
+    if error.is_none() {
+        alias_overlay.apply_single_clause(
+            &mut results,
+            plan,
+            &compiled_filter,
+            max_results,
+            run_fuzzy_jump,
+        );
+    }
     path_query::apply_scope_highlights(&mut results, &filter_scope_candidates);
     (results, plan.is_case_sensitive, error)
 }
@@ -816,6 +843,7 @@ pub(super) fn execute_fuzzy_jump_on_shard(
         return Vec::new();
     }
     let drift = shard_drift_rewrite(shard_context);
+    let alias_overlay = super::localized_alias::AliasOverlay::new(read, shard_context);
     let filter_scope_candidates =
         scope_candidates_for_shard(&plan.raw_scope_candidates, drift.as_ref());
     let compiled_filter = CompiledRecordFilter::compile_with_case_and_scope(
@@ -833,18 +861,14 @@ pub(super) fn execute_fuzzy_jump_on_shard(
         seen,
         plan.effective_sort,
     );
-    if !filter_scope_candidates.is_empty() {
-        for (item, _) in &mut raw {
-            if item.parent_match_positions.is_empty() {
-                let parent = crate::compact_index::split_path(&item.entry.path).0;
-                if let Some(span) =
-                    path_query::find_scope_highlight_range(parent, &filter_scope_candidates)
-                {
-                    item.parent_match_positions = vec![span];
-                }
-            }
-        }
-    }
+    alias_overlay.apply_fuzzy_jump(
+        &mut raw,
+        plan,
+        &compiled_filter,
+        max_results,
+        &filter_scope_candidates,
+        seen,
+    );
     raw
 }
 

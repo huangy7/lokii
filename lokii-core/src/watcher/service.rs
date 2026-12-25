@@ -701,7 +701,7 @@ where
                 return;
             }
         }
-        self.store.warm_query_index();
+        self.store.warm_primary_indexes();
         (self.on_batch)(self.store.len());
         if let Some(ref ready_cb) = self.on_reconcile_ready {
             ready_cb();
@@ -783,7 +783,7 @@ where
                         );
                     // 先应答再预热：重建线程（及其后等着存盘退出的主线程）不必等预热。
                     let _ = done.send(self.store.mutation_epoch());
-                    self.store.warm_query_index();
+                    self.store.warm_primary_indexes();
                 }
                 Control::RefreshScope => {
                     refresh_requested = true;

@@ -19,7 +19,7 @@ mod string_pool;
 pub(crate) mod v7_format;
 
 pub use platform::{path_utils, permissions};
-pub(crate) use platform::{event_session, fsevents, memory, path_access};
+pub(crate) use platform::{event_session, fsevents, localized_names, memory, path_access};
 pub use primary::{cache, indexer, scope_diff, startup};
 pub(crate) use primary::{primary_index, primary_scope, store_persist};
 pub use text::{cjk, pinyin, pinyin_data};

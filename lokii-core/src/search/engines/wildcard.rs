@@ -482,13 +482,13 @@ fn search_wildcard_star_all(
                 let view = read
                     .view(crate::compact_index::EntryId(candidate.ordinal))
                     .unwrap();
-                AdvancedSearchResult {
-                    entry: view.materialize(),
-                    score: 1.0,
-                    match_positions: Vec::new(),
-                    parent_match_positions: Vec::new(),
-                    search_mode: SearchMode::Wildcard,
-                }
+                AdvancedSearchResult::from_disk_hit(
+                    view.materialize(),
+                    1.0,
+                    Vec::new(),
+                    Vec::new(),
+                    SearchMode::Wildcard,
+                )
             })
             .collect()
     };
@@ -701,13 +701,13 @@ fn scan_wildcard_custom_sort(
                 .unwrap();
             let match_positions =
                 find_wildcard_positions(view.name, patterns, Some(quoted_flags), case_sensitive);
-            AdvancedSearchResult {
-                entry: view.materialize(),
-                score: 1.0,
+            AdvancedSearchResult::from_disk_hit(
+                view.materialize(),
+                1.0,
                 match_positions,
-                parent_match_positions: Vec::new(),
-                search_mode: SearchMode::Wildcard,
-            }
+                Vec::new(),
+                SearchMode::Wildcard,
+            )
         })
         .collect()
 }
@@ -877,13 +877,13 @@ fn scan_wildcard_relevance(
                 .unwrap();
             let match_positions =
                 find_wildcard_positions(view.name, patterns, Some(quoted_flags), case_sensitive);
-            AdvancedSearchResult {
-                entry: view.materialize(),
-                score: candidate.score.to_f64(),
+            AdvancedSearchResult::from_disk_hit(
+                view.materialize(),
+                candidate.score.to_f64(),
                 match_positions,
-                parent_match_positions: Vec::new(),
-                search_mode: SearchMode::Wildcard,
-            }
+                Vec::new(),
+                SearchMode::Wildcard,
+            )
         })
         .collect()
 }

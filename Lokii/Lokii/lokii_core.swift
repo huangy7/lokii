@@ -3482,10 +3482,12 @@ public struct FfiSearchResult {
     public var searchMode: FfiSearchMode
     public var isOffline: Bool
     public var volumeName: String?
+    public var displayName: String?
+    public var displayMatchPositions: [FfiMatchRange]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(name: String, path: String, isDir: Bool, size: UInt64, modified: UInt64, created: UInt64, `extension`: String, score: Double, matchPositions: [FfiMatchRange], parentMatchPositions: [FfiMatchRange], searchMode: FfiSearchMode, isOffline: Bool, volumeName: String?) {
+    public init(name: String, path: String, isDir: Bool, size: UInt64, modified: UInt64, created: UInt64, `extension`: String, score: Double, matchPositions: [FfiMatchRange], parentMatchPositions: [FfiMatchRange], searchMode: FfiSearchMode, isOffline: Bool, volumeName: String?, displayName: String?, displayMatchPositions: [FfiMatchRange]) {
         self.name = name
         self.path = path
         self.isDir = isDir
@@ -3499,6 +3501,8 @@ public struct FfiSearchResult {
         self.searchMode = searchMode
         self.isOffline = isOffline
         self.volumeName = volumeName
+        self.displayName = displayName
+        self.displayMatchPositions = displayMatchPositions
     }
 }
 
@@ -3548,6 +3552,12 @@ extension FfiSearchResult: Equatable, Hashable {
         if lhs.volumeName != rhs.volumeName {
             return false
         }
+        if lhs.displayName != rhs.displayName {
+            return false
+        }
+        if lhs.displayMatchPositions != rhs.displayMatchPositions {
+            return false
+        }
         return true
     }
 
@@ -3565,6 +3575,8 @@ extension FfiSearchResult: Equatable, Hashable {
         hasher.combine(searchMode)
         hasher.combine(isOffline)
         hasher.combine(volumeName)
+        hasher.combine(displayName)
+        hasher.combine(displayMatchPositions)
     }
 }
 
@@ -3589,7 +3601,9 @@ public struct FfiConverterTypeFfiSearchResult: FfiConverterRustBuffer {
                 parentMatchPositions: FfiConverterSequenceTypeFfiMatchRange.read(from: &buf), 
                 searchMode: FfiConverterTypeFfiSearchMode.read(from: &buf), 
                 isOffline: FfiConverterBool.read(from: &buf), 
-                volumeName: FfiConverterOptionString.read(from: &buf)
+                volumeName: FfiConverterOptionString.read(from: &buf), 
+                displayName: FfiConverterOptionString.read(from: &buf), 
+                displayMatchPositions: FfiConverterSequenceTypeFfiMatchRange.read(from: &buf)
         )
     }
 
@@ -3607,6 +3621,8 @@ public struct FfiConverterTypeFfiSearchResult: FfiConverterRustBuffer {
         FfiConverterTypeFfiSearchMode.write(value.searchMode, into: &buf)
         FfiConverterBool.write(value.isOffline, into: &buf)
         FfiConverterOptionString.write(value.volumeName, into: &buf)
+        FfiConverterOptionString.write(value.displayName, into: &buf)
+        FfiConverterSequenceTypeFfiMatchRange.write(value.displayMatchPositions, into: &buf)
     }
 }
 

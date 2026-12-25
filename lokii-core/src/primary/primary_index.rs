@@ -121,7 +121,9 @@ pub(crate) fn rebuild_and_publish(
             crate::memory::release_allocator_memory();
         }
         let warm_store = store.clone();
-        std::thread::spawn(move || warm_store.warm_query_index());
+        std::thread::spawn(move || {
+            warm_store.warm_primary_indexes();
+        });
         store.mutation_epoch()
     } else {
         post_epoch.unwrap_or_else(|| store.mutation_epoch())

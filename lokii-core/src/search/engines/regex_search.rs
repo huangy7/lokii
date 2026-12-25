@@ -185,13 +185,13 @@ pub(crate) fn search_compiled_with_sort_and_ctx(
         .filter_map(|(ordinal, score)| {
             let view = read.view(crate::compact_index::EntryId(ordinal))?;
             let match_positions = compiled.highlight_spans(view.name);
-            Some(AdvancedSearchResult {
-                entry: view.materialize(),
+            Some(AdvancedSearchResult::from_disk_hit(
+                view.materialize(),
                 score,
                 match_positions,
-                parent_match_positions: Vec::new(),
-                search_mode: SearchMode::Regex,
-            })
+                Vec::new(),
+                SearchMode::Regex,
+            ))
         })
         .collect()
 }

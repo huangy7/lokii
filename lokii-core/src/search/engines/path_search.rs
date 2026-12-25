@@ -1819,13 +1819,13 @@ fn materialize_path_results(
                 base_f64
             };
 
-            AdvancedSearchResult {
-                entry: view.materialize(),
+            AdvancedSearchResult::from_disk_hit(
+                view.materialize(),
                 score,
                 match_positions,
                 parent_match_positions,
-                search_mode: SearchMode::Substring,
-            }
+                SearchMode::Substring,
+            )
         })
         .collect()
 }

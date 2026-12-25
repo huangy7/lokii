@@ -517,13 +517,13 @@ pub(super) fn search_scoped_empty_tokens_full_path<'a>(
             find_scope_highlight_range(parent, filter.scope_candidates())
                 .into_iter()
                 .collect();
-        out.push(AdvancedSearchResult {
+        out.push(AdvancedSearchResult::from_disk_hit(
             entry,
             score,
-            match_positions: Vec::new(),
+            Vec::new(),
             parent_match_positions,
-            search_mode: SearchMode::Substring,
-        });
+            SearchMode::Substring,
+        ));
     }
     out
 }
@@ -662,13 +662,13 @@ pub(super) fn search_scoped_tokens_full_path<'a>(
                 .into_iter()
                 .collect();
             }
-            out.push(AdvancedSearchResult {
+            out.push(AdvancedSearchResult::from_disk_hit(
                 entry,
                 score,
                 match_positions,
                 parent_match_positions,
-                search_mode: SearchMode::Substring,
-            });
+                SearchMode::Substring,
+            ));
         }
         out
     };

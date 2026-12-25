@@ -232,7 +232,13 @@ extension SearchResultsViewController: NSTableViewDelegate {
             reused.imageView?.image = iconForFile(at: result.path, isDir: result.isDir, isOffline: isOffline, fileExtension: result.extension)
             reused.updateIconSize(currentIconSize)
             reused.applyFonts(regular: fontCache.regular, bold: fontCache.bold)
-            reused.configure(name: result.name, matchPositions: result.matchPositions, isOffline: isOffline)
+            reused.configure(
+                name: result.name,
+                matchPositions: result.matchPositions,
+                displayName: result.displayName,
+                displayMatchPositions: result.displayMatchPositions,
+                isOffline: isOffline
+            )
             loadCustomBundleIconIfNeeded(for: result, isOffline: isOffline, into: reused)
             return reused
         }
@@ -275,7 +281,13 @@ extension SearchResultsViewController: NSTableViewDelegate {
 
         cell.setIconConstraints(width: widthConstraint, height: heightConstraint)
         cell.applyFonts(regular: fontCache.regular, bold: fontCache.bold)
-        cell.configure(name: result.name, matchPositions: result.matchPositions, isOffline: isOffline)
+        cell.configure(
+            name: result.name,
+            matchPositions: result.matchPositions,
+            displayName: result.displayName,
+            displayMatchPositions: result.displayMatchPositions,
+            isOffline: isOffline
+        )
         loadCustomBundleIconIfNeeded(for: result, isOffline: isOffline, into: cell)
 
         return cell

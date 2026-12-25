@@ -192,7 +192,201 @@ func abbreviateHomePrefix(_ path: String) -> AbbreviatedHomePath {
 }
 
 /// 高亮单元格基类：统一字体、选中态配色与高亮渲染。
-///
+// MARK: - Search Result Title Formatter
+
+/// 主结果表与快捷浮窗共享的双段标题解析与富文本渲染器，统一 UTF-8 偏移换算、
+/// 双段拼接间隔与 Tooltip 文案，保证两端展示与高亮区间完全同源。
+enum SearchResultTitleFormatter {
+    static let secondarySeparator = "  "
+
+    struct ResolvedTitle: Equatable {
+        let primary: String
+        let primaryRanges: [NSRange]
+        let secondary: String?
+        let secondaryRanges: [NSRange]
+
+        static let empty = ResolvedTitle(
+            primary: "",
+            primaryRanges: [],
+            secondary: nil,
+            secondaryRanges: []
+        )
+    }
+
+    struct RenderStyle {
+        let primaryFont: NSFont
+        let primaryBoldFont: NSFont
+        let primaryColor: NSColor
+        let secondaryFont: NSFont
+        let secondaryBoldFont: NSFont
+        let secondaryColor: NSColor
+        let highlightColor: NSColor
+        let paragraphStyle: NSParagraphStyle?
+    }
+
+    /// 后端下发的是 UTF-8 字节偏移，需夹取并映射到 UTF-16 `NSRange` 供 AppKit 富文本使用。
+    static func nsRanges(
+        in string: String,
+        byteRanges: [(start: Int, end: Int)]
+    ) -> [NSRange] {
+        guard !byteRanges.isEmpty else { return [] }
+        let utf8 = string.utf8
+        return byteRanges.compactMap { range in
+            guard range.start < range.end,
+                  let start = utf8.index(utf8.startIndex, offsetBy: range.start, limitedBy: utf8.endIndex),
+                  let end = utf8.index(utf8.startIndex, offsetBy: range.end, limitedBy: utf8.endIndex),
+                  start < end else {
+                return nil
+            }
+            return NSRange(start..<end, in: string)
+        }
+    }
+
+    static func nsRanges(
+        in string: String,
+        ffiRanges: [FfiMatchRange]
+    ) -> [NSRange] {
+        nsRanges(in: string, byteRanges: ffiRanges.map { (Int($0.start), Int($0.end)) })
+    }
+
+    static func resolve(
+        primary: String,
+        primaryByteRanges: [(start: Int, end: Int)],
+        secondary: String? = nil,
+        secondaryByteRanges: [(start: Int, end: Int)] = []
+    ) -> ResolvedTitle {
+        let primaryRanges = nsRanges(in: primary, byteRanges: primaryByteRanges)
+        if let secondary, !secondary.isEmpty {
+            return ResolvedTitle(
+                primary: primary,
+                primaryRanges: primaryRanges,
+                secondary: secondary,
+                secondaryRanges: nsRanges(in: secondary, byteRanges: secondaryByteRanges)
+            )
+        }
+        return ResolvedTitle(
+            primary: primary,
+            primaryRanges: primaryRanges,
+            secondary: nil,
+            secondaryRanges: []
+        )
+    }
+
+    static func resolve(
+        diskName: String,
+        diskMatchPositions: [FfiMatchRange],
+        displayName: String?,
+        displayMatchPositions: [FfiMatchRange]
+    ) -> ResolvedTitle {
+        let diskByteRanges = diskMatchPositions.map { (Int($0.start), Int($0.end)) }
+        if let displayName, !displayName.isEmpty {
+            return resolve(
+                primary: displayName,
+                primaryByteRanges: displayMatchPositions.map { (Int($0.start), Int($0.end)) },
+                secondary: diskName,
+                secondaryByteRanges: diskByteRanges
+            )
+        }
+        return resolve(primary: diskName, primaryByteRanges: diskByteRanges)
+    }
+
+    /// 无次级段且无高亮区间时返回 `nil`，由调用方走纯文本 `stringValue` 零分配快路径，
+    /// 保留 `NSTextField` 原生 `lineBreakMode`。
+    static func attributedString(
+        for title: ResolvedTitle,
+        style: RenderStyle
+    ) -> NSAttributedString? {
+        guard !title.primary.isEmpty else { return nil }
+        if title.secondary == nil && title.primaryRanges.isEmpty {
+            return nil
+        }
+
+        var primaryAttributes: [NSAttributedString.Key: Any] = [
+            .font: style.primaryFont,
+            .foregroundColor: style.primaryColor,
+        ]
+        if let paragraphStyle = style.paragraphStyle {
+            primaryAttributes[.paragraphStyle] = paragraphStyle
+        }
+
+        let attributed = NSMutableAttributedString(
+            string: title.primary,
+            attributes: primaryAttributes
+        )
+        for range in title.primaryRanges {
+            attributed.addAttributes([
+                .font: style.primaryBoldFont,
+                .foregroundColor: style.highlightColor,
+            ], range: range)
+        }
+
+        if let secondary = title.secondary, !secondary.isEmpty {
+            var secondaryAttributes: [NSAttributedString.Key: Any] = [
+                .font: style.secondaryFont,
+                .foregroundColor: style.secondaryColor,
+            ]
+            if let paragraphStyle = style.paragraphStyle {
+                secondaryAttributes[.paragraphStyle] = paragraphStyle
+            }
+            let suffix = NSMutableAttributedString(
+                string: "\(secondarySeparator)\(secondary)",
+                attributes: secondaryAttributes
+            )
+            let separatorUtf16Len = (secondarySeparator as NSString).length
+            for range in title.secondaryRanges {
+                let shifted = NSRange(
+                    location: range.location + separatorUtf16Len,
+                    length: range.length
+                )
+                suffix.addAttributes([
+                    .font: style.secondaryBoldFont,
+                    .foregroundColor: style.highlightColor,
+                ], range: shifted)
+            }
+            attributed.append(suffix)
+        }
+
+        return attributed
+    }
+
+    static func apply(
+        to textField: NSTextField?,
+        title: ResolvedTitle,
+        style: RenderStyle
+    ) {
+        guard let textField else { return }
+        guard !title.primary.isEmpty else {
+            textField.stringValue = ""
+            return
+        }
+        if let attributed = attributedString(for: title, style: style) {
+            textField.attributedStringValue = attributed
+        } else {
+            textField.font = style.primaryFont
+            textField.textColor = style.primaryColor
+            textField.stringValue = title.primary
+        }
+    }
+
+    static func toolTip(
+        diskName: String,
+        displayName: String?,
+        path: String? = nil
+    ) -> String {
+        if let displayName, !displayName.isEmpty {
+            let base = "\(displayName) (\(diskName))"
+            if let path, !path.isEmpty {
+                return "\(base) · \(path)"
+            }
+            return base
+        }
+        if let path, !path.isEmpty {
+            return path
+        }
+        return diskName
+    }
+}
+
 /// 展示串与 NSRange 在 `setDisplay` 阶段算好缓存，选中态变化只重新着色。
 class SearchHighlightCellView: NSTableCellView {
     /// 未选中时的基准字色。
@@ -214,8 +408,7 @@ class SearchHighlightCellView: NSTableCellView {
         }
     }
 
-    private var displayString = ""
-    private var displayRanges: [NSRange] = []
+    private var resolvedTitle: SearchResultTitleFormatter.ResolvedTitle = .empty
 
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
@@ -229,66 +422,37 @@ class SearchHighlightCellView: NSTableCellView {
         renderText()
     }
 
-    /// 更新展示串与 UTF-8 字节高亮区间；区间在此一次性换算为 NSRange 并缓存。
-    func setDisplay(_ string: String, ranges: [(start: Int, end: Int)]) {
-        displayString = string
-        displayRanges = Self.nsRanges(in: string, byteRanges: ranges)
+    /// 直接写入已解析的展示标题模型并刷新渲染。
+    func setDisplay(_ title: SearchResultTitleFormatter.ResolvedTitle) {
+        resolvedTitle = title
         renderText()
     }
 
-    /// 后端下发的是 UTF-8 字节偏移，需夹取后映射为 NSRange。
-    static func nsRanges(in string: String,
-                         byteRanges: [(start: Int, end: Int)]) -> [NSRange] {
-        guard !byteRanges.isEmpty else { return [] }
-        let utf8 = string.utf8
-        return byteRanges.compactMap { range in
-            guard range.start < range.end,
-                  let start = utf8.index(utf8.startIndex, offsetBy: range.start, limitedBy: utf8.endIndex),
-                  let end = utf8.index(utf8.startIndex, offsetBy: range.end, limitedBy: utf8.endIndex),
-                  start < end else {
-                return nil
-            }
-            return NSRange(start..<end, in: string)
-        }
+    /// 更新展示串与 UTF-8 字节高亮区间；区间在此一次性换算为 NSRange 并缓存。
+    func setDisplay(_ string: String, ranges: [(start: Int, end: Int)]) {
+        setDisplay(SearchResultTitleFormatter.resolve(primary: string, primaryByteRanges: ranges))
     }
 
     private func renderText() {
-        guard !displayString.isEmpty else {
-            textField?.stringValue = ""
-            return
-        }
-
         let isSelected = backgroundStyle == .emphasized
         let defaultColor: NSColor = isSelected ? NSColor.white.withAlphaComponent(selectedAlpha) : baseColor
-
-        // 无高亮区间时走纯文本快路径：NSTextField 原生保留自身的 lineBreakMode，无需逐行分配 NSMutableAttributedString
-        if displayRanges.isEmpty {
-            textField?.font = regularFont
-            textField?.textColor = defaultColor
-            textField?.stringValue = displayString
-            return
-        }
-
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let highlightColor: NSColor = isSelected ? .white : (isDark ? .controlAccentColor : .labelColor)
+        let secondaryColor: NSColor = isSelected
+            ? NSColor.white.withAlphaComponent(0.62)
+            : .secondaryLabelColor
 
-        var baseAttributes: [NSAttributedString.Key: Any] = [
-            .font: regularFont,
-            .foregroundColor: defaultColor,
-        ]
-        if let style = paragraphStyle {
-            baseAttributes[.paragraphStyle] = style
-        }
-
-        let attributed = NSMutableAttributedString(string: displayString, attributes: baseAttributes)
-
-        for range in displayRanges {
-            attributed.addAttributes([
-                .font: boldFont,
-                .foregroundColor: highlightColor,
-            ], range: range)
-        }
-        textField?.attributedStringValue = attributed
+        let style = SearchResultTitleFormatter.RenderStyle(
+            primaryFont: regularFont,
+            primaryBoldFont: boldFont,
+            primaryColor: defaultColor,
+            secondaryFont: regularFont,
+            secondaryBoldFont: boldFont,
+            secondaryColor: secondaryColor,
+            highlightColor: highlightColor,
+            paragraphStyle: paragraphStyle
+        )
+        SearchResultTitleFormatter.apply(to: textField, title: resolvedTitle, style: style)
     }
 }
 
@@ -297,6 +461,16 @@ class SearchHighlightCellView: NSTableCellView {
 final class SearchNameTableCellView: SearchHighlightCellView {
     /// 选中态下普通字符用微透明白保持层级，命中字符用纯白加粗突出。
     override var selectedAlpha: CGFloat { 0.82 }
+
+    private static let tailTruncateStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return style
+    }()
+
+    override var paragraphStyle: NSParagraphStyle? {
+        Self.tailTruncateStyle
+    }
 
     /// 当前单元格绑定的文件路径，供异步应用包图标加载完成后校验是否已被复用
     var representedPath: String?
@@ -314,13 +488,29 @@ final class SearchNameTableCellView: SearchHighlightCellView {
         iconHeightConstraint?.constant = size
     }
 
-    func configure(name: String, matchPositions: [FfiMatchRange], isOffline: Bool = false) {
-        setDisplay(name, ranges: matchPositions.map { (Int($0.start), Int($0.end)) })
+    func configure(
+        name: String,
+        matchPositions: [FfiMatchRange],
+        displayName: String? = nil,
+        displayMatchPositions: [FfiMatchRange] = [],
+        isOffline: Bool = false
+    ) {
+        let title = SearchResultTitleFormatter.resolve(
+            diskName: name,
+            diskMatchPositions: matchPositions,
+            displayName: displayName,
+            displayMatchPositions: displayMatchPositions
+        )
+        setDisplay(title)
+        let tip = SearchResultTitleFormatter.toolTip(
+            diskName: name,
+            displayName: displayName
+        )
+        toolTip = tip
+        textField?.toolTip = tip
         let alpha: CGFloat = isOffline ? 0.55 : 1.0
         imageView?.alphaValue = alpha
         textField?.alphaValue = alpha
-        toolTip = name
-        textField?.toolTip = name
     }
 }
 
