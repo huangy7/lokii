@@ -430,7 +430,9 @@ extension SearchWindow {
             isMatchPathActive: session.matchPath
         )
         switch indexingState {
-        case .initializing, .rebuilding:
+        case .initializing:
+            searchResultsViewController.emptyState = engine.indexStatus.isColdStart ? .indexing : .loading
+        case .rebuilding:
             searchResultsViewController.emptyState = .indexing
         case .idle, .failed:
             // 失败有自己的告警与底栏状态，空态不冒充"正在建立索引"

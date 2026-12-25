@@ -1786,4 +1786,7 @@ fn sanitize_diagnostic_input_unwraps_quotes_and_normalizes_file_uri() {
         sanitize_diagnostic_input("file://localhost/Users/alice/doc.pdf"),
         "/Users/alice/doc.pdf"
     );
+    assert_eq!(sanitize_diagnostic_input("file://"), "");
+    assert_eq!(sanitize_diagnostic_input("\"file://\""), "");
+    assert_eq!(sanitize_diagnostic_input("file://localhost"), "");
 }

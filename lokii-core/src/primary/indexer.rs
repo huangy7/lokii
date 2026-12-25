@@ -311,30 +311,48 @@ impl IndexStore {
 
     /// Retains only entries matching `keep(path, is_dir)` and compacts query indexes.
     ///
-    /// 对 `MmapV7` 基线先在读锁内完成两阶段预裁剪（无剔除时直接跳过写锁并维持 mmap 状态，
-    /// 有剔除时仅在短写锁内原子替换并把旧索引释放放到锁外），避免裁剪期间长时间阻塞并发搜索读锁。
+    /// 对 `MmapV7` 基线先在读锁内规划裁剪策略：
+    /// - 无剔除时跳过写锁并维持 mmap 状态；
+    /// - 小规模剔除在短写锁内原地打墓碑，避免整表物化 `HeapIndex` 的耗时与内存尖峰；
+    /// - 超出增量层预算时仅在短写锁内原子替换并把旧索引释放放到锁外。
     pub fn retain_paths(&self, mut keep: impl FnMut(&str, bool) -> bool) -> usize {
-        let prebuilt = {
+        let planned = {
             let read = self.entries.read();
             let epoch = self.mutation_epoch.load(Ordering::Acquire);
-            read.try_build_pruned_mmap_v7(&mut keep)
-                .map(|result| (epoch, result))
+            read.plan_mmap_v7_prune(&mut keep)
+                .map(|plan| (epoch, plan))
         };
-        if let Some((epoch, (pruned_opt, removed))) = prebuilt {
-            if removed == 0 && self.mutation_epoch.load(Ordering::Acquire) == epoch {
-                return 0;
-            }
-            if removed > 0 {
-                if let Some(pruned) = pruned_opt {
-                    let mut pruned = Some(pruned);
+        if let Some((epoch, plan)) = planned {
+            match plan {
+                crate::compact_index::MmapV7PrunePlan::NoChange => {
+                    if self.mutation_epoch.load(Ordering::Acquire) == epoch {
+                        return 0;
+                    }
+                }
+                crate::compact_index::MmapV7PrunePlan::Tombstones(ordinals) => {
+                    let applied = {
+                        let mut write = self.entries.write();
+                        if self.mutation_epoch.load(Ordering::Acquire) == epoch {
+                            self.mutation_epoch.fetch_add(1, Ordering::Release);
+                            write.apply_mmap_v7_tombstones(&ordinals)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(removed) = applied {
+                        return removed;
+                    }
+                }
+                crate::compact_index::MmapV7PrunePlan::MaterializedHeap(heap, removed) => {
+                    let mut heap = Some(heap);
                     let swapped = {
                         let mut write = self.entries.write();
                         if self.mutation_epoch.load(Ordering::Acquire) == epoch {
                             self.mutation_epoch.fetch_add(1, Ordering::Release);
-                            Some(std::mem::replace(
-                                &mut *write,
-                                pruned.take().expect("pruned index present"),
-                            ))
+                            let next = crate::compact_index::CompactIndex::from_heap(
+                                heap.take().expect("pruned heap present"),
+                            );
+                            Some(std::mem::replace(&mut *write, next))
                         } else {
                             None
                         }
@@ -343,8 +361,8 @@ impl IndexStore {
                         drop(old_index);
                         return removed;
                     }
-                    // 若并发写入推进了 epoch，则已先释放写锁再析构未使用的 pruned，避免在写锁内释放大对象。
-                    drop(pruned);
+                    // 若并发写入推进了 epoch，则已先释放写锁再析构未使用的 heap，避免在写锁内释放大对象。
+                    drop(heap);
                 }
             }
         }

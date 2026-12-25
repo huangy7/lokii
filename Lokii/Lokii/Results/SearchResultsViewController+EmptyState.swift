@@ -8,6 +8,7 @@ extension SearchResultsViewController {
     enum EmptyState: Equatable {
         case noMatches
         case excluded(rule: String)
+        case loading
         case indexing
         case idleEmpty
     }
@@ -168,6 +169,14 @@ extension SearchResultsViewController {
             emptyRuleNameLabel.stringValue = rule
             emptyIconImageView.image = Self.excludedSymbolImage
             isExcluded = true
+            isIdleEmpty = false
+            isNoMatches = false
+        case .loading:
+            emptyTitleLabel.stringValue = L("search.empty.loading.title")
+            emptyTitleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            emptySubtitleLabel.stringValue = L("search.empty.loading.subtitle")
+            emptyIconImageView.image = Self.indexingSymbolImage
+            isExcluded = false
             isIdleEmpty = false
             isNoMatches = false
         case .indexing:

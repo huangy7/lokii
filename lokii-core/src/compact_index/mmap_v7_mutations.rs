@@ -899,13 +899,23 @@ impl MmapV7State {
         self.materialize_filtered(None, self.len())
     }
 
-    /// 两阶段只读裁剪：先在紧凑位图中标记存活条目（无任何堆索引分配），
-    /// 若无需剔除任何条目则直接返回 `Ok(None)` 维持 mmap 状态；否则仅物化保留集合。
-    pub(super) fn build_pruned_heap(
+    /// 两阶段只读裁剪规划：先在紧凑位图中标记存活条目（不提前物化堆索引）。
+    /// 当待剔除条目数与新增叠加名字桶均在增量层预算内时，返回 `Tombstones` 直接原地打墓碑；
+    /// 超出预算时回退为按保留位图物化新的 `HeapIndex`。
+    pub(super) fn plan_prune(
         &self,
         keep: &mut impl FnMut(&str, bool) -> bool,
-    ) -> Result<Option<(HeapIndex, usize)>, IndexError> {
+    ) -> Result<MmapV7PrunePlan, IndexError> {
         let total = self.total_record_slots();
+        let r0 = self.base.record_count();
+        let max_tombstones =
+            MMAP_DELTA_MAX_RECORDS.saturating_sub(self.delta_records.len() + self.tombstone_count);
+        let max_new_overlays =
+            super::mmap_v7::MMAP_DELTA_MAX_OVERLAY_NAMES.saturating_sub(self.overlay_names.len());
+        let mut can_tombstone = max_tombstones > 1;
+        let mut removed_ordinals = Vec::new();
+        let mut new_base_overlay_names: HashSet<u32> = HashSet::new();
+
         let mut kept_bits = vec![0u64; total.div_ceil(64)];
         let mut retained = 0usize;
         let mut removed = 0usize;
@@ -944,13 +954,137 @@ impl MmapV7State {
                 retained += 1;
             } else {
                 removed += 1;
+                if can_tombstone {
+                    if removed >= max_tombstones {
+                        can_tombstone = false;
+                        removed_ordinals.clear();
+                        new_base_overlay_names.clear();
+                    } else if ord < r0 && !self.overlay_name_set.contains(&hot.name) {
+                        new_base_overlay_names.insert(hot.name);
+                        if new_base_overlay_names.len() > max_new_overlays {
+                            can_tombstone = false;
+                            removed_ordinals.clear();
+                            new_base_overlay_names.clear();
+                        }
+                    }
+                }
+                if can_tombstone {
+                    removed_ordinals.push(ord);
+                }
             }
         }
         if removed == 0 {
-            return Ok(None);
+            return Ok(MmapV7PrunePlan::NoChange);
+        }
+        if can_tombstone {
+            return Ok(MmapV7PrunePlan::Tombstones(removed_ordinals));
         }
         let heap = self.materialize_filtered(Some(&kept_bits), retained)?;
-        Ok(Some((heap, removed)))
+        Ok(MmapV7PrunePlan::MaterializedHeap(Box::new(heap), removed))
+    }
+
+    /// 批量写入墓碑位图并按受影响名字桶单遍过滤 `overlay_entries`，
+    /// 将写锁内耗时从高频同名场景的 `O(M * K)` 降至 `O(M + K)`。
+    pub(super) fn apply_tombstones(&mut self, ordinals: &[usize]) -> usize {
+        if ordinals.is_empty() {
+            return 0;
+        }
+        let r0 = self.base.record_count();
+        let n0 = self.base.name_count() as u32;
+        let e0 = self.base.ext_count() as u32;
+        let w0 = self.base.raw_path_count() as u32;
+        let d0 = self.base.dir_count() as u32;
+        let _ = self.parent_csr.take();
+
+        let before = self.tombstone_count + self.delta_tombstone_count;
+        let mut affected_base_names: HashSet<u32> = HashSet::new();
+        let mut affected_delta_names: HashSet<u32> = HashSet::new();
+        let mut delta_ordinals: Vec<usize> = Vec::new();
+
+        for &ordinal in ordinals {
+            if ordinal < r0 {
+                if self.tombstone_bits.is_empty() {
+                    self.tombstone_bits.resize(r0.div_ceil(64), 0);
+                }
+                let word = ordinal >> 6;
+                let bit = 1u64 << (ordinal & 63);
+                if (self.tombstone_bits[word] & bit) != 0 {
+                    continue;
+                }
+                self.tombstone_bits[word] |= bit;
+                self.tombstone_count += 1;
+                if let Some(hot) = self.base.hot_record(ordinal) {
+                    if !hot.raw_path {
+                        *self.delta_dir_ref_adj.entry(hot.path).or_insert(0) -= 1;
+                    }
+                    self.tombstoned_base_exts.insert(hot.extension);
+                    affected_base_names.insert(hot.name);
+                }
+            } else {
+                delta_ordinals.push(ordinal);
+            }
+        }
+
+        for name_id in affected_base_names {
+            if self.overlay_name_set.contains(&name_id) {
+                if let Some(list) = self.overlay_entries.get_mut(&name_id) {
+                    let bits = &self.tombstone_bits;
+                    list.retain(|&o| {
+                        let idx = o as usize;
+                        idx >= r0 || (bits[idx >> 6] & (1u64 << (idx & 63))) == 0
+                    });
+                }
+            } else {
+                self.ensure_overlay_for_base_name(name_id);
+            }
+        }
+
+        for ordinal in delta_ordinals {
+            let d_idx = ordinal - r0;
+            let Some(&old) = self.delta_records.get(d_idx) else {
+                continue;
+            };
+            if old.is_tombstone() {
+                continue;
+            }
+            self.delta_records[d_idx].name = TOMBSTONE_NAME_ID;
+            self.delta_tombstone_count += 1;
+            affected_delta_names.insert(old.name);
+            if old.name >= n0 {
+                self.delta_names.release(old.name - n0);
+                if self.delta_names.ref_count(old.name - n0) == 0 {
+                    self.delta_sigs.remove(&old.name);
+                    self.delta_folded.remove(&old.name);
+                }
+            }
+            if old.extension >= e0 {
+                self.delta_extensions.release(old.extension - e0);
+            }
+            if old.raw_path {
+                if old.path >= w0 {
+                    self.delta_raw_paths.release(old.path - w0);
+                }
+            } else if old.path < d0 {
+                *self.delta_dir_ref_adj.entry(old.path).or_insert(0) -= 1;
+            } else {
+                self.delta_parents.release(old.path - d0);
+            }
+        }
+
+        for name_id in affected_delta_names {
+            if let Some(list) = self.overlay_entries.get_mut(&name_id) {
+                let delta_records = &self.delta_records;
+                list.retain(|&o| {
+                    let idx = o as usize;
+                    idx < r0
+                        || delta_records
+                            .get(idx - r0)
+                            .is_some_and(|rec| !rec.is_tombstone())
+                });
+            }
+        }
+
+        (self.tombstone_count + self.delta_tombstone_count).saturating_sub(before)
     }
 
     pub(super) fn encode_cache(&self) -> Vec<u8> {

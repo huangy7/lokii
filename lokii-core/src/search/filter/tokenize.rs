@@ -158,7 +158,9 @@ pub fn sanitize_diagnostic_input(input: &str) -> String {
     }
 
     let mut uri_stripped = false;
-    if curr
+    if curr.eq_ignore_ascii_case("file://localhost") {
+        return String::new();
+    } else if curr
         .as_bytes()
         .get(..16)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://localhost"))
@@ -173,6 +175,9 @@ pub fn sanitize_diagnostic_input(input: &str) -> String {
 
     if uri_stripped {
         let decoded = percent_decode_utf8_or_verbatim(curr);
+        if decoded.trim().is_empty() {
+            return String::new();
+        }
         let normalized = if decoded.starts_with('/') {
             decoded
         } else {

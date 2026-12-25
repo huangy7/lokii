@@ -122,6 +122,7 @@ struct IndexStatusMachine: Equatable {
 final class IndexStatusModel: ObservableObject {
     @Published private(set) var phase: IndexPhase = .initializing
     @Published private(set) var rebuildScannedCount: UInt64 = 0
+    private(set) var hasStarted = false
     private var machine = IndexStatusMachine()
     private let effectSubject = PassthroughSubject<IndexStatusEffect, Never>()
 
@@ -132,6 +133,12 @@ final class IndexStatusModel: ObservableObject {
     var isBusy: Bool { phase == .initializing || phase == .rebuilding }
 
     func send(_ event: IndexEvent) {
+        switch event {
+        case .startupMode, .progress, .ready:
+            hasStarted = true
+        case .rebuildAborted, .updated, .watcherError, .initializationFailed:
+            break
+        }
         publish(machine.apply(event))
     }
 

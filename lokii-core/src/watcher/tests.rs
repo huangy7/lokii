@@ -2436,3 +2436,75 @@ fn watcher_handle_persist_v7_tolerates_forward_applied_and_aborts_on_reset_or_fi
     assert!(!committed_fp);
     assert!(!v7_fp.exists());
 }
+
+#[test]
+fn watcher_resume_handles_v025_filter_rules_upgrade_via_tombstone_prune_only() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let lib_dir = root.join("Library.musiclibrary");
+    fs::create_dir_all(&lib_dir).unwrap();
+    fs::write(lib_dir.join("child.txt"), "data").unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+
+    let cfg = scoped_config(&root);
+    let current_snap = PrimaryScopeSnapshot::from_inputs(&cfg, std::slice::from_ref(&root), &[], true);
+    let legacy_snap = PrimaryScopeSnapshot {
+        filter_rules_version: 0,
+        ..current_snap.clone()
+    };
+
+    let entries = vec![
+        make_entry("Library.musiclibrary", &lib_dir.to_string_lossy(), true),
+        make_entry("child.txt", &lib_dir.join("child.txt").to_string_lossy(), false),
+    ];
+    let heap = crate::compact_index::CompactIndex::from_entries(entries).unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let cache_path = cache_dir.path().join("index.cache");
+    let since = crate::fsevents::current_event_id();
+    crate::cache::save_compact_with_snapshot(
+        &heap,
+        crate::cache::Checkpoint {
+            event_id: since,
+            fingerprint: legacy_snap.fingerprint_fnv1a(),
+        },
+        &legacy_snap,
+        &cache_path,
+    )
+    .unwrap();
+
+    let (loaded, cp, saved) = crate::cache::load_compact_with_snapshot(&cache_path).unwrap();
+    assert!(loaded.is_mmap_v7());
+    let store = IndexStore::new();
+    store.replace_compact(loaded);
+
+    let (handle, persisted) = serve(
+        &store,
+        &root,
+        Resume::with_snapshot(cp.unwrap().event_id, saved, Vec::new(), false),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if handle.current_applied_snapshot().filter_rules_version
+            == crate::scope_diff::FILTER_RULES_VERSION
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        handle.current_applied_snapshot().filter_rules_version,
+        crate::scope_diff::FILTER_RULES_VERSION
+    );
+    assert!(store.is_mmap_v7());
+    let paths: Vec<String> = store
+        .read()
+        .iter()
+        .map(|(_, entry)| entry.materialize().path)
+        .collect();
+    assert_eq!(paths, vec![lib_dir.to_string_lossy().into_owned()]);
+    assert!(
+        persisted.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "persist_after_catchup must fire promptly once HISTORY_DONE arrives"
+    );
+}

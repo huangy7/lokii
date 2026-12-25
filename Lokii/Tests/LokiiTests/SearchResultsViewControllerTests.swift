@@ -129,6 +129,11 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(controller.emptyTitleLabel.stringValue, L("search.empty.excluded.title"))
         XCTAssertEqual(controller.emptyRuleNameLabel.stringValue, "Contents")
 
+        controller.emptyState = .loading
+        XCTAssertEqual(controller.emptyTitleLabel.stringValue, L("search.empty.loading.title"))
+        XCTAssertEqual(controller.emptySubtitleLabel.stringValue, L("search.empty.loading.subtitle"))
+        XCTAssertTrue(controller.emptyRuleRow.isHidden && manageRulesButton.isHidden)
+
         controller.emptyState = .indexing
         XCTAssertEqual(controller.emptyTitleLabel.stringValue, L("search.empty.indexing.title"))
         XCTAssertEqual(controller.emptySubtitleLabel.stringValue, L("search.empty.indexing.subtitle"))

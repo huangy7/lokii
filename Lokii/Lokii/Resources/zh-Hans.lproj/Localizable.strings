@@ -213,6 +213,8 @@
 "search.error.syntax" = "搜索语法错误";
 "search.empty.indexing.title" = "正在建立索引";
 "search.empty.indexing.subtitle" = "索引尚未完成，部分文件暂时无法搜索，请稍候。";
+"search.empty.loading.title" = "正在加载索引";
+"search.empty.loading.subtitle" = "正在读取本地索引缓存，请稍候。";
 "search.empty.idle.title" = "搜索任何文件";
 "search.empty.idle.subtitle" = "输入文件名、扩展名或使用搜索语法";
 "search.empty.idle.section.syntax" = "试试这样搜索";
