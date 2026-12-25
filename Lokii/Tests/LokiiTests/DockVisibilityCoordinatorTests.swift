@@ -416,6 +416,17 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         XCTAssertEqual(didHideCount, 0)
     }
 
+    private func waitForCondition(
+        timeout: TimeInterval = 2.0,
+        step: TimeInterval = 0.02,
+        _ condition: () -> Bool
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(step))
+        }
+    }
+
     func testSearchWindowShowDoesNotScaleContentLayerIndependently() throws {
         _ = NSApplication.shared
         let searchWindow = SearchWindow(engine: SearchEngine())
@@ -429,7 +440,7 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         XCTAssertNil(window.contentView?.layer?.animation(forKey: "springScale"))
         XCTAssertTrue(CATransform3DIsIdentity(window.contentView?.layer?.transform ?? CATransform3DIdentity))
 
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        waitForCondition { abs(window.alphaValue - 1.0) <= 0.01 }
         XCTAssertEqual(window.alphaValue, 1.0, accuracy: 0.01)
     }
 

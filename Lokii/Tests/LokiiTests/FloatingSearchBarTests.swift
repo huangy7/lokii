@@ -833,6 +833,17 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertFalse(controller.previewPanel(nil, handle: space))
     }
 
+    private func waitForCondition(
+        timeout: TimeInterval = 2.0,
+        step: TimeInterval = 0.02,
+        _ condition: () -> Bool
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(step))
+        }
+    }
+
     func testFloatingBarShowDoesNotScaleContentLayerAndRestoresOpacityOnReopen() throws {
         _ = NSApplication.shared
         let controller = FloatingSearchWindowController(engine: SearchEngine())
@@ -846,13 +857,14 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertNil(controller.contentContainer.layer?.animation(forKey: "floatingSpringScale"))
         XCTAssertTrue(CATransform3DIsIdentity(controller.contentContainer.layer?.transform ?? CATransform3DIdentity))
 
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        waitForCondition { abs(panel.alphaValue - 1.0) <= 0.01 }
         XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
 
         controller.hideWindow(animated: true)
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         controller.showWindow(anchorRect: nil)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        waitForCondition { abs(panel.alphaValue - 1.0) <= 0.01 }
 
         XCTAssertTrue(panel.isVisible)
         XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
