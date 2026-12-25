@@ -150,6 +150,14 @@ extension SearchResultsViewController {
 
     @objc func openSelected(_ sender: Any? = nil) {
         let selected = selectedResults
+        if selected.count == 1,
+           let item = selected.first,
+           isResultOffline(item),
+           let handler = onRequestReconnectOfflineAction {
+            delegate?.searchResultsDidConsumeResult()
+            handler(item, .open)
+            return
+        }
         guard requireAllOnline(selected) else { return }
         for item in selected {
             delegate?.searchResultsDidDoubleClick(result: item)
@@ -158,6 +166,14 @@ extension SearchResultsViewController {
 
     @objc func revealSelected(_ sender: Any? = nil) {
         let selected = selectedResults
+        if selected.count == 1,
+           let item = selected.first,
+           isResultOffline(item),
+           let handler = onRequestReconnectOfflineAction {
+            delegate?.searchResultsDidConsumeResult()
+            handler(item, .reveal)
+            return
+        }
         guard requireAllOnline(selected) else { return }
         delegate?.searchResultsDidConsumeResult()
         // 统一调用 activateFileViewerSelecting 接口，无论单选或多选、文件或文件夹，

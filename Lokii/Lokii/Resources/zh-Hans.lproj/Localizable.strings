@@ -462,6 +462,18 @@
 /* Mounted Volumes & Offline Search */
 "search.result.offline" = "未连接";
 "search.offline.actionBlocked" = "磁盘或网络卷已断开，无法执行此文件操作";
+"search.ctx.reconnectAndOpen" = "重新连接并打开";
+"search.ctx.reconnectAndReveal" = "重新连接并在访达中显示";
+"search.offline.reconnecting" = "正在重新连接「%@」…";
+"search.offline.reconnect.timeout" = "连接「%@」超时，请检查网络或设备是否在线";
+"search.offline.reconnect.failed" = "无法连接「%@」：%@";
+"search.offline.reconnect.localPrompt" = "请先重新连接外置磁盘「%@」后再打开";
+"search.offline.reconnect.missingUrl" = "网络卷「%@」已断开，请先在访达中重新挂载一次以启用一键重连";
+"search.offline.reconnect.confirmTitle" = "重新连接「%@」？";
+"search.offline.reconnect.confirmOpenMessage" = "该网络卷当前已离线（%@）。确认后将尝试重新连接并打开“%@”。";
+"search.offline.reconnect.confirmRevealMessage" = "该网络卷当前已离线（%@）。确认后将尝试重新连接并在访达中显示“%@”。";
+"search.offline.reconnect.confirmButton" = "重新连接";
+"search.offline.reconnect.cancelButton" = "取消";
 "search.offline.openFailedTitle" = "无法打开项目";
 "search.getInfo.notFound" = "未在磁盘上找到所选项目，无法显示简介";
 "search.getInfo.failed" = "无法打开访达“显示简介”窗口";
@@ -478,6 +490,9 @@
 "prefs.volume.kind.network" = "网络卷";
 "prefs.volume.rescan" = "重新扫描";
 "prefs.volume.clearCache" = "清除缓存";
+"prefs.volume.reconnect" = "重新连接";
+"prefs.volume.reconnecting" = "连接中…";
+"prefs.volume.reconnectConfirm.message" = "将尝试重新挂载网络卷（%@），连接后即可继续访问与更新索引。";
 "prefs.volume.clearCacheConfirm.title" = "清除离线卷索引缓存？";
 "prefs.volume.clearCacheConfirm.message" = "清除「%@」的缓存索引后，在重新连接并扫描该卷之前将无法离线检索其中的文件。";
 "prefs.volume.clearCacheConfirm.confirm" = "清除缓存";

@@ -85,6 +85,33 @@ final class SearchWindow: NSWindowController {
     private var idleTrimWorkItem: DispatchWorkItem?
     private(set) var didTrimResultsWhileHidden = false
     private var unindexedVolumeMonitor: UnindexedVolumeMonitor?
+    var isReconnectingOrConfirming: Bool = false
+    var volumeReconnectService: VolumeReconnectService = .shared
+    var confirmOfflineReconnectHandler: VolumeReconnectService.ReconnectConfirmHandler = { descriptor, itemName, action, parentWindow, completion in
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                VolumeReconnectService.presentReconnectConfirmation(
+                    descriptor: descriptor,
+                    itemName: itemName,
+                    action: action,
+                    parentWindow: parentWindow,
+                    completion: completion
+                )
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    VolumeReconnectService.presentReconnectConfirmation(
+                        descriptor: descriptor,
+                        itemName: itemName,
+                        action: action,
+                        parentWindow: parentWindow,
+                        completion: completion
+                    )
+                }
+            }
+        }
+    }
 
     @objc func togglePin() {
         isPinned.toggle()
@@ -244,6 +271,12 @@ final class SearchWindow: NSWindowController {
                 self?.refreshVolumeBanner(with: statuses)
             }
         refreshVolumeBanner(with: engine.getVolumeStatuses())
+        searchResultsViewController.canReconnectOfflinePathHandler = { [weak engine] path in
+            engine?.offlineReconnectDescriptor(forPath: path)?.canAutoReconnect == true
+        }
+        searchResultsViewController.onRequestReconnectOfflineAction = { [weak self] item, action in
+            self?.handleOfflineResultAction(item, action: action)
+        }
         searchResultsViewController.onSelectVolumeScope = { [weak self] path in
             let scopedQuery = path.contains(" ") ? "in:\"\(path)\" " : "in:\(path) "
             self?.applySyntaxExample(scopedQuery)
@@ -504,6 +537,9 @@ final class SearchWindow: NSWindowController {
             }
         }
         guard let window = window, window.isVisible else { return }
+        if let sheet = window.attachedSheet {
+            window.endSheet(sheet, returnCode: .cancel)
+        }
 
         hideAnimationToken &+= 1
         let hideToken = hideAnimationToken

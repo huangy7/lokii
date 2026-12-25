@@ -26,6 +26,7 @@ pub struct VolumeStatusInfo {
     pub supports_persistent_journal: bool,
     pub update_mode: VolumeUpdateMode,
     pub network_live_watch_state: NetworkLiveWatchState,
+    pub mount_url: Option<String>,
 }
 
 /// 网络卷实时事件监听在当前挂载会话内的状态：
@@ -122,6 +123,7 @@ pub(in crate::volume_manager) struct VolumeSlot {
     pub(in crate::volume_manager) kind: VolumeKind,
     pub(in crate::volume_manager) fstype: String,
     pub(in crate::volume_manager) from_name: String,
+    pub(in crate::volume_manager) mount_url: Option<String>,
     pub(in crate::volume_manager) identity: VolumeIdentity,
     pub(in crate::volume_manager) state: VolumeState,
     pub(in crate::volume_manager) entry_count: u64,
@@ -181,6 +183,7 @@ impl VolumeSlot {
             kind,
             fstype: String::new(),
             from_name: String::new(),
+            mount_url: None,
             identity,
             state: VolumeState::Offline,
             entry_count: store.len() as u64,
@@ -268,6 +271,7 @@ impl VolumeSlot {
             scope_snapshot: self.scope_snapshot.clone(),
             dirty_upper_bound: self.dirty_upper_bound,
             pending_confirm_reason: self.pending_confirm_reason,
+            mount_url: self.mount_url.clone(),
             dirty_filter: false,
             filter_fingerprint: None,
         }
@@ -358,6 +362,7 @@ impl VolumeSlot {
                 && fstype_supports_persistent_fsevents_journal(&self.fstype),
             update_mode: self.update_mode(index),
             network_live_watch_state: self.network_live_watch_state(index),
+            mount_url: self.mount_url.clone(),
         }
     }
 

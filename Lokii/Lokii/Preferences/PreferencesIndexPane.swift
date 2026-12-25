@@ -41,7 +41,12 @@ struct PreferencesIndexPane: View {
     @State private var isPatternPresetsExpanded = false
     @State private var activeInputSheet: IndexInputSheetMode?
     @State private var isCustomRescanSheetPresented = false
-    @State private var pendingClearCachePath: String? = nil
+    private enum IndexVolumeAlert {
+        case clearCache(path: String)
+        case reconnect(ManagedVolumeItem)
+    }
+
+    @State private var activeVolumeAlert: IndexVolumeAlert? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -119,7 +124,7 @@ struct PreferencesIndexPane: View {
                                         { viewModel.cancelVolumeScan(path: status.volumeId) }
                                     },
                                     onClearCache: exactStatus.map { status in
-                                        { pendingClearCachePath = status.volumeId }
+                                        { activeVolumeAlert = .clearCache(path: status.volumeId) }
                                     },
                                     conflict: SettingsPathStatusResolver.containsSamePath(viewModel.excludePaths, path)
                                         ? (L("prefs.index.pathConflict.badge"), L("prefs.index.indexPaths.alsoExcluded")) : nil,
@@ -208,7 +213,7 @@ struct PreferencesIndexPane: View {
                                         viewModel.cancelVolumeScan(path: volume.status?.volumeId ?? volume.configuredPath)
                                     },
                                     onClearCache: {
-                                        pendingClearCachePath = volume.configuredPath
+                                        activeVolumeAlert = .clearCache(path: volume.configuredPath)
                                     },
                                     onSetRescan: { setting in
                                         // 规则按核心槽位的配置路径匹配，优先使用槽位回传的路径
@@ -216,6 +221,10 @@ struct PreferencesIndexPane: View {
                                             path: volume.status?.configuredPath ?? volume.configuredPath,
                                             setting: setting
                                         )
+                                    },
+                                    isReconnecting: viewModel.reconnectingVolumeIds.contains(volume.id),
+                                    onReconnect: {
+                                        activeVolumeAlert = .reconnect(volume)
                                     }
                                 )
                             }
@@ -545,23 +554,62 @@ struct PreferencesIndexPane: View {
                 }
             }
         }
+        .onChange(of: viewModel.volumeStatuses) { statuses in
+            guard case .reconnect(let volume) = activeVolumeAlert else { return }
+            let targetKey = SettingsPathStatusResolver.normalizePath(volume.configuredPath).lowercased()
+            let live = statuses.first {
+                SettingsPathStatusResolver.normalizePath($0.configuredPath).lowercased() == targetKey
+            }
+            if let live, live.state != .offline && live.state != .missing {
+                activeVolumeAlert = nil
+            }
+        }
         .alert(
-            L("prefs.volume.clearCacheConfirm.title"),
+            volumeAlertTitle(for: activeVolumeAlert),
             isPresented: Binding(
-                get: { pendingClearCachePath != nil },
-                set: { if !$0 { pendingClearCachePath = nil } }
+                get: { activeVolumeAlert != nil },
+                set: { if !$0 { activeVolumeAlert = nil } }
             ),
-            presenting: pendingClearCachePath
-        ) { targetPath in
-            Button(L("prefs.volume.clearCacheConfirm.confirm"), role: .destructive) {
-                viewModel.clearVolumeCache(path: targetPath)
-                pendingClearCachePath = nil
+            presenting: activeVolumeAlert
+        ) { alert in
+            switch alert {
+            case .clearCache(let targetPath):
+                Button(L("prefs.volume.clearCacheConfirm.confirm"), role: .destructive) {
+                    viewModel.clearVolumeCache(path: targetPath)
+                    activeVolumeAlert = nil
+                }
+                Button(L("prefs.index.pathConfirm.cancel"), role: .cancel) {
+                    activeVolumeAlert = nil
+                }
+            case .reconnect(let volume):
+                Button(L("search.offline.reconnect.confirmButton")) {
+                    viewModel.reconnectVolume(volume)
+                    activeVolumeAlert = nil
+                }
+                Button(L("search.offline.reconnect.cancelButton"), role: .cancel) {
+                    activeVolumeAlert = nil
+                }
             }
-            Button(L("prefs.index.pathConfirm.cancel"), role: .cancel) {
-                pendingClearCachePath = nil
+        } message: { alert in
+            switch alert {
+            case .clearCache(let targetPath):
+                Text(String(format: L("prefs.volume.clearCacheConfirm.message"), targetPath))
+            case .reconnect(let volume):
+                let address = volume.status?.mountUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let locationText = (address?.isEmpty == false) ? address! : volume.configuredPath
+                Text(String(format: L("prefs.volume.reconnectConfirm.message"), locationText))
             }
-        } message: { targetPath in
-            Text(String(format: L("prefs.volume.clearCacheConfirm.message"), targetPath))
+        }
+    }
+
+    private func volumeAlertTitle(for alert: IndexVolumeAlert?) -> String {
+        switch alert {
+        case .clearCache:
+            return L("prefs.volume.clearCacheConfirm.title")
+        case .reconnect(let volume):
+            return String(format: L("search.offline.reconnect.confirmTitle"), volume.displayName)
+        case .none:
+            return ""
         }
     }
 

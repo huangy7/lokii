@@ -193,6 +193,7 @@ fn reconnecting_cached_local_external_with_missing_or_mismatched_journal_enters_
             pending_confirm_reason: None,
             dirty_filter: false,
             filter_fingerprint: None,
+            mount_url: None,
         };
         seed_volume_cache(
             &volumes_dir,
@@ -686,6 +687,7 @@ fn exfat_ntfs_apfs_journal_split_matrix() {
             pending_confirm_reason: None,
             dirty_filter: false,
             filter_fingerprint: None,
+            mount_url: None,
         };
         seed_volume_cache(
             &volumes_dir,

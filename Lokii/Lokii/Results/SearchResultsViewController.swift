@@ -83,11 +83,20 @@ final class SearchResultsViewController: NSViewController {
     /// 完全磁盘访问受限指引点击回调
     var onOpenFDAGuide: (() -> Void)?
 
+    enum TemporaryStatusKind: Equatable {
+        case none
+        case backgroundIndexing
+        case blockedAction
+        case reconnecting(volumeName: String?)
+    }
+
     // MARK: - Status Bar State & Temporary Feedback
     /// 权威持久状态文本（由业务层或后台进度广播实时驱动）
     var persistedStatusText: String = ""
-    /// 当前是否处于临时状态反馈展示期
-    var isShowingTemporaryStatus: Bool = false
+    /// 当前临时状态反馈类型，避免重连进度被重建/切语言/后台刷新动画误覆盖
+    var temporaryStatusKind: TemporaryStatusKind = .none
+    var isShowingTemporaryStatus: Bool { temporaryStatusKind != .none }
+    var temporaryStatusGeneration: UInt64 = 0
     /// 临时状态自动恢复任务
     var temporaryStatusWorkItem: DispatchWorkItem?
 
@@ -187,6 +196,12 @@ final class SearchResultsViewController: NSViewController {
 
     /// In-memory offline path predicate supplied by SearchEngine; avoids disk checks on UI events.
     var isPathOfflineHandler: ((String) -> Bool)?
+
+    /// In-memory predicate indicating whether an offline path belongs to a network volume with a saved mount URL.
+    var canReconnectOfflinePathHandler: ((String) -> Bool)?
+
+    /// Invoked when the user triggers Open or Reveal on a single offline item to reconnect or explain why it is unavailable.
+    var onRequestReconnectOfflineAction: ((FfiSearchResult, OfflineReconnectAction) -> Void)?
 
     /// Injectable workspace icon lookup used for online entries; bypassed completely for offline entries.
     var workspaceIconProvider: (String) -> NSImage = { path in
@@ -701,10 +716,20 @@ final class SearchResultsViewController: NSViewController {
         tableView.reloadData()
         rebuildButton.toolTip = L("search.rebuildIndex.tooltip")
         rebuildButton.setAccessibilityLabel(L("search.rebuildIndex"))
-        if isShowingTemporaryStatus {
+        switch temporaryStatusKind {
+        case .backgroundIndexing:
             statusLabel.stringValue = L("search.backgroundRefresh")
             statusFeedbackCapsule.label.stringValue = L("search.backgroundRefresh")
+        case .reconnecting(let volumeName):
+            if let volumeName, !volumeName.isEmpty {
+                let text = String(format: L("search.offline.reconnecting"), volumeName)
+                statusLabel.stringValue = text
+                statusFeedbackCapsule.label.stringValue = text
+            }
+        case .none, .blockedAction:
+            break
         }
+        rebuildIdleVolumeChips(force: true)
         renderEmptyState()
         renderVolumeBanner(animated: false)
         updateFDAButtonContent()

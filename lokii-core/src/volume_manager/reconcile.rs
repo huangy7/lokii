@@ -428,6 +428,14 @@ pub(in crate::volume_manager) fn enqueue_prune_for_slot(
     }));
 }
 
+fn resolved_mount_url(res: &ResolvedMountMatch) -> Option<String> {
+    if res.kind == VolumeKind::Network {
+        crate::volumes::build_sanitized_mount_url(&res.fstype, &res.from_name)
+    } else {
+        None
+    }
+}
+
 pub(in crate::volume_manager) fn bind_resolved_mount_for_scan(
     slot: &mut VolumeSlot,
     resolved: &ResolvedMountMatch,
@@ -443,6 +451,9 @@ pub(in crate::volume_manager) fn bind_resolved_mount_for_scan(
         slot.kind = resolved.kind;
         slot.fstype = resolved.fstype.clone();
         slot.from_name = resolved.from_name.clone();
+        if let Some(url) = resolved_mount_url(resolved) {
+            slot.mount_url = Some(url);
+        }
         slot.subpath = resolved.subpath.clone();
         slot.display_name = resolved.display_name.clone();
     }
@@ -537,6 +548,7 @@ pub(in crate::volume_manager) fn reset_slot_for_volume_swap(
     slot.kind = res.kind;
     slot.fstype = res.fstype.clone();
     slot.from_name = res.from_name.clone();
+    slot.mount_url = resolved_mount_url(res);
     slot.subpath = res.subpath.clone();
     slot.display_name = res.display_name.clone();
     slot.active_configured_path = active_str.clone();
@@ -579,6 +591,9 @@ pub(in crate::volume_manager) fn reset_slot_for_volume_swap(
         let rec_opt = manifest.records.iter().find(|r| r.volume_id == new_vid);
         if let Some(rec) = rec_opt {
             slot.active_configured_path = rec.active_configured_path.clone();
+            if slot.mount_url.is_none() {
+                slot.mount_url = rec.mount_url.clone();
+            }
             slot.last_sync_at = rec.last_sync_at;
             slot.journal_uuid = rec.journal_uuid.clone();
             let (snap, dirty_ub, reason, _) =
@@ -810,6 +825,15 @@ pub(in crate::volume_manager) fn claim_or_create_slot(
         if upgraded {
             manifest_dirty = true;
         }
+        let fresh_mount_url = resolved.as_ref().and_then(|res| resolved_mount_url(res));
+        let mount_url = if fresh_mount_url.is_some() {
+            if fresh_mount_url != rec.mount_url {
+                manifest_dirty = true;
+            }
+            fresh_mount_url
+        } else {
+            rec.mount_url.clone()
+        };
         VolumeSlot {
             active_mount_root: rec.active_mount_root,
             subpath: rec.subpath,
@@ -818,6 +842,7 @@ pub(in crate::volume_manager) fn claim_or_create_slot(
                 .as_ref()
                 .map(|r| r.from_name.clone())
                 .unwrap_or_default(),
+            mount_url,
             last_sync_at: rec.last_sync_at,
             // 以 .cache 内嵌检查点为准，防止 manifest 超前导致漏重放 FSEvents 事件
             last_event_id: if has_cache {
@@ -863,6 +888,7 @@ pub(in crate::volume_manager) fn claim_or_create_slot(
             subpath: res.subpath.clone(),
             fstype: res.fstype.clone(),
             from_name: res.from_name.clone(),
+            mount_url: resolved_mount_url(res),
             last_event_id,
             pending_confirm_reason,
             has_cache,
@@ -909,11 +935,13 @@ pub(in crate::volume_manager) fn decide_mounted(
     slot: &mut VolumeSlot,
     res: ResolvedMountMatch,
     prev: &PrevSlot,
+    slot_manifest_dirty: bool,
     preloaded: &mut HashMap<String, PreloadedCache>,
     ctx: &ReconcileCtx<'_>,
     effects: &mut TransitionEffects,
 ) -> SlotOutcome {
     let mut outcome = SlotOutcome::default();
+    let mut mount_url_updated = false;
     slot.unmounting_until = None;
     slot.next_reconnect_retry = None;
     let new_vid = res.identity.volume_id();
@@ -929,13 +957,19 @@ pub(in crate::volume_manager) fn decide_mounted(
         );
         outcome.status_changed = true;
     } else {
+        let new_mount_url = resolved_mount_url(&res);
+        mount_url_updated = new_mount_url.is_some() && slot.mount_url != new_mount_url;
         let meta_changed = slot.display_name != res.display_name
             || slot.fstype != res.fstype
-            || slot.subpath != res.subpath;
+            || slot.subpath != res.subpath
+            || mount_url_updated;
         slot.identity = res.identity;
         slot.kind = res.kind;
         slot.fstype = res.fstype;
         slot.from_name = res.from_name;
+        if let Some(url) = new_mount_url {
+            slot.mount_url = Some(url);
+        }
         slot.subpath = res.subpath;
         slot.display_name = res.display_name;
         if meta_changed {
@@ -1039,6 +1073,11 @@ pub(in crate::volume_manager) fn decide_mounted(
         );
     } else {
         outcome.manifest_changed |= decide_unclaimed_cache(inner, slot, target_snapshot, ctx, effects);
+    }
+    let needs_manifest_flush = slot_manifest_dirty || mount_url_updated;
+    if needs_manifest_flush && !outcome.manifest_changed {
+        outcome.manifest_changed |=
+            persist_slot_record(&mut inner.manifest, slot, ctx.volumes_dir, false, effects);
     }
     outcome
 }
@@ -1419,7 +1458,16 @@ pub(in crate::volume_manager) fn reconcile_partition_locked(
         };
 
         let outcome = match effective_resolved {
-            Some(res) => decide_mounted(inner, &mut slot, res, &prev, preloaded, &ctx, effects),
+            Some(res) => decide_mounted(
+                inner,
+                &mut slot,
+                res,
+                &prev,
+                slot_manifest_dirty,
+                preloaded,
+                &ctx,
+                effects,
+            ),
             None => decide_unmounted(
                 inner,
                 &mut slot,

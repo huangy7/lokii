@@ -367,9 +367,33 @@ extension SearchResultsViewController: NSMenuItemValidation {
             return areAllContextualTargetsOnline
         }
         switch menuItem.action {
-        case #selector(openSelected),
-             #selector(quickLookSelected),
-             #selector(revealSelected),
+        case #selector(openSelected):
+            if !areAllContextualTargetsOnline {
+                if selectedResults.count == 1,
+                   let item = selectedResults.first,
+                   canReconnectOfflinePathHandler?(item.path) == true {
+                    menuItem.title = L("search.ctx.reconnectAndOpen")
+                    return true
+                }
+                menuItem.title = L("search.ctx.open")
+                return false
+            }
+            menuItem.title = L("search.ctx.open")
+            return true
+        case #selector(revealSelected):
+            if !areAllContextualTargetsOnline {
+                if selectedResults.count == 1,
+                   let item = selectedResults.first,
+                   canReconnectOfflinePathHandler?(item.path) == true {
+                    menuItem.title = L("search.ctx.reconnectAndReveal")
+                    return true
+                }
+                menuItem.title = L("search.ctx.revealInFinder")
+                return false
+            }
+            menuItem.title = L("search.ctx.revealInFinder")
+            return true
+        case #selector(quickLookSelected),
              #selector(openInTerminalSelected),
              #selector(showInfoSelected),
              #selector(copyFile),

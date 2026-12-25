@@ -12,6 +12,33 @@ final class FloatingSearchWindowController: NSWindowController {
     var onRequestSwitchToStandardWindow: ((SearchHandoffState) -> Void)?
     var onOpenIndexPreferences: ((String?) -> Void)?
     var isDraggingOut: Bool = false
+    var isReconnectingOrConfirming: Bool = false
+    var volumeReconnectService: VolumeReconnectService = .shared
+    var confirmOfflineReconnectHandler: VolumeReconnectService.ReconnectConfirmHandler = { descriptor, itemName, action, parentWindow, completion in
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                VolumeReconnectService.presentReconnectConfirmation(
+                    descriptor: descriptor,
+                    itemName: itemName,
+                    action: action,
+                    parentWindow: parentWindow,
+                    completion: completion
+                )
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    VolumeReconnectService.presentReconnectConfirmation(
+                        descriptor: descriptor,
+                        itemName: itemName,
+                        action: action,
+                        parentWindow: parentWindow,
+                        completion: completion
+                    )
+                }
+            }
+        }
+    }
 
     // MARK: - Search, Position & Mode State
     var results: [FfiSearchResult] = []
@@ -229,6 +256,9 @@ final class FloatingSearchWindowController: NSWindowController {
             QLPreviewPanel.shared().orderOut(nil)
         }
         guard let panel = window, panel.isVisible else { return }
+        if let sheet = panel.attachedSheet {
+            panel.endSheet(sheet, returnCode: .cancel)
+        }
 
         hideAnimationToken &+= 1
         let token = hideAnimationToken

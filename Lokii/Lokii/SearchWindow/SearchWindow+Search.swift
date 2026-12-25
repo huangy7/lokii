@@ -210,6 +210,12 @@ extension SearchWindow {
         recordCurrentSearchQueryIfNeeded()
         let selected = selectedResults
         guard !selected.isEmpty else { return }
+        if selected.count == 1,
+           let item = selected.first,
+           item.isOffline || engine.isPathOffline(item.path) {
+            handleOfflineResultAction(item, action: .open)
+            return
+        }
         if selected.contains(where: { $0.isOffline || engine.isPathOffline($0.path) }) {
             searchResultsViewController.showBlockedActionFeedback()
             return
@@ -221,7 +227,7 @@ extension SearchWindow {
 
     func openResultWithFeedback(_ item: FfiSearchResult) {
         if item.isOffline || engine.isPathOffline(item.path) {
-            searchResultsViewController.showBlockedActionFeedback()
+            handleOfflineResultAction(item, action: .open)
             return
         }
         engine.openFileAsync(path: item.path) { [weak self] outcome in
@@ -234,6 +240,60 @@ extension SearchWindow {
                 alert.messageText = L("search.offline.openFailedTitle")
                 alert.informativeText = message
                 alert.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
+    }
+
+    func handleOfflineResultAction(_ item: FfiSearchResult, action: OfflineReconnectAction) {
+        let descriptor = engine.offlineReconnectDescriptor(forPath: item.path)
+        guard let descriptor, descriptor.canAutoReconnect else {
+            let message = engine.offlineUnavailableMessage(
+                for: descriptor,
+                fallbackVolumeName: item.volumeName
+            )
+            searchResultsViewController.showBlockedActionFeedback(message)
+            return
+        }
+        guard !isReconnectingOrConfirming else { return }
+
+        isReconnectingOrConfirming = true
+        confirmOfflineReconnectHandler(descriptor, item.name, action, window) { [weak self] confirmed in
+            guard let self else { return }
+            guard confirmed else {
+                self.isReconnectingOrConfirming = false
+                return
+            }
+
+            let progressText = String(format: L("search.offline.reconnecting"), descriptor.displayName)
+            self.searchResultsViewController.showProgressActionFeedback(
+                progressText,
+                volumeName: descriptor.displayName
+            )
+            self.volumeReconnectService.reconnect(
+                descriptor: descriptor,
+                targetPath: item.path
+            ) { [weak self] result in
+                guard let self else { return }
+                self.isReconnectingOrConfirming = false
+                switch result {
+                case .mounted(let mountPoint, let resolvedPath):
+                    self.engine.notifyVolumeMounted(mountPath: mountPoint)
+                    self.searchResultsViewController.cancelTemporaryStatus()
+                    switch action {
+                    case .open:
+                        self.engine.openFileAsync(path: resolvedPath) { [weak self] outcome in
+                            guard let self, !outcome.succeeded else { return }
+                            let message = outcome.errorMessage ?? L("search.offline.actionBlocked")
+                            self.searchResultsViewController.showBlockedActionFeedback(message)
+                        }
+                    case .reveal:
+                        self.searchResultsViewController.revealFilesHandler([URL(fileURLWithPath: resolvedPath)])
+                    }
+                case .cancelled:
+                    self.searchResultsViewController.cancelTemporaryStatus()
+                case .failed(let message):
+                    self.searchResultsViewController.showBlockedActionFeedback(message)
+                }
             }
         }
     }

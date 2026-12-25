@@ -63,6 +63,7 @@ pub struct FfiVolumeStatus {
     pub supports_persistent_journal: bool,
     pub update_mode: FfiVolumeUpdateMode,
     pub network_live_watch_state: FfiNetworkLiveWatchState,
+    pub mount_url: Option<String>,
 }
 
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,6 +692,7 @@ impl From<VolumeStatusInfo> for FfiVolumeStatus {
             supports_persistent_journal: info.supports_persistent_journal,
             update_mode: info.update_mode.into(),
             network_live_watch_state: info.network_live_watch_state.into(),
+            mount_url: info.mount_url,
         }
     }
 }

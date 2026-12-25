@@ -224,6 +224,46 @@ extension PreferencesViewModel {
         }
     }
 
+    func reconnectVolume(_ volume: ManagedVolumeItem) {
+        let targetKey = SettingsPathStatusResolver.normalizePath(volume.configuredPath).lowercased()
+        let liveStatus = volumeStatuses.first {
+            SettingsPathStatusResolver.normalizePath($0.configuredPath).lowercased() == targetKey
+        } ?? volume.status
+        guard let status = liveStatus,
+              status.state == .offline || status.state == .missing,
+              status.kind == "network",
+              let rawURL = status.mountUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              VolumeReconnectService.parseMountURL(rawURL) != nil,
+              !volumeReconnectService.isReconnecting(configuredPath: status.configuredPath) else {
+            return
+        }
+
+        let displayName = status.displayName.isEmpty ? volume.displayName : status.displayName
+        let descriptor = OfflineVolumeDescriptor(
+            displayName: displayName,
+            configuredPath: status.configuredPath,
+            kind: status.kind,
+            mountUrl: rawURL
+        )
+        volumeActionErrorMessage = nil
+
+        volumeReconnectService.reconnect(
+            descriptor: descriptor,
+            targetPath: status.configuredPath
+        ) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .mounted(let mountPoint, _):
+                self.engine.notifyVolumeMounted(mountPath: mountPoint)
+                self.refreshMountedVolumes()
+            case .cancelled:
+                break
+            case .failed(let message):
+                self.volumeActionErrorMessage = message
+            }
+        }
+    }
+
     /// 后台探测非卷本地目录存在性，避免失联挂载点阻塞 SwiftUI 布局线程
     func refreshLocalPathChecks() {
         let currentVolumes = volumeStatuses

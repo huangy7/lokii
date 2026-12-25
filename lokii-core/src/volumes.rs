@@ -358,6 +358,10 @@ pub struct VolumeRecord {
     pub dirty_upper_bound: bool,
     #[serde(default)]
     pub pending_confirm_reason: Option<crate::scope_diff::VolumeConfirmReason>,
+    /// 不含密码的脱敏挂载 URL（仅网络卷持久化，如 `smb://user@host/share`），
+    /// 供离线状态下复用系统钥匙串静默重连。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_url: Option<String>,
     // 仅兼容反序列化旧 manifest.json 升级认领，不再写回：
     #[serde(default, skip_serializing)]
     pub dirty_filter: bool,
@@ -649,6 +653,255 @@ pub fn normalize_network_source(_fstype: &str, from_name: &str) -> String {
 
     let host_lowered = host.to_ascii_lowercase();
     format!("//{host_lowered}{path}")
+}
+
+/// 大小写不敏感剥离指定协议前缀（如 `"smb://"`）。
+fn strip_scheme_ci<'a>(input: &'a str, scheme_prefix: &str) -> Option<&'a str> {
+    input
+        .as_bytes()
+        .get(..scheme_prefix.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(scheme_prefix.as_bytes()))
+        .map(|_| &input[scheme_prefix.len()..])
+}
+
+/// 判断字符串是否以形如 `<scheme>://` 的协议头开头。
+fn has_explicit_scheme(input: &str) -> bool {
+    let Some(idx) = input.find("://") else {
+        return false;
+    };
+    let mut bytes = input[..idx].bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// 校验 URL 的 hostport 部分：主机非空且不含空白，IPv6 字面量须带方括号，可选端口仅含数字。
+fn is_valid_hostport(hostport: &str) -> bool {
+    if hostport.is_empty() || hostport.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((ipv6, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        return match rest.strip_prefix(':') {
+            None => rest.is_empty(),
+            Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        };
+    }
+    match hostport.split_once(':') {
+        None => true,
+        Some((host, port)) => {
+            !host.is_empty()
+                && !port.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+/// 按给定允许字节集合做 RFC 3986 百分号编码，保留合法的既有 `%XX` 序列避免双重编码。
+fn percent_encode_preserving_escapes<F: Fn(u8) -> bool>(input: &str, is_safe: F) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        if is_safe(b) {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn is_safe_userinfo_byte(b: u8) -> bool {
+    is_rfc3986_unreserved(b)
+        || matches!(
+            b,
+            b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+        )
+}
+
+fn is_safe_url_suffix_byte(b: u8) -> bool {
+    is_rfc3986_unreserved(b)
+        || matches!(
+            b,
+            b'!' | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+                | b'/'
+                | b'?'
+                | b'#'
+                | b'['
+                | b']'
+        )
+}
+
+/// 从内核 `getfsstat` 源字符串构造不含明文密码且符合 RFC 3986 的挂载 URL，仅支持常见网络文件系统。
+///
+/// 密码一律剥离（仅保留 `user@` 供系统钥匙串匹配）；本地设备节点（如 `/dev/diskXsY`）或未知协议返回 `None`。
+pub fn build_sanitized_mount_url(fstype: &str, from_name: &str) -> Option<String> {
+    let trimmed = from_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let fs_lower = fstype.trim().to_ascii_lowercase();
+    let owned_nfs_remainder: String;
+    let (scheme, remainder) = match fs_lower.as_str() {
+        "smbfs" | "smb" => {
+            if let Some(rest) = strip_scheme_ci(trimmed, "smb://")
+                .or_else(|| strip_scheme_ci(trimmed, "cifs://"))
+            {
+                ("smb", rest)
+            } else if let Some(rest) = trimmed.strip_prefix("//") {
+                ("smb", rest)
+            } else if has_explicit_scheme(trimmed) {
+                return None;
+            } else {
+                ("smb", trimmed)
+            }
+        }
+        "webdav" => {
+            if let Some(rest) = strip_scheme_ci(trimmed, "https://")
+                .or_else(|| strip_scheme_ci(trimmed, "davs://"))
+            {
+                ("https", rest)
+            } else if let Some(rest) = strip_scheme_ci(trimmed, "http://")
+                .or_else(|| strip_scheme_ci(trimmed, "dav://"))
+            {
+                ("http", rest)
+            } else if let Some(rest) = trimmed.strip_prefix("//") {
+                ("http", rest)
+            } else if has_explicit_scheme(trimmed) {
+                return None;
+            } else {
+                ("http", trimmed)
+            }
+        }
+        "afpfs" | "afp" => {
+            if let Some(rest) = strip_scheme_ci(trimmed, "afp://") {
+                ("afp", rest)
+            } else if let Some(rest) = trimmed.strip_prefix("//") {
+                ("afp", rest)
+            } else if has_explicit_scheme(trimmed) {
+                return None;
+            } else {
+                ("afp", trimmed)
+            }
+        }
+        "nfs" => {
+            if let Some(rest) = strip_scheme_ci(trimmed, "nfs://") {
+                ("nfs", rest)
+            } else if let Some(rest) = trimmed.strip_prefix("//") {
+                ("nfs", rest)
+            } else if has_explicit_scheme(trimmed) {
+                return None;
+            } else if let Some((authority_part, export)) = trimmed.rsplit_once(":/") {
+                let authority_part = authority_part.trim();
+                let (userinfo_prefix, raw_host) = match authority_part.rfind('@') {
+                    Some(idx) => (&authority_part[..=idx], &authority_part[idx + 1..]),
+                    None => ("", authority_part),
+                };
+                if raw_host.is_empty() || raw_host.contains('/') {
+                    return None;
+                }
+                let formatted_host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+                    format!("[{raw_host}]")
+                } else {
+                    raw_host.to_string()
+                };
+                owned_nfs_remainder = format!("{userinfo_prefix}{formatted_host}/{export}");
+                ("nfs", owned_nfs_remainder.as_str())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    let split_idx = remainder.find(['/', '?', '#']);
+    let (authority, suffix) = match split_idx {
+        Some(idx) => (&remainder[..idx], &remainder[idx..]),
+        None => (remainder, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+
+    // 仅裁剪路径末尾多余的 '/'，不改动查询参数或片段内容
+    let normalized_suffix = if let Some(path_part) = suffix.strip_prefix('/') {
+        let mut path_end = suffix.len();
+        if let Some(rel) = path_part.find(['?', '#']) {
+            path_end = 1 + rel;
+        }
+        let path_trimmed = suffix[..path_end].trim_end_matches('/');
+        let rest = &suffix[path_end..];
+        format!("{path_trimmed}{rest}")
+    } else {
+        suffix.to_string()
+    };
+    let encoded_suffix = percent_encode_preserving_escapes(&normalized_suffix, is_safe_url_suffix_byte);
+
+    let sanitized_authority = match authority.rfind('@') {
+        Some(idx) => {
+            let userinfo = &authority[..idx];
+            let hostport = &authority[idx + 1..];
+            if !is_valid_hostport(hostport) {
+                return None;
+            }
+            let user_only = match userinfo.split_once(':') {
+                Some((u, _)) => u,
+                None => userinfo,
+            };
+            if user_only.is_empty() {
+                hostport.to_string()
+            } else {
+                let encoded_user = percent_encode_preserving_escapes(user_only, is_safe_userinfo_byte);
+                format!("{encoded_user}@{hostport}")
+            }
+        }
+        None => {
+            if !is_valid_hostport(authority) {
+                return None;
+            }
+            authority.to_string()
+        }
+    };
+
+    Some(format!("{scheme}://{sanitized_authority}{encoded_suffix}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -995,6 +1248,96 @@ mod tests {
     }
 
     #[test]
+    fn sanitized_mount_url_strips_passwords_and_rejects_local_devices() {
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "//bob:secret@NAS.local/Share/"),
+            Some("smb://bob@NAS.local/Share".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "//alice@nas.local/Share"),
+            Some("smb://alice@nas.local/Share".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "//nas.local/Share"),
+            Some("smb://nas.local/Share".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "//alice@corp.com:secret@nas.local/Share/"),
+            Some("smb://alice%40corp.com@nas.local/Share".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("webdav", "http://127.0.0.1:53877/SynologyNAS/"),
+            Some("http://127.0.0.1:53877/SynologyNAS".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("webdav", "https://user:password@nas.example.com:5006/dav/"),
+            Some("https://user@nas.example.com:5006/dav".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("afpfs", "//admin:pw123@timecapsule.local/Backup/"),
+            Some("afp://admin@timecapsule.local/Backup".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("nfs", "nas.local:/volume1/media/"),
+            Some("nfs://nas.local/volume1/media".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("nfs", "nfs://nas.local/volume1/media/"),
+            Some("nfs://nas.local/volume1/media".to_string())
+        );
+        // 大写/别名协议与 NFS 凭据同样必须脱敏，未知协议直接拒绝
+        assert_eq!(
+            build_sanitized_mount_url("webdav", "HTTPS://user:secret@nas.local/dav/"),
+            Some("https://user@nas.local/dav".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "SMB://bob:secret@nas.local/Share/"),
+            Some("smb://bob@nas.local/Share".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "cifs://bob:secret@nas.local/Share/"),
+            Some("smb://bob@nas.local/Share".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("webdav", "davs://user:secret@nas.local/dav/"),
+            Some("https://user@nas.local/dav".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("nfs", "NFS://user:secret@nas.local/export/"),
+            Some("nfs://user@nas.local/export".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("nfs", "user:secret@nas.local:/export/"),
+            Some("nfs://user@nas.local/export".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("nfs", "2001:db8::1:/volume1/media/"),
+            Some("nfs://[2001:db8::1]/volume1/media".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("webdav", "ftp://user:secret@nas.local/share"),
+            None
+        );
+        assert_eq!(build_sanitized_mount_url("smbfs", "//:445/share"), None);
+        assert_eq!(build_sanitized_mount_url("smbfs", "//user@:445/share"), None);
+        assert_eq!(build_sanitized_mount_url("smbfs", "//   /share"), None);
+        assert_eq!(
+            build_sanitized_mount_url("webdav", "https://nas.example.com:5006?email=a@b.com"),
+            Some("https://nas.example.com:5006?email=a@b.com".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "//nas.local/My Share/文档"),
+            Some("smb://nas.local/My%20Share/%E6%96%87%E6%A1%A3".to_string())
+        );
+        assert_eq!(
+            build_sanitized_mount_url("smbfs", "//nas.local/My%20Share"),
+            Some("smb://nas.local/My%20Share".to_string())
+        );
+        assert_eq!(build_sanitized_mount_url("apfs", "/dev/disk5s1"), None);
+        assert_eq!(build_sanitized_mount_url("exfat", "/dev/disk4s1"), None);
+    }
+
+    #[test]
     fn offline_volumes_path_preserved_in_partition_without_stat() {
         let mut cfg = AppConfig::default();
         cfg.index.index_paths = vec![
@@ -1106,6 +1449,7 @@ mod tests {
             pending_confirm_reason: None,
             dirty_filter: false,
             filter_fingerprint: None,
+            mount_url: None,
         };
 
         manifest.upsert(record.clone());

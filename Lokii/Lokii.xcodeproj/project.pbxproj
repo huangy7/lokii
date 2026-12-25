@@ -70,6 +70,7 @@
 		97CF1F50067E6C8AC837BEE1 /* SearchResultsViewController+Columns.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CC505D09FEC9E6DD194D51D /* SearchResultsViewController+Columns.swift */; };
 		9BB64E01E11646D361848F1E /* WindowFrameManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0F236795A4A670009678A60 /* WindowFrameManager.swift */; };
 		9E27832A4D058F2087BB8E34 /* IndexSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC5DE0B73503BE58FD83D2EE /* IndexSettings.swift */; };
+		9F3CB4EE45BA43552F1AC615 /* VolumeReconnectService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B0E9FB15B7270DD49E1230A /* VolumeReconnectService.swift */; };
 		9F7D383EE30E94E533BDFE88 /* SearchWindow+Search.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3646079DB83D869229BBAB19 /* SearchWindow+Search.swift */; };
 		9FED33A23E73461E6F151A91 /* SearchWindow+Delegates.swift in Sources */ = {isa = PBXBuildFile; fileRef = D52CA8A528DEC7F0BC8E47EF /* SearchWindow+Delegates.swift */; };
 		A01BCBD11DD9B29E36ADDD77 /* FDAGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E39FE83399A21E3FFACBFDEB /* FDAGuideView.swift */; };
@@ -168,6 +169,7 @@
 		65BA160DCBC72B8377D8BDE6 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		68D427AA85BF8AB8E316D9E2 /* SearchResultsViewController+Actions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SearchResultsViewController+Actions.swift"; sourceTree = "<group>"; };
 		6A9B3DCD6374FFBF2A70DCED /* SearchResultsViewController+EmptyState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SearchResultsViewController+EmptyState.swift"; sourceTree = "<group>"; };
+		6B0E9FB15B7270DD49E1230A /* VolumeReconnectService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeReconnectService.swift; sourceTree = "<group>"; };
 		6B26B294B4863EC6FFF322DE /* MatchPathButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MatchPathButton.swift; sourceTree = "<group>"; };
 		6ECDC4CEEA70FA56516068BB /* FilterPopoverView+Logic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FilterPopoverView+Logic.swift"; sourceTree = "<group>"; };
 		6FA608469C5DFD9F088613C3 /* SearchWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchWindow.swift; sourceTree = "<group>"; };
@@ -296,6 +298,7 @@
 				AD297F95567DF349403F9708 /* SearchSession.swift */,
 				001A6109E6A5007DC2E61661 /* TCCFolderAccessRequester.swift */,
 				F7ECCB15F779A4DC81FC7522 /* UnindexedVolumeMonitor.swift */,
+				6B0E9FB15B7270DD49E1230A /* VolumeReconnectService.swift */,
 				160AFE5CE91D904615A03BBF /* VolumeStatusPresentation.swift */,
 			);
 			path = Core;
@@ -658,6 +661,7 @@
 				CF3D818345F30FFA7B298AB0 /* Utilities.swift in Sources */,
 				E6D7AD3D488518D375B2C1F8 /* ViewModifiers.swift in Sources */,
 				DAFB47F1708847C79C91C0F4 /* VolumeBannerView.swift in Sources */,
+				9F3CB4EE45BA43552F1AC615 /* VolumeReconnectService.swift in Sources */,
 				5CFC1573DFD20A86418E6563 /* VolumeScanPopoverView.swift in Sources */,
 				0CD06FF91FD17D63CF839523 /* VolumeScopePicker.swift in Sources */,
 				630CB05B0556FF3EDC2DDBB8 /* VolumeStatusPresentation.swift in Sources */,

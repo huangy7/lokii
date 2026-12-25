@@ -1944,7 +1944,8 @@ final class SearchResultsViewControllerTests: XCTestCase {
                 scannedCount: 0,
                 supportsPersistentJournal: true,
                 updateMode: .live,
-                networkLiveWatchState: .disabled
+                networkLiveWatchState: .disabled,
+                mountUrl: nil
             ),
             FfiVolumeStatus(
                 volumeId: "hdd-1",
@@ -1961,7 +1962,8 @@ final class SearchResultsViewControllerTests: XCTestCase {
                 scannedCount: 0,
                 supportsPersistentJournal: true,
                 updateMode: .live,
-                networkLiveWatchState: .disabled
+                networkLiveWatchState: .disabled,
+                mountUrl: nil
             ),
             FfiVolumeStatus(
                 volumeId: "gone-1",
@@ -1978,7 +1980,8 @@ final class SearchResultsViewControllerTests: XCTestCase {
                 scannedCount: 0,
                 supportsPersistentJournal: false,
                 updateMode: .manual(reason: .noEventJournal, explicit: false),
-                networkLiveWatchState: .disabled
+                networkLiveWatchState: .disabled,
+                mountUrl: nil
             ),
         ]
         let mounted = [

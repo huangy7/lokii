@@ -128,7 +128,8 @@ enum TestFixture {
         scannedCount: UInt64 = 0,
         supportsPersistentJournal: Bool = true,
         updateMode: FfiVolumeUpdateMode = .live,
-        networkLiveWatchState: FfiNetworkLiveWatchState = .disabled
+        networkLiveWatchState: FfiNetworkLiveWatchState = .disabled,
+        mountUrl: String? = nil
     ) -> FfiVolumeStatus {
         FfiVolumeStatus(
             volumeId: volumeId,
@@ -145,7 +146,8 @@ enum TestFixture {
             scannedCount: scannedCount,
             supportsPersistentJournal: supportsPersistentJournal,
             updateMode: updateMode,
-            networkLiveWatchState: networkLiveWatchState
+            networkLiveWatchState: networkLiveWatchState,
+            mountUrl: mountUrl
         )
     }
 }

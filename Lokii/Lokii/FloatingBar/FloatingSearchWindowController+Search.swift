@@ -231,25 +231,34 @@ extension FloatingSearchWindowController {
         ))
     }
 
-    func showTransientNotice(_ message: String) {
+    func showTransientNotice(_ message: String, autoDismiss: Bool = true) {
         temporaryStatusWorkItem?.cancel()
+        temporaryStatusWorkItem = nil
         transientToastLabel.stringValue = message
         transientToastView.isHidden = false
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.14
             transientToastView.animator().alphaValue = 1.0
         }
+        guard autoDismiss else { return }
         let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.18
-                self.transientToastView.animator().alphaValue = 0.0
-            }, completionHandler: {
-                self.transientToastView.isHidden = true
-            })
+            self?.hideTransientNotice()
         }
         temporaryStatusWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+    }
+
+    func hideTransientNotice() {
+        temporaryStatusWorkItem?.cancel()
+        temporaryStatusWorkItem = nil
+        guard !transientToastView.isHidden else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            self.transientToastView.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            guard let self, self.temporaryStatusWorkItem == nil else { return }
+            self.transientToastView.isHidden = true
+        })
     }
 
     // MARK: - Actions & Keyboard Control
@@ -288,7 +297,7 @@ extension FloatingSearchWindowController {
     func openSelectedAndDismiss() {
         guard let item = currentSelectedResult else { return }
         if isResultOffline(item) {
-            showTransientNotice(L("search.offline.actionBlocked"))
+            handleOfflineAction(item, action: .open)
             return
         }
         engine.openFileAsync(path: item.path) { [weak self] outcome in
@@ -302,11 +311,68 @@ extension FloatingSearchWindowController {
     func revealSelectedAndDismiss() {
         guard let item = currentSelectedResult else { return }
         if isResultOffline(item) {
-            showTransientNotice(L("search.offline.actionBlocked"))
+            handleOfflineAction(item, action: .reveal)
             return
         }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
         dismissAfterAction()
+    }
+
+    func handleOfflineAction(_ item: FfiSearchResult, action: OfflineReconnectAction) {
+        let descriptor = engine.offlineReconnectDescriptor(forPath: item.path)
+        guard let descriptor, descriptor.canAutoReconnect else {
+            let message = engine.offlineUnavailableMessage(
+                for: descriptor,
+                fallbackVolumeName: item.volumeName
+            )
+            showTransientNotice(message)
+            return
+        }
+        guard !isReconnectingOrConfirming else { return }
+
+        isReconnectingOrConfirming = true
+        confirmOfflineReconnectHandler(descriptor, item.name, action, window) { [weak self] confirmed in
+            guard let self else { return }
+            guard confirmed else {
+                self.isReconnectingOrConfirming = false
+                return
+            }
+
+            let progressText = String(format: L("search.offline.reconnecting"), descriptor.displayName)
+            self.showTransientNotice(progressText, autoDismiss: false)
+            self.volumeReconnectService.reconnect(
+                descriptor: descriptor,
+                targetPath: item.path
+            ) { [weak self] result in
+                guard let self else { return }
+                self.isReconnectingOrConfirming = false
+                switch result {
+                case .mounted(let mountPoint, let resolvedPath):
+                    self.engine.notifyVolumeMounted(mountPath: mountPoint)
+                    switch action {
+                    case .open:
+                        self.engine.openFileAsync(path: resolvedPath) { [weak self] outcome in
+                            guard let self else { return }
+                            if outcome.succeeded {
+                                self.hideTransientNotice()
+                                self.dismissAfterAction()
+                            } else {
+                                let message = outcome.errorMessage ?? L("search.offline.actionBlocked")
+                                self.showTransientNotice(message)
+                            }
+                        }
+                    case .reveal:
+                        self.hideTransientNotice()
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: resolvedPath)])
+                        self.dismissAfterAction()
+                    }
+                case .cancelled:
+                    self.hideTransientNotice()
+                case .failed(let message):
+                    self.showTransientNotice(message)
+                }
+            }
+        }
     }
 
     func copySelectedPathAndDismiss() {
