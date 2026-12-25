@@ -1764,3 +1764,26 @@ fn test_modified_time_filter_parsing_and_matching() {
     assert!(!older_names.contains(&"recent.mp4"));
     assert!(!older_names.contains(&"zero_ts.mp4"));
 }
+
+#[test]
+fn sanitize_diagnostic_input_unwraps_quotes_and_normalizes_file_uri() {
+    assert_eq!(sanitize_diagnostic_input("\"node_modules\""), "node_modules");
+    assert_eq!(sanitize_diagnostic_input("\"\""), "");
+    assert_eq!(sanitize_diagnostic_input("\"   \""), "");
+    assert_eq!(sanitize_diagnostic_input("\"~\""), "~");
+    assert_eq!(sanitize_diagnostic_input("\"/\""), "/");
+    assert_eq!(sanitize_diagnostic_input("\"foo/bar\""), "foo/bar");
+    assert_eq!(sanitize_diagnostic_input("my\\ file.txt"), "my file.txt");
+    assert_eq!(
+        sanitize_diagnostic_input("file://Users/alice/doc.pdf"),
+        "/Users/alice/doc.pdf"
+    );
+    assert_eq!(
+        sanitize_diagnostic_input("file:///Users/alice/My%20Doc.pdf"),
+        "/Users/alice/My Doc.pdf"
+    );
+    assert_eq!(
+        sanitize_diagnostic_input("file://localhost/Users/alice/doc.pdf"),
+        "/Users/alice/doc.pdf"
+    );
+}

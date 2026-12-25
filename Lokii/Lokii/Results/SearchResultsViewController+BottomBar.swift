@@ -1,0 +1,566 @@
+import Cocoa
+import UniformTypeIdentifiers
+import Quartz
+import SwiftUI
+
+extension SearchResultsViewController {
+    func setupVolumeBanner(in containerView: NSView) {
+        volumeBannerContainer.translatesAutoresizingMaskIntoConstraints = false
+        volumeBannerContainer.isHidden = true
+        volumeBannerContainer.onPrimary = { [weak self] in self?.volumeBannerPrimaryClicked() }
+        volumeBannerContainer.onSecondary = { [weak self] in self?.volumeBannerSecondaryClicked() }
+        volumeBannerContainer.onClose = { [weak self] in
+            guard let self else { return }
+            self.onVolumeBannerDismiss?(self.currentVolumeBannerState)
+        }
+        containerView.addSubview(volumeBannerContainer)
+    }
+
+    /// 更新顶部内嵌提示条；高度平滑展开/收起，绝不抢占搜索框焦点。
+    func updateVolumeBanner(state: VolumeBannerState) {
+        let visibilityChanged = (currentVolumeBannerState == .hidden) != (state == .hidden)
+        currentVolumeBannerState = state
+        renderVolumeBanner(animated: visibilityChanged)
+    }
+
+    func renderVolumeBanner(animated: Bool) {
+        let isVisible = currentVolumeBannerState != .hidden
+        if isVisible {
+            volumeBannerContainer.render(currentVolumeBannerState)
+            volumeBannerContainer.isHidden = false
+        }
+        let targetHeight = isVisible ? VolumeBannerView.barHeight : 0
+
+        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && view.window != nil
+        guard shouldAnimate else {
+            volumeBannerHeightConstraint?.constant = targetHeight
+            volumeBannerContainer.isHidden = !isVisible
+            view.needsLayout = true
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            self.volumeBannerHeightConstraint?.animator().constant = targetHeight
+            self.view.layoutSubtreeIfNeeded()
+        }, completionHandler: { [weak self] in
+            guard let self, self.currentVolumeBannerState == .hidden else { return }
+            self.volumeBannerContainer.isHidden = true
+        })
+    }
+
+    func volumeBannerPrimaryClicked() {
+        switch currentVolumeBannerState {
+        case .needsConfirmation:
+            onVolumeBannerConfirmAll?()
+        case .manualUpdate:
+            onVolumeBannerConfigure?()
+        case .hidden:
+            break
+        }
+    }
+
+    func volumeBannerSecondaryClicked() {
+        if case let .manualUpdate(volumes) = currentVolumeBannerState {
+            onVolumeBannerChooseRescan?(volumes, .off)
+        }
+    }
+
+    /// 底栏展示的卷扫描列表；没有卷在扫描时收起气泡
+    func updateVolumeScanProgress(_ syncing: [FfiVolumeStatus]) {
+        if volumeScanPopoverModel.volumes != syncing {
+            volumeScanPopoverModel.volumes = syncing
+        }
+        statusLabel.toolTip = syncing.isEmpty ? nil : L("volume.scanProgress.tooltip")
+        if syncing.isEmpty, volumeScanPopover.isShown {
+            volumeScanPopover.performClose(nil)
+        }
+    }
+
+    @objc func statusLabelClicked() {
+        guard !volumeScanPopoverModel.volumes.isEmpty else { return }
+        if volumeScanPopover.isShown {
+            volumeScanPopover.performClose(nil)
+        } else {
+            volumeScanPopover.show(relativeTo: statusLabel.bounds, of: statusLabel, preferredEdge: .maxY)
+        }
+    }
+
+
+    func setupBottomBar() {
+        pathBar.translatesAutoresizingMaskIntoConstraints = false
+        pathBar.pathStyle = .standard
+        pathBar.isEditable = false
+        pathBar.actionDelegate = self
+        pathBar.font = .systemFont(ofSize: 12)
+        pathBar.backgroundColor = .clear
+        pathBar.focusRingType = .none
+        pathBar.refusesFirstResponder = true
+        pathBar.target = self
+        pathBar.action = #selector(pathBarClicked)
+        pathBar.url = nil
+        pathBar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathBar.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        bottomBar.addSubview(pathBar)
+
+        fdaHintButton.translatesAutoresizingMaskIntoConstraints = false
+        fdaHintButton.isBordered = false
+        fdaHintButton.bezelStyle = .inline
+        fdaHintButton.setButtonType(.momentaryPushIn)
+        fdaHintButton.focusRingType = .none
+        fdaHintButton.refusesFirstResponder = true
+        fdaHintButton.target = self
+        fdaHintButton.action = #selector(fdaHintButtonClicked)
+        fdaHintButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fdaHintButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        fdaHintButton.isHidden = true
+        updateFDAButtonContent()
+        bottomBar.addSubview(fdaHintButton)
+
+        multiSelectionSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        multiSelectionSummaryLabel.font = .systemFont(ofSize: 12)
+        multiSelectionSummaryLabel.textColor = .secondaryLabelColor
+        multiSelectionSummaryLabel.lineBreakMode = .byTruncatingTail
+        multiSelectionSummaryLabel.maximumNumberOfLines = 1
+        multiSelectionSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        multiSelectionSummaryLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        multiSelectionSummaryLabel.isHidden = true
+        bottomBar.addSubview(multiSelectionSummaryLabel)
+
+        bottomBar.addSubview(inlineProgressIndicator)
+
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .right
+        statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        bottomBar.addSubview(statusLabel)
+        // 有卷在扫描时点按底栏状态文字弹出逐卷进度与取消入口
+        statusLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(statusLabelClicked)))
+
+        rebuildContainer.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.addSubview(rebuildContainer)
+
+        rebuildButton.translatesAutoresizingMaskIntoConstraints = true
+        rebuildButton.frame = NSRect(x: 0, y: 0, width: 20, height: 20)
+        rebuildButton.wantsLayer = true
+        rebuildButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Rebuild Index")
+        rebuildButton.bezelStyle = .toolbar
+        rebuildButton.isBordered = false
+        rebuildButton.toolTip = L("search.rebuildIndex.tooltip")
+        rebuildButton.contentTintColor = .secondaryLabelColor
+        rebuildButton.target = self
+        rebuildButton.action = #selector(rebuildButtonClicked)
+        rebuildButton.isEnabled = false
+        rebuildContainer.addSubview(rebuildButton)
+
+        statusFeedbackCapsule.translatesAutoresizingMaskIntoConstraints = false
+        statusFeedbackCapsule.isHidden = true
+        statusFeedbackCapsule.alphaValue = 0.0
+        statusFeedbackCapsule.onClick = { [weak self] in
+            self?.rebuildButtonClicked()
+        }
+        bottomBar.addSubview(statusFeedbackCapsule)
+
+        NSLayoutConstraint.activate([
+            pathBar.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
+            pathBar.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            pathBar.trailingAnchor.constraint(lessThanOrEqualTo: inlineProgressIndicator.leadingAnchor, constant: -8),
+
+            fdaHintButton.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
+            fdaHintButton.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            fdaHintButton.trailingAnchor.constraint(lessThanOrEqualTo: inlineProgressIndicator.leadingAnchor, constant: -8),
+
+            multiSelectionSummaryLabel.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
+            multiSelectionSummaryLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            multiSelectionSummaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: inlineProgressIndicator.leadingAnchor, constant: -8),
+
+            inlineProgressIndicator.trailingAnchor.constraint(equalTo: statusLabel.leadingAnchor, constant: -4),
+            inlineProgressIndicator.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            inlineProgressIndicator.widthAnchor.constraint(equalToConstant: 16),
+            inlineProgressIndicator.heightAnchor.constraint(equalToConstant: 16),
+
+            statusLabel.trailingAnchor.constraint(equalTo: rebuildContainer.leadingAnchor, constant: -4),
+            statusLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+
+            rebuildContainer.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -14),
+            rebuildContainer.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            rebuildContainer.widthAnchor.constraint(equalToConstant: 20),
+            rebuildContainer.heightAnchor.constraint(equalToConstant: 20),
+
+            statusFeedbackCapsule.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -14),
+            statusFeedbackCapsule.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+        ])
+
+        updateBottomBarVisibility()
+    }
+
+
+    // MARK: - Bottom Bar Interface
+
+    /// 直接依据已选中的检索条目 O(1) 更新底栏文件路径展示，消除结果集线性扫描
+    func updateBottomPath(for result: FfiSearchResult?) {
+        guard let result else {
+            applyBottomPath(path: nil, isDir: false, fileExtension: nil, isOffline: false)
+            return
+        }
+        applyBottomPath(
+            path: result.path,
+            isDir: result.isDir,
+            fileExtension: result.extension,
+            isOffline: isResultOffline(result)
+        )
+    }
+
+    /// 更新底栏文件路径展示并协同控制与权限提示的互斥显隐
+    func updateBottomPath(with path: String?) {
+        guard let path else {
+            applyBottomPath(path: nil, isDir: false, fileExtension: nil, isOffline: false)
+            return
+        }
+        let matched = results.first(where: { $0.path == path })
+        let isTargetOffline = matched.map { isResultOffline($0) } ?? isPathOffline(path)
+        let isTargetDir = matched?.isDir ?? false
+        applyBottomPath(
+            path: path,
+            isDir: isTargetDir,
+            fileExtension: matched?.extension,
+            isOffline: isTargetOffline
+        )
+    }
+
+    func applyBottomPath(path: String?, isDir: Bool, fileExtension: String?, isOffline: Bool) {
+        if hasRenderedBottomPath,
+           lastRenderedBottomPath == path,
+           lastRenderedBottomOffline == isOffline {
+            updateBottomBarVisibility()
+            return
+        }
+        hasRenderedBottomPath = true
+        lastRenderedBottomPath = path
+        lastRenderedBottomOffline = isOffline
+
+        if let path, isOffline {
+            // 离线面包屑纯内存构建，绝不向 NSPathControl 写入 url 触发挂死挂载点 stat；
+            // 图标使用系统 UTType 全彩图标并配合柔和降透明态，视觉与原生访达路径栏保持统一。
+            applyOfflinePathItems(for: path, isDir: isDir, fileExtension: fileExtension)
+            pathBar.alphaValue = 0.68
+        } else {
+            pathBar.clearOfflineState()
+            if path == nil {
+                pathBar.pathItems = []
+            }
+            pathBar.url = path.map { URL(fileURLWithPath: $0) }
+            pathBar.alphaValue = 1.0
+        }
+        pathBar.toolTip = path
+        updateBottomBarVisibility()
+    }
+
+    static let bootVolumeDisplayName: String = {
+        let name = FileManager.default.displayName(atPath: "/")
+        return name.isEmpty ? "/" : name
+    }()
+
+    func applyOfflinePathItems(for path: String, isDir isTargetDir: Bool, fileExtension: String?) {
+        let folderIcon = nonBlockingTypeIcon(for: "", isDir: true)
+        let volumeIcon = nonBlockingVolumeIcon()
+        let components = (path as NSString).pathComponents.filter { $0 != "/" }
+        var items: [NSPathControlItem] = []
+        var urls: [URL] = []
+
+        // `/Volumes/<卷名>/...` 与 macOS 访达路径栏保持一致：直接以卷名与磁盘图标起头，省去生硬的 `/ > Volumes >` 前缀
+        let startIndex: Int
+        var current: String
+        if components.count >= 2 && components[0].caseInsensitiveCompare("Volumes") == .orderedSame {
+            let volumeName = components[1]
+            let volumePath = "/\(components[0])/\(volumeName)"
+            let volumeItem = NSPathControlItem()
+            volumeItem.title = volumeName
+            volumeItem.image = volumeIcon
+            items.append(volumeItem)
+            urls.append(URL(fileURLWithPath: volumePath, isDirectory: true))
+            startIndex = 2
+            current = volumePath
+        } else {
+            let rootItem = NSPathControlItem()
+            rootItem.title = Self.bootVolumeDisplayName
+            rootItem.image = volumeIcon
+            items.append(rootItem)
+            urls.append(URL(fileURLWithPath: "/", isDirectory: true))
+            startIndex = 0
+            current = ""
+        }
+
+        if startIndex < components.count {
+            for idx in startIndex..<components.count {
+                let component = components[idx]
+                current += "/" + component
+                let isLast = idx == components.count - 1
+                let itemIsDir = isLast ? isTargetDir : true
+                let item = NSPathControlItem()
+                item.title = component
+                if itemIsDir {
+                    item.image = (isLast && (Self.needsCustomBundleIcon(path: current) || Self.isPackageBundle(path: current)))
+                        ? nonBlockingTypeIcon(for: current, isDir: true, fileExtension: fileExtension)
+                        : folderIcon
+                } else {
+                    item.image = nonBlockingTypeIcon(
+                        for: current,
+                        isDir: false,
+                        fileExtension: isLast ? fileExtension : nil
+                    )
+                }
+                items.append(item)
+                urls.append(URL(fileURLWithPath: current, isDirectory: itemIsDir))
+            }
+        }
+
+        pathBar.setOfflineItems(items, urls: urls)
+    }
+
+    /// 更新当前完全磁盘访问权限状态并刷新底栏互斥展示
+    func updateFDAStatus(hasFDA: Bool) {
+        guard self.hasFullDiskAccess != hasFDA else { return }
+        self.hasFullDiskAccess = hasFDA
+        updateBottomBarVisibility()
+    }
+
+    /// 根据当前多选状态、文件路径选中状态与完全磁盘访问权限协同控制底栏左侧区域互斥显隐
+    func updateBottomBarVisibility() {
+        let showMultiSummary = !multiSelectionSummaryLabel.stringValue.isEmpty
+        if showMultiSummary {
+            multiSelectionSummaryLabel.isHidden = false
+            pathBar.isHidden = true
+            fdaHintButton.isHidden = true
+            return
+        }
+        multiSelectionSummaryLabel.isHidden = true
+        // 路径展示优先级高于权限提示：有选中路径时始终让位给路径
+        let hasBreadcrumb = pathBar.url != nil || !pathBar.pathItems.isEmpty
+        let showFDAHint = !hasBreadcrumb && !hasFullDiskAccess
+        pathBar.isHidden = showFDAHint
+        fdaHintButton.isHidden = !showFDAHint
+    }
+
+    /// 多选（>= 2 项）时在底栏左侧汇总条目数量与文件累计体积；单选或无选区时清零并让位给路径栏
+    func updateMultiSelectionSummary() {
+        let selected = selectedResults
+        guard selected.count > 1 else {
+            multiSelectionSummaryLabel.stringValue = ""
+            multiSelectionSummaryLabel.toolTip = nil
+            updateBottomBarVisibility()
+            return
+        }
+
+        let fileCount = selected.lazy.filter { !$0.isDir }.count
+        let folderCount = selected.count - fileCount
+        let totalBytes = selected.reduce(Int64(0)) { acc, item in
+            guard !item.isDir else { return acc }
+            let clamped = item.size > UInt64(Int64.max) ? Int64.max : Int64(item.size)
+            return acc > Int64.max - clamped ? Int64.max : acc + clamped
+        }
+        let formattedSize = Self.sizeFormatter.string(fromByteCount: totalBytes)
+
+        if fileCount == 0 {
+            multiSelectionSummaryLabel.stringValue = String(format: L("search.selection.foldersOnly"), selected.count)
+            multiSelectionSummaryLabel.toolTip = nil
+        } else if folderCount > 0 {
+            multiSelectionSummaryLabel.stringValue = String(
+                format: L("search.selection.summaryWithFolders"),
+                selected.count,
+                formattedSize
+            )
+            multiSelectionSummaryLabel.toolTip = String(
+                format: L("search.selection.summaryWithFoldersTooltip"),
+                selected.count,
+                folderCount
+            )
+        } else {
+            multiSelectionSummaryLabel.stringValue = String(
+                format: L("search.selection.summary"),
+                selected.count,
+                formattedSize
+            )
+            multiSelectionSummaryLabel.toolTip = nil
+        }
+        updateBottomBarVisibility()
+    }
+
+    /// 更新底栏状态统计文本（权威持久状态驱动，若正在展示临时状态则仅静默暂存最新进度）
+    func updateStatusText(_ text: String) {
+        persistedStatusText = text
+        if !isShowingTemporaryStatus {
+            statusLabel.stringValue = text
+            statusLabel.textColor = .secondaryLabelColor
+        }
+    }
+
+    /// 取消临时状态展示并立即恢复最新持久状态
+    func cancelTemporaryStatus() {
+        temporaryStatusWorkItem?.cancel()
+        temporaryStatusWorkItem = nil
+        isShowingTemporaryStatus = false
+        statusFeedbackCapsule.stopSpin()
+        statusFeedbackCapsule.isHidden = true
+        statusFeedbackCapsule.alphaValue = 0.0
+        statusLabel.alphaValue = 1.0
+        rebuildContainer.alphaValue = 1.0
+        statusLabel.stringValue = persistedStatusText
+        statusLabel.textColor = .secondaryLabelColor
+    }
+
+    /// Display a brief non-blocking notice in the status bar when an offline or disallowed
+    /// filesystem operation is blocked, then automatically restore persisted status.
+    func showBlockedActionFeedback(_ message: String? = nil) {
+        let displayMessage = message ?? L("search.offline.actionBlocked")
+        isShowingTemporaryStatus = true
+        statusFeedbackCapsule.stopSpin()
+        statusFeedbackCapsule.isHidden = true
+        statusFeedbackCapsule.alphaValue = 0.0
+        statusLabel.alphaValue = 1.0
+        rebuildContainer.alphaValue = 1.0
+        statusLabel.stringValue = displayMessage
+        statusLabel.textColor = .systemOrange
+
+        temporaryStatusWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.cancelTemporaryStatus()
+        }
+        temporaryStatusWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: workItem)
+    }
+
+    /// 当后台正在增量索引或扫描时，点击刷新按钮触发的状态栏微反馈
+    func notifyBackgroundIndexingActive() {
+        // 1. 同步底层无障碍与持久语义状态
+        statusLabel.stringValue = L("search.backgroundRefresh")
+        statusLabel.textColor = .controlAccentColor
+
+        // 2. 配置轻量微气泡与持续旋转微动效
+        isShowingTemporaryStatus = true
+        statusFeedbackCapsule.label.stringValue = L("search.backgroundRefresh")
+        statusFeedbackCapsule.isHidden = false
+        statusFeedbackCapsule.startSpin()
+        statusFeedbackCapsule.pulse()
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            statusLabel.animator().alphaValue = 0.0
+            rebuildContainer.animator().alphaValue = 0.0
+            statusFeedbackCapsule.animator().alphaValue = 1.0
+        }
+
+        // 3. 取消前序计时器并重新调度 2.0 秒平滑恢复
+        temporaryStatusWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.isShowingTemporaryStatus = false
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                self.statusFeedbackCapsule.animator().alphaValue = 0.0
+                self.statusLabel.animator().alphaValue = 1.0
+                self.rebuildContainer.animator().alphaValue = 1.0
+            }, completionHandler: {
+                self.statusFeedbackCapsule.isHidden = true
+                self.statusFeedbackCapsule.stopSpin()
+            })
+            self.statusLabel.stringValue = self.persistedStatusText
+            self.statusLabel.textColor = .secondaryLabelColor
+            self.temporaryStatusWorkItem = nil
+        }
+        temporaryStatusWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: workItem)
+    }
+
+    /// 控制底栏内联进度指示器显隐与动画
+    func setInlineProgressVisible(_ visible: Bool) {
+        inlineProgressIndicator.isHidden = !visible
+        if visible {
+            inlineProgressIndicator.startAnimation(nil)
+        } else {
+            inlineProgressIndicator.stopAnimation(nil)
+        }
+    }
+
+    /// 控制索引重建按钮交互可用性
+    func setRebuildEnabled(_ enabled: Bool) {
+        rebuildButton.isEnabled = enabled
+    }
+
+    /// 控制索引重建按钮旋转微动效
+    func setRebuildSpinning(_ spinning: Bool) {
+        if spinning {
+            cancelTemporaryStatus()
+            startRebuildButtonAnimation()
+        } else {
+            stopRebuildButtonAnimation()
+        }
+    }
+
+
+    // MARK: - Bottom Bar Actions & Animation
+
+    @objc func fdaHintButtonClicked() {
+        onOpenFDAGuide?()
+    }
+
+    func updateFDAButtonContent() {
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+            .applying(.init(paletteColors: [.systemOrange]))
+        let image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+
+        fdaHintButton.image = image
+        fdaHintButton.imagePosition = .imageLeading
+        fdaHintButton.imageHugsTitle = true
+
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineBreakMode = .byTruncatingTail
+
+        let attributedTitle = NSAttributedString(
+            string: " " + L("fda.restrictedHint"),
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraphStyle,
+            ]
+        )
+        fdaHintButton.attributedTitle = attributedTitle
+    }
+
+    @objc func pathBarClicked() {
+        guard !pathBar.isOfflinePathMode else {
+            showBlockedActionFeedback()
+            return
+        }
+        if let url = pathBar.clickedPathItem?.url ?? pathBar.url {
+            guard !isPathOffline(url.path) else {
+                showBlockedActionFeedback()
+                return
+            }
+            delegate?.searchResultsDidConsumeResult()
+            revealFilesHandler([url])
+        }
+    }
+
+    @objc func rebuildButtonClicked() {
+        delegate?.searchResultsDidRequestRebuild()
+    }
+
+    func startRebuildButtonAnimation() {
+        rebuildButton.layer?.addInfiniteSpin()
+    }
+
+    func stopRebuildButtonAnimation() {
+        guard let layer = rebuildButton.layer else { return }
+        layer.removeAnimation(forKey: "spin")
+        layer.removeAnimation(forKey: "stopSpin")
+        layer.transform = CATransform3DIdentity
+        rebuildButton.contentTintColor = .secondaryLabelColor
+    }
+
+}

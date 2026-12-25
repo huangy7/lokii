@@ -1,15 +1,14 @@
-pub mod disjunction;
+pub mod engines;
 pub mod filter;
 pub(crate) mod full_path;
-pub mod fuzzy;
-pub mod path_query;
-pub mod path_search;
+pub mod query;
 pub mod ranking;
-pub mod regex_search;
-pub mod regex_sugar;
-pub mod substring;
 pub mod top_k;
-pub mod wildcard;
+
+pub use engines::{fuzzy, path_search, regex_search, substring, wildcard};
+use engines::disjunction_search;
+pub use query::{disjunction, path_query, regex_sugar};
+use query::{dispatch, multi, plan};
 
 pub use disjunction::{
     has_unescaped_pipe, merge_highlight_spans, split_query_pipes, unescape_literal_pipes,
@@ -30,17 +29,16 @@ use serde::{Deserialize, Serialize};
 use top_k::{Candidate, TopK};
 
 
-mod dispatch;
+mod limits;
+mod regex;
+mod text_match;
 mod matching;
-mod multi;
-mod plan;
 pub(crate) mod pool;
 
 #[cfg(test)]
 mod tests;
 
 pub use dispatch::{dispatch, dispatch_with_details, dispatch_with_filter, dispatch_with_filter_and_sort, dispatch_with_options, search_store, SearchOutcome, SearchRequest};
-use dispatch::*;
 pub(crate) use matching::{
     eval_overlay_relevance, eval_overlay_sorted, exact_upper_with_meta, find_positions,
     map_norm_span_to_orig, map_norm_span_with_graphemes, rank_ordered_slice_relevance,
@@ -48,11 +46,8 @@ pub(crate) use matching::{
     rank_unique_names_sorted, scan_csr_bucket_relevance,
 };
 pub use multi::{dispatch_multi, dispatch_multi_with_sort, search_shards};
-use multi::*;
 pub use plan::{detect_mode, extract_content_terms_for_smart_case, has_effective_uppercase, preview_query_flags, resolve_case_sensitive, AdvancedSearchResult, CaseSensitivity, MultiSearchResult, QueryPreview, SearchMode, SearchShard, SearchSort};
 pub(crate) use plan::{
     cmp_advanced_by_sort, cmp_multi_by_sort, detect_mode_from_tokens,
-    extract_content_terms_from_tokens, resolve_case_sensitive_tokens, resolve_effective_sort,
-    sort_key_for_store,
+    extract_content_terms_from_tokens, resolve_case_sensitive_tokens, sort_key_for_store,
 };
-use plan::*;

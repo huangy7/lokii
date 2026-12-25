@@ -1,5 +1,7 @@
 use super::*;
+use parking_lot::RwLock;
 use std::fs;
+use std::sync::atomic::AtomicU64;
 use tempfile::TempDir;
 
 fn indexed(store: &IndexStore, path: &Path) -> bool {
@@ -196,7 +198,7 @@ fn service_catches_up_from_checkpoint_then_follows_live_changes() {
     let live = root.join("live.txt");
     fs::write(&live, "f").unwrap();
     wait_until("live change", || indexed(&store, &live));
-    assert!(handle.applied.load(Ordering::Relaxed) > checkpoint);
+    assert!(handle.state.applied() > checkpoint);
 }
 
 #[test]
@@ -230,7 +232,6 @@ fn idle_service_persisting<P: Fn(&[u8], crate::cache::Checkpoint, &PrimaryScopeS
     let config = scoped_config(root);
     let (_, control) = mpsc::channel();
     let scope = Scope::new(&config);
-    let fp = scope.fingerprint;
     let snap = scope.snapshot.clone();
     Service {
         store: store.clone(),
@@ -247,14 +248,9 @@ fn idle_service_persisting<P: Fn(&[u8], crate::cache::Checkpoint, &PrimaryScopeS
         events: mpsc::channel().1,
         wake_tx: Arc::new(std::sync::Mutex::new(None)),
         control,
-        applied: Arc::new(AtomicU64::new(5)),
-        fingerprint: Arc::new(AtomicU64::new(fp)),
-        applied_snapshot: Arc::new(RwLock::new(snap)),
+        state: Arc::new(PrimaryCheckpointState::new(5, snap)),
         pending_snapshot: None,
         pending_prune: false,
-        pending_snapshot_active: Arc::new(AtomicBool::new(false)),
-        scope_dirty_seq: Arc::new(AtomicU64::new(0)),
-        applied_scope_seq: Arc::new(AtomicU64::new(0)),
         pending_scope_seq: None,
         missing_root_since: Vec::new(),
         batch: EventBatcher::default(),
@@ -388,7 +384,7 @@ fn rebuilt_index_is_swapped_in_by_the_service() {
     assert!(handle.replace(fresh, checkpoint, scope.snapshot).is_ok());
     assert!(indexed(&store, &root.join("new.txt")));
     assert!(!indexed(&store, &root.join("old.txt")));
-    assert_eq!(handle.applied.load(Ordering::Relaxed), from);
+    assert_eq!(handle.state.applied(), from);
 }
 
 #[test]
@@ -441,9 +437,9 @@ fn applied_id_advances_only_after_the_batch_is_written() {
     let mut service = idle_service(&store, &root);
 
     service.intake(vec![event(file.clone(), crate::fsevents::ITEM_CREATED, 30)]);
-    assert_eq!(service.applied.load(Ordering::Relaxed), 5);
+    assert_eq!(service.state.applied(), 5);
     service.flush();
-    assert_eq!(service.applied.load(Ordering::Relaxed), 30);
+    assert_eq!(service.state.applied(), 30);
     assert!(indexed(&store, &file));
 }
 
@@ -463,7 +459,7 @@ fn must_scan_subdirs_reconciles_that_subtree() {
     service.flush();
     assert!(indexed(&store, &sub.join("real.txt")));
     assert!(!indexed(&store, &ghost));
-    assert_eq!(service.applied.load(Ordering::Relaxed), 40);
+    assert_eq!(service.state.applied(), 40);
 }
 
 #[test]
@@ -476,7 +472,7 @@ fn user_dropped_events_freeze_checkpoint_then_replay() {
 
     service.intake(vec![event(root.clone(), MUST_SCAN_SUBDIRS | USER_DROPPED, 50)]);
     service.flush();
-    assert_eq!(service.applied.load(Ordering::Relaxed), 5, "gap must hold the checkpoint");
+    assert_eq!(service.state.applied(), 5, "gap must hold the checkpoint");
     assert!(!service.full_reconcile);
 
     service.gap.backdate(GAP_QUIET);
@@ -632,7 +628,7 @@ fn added_exclusion_prunes_in_place_and_keeps_the_checkpoint_valid() {
     assert!(!indexed(&store, &root.join("sub/x.txt")));
     assert!(indexed(&store, &root.join("y.txt")));
     assert!(!service.reconcile_pending());
-    assert_eq!(service.fingerprint.load(Ordering::Relaxed), service.scope.fingerprint);
+    assert_eq!(service.state.fingerprint(), service.scope.fingerprint);
 }
 
 #[test]
@@ -644,7 +640,7 @@ fn added_root_uses_incremental_rescan_and_widened_filter_triggers_reconcile() {
     fs::write(extra_root.join("extra.txt"), "hi").unwrap();
     let store = IndexStore::new();
     let mut service = idle_service(&store, &root);
-    let before = service.fingerprint.load(Ordering::Relaxed);
+    let before = service.state.fingerprint();
     let extra = extra_root.to_string_lossy().into_owned();
 
     // 新增本地根：走 IncrementalUpdate（rescans + pending_snapshot），不触发全量重建；
@@ -654,7 +650,7 @@ fn added_root_uses_incremental_rescan_and_widened_filter_triggers_reconcile() {
     assert!(service.pending_snapshot.is_some());
     assert!(!service.can_persist(), "must skip persist while pending_snapshot is active");
     assert_eq!(
-        service.fingerprint.load(Ordering::Relaxed),
+        service.state.fingerprint(),
         before,
         "pending incremental update must not advance fingerprint prematurely"
     );
@@ -663,17 +659,17 @@ fn added_root_uses_incremental_rescan_and_widened_filter_triggers_reconcile() {
     assert!(service.pending_snapshot.is_none());
     assert!(service.can_persist());
     assert_eq!(
-        service.fingerprint.load(Ordering::Relaxed),
+        service.state.fingerprint(),
         service.scope.fingerprint
     );
 
     // 真正过滤宽化（先关闭隐藏文件、再重新开启）：走 FullRebuild，对账前保留旧指纹
     rescope(&mut service, |config| config.index.include_hidden = false);
-    let narrowed_fp = service.fingerprint.load(Ordering::Relaxed);
+    let narrowed_fp = service.state.fingerprint();
     rescope(&mut service, |config| config.index.include_hidden = true);
     assert!(service.reconcile_pending());
     assert_eq!(
-        service.fingerprint.load(Ordering::Relaxed),
+        service.state.fingerprint(),
         narrowed_fp,
         "saves must not claim the widened scope before reconcile"
     );
@@ -743,7 +739,7 @@ fn swap_in_pairs_the_persisted_index_and_checkpoint_even_without_scope_changes()
         let store = IndexStore::new();
         store.replace(vec![make_entry("old.txt", "/old.txt", false)]);
         let mut service = idle_service(&store, dir.path());
-        let old_snapshot = service.applied_snapshot.read().clone();
+        let old_snapshot = service.state.current_applied_snapshot();
         let old_checkpoint = Checkpoint {
             event_id: 5,
             fingerprint: old_snapshot.fingerprint_fnv1a(),
@@ -760,12 +756,7 @@ fn swap_in_pairs_the_persisted_index_and_checkpoint_even_without_scope_changes()
         let handle = WatcherHandle {
             control: mpsc::channel().0,
             wake_tx: service.wake_tx.clone(),
-            applied: service.applied.clone(),
-            fingerprint: service.fingerprint.clone(),
-            applied_snapshot: service.applied_snapshot.clone(),
-            pending_snapshot_active: service.pending_snapshot_active.clone(),
-            scope_dirty_seq: service.scope_dirty_seq.clone(),
-            applied_scope_seq: service.applied_scope_seq.clone(),
+            state: service.state.clone(),
         };
         let path = dir.path().join("shutdown.cache");
         handle.persist_v7(&store, &path);
@@ -849,28 +840,27 @@ fn checkpoint_is_absent_until_something_is_known_or_while_pending_or_dirty() {
     let handle = WatcherHandle {
         control,
         wake_tx: Arc::new(std::sync::Mutex::new(None)),
-        applied: Arc::new(AtomicU64::new(0)),
-        fingerprint: Arc::new(AtomicU64::new(9)),
-        applied_snapshot: Arc::new(RwLock::new(snap)),
-        pending_snapshot_active: Arc::new(AtomicBool::new(false)),
-        scope_dirty_seq: Arc::new(AtomicU64::new(0)),
-        applied_scope_seq: Arc::new(AtomicU64::new(0)),
+        state: Arc::new(PrimaryCheckpointState::new(0, snap)),
     };
     assert!(handle.checkpoint().is_none());
-    handle.applied.store(42, Ordering::Relaxed);
+    handle.state.set_applied(42);
+    let expected_fp = handle.state.fingerprint();
     assert_eq!(
         handle.checkpoint(),
-        Some(crate::cache::Checkpoint { event_id: 42, fingerprint: 9 })
+        Some(crate::cache::Checkpoint {
+            event_id: 42,
+            fingerprint: expected_fp
+        })
     );
     // 半途补扫期间禁止退出存盘
-    handle.pending_snapshot_active.store(true, Ordering::Release);
+    handle.state.set_pending_snapshot_active(true);
     assert!(handle.checkpoint().is_none());
-    handle.pending_snapshot_active.store(false, Ordering::Release);
+    handle.state.set_pending_snapshot_active(false);
     assert!(handle.checkpoint().is_some());
     // 并发配置预裁尚未对账期间同样禁止退出存盘
     let seq = handle.mark_scope_dirty();
     assert!(handle.checkpoint().is_none());
-    handle.applied_scope_seq.store(seq, Ordering::Release);
+    handle.state.advance_applied_scope_seq(seq);
     assert!(handle.checkpoint().is_some());
 }
 
@@ -1704,7 +1694,6 @@ fn incremental_oracle_matches_fresh_scan_across_mutations_and_guards_halfway_per
     let persist_calls = std::cell::Cell::new(0usize);
     let (_, control) = mpsc::channel();
     let scope = Scope::new(&cfg);
-    let fp = scope.fingerprint;
     let snap = scope.snapshot.clone();
     let mut service = Service {
         store: store.clone(),
@@ -1723,14 +1712,9 @@ fn incremental_oracle_matches_fresh_scan_across_mutations_and_guards_halfway_per
         events: mpsc::channel().1,
         wake_tx: Arc::new(std::sync::Mutex::new(None)),
         control,
-        applied: Arc::new(AtomicU64::new(10)),
-        fingerprint: Arc::new(AtomicU64::new(fp)),
-        applied_snapshot: Arc::new(RwLock::new(snap)),
+        state: Arc::new(PrimaryCheckpointState::new(10, snap)),
         pending_snapshot: None,
         pending_prune: false,
-        pending_snapshot_active: Arc::new(AtomicBool::new(false)),
-        scope_dirty_seq: Arc::new(AtomicU64::new(0)),
-        applied_scope_seq: Arc::new(AtomicU64::new(0)),
         pending_scope_seq: None,
         missing_root_since: Vec::new(),
         batch: EventBatcher::default(),
@@ -1849,7 +1833,6 @@ fn poll_scope_aba_revert_and_redirect_before_flush_preserves_pruned_root() {
 
     let (_, control) = mpsc::channel();
     let scope = Scope::new(&cfg);
-    let fp = scope.fingerprint;
     let snap = scope.snapshot.clone();
     let mut service = Service {
         store: store.clone(),
@@ -1866,14 +1849,9 @@ fn poll_scope_aba_revert_and_redirect_before_flush_preserves_pruned_root() {
         events: mpsc::channel().1,
         wake_tx: Arc::new(std::sync::Mutex::new(None)),
         control,
-        applied: Arc::new(AtomicU64::new(10)),
-        fingerprint: Arc::new(AtomicU64::new(fp)),
-        applied_snapshot: Arc::new(RwLock::new(snap)),
+        state: Arc::new(PrimaryCheckpointState::new(10, snap)),
         pending_snapshot: None,
         pending_prune: false,
-        pending_snapshot_active: Arc::new(AtomicBool::new(false)),
-        scope_dirty_seq: Arc::new(AtomicU64::new(0)),
-        applied_scope_seq: Arc::new(AtomicU64::new(0)),
         pending_scope_seq: None,
         missing_root_since: Vec::new(),
         batch: EventBatcher::default(),
@@ -1976,7 +1954,6 @@ fn root_move_and_in_place_replace_events_clean_or_rescan_root() {
 
     let (_, control) = mpsc::channel();
     let scope = Scope::new(&cfg);
-    let fp = scope.fingerprint;
     let snap = scope.snapshot.clone();
     let mut service = Service {
         store: store.clone(),
@@ -1993,14 +1970,9 @@ fn root_move_and_in_place_replace_events_clean_or_rescan_root() {
         events: mpsc::channel().1,
         wake_tx: Arc::new(std::sync::Mutex::new(None)),
         control,
-        applied: Arc::new(AtomicU64::new(10)),
-        fingerprint: Arc::new(AtomicU64::new(fp)),
-        applied_snapshot: Arc::new(RwLock::new(snap)),
+        state: Arc::new(PrimaryCheckpointState::new(10, snap)),
         pending_snapshot: None,
         pending_prune: false,
-        pending_snapshot_active: Arc::new(AtomicBool::new(false)),
-        scope_dirty_seq: Arc::new(AtomicU64::new(0)),
-        applied_scope_seq: Arc::new(AtomicU64::new(0)),
         pending_scope_seq: None,
         missing_root_since: Vec::new(),
         batch: EventBatcher::default(),
@@ -2155,7 +2127,6 @@ fn poll_scope_preserves_upgrade_and_event_rescans_across_noop_prune_and_incremen
 
     let (_, control) = mpsc::channel();
     let scope = Scope::new(&cfg);
-    let fp = scope.fingerprint;
     let snap = scope.snapshot.clone();
     let mut service = Service {
         store: store.clone(),
@@ -2172,14 +2143,9 @@ fn poll_scope_preserves_upgrade_and_event_rescans_across_noop_prune_and_incremen
         events: mpsc::channel().1,
         wake_tx: Arc::new(std::sync::Mutex::new(None)),
         control,
-        applied: Arc::new(AtomicU64::new(10)),
-        fingerprint: Arc::new(AtomicU64::new(fp)),
-        applied_snapshot: Arc::new(RwLock::new(snap.clone())),
+        state: Arc::new(PrimaryCheckpointState::with_pending_snapshot(10, snap.clone(), true)),
         pending_snapshot: Some(snap),
         pending_prune: false,
-        pending_snapshot_active: Arc::new(AtomicBool::new(true)),
-        scope_dirty_seq: Arc::new(AtomicU64::new(0)),
-        applied_scope_seq: Arc::new(AtomicU64::new(0)),
         pending_scope_seq: None,
         missing_root_since: Vec::new(),
         batch: {
@@ -2219,25 +2185,25 @@ fn poll_scope_preserves_upgrade_and_event_rescans_across_noop_prune_and_incremen
     rescope(&mut service, |c| *c = cfg_ab.clone());
     assert_eq!(service.rescans, vec![app_dir.clone()]);
     assert_eq!(service.scope_rescans, vec![root_b.clone()]);
-    assert!(service.pending_snapshot_active.load(Ordering::Acquire));
+    assert!(service.state.is_pending_snapshot_active());
 
     // 2. 尚未 flush 前又改回仅 A（命中 NoOp）：不得清空 self.rescans，且保持 pending_snapshot_active = true
     rescope(&mut service, |c| *c = cfg.clone());
     assert_eq!(service.rescans, vec![app_dir.clone()]);
     assert!(service.scope_rescans.is_empty());
-    assert!(service.pending_snapshot_active.load(Ordering::Acquire));
+    assert!(service.state.is_pending_snapshot_active());
 
     // 3. 尚未 flush 前又收窄排除一个无关目录（命中 PruneOnly）：仍保留 self.rescans 与 pending_snapshot_active = true
     let mut cfg_prune = cfg.clone();
     cfg_prune.index.exclude.push("unused_dir".into());
     rescope(&mut service, |c| *c = cfg_prune);
     assert_eq!(service.rescans, vec![app_dir.clone()]);
-    assert!(service.pending_snapshot_active.load(Ordering::Acquire));
+    assert!(service.state.is_pending_snapshot_active());
 
     // 4. flush 执行后，MyTool.app/Wrapper/payload.bin 被成功补扫且复位 pending_snapshot_active
     service.flush();
     assert!(indexed(&store, &wrapper_file));
-    assert!(!service.pending_snapshot_active.load(Ordering::Acquire));
+    assert!(!service.state.is_pending_snapshot_active());
 }
 
 #[test]
@@ -2298,8 +2264,7 @@ fn history_done_skips_persist_for_small_mmap_v7_delta() {
         })
         .collect();
     store.replace(items);
-    store
-        .persist_v7_and_maybe_remmap_with_guard(None, None, &v7_path, 10, || true)
+    crate::store_persist::persist_with_guard(&store, None, None, &v7_path, 10, || true)
         .unwrap();
     assert!(store.is_mmap_v7());
 
@@ -2337,8 +2302,7 @@ fn history_done_persists_when_persist_after_catchup_or_large_replay() {
         })
         .collect();
     store.replace(items);
-    store
-        .persist_v7_and_maybe_remmap_with_guard(None, None, &v7_path, 10, || true)
+    crate::store_persist::persist_with_guard(&store, None, None, &v7_path, 10, || true)
         .unwrap();
     assert!(store.is_mmap_v7());
 
@@ -2392,28 +2356,28 @@ fn watcher_handle_persist_v7_tolerates_forward_applied_and_aborts_on_reset_or_fi
 
     // 1. sync_data 期间 applied 前向推进仍应成功落盘，且保持原样不强制重映射
     let applied_cb = Arc::clone(&applied);
-    let committed = store
-        .persist_v7_with_locked_snapshot(
-            &v7_path,
-            usize::MAX,
-            || {
-                Some((
-                    crate::cache::Checkpoint {
-                        event_id: applied_cb.load(Ordering::Acquire),
-                        fingerprint: fp,
-                    },
-                    applied_snapshot.read().clone(),
-                ))
-            },
-            |cp| {
-                if applied_cb.load(Ordering::Acquire) == cp.event_id {
-                    applied_cb.store(cp.event_id + 5, Ordering::Release);
-                }
-                applied_cb.load(Ordering::Acquire) >= cp.event_id
-                    && fingerprint.load(Ordering::Acquire) == cp.fingerprint
-            },
-        )
-        .unwrap();
+    let committed = crate::store_persist::persist_locked_snapshot(
+        &store,
+        &v7_path,
+        usize::MAX,
+        || {
+            Some((
+                crate::cache::Checkpoint {
+                    event_id: applied_cb.load(Ordering::Acquire),
+                    fingerprint: fp,
+                },
+                applied_snapshot.read().clone(),
+            ))
+        },
+        |cp| {
+            if applied_cb.load(Ordering::Acquire) == cp.event_id {
+                applied_cb.store(cp.event_id + 5, Ordering::Release);
+            }
+            applied_cb.load(Ordering::Acquire) >= cp.event_id
+                && fingerprint.load(Ordering::Acquire) == cp.fingerprint
+        },
+    )
+    .unwrap();
     assert!(committed);
     assert!(v7_path.exists());
     assert!(!store.is_mmap_v7(), "shutdown save should skip remmap");
@@ -2422,26 +2386,26 @@ fn watcher_handle_persist_v7_tolerates_forward_applied_and_aborts_on_reset_or_fi
     let v7_reset = root.join("shutdown_reset.cache");
     applied.store(100, Ordering::Release);
     let applied_reset = Arc::clone(&applied);
-    let committed_reset = store
-        .persist_v7_with_locked_snapshot(
-            &v7_reset,
-            usize::MAX,
-            || {
-                Some((
-                    crate::cache::Checkpoint {
-                        event_id: 100,
-                        fingerprint: fp,
-                    },
-                    snap.clone(),
-                ))
-            },
-            |cp| {
-                applied_reset.store(0, Ordering::Release);
-                applied_reset.load(Ordering::Acquire) >= cp.event_id
-                    && fingerprint.load(Ordering::Acquire) == cp.fingerprint
-            },
-        )
-        .unwrap();
+    let committed_reset = crate::store_persist::persist_locked_snapshot(
+        &store,
+        &v7_reset,
+        usize::MAX,
+        || {
+            Some((
+                crate::cache::Checkpoint {
+                    event_id: 100,
+                    fingerprint: fp,
+                },
+                snap.clone(),
+            ))
+        },
+        |cp| {
+            applied_reset.store(0, Ordering::Release);
+            applied_reset.load(Ordering::Acquire) >= cp.event_id
+                && fingerprint.load(Ordering::Acquire) == cp.fingerprint
+        },
+    )
+    .unwrap();
     assert!(!committed_reset);
     assert!(!v7_reset.exists());
 
@@ -2449,26 +2413,26 @@ fn watcher_handle_persist_v7_tolerates_forward_applied_and_aborts_on_reset_or_fi
     let v7_fp = root.join("shutdown_fp.cache");
     applied.store(100, Ordering::Release);
     let fp_cell = Arc::clone(&fingerprint);
-    let committed_fp = store
-        .persist_v7_with_locked_snapshot(
-            &v7_fp,
-            usize::MAX,
-            || {
-                Some((
-                    crate::cache::Checkpoint {
-                        event_id: 100,
-                        fingerprint: fp,
-                    },
-                    snap.clone(),
-                ))
-            },
-            |cp| {
-                fp_cell.store(fp ^ 1, Ordering::Release);
-                applied.load(Ordering::Acquire) >= cp.event_id
-                    && fp_cell.load(Ordering::Acquire) == cp.fingerprint
-            },
-        )
-        .unwrap();
+    let committed_fp = crate::store_persist::persist_locked_snapshot(
+        &store,
+        &v7_fp,
+        usize::MAX,
+        || {
+            Some((
+                crate::cache::Checkpoint {
+                    event_id: 100,
+                    fingerprint: fp,
+                },
+                snap.clone(),
+            ))
+        },
+        |cp| {
+            fp_cell.store(fp ^ 1, Ordering::Release);
+            applied.load(Ordering::Acquire) >= cp.event_id
+                && fp_cell.load(Ordering::Acquire) == cp.fingerprint
+        },
+    )
+    .unwrap();
     assert!(!committed_fp);
     assert!(!v7_fp.exists());
 }

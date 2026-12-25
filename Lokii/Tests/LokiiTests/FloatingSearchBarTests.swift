@@ -653,6 +653,7 @@ final class FloatingSearchBarTests: XCTestCase {
         // 自动扫描悬浮条全部源码中使用的多语言 Key，防止再次漏配或拼写错误
         let auditedFiles = [
             "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
             "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Delegates.swift",
             "Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift",
             "Lokii/Lokii/FloatingBar/FloatingBarInlineViews.swift",
@@ -679,6 +680,7 @@ final class FloatingSearchBarTests: XCTestCase {
 
         let controllerSource = try TestFixture.readRepoFiles([
             "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
             "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Delegates.swift",
             "Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift",
         ])

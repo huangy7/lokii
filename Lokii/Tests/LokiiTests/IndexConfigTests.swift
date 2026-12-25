@@ -4,6 +4,23 @@ import XCTest
 @testable import LokiiAppLib
 
 final class IndexConfigTests: XCTestCase {
+    private func withIsolatedConfigDir<T>(_ body: () throws -> T) rethrows -> T {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("lokii-test-config-\(UUID().uuidString)")
+        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let priorValue = getenv("LOKII_CONFIG_DIR").map { String(cString: $0) }
+        setenv("LOKII_CONFIG_DIR", tempDir.path, 1)
+        defer {
+            if let priorValue {
+                setenv("LOKII_CONFIG_DIR", priorValue, 1)
+            } else {
+                unsetenv("LOKII_CONFIG_DIR")
+            }
+            try? fm.removeItem(at: tempDir)
+        }
+        return try body()
+    }
+
     func testConfigDefaultsComeFromCoreAndRoundTripThroughTypedRecord() throws {
         // 遗留键迁移（show_in_dock、0 分钟重扫）与缺省回填由核心配置解析负责，并在核心测试中覆盖
         let defaultIndex = LokiiConfig.IndexConfig()
@@ -968,7 +985,11 @@ final class IndexConfigTests: XCTestCase {
 
         let preferencesSource = try TestFixture.readRepoFiles([
             "Lokii/Lokii/Preferences/PreferencesViewModel.swift",
+            "Lokii/Lokii/Preferences/PreferencesViewModel+Volumes.swift",
+            "Lokii/Lokii/Preferences/PreferencesViewModel+System.swift",
+            "Lokii/Lokii/Preferences/PreferencesViewModel+Diagnostics.swift",
             "Lokii/Lokii/Preferences/PreferencesIndexModels.swift",
+            "Lokii/Lokii/Preferences/SystemVolumeDiscovery.swift",
         ])
         for requiredViewModelSymbol in [
             "import DiskArbitration",
@@ -981,6 +1002,8 @@ final class IndexConfigTests: XCTestCase {
 
         let searchWindowSource = try TestFixture.readRepoFiles([
             "Lokii/Lokii/SearchWindow/SearchWindow.swift",
+            "Lokii/Lokii/SearchWindow/SearchWindow+Search.swift",
+            "Lokii/Lokii/SearchWindow/SearchWindow+Delegates.swift",
             "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
         ])
         for requiredWindowSymbol in [
@@ -1011,6 +1034,9 @@ final class IndexConfigTests: XCTestCase {
             "Lokii/Lokii/Results/SearchResultsViewController.swift",
             "Lokii/Lokii/Results/SearchResultsViewController+Actions.swift",
             "Lokii/Lokii/Results/SearchResultsViewController+Delegates.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+EmptyState.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Columns.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+BottomBar.swift",
             "Lokii/Lokii/Results/BreadcrumbPathControl.swift",
         ])
         for requiredVCSymbol in [
@@ -1163,72 +1189,84 @@ final class IndexConfigTests: XCTestCase {
             PreferencesViewModel.classifyDiagnosticInput(#"~/Library/Mobile\ Documents/com~apple~CloudDocs"#),
             .path("~/Library/Mobile Documents/com~apple~CloudDocs")
         )
+        XCTAssertEqual(PreferencesViewModel.classifyDiagnosticInput("\"node_modules\""), .keyword("node_modules"))
+        XCTAssertEqual(PreferencesViewModel.classifyDiagnosticInput("\"\""), .empty)
+        XCTAssertEqual(PreferencesViewModel.classifyDiagnosticInput("\"~\""), .path("~"))
+        XCTAssertEqual(PreferencesViewModel.classifyDiagnosticInput("\"/\""), .path("/"))
+        XCTAssertEqual(PreferencesViewModel.classifyDiagnosticInput("\"foo/bar\""), .path("foo/bar"))
+        XCTAssertEqual(PreferencesViewModel.classifyDiagnosticInput(#"my\ file.txt"#), .keyword("my file.txt"))
+        XCTAssertEqual(
+            PreferencesViewModel.classifyDiagnosticInput("file://Users/alice/doc.pdf"),
+            .path("/Users/alice/doc.pdf")
+        )
         XCTAssertEqual(
             SearchSession.diagnosticPathCandidate(from: "in:\"~/Library/CloudStorage/My Drive\" report"),
             "~/Library/CloudStorage/My Drive"
         )
         XCTAssertNil(SearchSession.diagnosticPathCandidate(from: "report.pdf"))
 
-        // 2. 云盘去重、增量穿透、恢复默认与 FFI 诊断联动
-        let engine = SearchEngine()
-        let vm = PreferencesViewModel(engine: engine)
-        let saved = try XCTUnwrap(engine.getConfig())
-        let realCloudName = "LokiiTestDrive-\(UUID().uuidString)"
-        let cloudStorageParent = (NSHomeDirectory() as NSString).appendingPathComponent("Library/CloudStorage")
-        let parentExisted = FileManager.default.fileExists(atPath: cloudStorageParent)
-        let realCloudDir = (cloudStorageParent as NSString).appendingPathComponent(realCloudName)
-        try FileManager.default.createDirectory(atPath: realCloudDir, withIntermediateDirectories: true)
-        defer {
-            try? FileManager.default.removeItem(atPath: realCloudDir)
-            if !parentExisted {
-                try? FileManager.default.removeItem(atPath: cloudStorageParent)
+        // 2. 云盘去重、增量穿透、恢复默认与 FFI 诊断联动（隔离宿主机 ~/.config/lokii）
+        try withIsolatedConfigDir {
+            let engine = SearchEngine()
+            let vm = PreferencesViewModel(engine: engine)
+            let saved = try XCTUnwrap(engine.getConfig())
+            let realCloudName = "LokiiTestDrive-\(UUID().uuidString)"
+            let cloudStorageParent = (NSHomeDirectory() as NSString).appendingPathComponent("Library/CloudStorage")
+            let parentExisted = FileManager.default.fileExists(atPath: cloudStorageParent)
+            let realCloudDir = (cloudStorageParent as NSString).appendingPathComponent(realCloudName)
+            try FileManager.default.createDirectory(atPath: realCloudDir, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.removeItem(atPath: realCloudDir)
+                if !parentExisted {
+                    try? FileManager.default.removeItem(atPath: cloudStorageParent)
+                }
             }
-        }
-        let testCloudPath = "~/Library/CloudStorage/\(realCloudName)"
+            let testCloudPath = "~/Library/CloudStorage/\(realCloudName)"
 
-        vm.discoveredCloudDrives = [
-            CloudDriveEntry(
-                path: testCloudPath,
-                displayName: realCloudName,
-                providerHint: "cloud_storage",
-                existsOnDisk: true
+            vm.discoveredCloudDrives = [
+                CloudDriveEntry(
+                    path: testCloudPath,
+                    displayName: realCloudName,
+                    providerHint: "cloud_storage",
+                    existsOnDisk: true
+                )
+            ]
+
+            let targetDrive = try XCTUnwrap(vm.managedCloudDrives.first { $0.path == testCloudPath })
+            XCTAssertFalse(targetDrive.isIndexed)
+            XCTAssertFalse(vm.regularIndexPaths.contains(testCloudPath))
+
+            let beforeDiag = try XCTUnwrap(
+                engine.diagnosePath(testCloudPath + "/doc.pdf", draftConfig: vm.draftIndexConfig(base: saved))
             )
-        ]
+            XCTAssertEqual(beforeDiag.status, .excludedByPathPrefix)
+            XCTAssertEqual(beforeDiag.matchedRule, "~/Library")
+            XCTAssertEqual(beforeDiag.suggestedIndexPath, testCloudPath)
 
-        let targetDrive = try XCTUnwrap(vm.managedCloudDrives.first { $0.path == testCloudPath })
-        XCTAssertFalse(targetDrive.isIndexed)
-        XCTAssertFalse(vm.regularIndexPaths.contains(testCloudPath))
+            // 打开本机云盘开关 -> 仅纳入 indexPaths 且走增量更新（不触发全量重建）
+            vm.setCloudDriveIndexed(targetDrive, enabled: true)
+            XCTAssertTrue(vm.managedCloudDrives.first { $0.path == testCloudPath }?.isIndexed == true)
+            XCTAssertFalse(vm.regularIndexPaths.contains(testCloudPath))
+            XCTAssertEqual(engine.previewPrimaryScopeAction(vm.draftIndexConfig(base: saved)), .incrementalUpdate)
+            XCTAssertFalse(vm.pendingSaveRequiresRebuild)
 
-        let beforeDiag = try XCTUnwrap(
-            engine.diagnosePath(testCloudPath + "/doc.pdf", draftConfig: vm.draftIndexConfig(base: saved))
-        )
-        XCTAssertEqual(beforeDiag.status, .excludedByPathPrefix)
-        XCTAssertEqual(beforeDiag.matchedRule, "~/Library")
-        XCTAssertEqual(beforeDiag.suggestedIndexPath, testCloudPath)
+            let afterDiag = try XCTUnwrap(
+                engine.diagnosePath(testCloudPath + "/doc.pdf", draftConfig: vm.draftIndexConfig(base: saved))
+            )
+            XCTAssertEqual(afterDiag.status, .indexed)
+            XCTAssertEqual(afterDiag.piercedExcludePath, "~/Library")
 
-        // 打开本机云盘开关 -> 仅纳入 indexPaths 且走增量更新（不触发全量重建）
-        vm.setCloudDriveIndexed(targetDrive, enabled: true)
-        XCTAssertTrue(vm.managedCloudDrives.first { $0.path == testCloudPath }?.isIndexed == true)
-        XCTAssertFalse(vm.regularIndexPaths.contains(testCloudPath))
-        XCTAssertEqual(engine.previewPrimaryScopeAction(vm.draftIndexConfig(base: saved)), .incrementalUpdate)
-        XCTAssertFalse(vm.pendingSaveRequiresRebuild)
+            let pkgInnerDiag = try XCTUnwrap(
+                engine.diagnosePath("~/Documents/Deck.pages/Index/Document.iwa", draftConfig: vm.draftIndexConfig(base: saved))
+            )
+            XCTAssertEqual(pkgInnerDiag.status, .excludedByPackageBundle)
+            XCTAssertEqual(pkgInnerDiag.matchedRule, "~/Documents/Deck.pages")
+            XCTAssertNil(pkgInnerDiag.suggestedIndexPath)
 
-        let afterDiag = try XCTUnwrap(
-            engine.diagnosePath(testCloudPath + "/doc.pdf", draftConfig: vm.draftIndexConfig(base: saved))
-        )
-        XCTAssertEqual(afterDiag.status, .indexed)
-        XCTAssertEqual(afterDiag.piercedExcludePath, "~/Library")
-
-        let pkgInnerDiag = try XCTUnwrap(
-            engine.diagnosePath("~/Documents/Deck.pages/Index/Document.iwa", draftConfig: vm.draftIndexConfig(base: saved))
-        )
-        XCTAssertEqual(pkgInnerDiag.status, .excludedByPackageBundle)
-        XCTAssertEqual(pkgInnerDiag.matchedRule, "~/Documents/Deck.pages")
-        XCTAssertNil(pkgInnerDiag.suggestedIndexPath)
-
-        // 恢复默认后自动关闭
-        vm.restoreIndexDefaults()
-        XCTAssertFalse(vm.managedCloudDrives.first { $0.path == testCloudPath }?.isIndexed ?? true)
+            // 恢复默认后自动关闭
+            vm.restoreIndexDefaults()
+            XCTAssertFalse(vm.managedCloudDrives.first { $0.path == testCloudPath }?.isIndexed ?? true)
+        }
 
         // 3. 双语本地化 key 完整对齐校验
         let zhURL = TestFixture.repoFileURL("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")

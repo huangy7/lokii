@@ -34,12 +34,8 @@ pub fn is_valid_exclude_glob(pattern: String) -> bool {
     crate::filter::exclude_glob::is_valid(&pattern)
 }
 
-/// RAII progress polling guard that emits live scan counts every 50ms and cleanly
-/// joins its background thread when the scan completes or unwinds.
-struct ProgressPoller {
-    done: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
+/// RAII 进度轮询适配守卫，薄包装 `primary_index::ProgressPoller` 以向 `EventHandler` 上报计数。
+struct ProgressPoller(#[allow(dead_code)] crate::primary_index::ProgressPoller);
 
 impl ProgressPoller {
     fn start(
@@ -47,33 +43,13 @@ impl ProgressPoller {
         progress: Arc<AtomicUsize>,
         event_handler: Arc<dyn EventHandler>,
     ) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let poll_done = Arc::clone(&done);
-        let handle = std::thread::spawn(move || {
-            while !poll_done.load(Ordering::Relaxed) {
-                let count = progress.load(Ordering::Relaxed);
-                event_handler.on_index_progress(phase.to_string(), count as u64);
-                std::thread::park_timeout(std::time::Duration::from_millis(50));
-            }
-        });
-        Self {
-            done,
-            handle: Some(handle),
-        }
-    }
-
-    fn finish(&mut self) {
-        self.done.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for ProgressPoller {
-    fn drop(&mut self) {
-        self.finish();
+        Self(crate::primary_index::ProgressPoller::start(
+            phase,
+            progress,
+            Arc::new(move |p, count| {
+                event_handler.on_index_progress(p.to_string(), count);
+            }),
+        ))
     }
 }
 
@@ -89,7 +65,7 @@ pub struct LokiiCore {
     /// Where the index service picks up once started: set by initialization.
     resume: Mutex<Option<watcher::Resume>>,
     /// The running index service, once `start_watcher` has been called.
-    watcher: Mutex<Option<watcher::WatcherHandle>>,
+    watcher: Arc<Mutex<Option<watcher::WatcherHandle>>>,
     /// The running config file watcher, once `start_config_watcher` has been called.
     config_watcher: Mutex<Option<config::ConfigWatcherHandle>>,
     /// Prevents concurrent full scans (rebuild vs the service's reconciliation).
@@ -125,7 +101,7 @@ impl LokiiCore {
             volumes,
             cache_dir,
             resume: Mutex::new(None),
-            watcher: Mutex::new(None),
+            watcher: Arc::new(Mutex::new(None)),
             config_watcher: Mutex::new(None),
             scan_lock: Arc::new(Mutex::new(())),
             config_update_lock: Mutex::new(()),
@@ -158,11 +134,13 @@ impl LokiiCore {
         let config = self.config_store.read().clone();
         let cache_file = primary_index::cache_file(&self.cache_dir);
         let volumes_dir = primary_index::volumes_dir(&self.cache_dir);
-        let (primary_roots, excluded_mount_roots) =
-            watcher::primary_scope_inputs(&config, &volumes_dir);
+        // 先完成权限检查再解析主索引范围，避免在受保护路径清单为空时触发 exists() 探测。
+        let access = permissions::check_disk_access();
+        let scope =
+            crate::primary_scope::PrimaryScope::resolve_from_dir(&config, &access, &volumes_dir);
 
         let progress = Arc::new(AtomicUsize::new(0));
-        let poller = (!primary_roots.is_empty() && !cache_file.exists()).then(|| {
+        let poller = (!scope.scan_paths.is_empty() && !cache_file.exists()).then(|| {
             ProgressPoller::start(
                 "scanning",
                 Arc::clone(&progress),
@@ -174,15 +152,15 @@ impl LokiiCore {
             event_handler.on_index_progress(phase.to_string(), count);
         };
 
-        let (mode, cold_checkpoint) = match startup::initialize_primary_index_deferred_persist(
-            &self.store,
-            &config,
-            &primary_roots,
-            &excluded_mount_roots,
-            progress,
-            &mut on_progress,
-            &cache_file,
-        ) {
+        let (mode, cold_checkpoint) =
+            match startup::initialize_primary_index_with_scope_deferred_persist(
+                &self.store,
+                &config,
+                &scope,
+                progress,
+                &mut on_progress,
+                &cache_file,
+            ) {
             Ok(res) => res,
             Err(startup::InitError::Index(error)) => (startup::StartupMode::Failed(error), None),
             Err(startup::InitError::Io(message)) => {
@@ -214,7 +192,7 @@ impl LokiiCore {
             )),
             cache_dir,
             resume: Mutex::new(None),
-            watcher: Mutex::new(None),
+            watcher: Arc::new(Mutex::new(None)),
             config_watcher: Mutex::new(None),
             scan_lock: Arc::new(Mutex::new(())),
             config_update_lock: Mutex::new(()),
@@ -327,7 +305,8 @@ impl LokiiCore {
         // 冷启动已在上面发布索引并派发 on_index_ready 解锁 UI，此刻在短读锁内编码并无锁原子落盘 v6 缓存，
         // 既不阻塞首屏搜索交互，又保证 initialize() 返回时缓存文件已原子就绪。
         if let Some((checkpoint, snapshot)) = cold_persist {
-            if let Err(error) = self.store.persist_v7_and_maybe_remmap(
+            if let Err(error) = crate::store_persist::persist(
+                &self.store,
                 Some(checkpoint),
                 Some(&snapshot),
                 &primary_index::cache_file(&self.cache_dir),
@@ -390,102 +369,37 @@ impl LokiiCore {
 
         let volumes_dir = primary_index::volumes_dir(&self.cache_dir);
         let access = permissions::check_disk_access();
-        let has_fda = access.has_fda;
-        let granted = access.granted_protected_dirs();
-        let active_protected = crate::scanner::active_protected_paths(has_fda, &granted);
-        let (primary_roots, excluded_mount_roots) =
-            watcher::primary_scope_inputs_with_protected(&config, &volumes_dir, &active_protected);
-
-        let progress = Arc::new(AtomicUsize::new(0));
-        let poller = ProgressPoller::start(
-            "rebuilding",
-            Arc::clone(&progress),
-            Arc::clone(&event_handler),
-        );
-        let scan_res = primary_index::scan_config_with_granted(
-            &config,
-            &primary_roots,
-            &excluded_mount_roots,
-            has_fda,
-            &granted,
-            progress,
-        );
-        drop(poller);
-
-        let primary_index::PrimaryScan {
-            index: fresh,
-            checkpoint,
-            snapshot,
-        } = match scan_res {
-            Ok(scanned) => scanned,
+        let scope =
+            crate::primary_scope::PrimaryScope::resolve_from_dir(&config, &access, &volumes_dir);
+        let cache_path = primary_index::cache_file(&self.cache_dir);
+        let progress_handler = Arc::clone(&event_handler);
+        let published = match primary_index::rebuild_and_publish(
+            &self.store,
+            &scope,
+            &cache_path,
+            &self.watcher,
+            Arc::new(move |phase, count| {
+                progress_handler.on_index_progress(phase.to_string(), count);
+            }),
+        ) {
+            Ok(published) => published,
             Err(error) => {
                 event_handler.on_watcher_error(format!("Index rebuild failed: {error}"));
                 return false;
             }
         };
 
-        // 先在锁外对新索引完成内存编码，随后立即发布新索引并通知 UI 就绪，最后在完全无锁状态下写盘与 sync_data()。
-        // 写出的是「扫描结果 + 扫描前检查点 + 扫描所依据的快照」这一自洽三元组，
-        // 即使随后服务线程已因配置变更裁剪了内存索引，下次启动也会按快照差异与事件重放收敛。
-        let cache_path = primary_index::cache_file(&self.cache_dir);
-        let entry_count = fresh.len();
-        let open_mmap = fresh.should_remmap_after_persist()
-            && entry_count >= crate::indexer::REMMAP_MIN_ENTRIES;
-        let staged = match cache::write_v7_temp_unsynced(
-            &fresh,
-            Some(checkpoint),
-            Some(&snapshot),
-            &cache_path,
-        ) {
-            Ok(pair) => Some(pair),
-            Err(error) => {
-                eprintln!("[Lokii] index cache stage failed: {error}");
-                None
-            }
-        };
-
-        let watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let watcher_for_commit = watcher.clone();
-        let (post_epoch, unswapped) = match watcher {
-            Some(watcher) => match watcher.replace_with_epoch(fresh, checkpoint, snapshot.clone()) {
-                Ok(epoch) => (Some(epoch), None),
-                Err(boxed) => (None, Some(*boxed)),
-            },
-            None => (None, Some(fresh)),
-        };
-        let post_epoch = if let Some(fresh) = unswapped {
-            *self.watcher.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let is_large = fresh.len() >= 65_536;
-            self.store.replace_compact(fresh);
-            if is_large {
-                crate::memory::release_allocator_memory();
-            }
-            let warm_store = self.store.clone();
-            std::thread::spawn(move || warm_store.warm_query_index());
-            self.store.mutation_epoch()
-        } else {
-            post_epoch.unwrap_or_else(|| self.store.mutation_epoch())
-        };
-
-        let expected_commit_seq = cache::path_commit_seq(&cache_path);
         drop(guard);
         event_handler.on_index_ready(self.volumes.total_entry_count(&self.store));
-        if let Some((staged, file)) = staged {
-            if let Err(error) = file.sync_data() {
+        if let Some(staged) = published.staged {
+            let watcher_for_commit = published.watcher_for_commit;
+            if let Err(error) = staged.commit_and_maybe_remmap(
+                &self.store,
+                published.post_epoch,
+                published.expected_commit_seq,
+                || watcher_for_commit.as_ref().is_none_or(|w| w.is_persist_safe()),
+            ) {
                 eprintln!("[Lokii] index cache save failed: {error}");
-            } else {
-                drop(file);
-                match staged.commit_and_open_v7_if(open_mmap, expected_commit_seq, || {
-                    watcher_for_commit.as_ref().is_none_or(|w| w.is_persist_safe())
-                }) {
-                    Ok(Some(base)) => {
-                        self.store.try_remmap_if_epoch_matches(post_epoch, base);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        eprintln!("[Lokii] index cache save failed: {error}");
-                    }
-                }
             }
         }
         true
@@ -499,21 +413,12 @@ impl LokiiCore {
     ) -> PrimaryScopeSnapshot {
         let manifest = self.volumes.manifest_snapshot();
         let fast_mounts = self.volumes.mounted_volumes_fast();
-        let active_protected =
-            crate::scanner::active_protected_paths(has_fda, granted_protected_dirs);
-        let (primary_roots, excluded_mount_roots) =
-            watcher::primary_scope_inputs_with_and_protected(
-                cfg,
-                &manifest,
-                &fast_mounts,
-                &active_protected,
-            );
-        PrimaryScopeSnapshot::from_inputs_with_granted(
+        crate::primary_scope::PrimaryScope::snapshot_fast(
             cfg,
-            &primary_roots,
-            &excluded_mount_roots,
             has_fda,
             granted_protected_dirs,
+            &manifest,
+            &fast_mounts,
         )
     }
 }
@@ -532,8 +437,6 @@ impl LokiiCore {
         let batch_handler = Arc::clone(&event_handler);
         let weak_volumes_for_batch = Arc::downgrade(&self.volumes);
         let store_for_batch = self.store.clone();
-        let weak_volumes_for_cfg = Arc::downgrade(&self.volumes);
-        let cache_file_for_persist = primary_index::cache_file(&self.cache_dir);
 
         let reconcile_progress_handler = Arc::clone(&event_handler);
         let reconcile_ready_handler = Arc::clone(&event_handler);
@@ -544,11 +447,8 @@ impl LokiiCore {
         let options = watcher::WatcherOptions {
             cache_dir: self.cache_dir.clone(),
             persist_v7_path: Some(primary_index::cache_file(&self.cache_dir)),
-            on_config_updated: Some(Arc::new(move |new_config| {
-                if let Some(volumes) = weak_volumes_for_cfg.upgrade() {
-                    volumes.on_config_updated(new_config);
-                }
-            })),
+            // 配置变更统一经 `notify_index_config_changed` 广播，避免 UI 编辑触发两次卷协调器回调。
+            on_config_updated: None,
             on_reconcile_progress: Some(Arc::new(move |phase, count| {
                 reconcile_progress_handler.on_index_progress(phase.to_string(), count);
             })),
@@ -581,9 +481,7 @@ impl LokiiCore {
                 let total = volumes.total_entry_count(&store_for_batch);
                 batch_handler.on_index_updated(total);
             },
-            move |encoded, checkpoint, snapshot| {
-                primary_index::persist(encoded, checkpoint, snapshot, &cache_file_for_persist);
-            },
+            |_, _, _| {},
         );
         *self.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 
@@ -597,10 +495,14 @@ impl LokiiCore {
         let handler = Arc::clone(&event_handler);
         let error_handler = Arc::clone(&event_handler);
         let weak_volumes = Arc::downgrade(&self.volumes);
+        let weak_watcher = Arc::downgrade(&self.watcher);
 
         match config::start_config_watcher(
             self.config_store.clone(),
             move |new_config| {
+                if let Some(watcher) = weak_watcher.upgrade() {
+                    mark_and_wake_watcher(&watcher);
+                }
                 if let Some(volumes) = weak_volumes.upgrade() {
                     volumes.on_config_updated(new_config);
                 }
@@ -917,13 +819,25 @@ impl LokiiCore {
         // 仅当索引相关配置变更时标记脏序号并即时唤醒 watcher，由后台单线程统一完成裁剪/增量补扫/重建，
         // 避免在主线程持写锁全表预裁、二次重复扫描以及 ABA 快速切回造成条目永久丢失。
         if current.index != new_config.index {
-            let watcher_handle = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(handle) = watcher_handle {
-                handle.mark_scope_dirty();
-                handle.request_scope_refresh();
-            }
-            self.volumes.on_config_updated(&new_config);
+            notify_index_config_changed(&self.watcher, &self.volumes, &new_config);
         }
         true
     }
+}
+
+fn mark_and_wake_watcher(watcher: &Mutex<Option<watcher::WatcherHandle>>) {
+    let watcher_handle = watcher.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(handle) = watcher_handle {
+        handle.mark_scope_dirty();
+        handle.request_scope_refresh();
+    }
+}
+
+fn notify_index_config_changed(
+    watcher: &Mutex<Option<watcher::WatcherHandle>>,
+    volumes: &VolumeCoordinator,
+    new_config: &AppConfig,
+) {
+    mark_and_wake_watcher(watcher);
+    volumes.on_config_updated(new_config);
 }

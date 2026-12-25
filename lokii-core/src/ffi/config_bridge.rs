@@ -107,6 +107,89 @@ pub fn is_valid_modified_filter(payload: String) -> bool {
     search::filter::parse_modified_token(&payload, now_secs).is_some()
 }
 
+/// 单次分析查询字符串，统一输出工具栏预览标志、过滤条件、UTF-16 高亮区间与诊断路径候选。
+#[uniffi::export]
+pub fn analyze_query(query: String, mode: FfiSearchMode) -> FfiQueryAnalysis {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let analysis = search::filter::analyze_query_for_ui(&query, SearchMode::from(&mode), now_secs);
+    FfiQueryAnalysis {
+        preview: FfiQueryPreview {
+            has_effective_uppercase: analysis.preview.has_effective_uppercase,
+            has_regex_sugar: analysis.preview.has_regex_sugar,
+            has_path_syntax: analysis.preview.has_path_syntax,
+        },
+        keyword: analysis.keyword,
+        selected_types: analysis.selected_types.into_iter().map(Into::into).collect(),
+        min_size_bytes: analysis.min_size_bytes,
+        max_size_bytes: analysis.max_size_bytes,
+        modified_preset: analysis.modified_preset.map(Into::into),
+        custom_modified_tokens: analysis.custom_modified_tokens,
+        highlight_spans: analysis
+            .highlight_spans
+            .into_iter()
+            .map(|s| FfiFilterHighlightSpan {
+                key_start_utf16: s.key_start_utf16,
+                key_len_utf16: s.key_len_utf16,
+                value_start_utf16: s.value_start_utf16,
+                value_len_utf16: s.value_len_utf16,
+            })
+            .collect(),
+        diagnostic_path_candidate: analysis.diagnostic_path_candidate,
+    }
+}
+
+/// 清洗设置页路径诊断输入（引号、file:// URI、百分号编码与 shell 空格转义）。
+#[uniffi::export]
+pub fn sanitize_diagnostic_path(raw: String) -> String {
+    search::filter::sanitize_diagnostic_input(&raw)
+}
+
+/// 判定给定路径在当前权限状态下是否仍被 macOS TCC 保护列表拦截（含 `/System/Volumes/Data` 别名）。
+#[uniffi::export]
+pub fn is_path_under_blocked_protected_folder(
+    path: String,
+    has_fda: bool,
+    granted_protected_dirs: Vec<String>,
+    home_override: Option<String>,
+) -> bool {
+    if has_fda {
+        return false;
+    }
+    let home = home_override
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir);
+    let expanded = if let Some(ref home_dir) = home {
+        if path == "~" {
+            home_dir.clone()
+        } else if let Some(rest) = path.strip_prefix("~/") {
+            home_dir.join(rest)
+        } else {
+            std::path::PathBuf::from(&path)
+        }
+    } else {
+        std::path::PathBuf::from(&path)
+    };
+    let active_protected = crate::permissions::active_protected_paths_with_home(
+        has_fda,
+        &granted_protected_dirs,
+        home.as_deref(),
+    );
+    crate::permissions::is_protected_or_descendant(&expanded, &active_protected)
+}
+
+/// 导出系统应用索引根列表，避免前端硬编码副本与核心漂移。
+#[uniffi::export]
+pub fn default_app_index_roots() -> Vec<String> {
+    crate::config::APP_INDEX_ROOTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 /// Return `AppConfig::default()` as a strongly-typed UniFFI record so the frontend
 /// shares Rust's single source of truth with compile-time schema verification.
 #[uniffi::export]

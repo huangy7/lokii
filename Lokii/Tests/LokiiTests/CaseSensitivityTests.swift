@@ -69,9 +69,13 @@ final class CaseSensitivityTests: XCTestCase {
 
         let swSrc = try TestFixture.readRepoFiles([
             "Lokii/Lokii/SearchWindow/SearchWindow.swift",
+            "Lokii/Lokii/SearchWindow/SearchWindow+Search.swift",
             "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
         ])
-        let fbSrc = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift")
+        let fbSrc = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
+        ])
         let btnSrc = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
         let zhSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
         let enSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")

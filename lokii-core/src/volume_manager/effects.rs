@@ -49,7 +49,8 @@ pub(in crate::volume_manager) fn save_caches(inner: &Arc<RwLock<CoordinatorInner
                 Some((current_seq, _, _, current_cp)) => {
                     let target_seq = current_seq.max(save.cache_seq);
                     // 在已持有的路径锁内流式落盘并提交 v7 文件，释放路径锁后再尝试 remmap，防止锁序反转
-                    match save.store.persist_v7_stage_and_commit_unlocked(
+                    match crate::store_persist::stage_and_commit_unlocked(
+                        &save.store,
                         current_cp.or(save.checkpoint),
                         None,
                         &save.cache_path,

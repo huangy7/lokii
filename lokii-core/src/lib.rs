@@ -1,33 +1,28 @@
-pub mod cache;
-pub mod cjk;
-pub(crate) mod cjk_data;
 pub mod compact_index;
 pub mod config;
 pub(crate) mod dir_tree;
-pub(crate) mod event_session;
 pub mod filter;
-pub mod indexer;
 pub mod large_files;
 pub mod metrics;
-pub(crate) mod path_access;
-pub mod path_utils;
-pub mod permissions;
-pub(crate) mod primary_index;
-pub mod pinyin;
-pub mod pinyin_data;
+pub mod platform;
+pub mod primary;
 pub mod query_server;
 pub mod scanner;
-pub mod scope_diff;
 pub mod search;
-pub mod startup;
+pub mod text;
 pub mod volume_manager;
 pub mod volumes;
 pub mod watcher;
 
 mod ffi;
-mod fsevents;
-pub(crate) mod memory;
 mod string_pool;
 pub(crate) mod v7_format;
+
+pub use platform::{path_utils, permissions};
+pub(crate) use platform::{event_session, fsevents, memory, path_access};
+pub use primary::{cache, indexer, scope_diff, startup};
+pub(crate) use primary::{primary_index, primary_scope, store_persist};
+pub use text::{cjk, pinyin, pinyin_data};
+pub(crate) use text::cjk_data;
 
 uniffi::setup_scaffolding!();

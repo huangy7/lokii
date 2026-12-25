@@ -19,4 +19,40 @@ final class FilterGrammarParityTests: XCTestCase {
         XCTAssertFalse(FilterQuerySyncCoordinator.isValidModifiedTimePayload("2023-02-29"))
         XCTAssertTrue(FilterQuerySyncCoordinator.isValidModifiedTimePayload("<7d"))
     }
+
+    func testAnalyzeQueryUtf16HighlightSpansAndDiagnosticPathCandidate() {
+        let query = "中文😀 type:code,doc size:>10m ext:swift mtime:<7d"
+        let analysis = analyzeQuery(query: query, mode: .auto)
+        XCTAssertEqual(analysis.keyword, "中文😀 ext:swift")
+        XCTAssertEqual(analysis.selectedTypes, [.code, .document])
+        XCTAssertEqual(analysis.minSizeBytes, 10_000_000)
+        XCTAssertEqual(analysis.modifiedPreset, .last7Days)
+        XCTAssertEqual(analysis.highlightSpans.count, 4)
+
+        let nsQuery = query as NSString
+        let first = analysis.highlightSpans[0]
+        let keyRange = NSRange(location: Int(first.keyStartUtf16), length: Int(first.keyLenUtf16))
+        let valRange = NSRange(location: Int(first.valueStartUtf16), length: Int(first.valueLenUtf16))
+        XCTAssertEqual(nsQuery.substring(with: keyRange), "type")
+        XCTAssertEqual(nsQuery.substring(with: valRange), "code,doc")
+
+        let pathCandidate = SearchSession.diagnosticPathCandidate(from: "in:\"~/My Drive/docs\" report")
+        XCTAssertEqual(pathCandidate, "~/My Drive/docs")
+    }
+
+    func testSizeAndModifiedPayloadParsingHandlesSpacesAndRejectsTrailingTokens() {
+        let range = FilterQuerySyncCoordinator.parseSizeToken("10m .. 50m")
+        XCTAssertEqual(range?.min, 10_000_000)
+        XCTAssertEqual(range?.max, 50_000_000)
+
+        let gt = FilterQuerySyncCoordinator.parseSizeToken("> 10m")
+        XCTAssertEqual(gt?.min, 10_000_000)
+        XCTAssertNil(gt?.max)
+
+        XCTAssertNil(FilterQuerySyncCoordinator.parseSizeToken(">10m garbage"))
+        XCTAssertNil(FilterQuerySyncCoordinator.parseSizeToken(">10m size:<50m"))
+
+        XCTAssertEqual(FilterQuerySyncCoordinator.modifiedTimePreset(forPayload: "<7d"), .last7Days)
+        XCTAssertNil(FilterQuerySyncCoordinator.modifiedTimePreset(forPayload: "<7d extra"))
+    }
 }

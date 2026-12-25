@@ -1058,7 +1058,10 @@ final class SearchResultsViewControllerTests: XCTestCase {
         let searchResultsSource = try TestFixture.readRepoFiles([
             "Lokii/Lokii/Results/SearchResultsViewController.swift",
             "Lokii/Lokii/Results/SearchResultsViewController+Actions.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+BottomBar.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+Columns.swift",
             "Lokii/Lokii/Results/SearchResultsViewController+Delegates.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+EmptyState.swift",
         ])
         XCTAssertTrue(
             searchResultsSource.contains("NSApp.activate(ignoringOtherApps: true)")

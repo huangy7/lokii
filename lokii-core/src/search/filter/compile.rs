@@ -577,13 +577,13 @@ impl CompiledRecordFilter {
             } else {
                 index.evaluate_parents_dfs(false, |parent| {
                     let matched =
-                        crate::search::path_search::match_scope_candidates_raw(parent, scope_candidates);
+                        crate::search::path_query::match_scope_candidates_raw(parent, scope_candidates);
                     (matched, matched && parent.len() > 1)
                 })
             };
             let raw_mask = index.evaluate_raw_path_mask(|raw| {
                 let (parent, _) = crate::compact_index::split_path(raw);
-                crate::search::path_search::match_scope_candidates_raw(parent, scope_candidates)
+                crate::search::path_query::match_scope_candidates_raw(parent, scope_candidates)
             });
             (parent_mask, raw_mask)
         } else {
@@ -641,7 +641,7 @@ impl CompiledRecordFilter {
         if self.has_scope_filter {
             let parent = view_parent_cow.as_deref().unwrap_or("");
             let parent_folded = crate::cjk::fold_cow(parent);
-            if crate::search::path_search::match_scope_candidates(&parent_folded, &self.scope_candidates)
+            if crate::search::path_query::match_scope_candidates(&parent_folded, &self.scope_candidates)
                 .is_none()
             {
                 return false;

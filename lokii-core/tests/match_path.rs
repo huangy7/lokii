@@ -95,6 +95,49 @@ fn run_query(
     search_store(store, &req).results
 }
 
+fn run_search_outcome(
+    store: &IndexStore,
+    query: &str,
+    mode: SearchMode,
+    match_path: bool,
+    max_results: usize,
+) -> lokii_core::search::SearchOutcome<AdvancedSearchResult> {
+    let req = SearchRequest {
+        query,
+        mode,
+        filter: QueryFilter::default(),
+        case_sensitivity: CaseSensitivity::Auto,
+        max_results,
+        sort: SearchSort::Relevance,
+        match_path,
+    };
+    search_store(store, &req)
+}
+
+#[test]
+fn regex_limits_are_identical_with_and_without_match_path() {
+    let store = build_store(sample_entries());
+    let long_pattern = format!("regex:{}", "a".repeat(1025));
+    let off = run_search_outcome(&store, &long_pattern, SearchMode::Regex, false, 50);
+    let on = run_search_outcome(&store, &long_pattern, SearchMode::Regex, true, 50);
+    assert_eq!(
+        off.error.as_deref(),
+        Some("Regex pattern exceeds 1024 bytes limit")
+    );
+    assert_eq!(on.error, off.error);
+    assert!(off.results.is_empty() && on.results.is_empty());
+
+    let invalid = "regex:[invalid";
+    let off_zero = run_search_outcome(&store, invalid, SearchMode::Regex, false, 0);
+    let on_zero = run_search_outcome(&store, invalid, SearchMode::Regex, true, 0);
+    assert!(off_zero
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("Invalid regex: ")));
+    assert_eq!(on_zero.error, off_zero.error);
+    assert!(on_zero.results.is_empty());
+}
+
 fn assert_valid_highlights(results: &[AdvancedSearchResult]) {
     for r in results {
         let name = &r.entry.name;
@@ -1419,4 +1462,62 @@ fn full_path_audit_regressions_nfd_regex_wildcards_case_and_preview() {
     // 5. Hidden `in:.git` scope targets hidden entries without false penalty.
     let git_res = run_query(&store, "in:.git config", SearchMode::Auto, true, CaseSensitivity::Auto, SearchSort::Relevance, 20);
     assert!(git_res.iter().any(|r| r.entry.path == "/Users/dev/repo/.git/config"));
+}
+
+#[test]
+fn match_path_regex_highlights_explicit_capture_groups() {
+    let entries = vec![
+        make_entry("prefix_42_suffix.txt", "/Users/dev/run_7/prefix_42_suffix.txt", false, 128, 100, 100),
+        make_entry("other_99.txt", "/Users/dev/docs/other_99.txt", false, 64, 90, 90),
+    ];
+    let store = build_store(entries);
+
+    let name_res = run_query(
+        &store,
+        r"regex:prefix_(\d+)_suffix",
+        SearchMode::Regex,
+        false,
+        CaseSensitivity::Auto,
+        SearchSort::Relevance,
+        10,
+    );
+    let path_res = run_query(
+        &store,
+        r"regex:prefix_(\d+)_suffix",
+        SearchMode::Regex,
+        true,
+        CaseSensitivity::Auto,
+        SearchSort::Relevance,
+        10,
+    );
+    assert_eq!(name_res.len(), 1);
+    assert_eq!(path_res.len(), 1);
+    assert_eq!(name_res[0].match_positions, vec![(7, 9)]);
+    assert_eq!(path_res[0].match_positions, vec![(7, 9)]);
+
+    let cross_res = run_query(
+        &store,
+        r"regex:run_(\d+)/prefix_(\d+)_suffix",
+        SearchMode::Regex,
+        true,
+        CaseSensitivity::Auto,
+        SearchSort::Relevance,
+        10,
+    );
+    assert_eq!(cross_res.len(), 1);
+    assert_valid_highlights(&cross_res);
+    let item = &cross_res[0];
+    let parent = item.entry.path.rsplit_once('/').unwrap().0;
+    let parent_hl: Vec<&str> = item
+        .parent_match_positions
+        .iter()
+        .map(|&(s, e)| &parent[s..e])
+        .collect();
+    let name_hl: Vec<&str> = item
+        .match_positions
+        .iter()
+        .map(|&(s, e)| &item.entry.name[s..e])
+        .collect();
+    assert_eq!(parent_hl, vec!["7"]);
+    assert_eq!(name_hl, vec!["42"]);
 }

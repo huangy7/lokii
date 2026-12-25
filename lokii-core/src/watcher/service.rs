@@ -6,94 +6,24 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// 当前配置决定的监听范围。
-pub(in crate::watcher) struct Scope {
-    pub(in crate::watcher) snapshot: PrimaryScopeSnapshot,
-    pub(in crate::watcher) fingerprint: u64,
-    pub(in crate::watcher) filter: CompiledFilter,
-    pub(in crate::watcher) has_fda: bool,
-    pub(in crate::watcher) granted_protected_dirs: Vec<String>,
-    pub(in crate::watcher) protected: Vec<PathBuf>,
-    /// 挂流的根：保留未受权限阻塞的原始主根，避免拆根耗尽 WatchRoot 描述符或漏听新兄弟目录。
-    pub(in crate::watcher) watch_paths: Vec<PathBuf>,
-    /// 全量对账扫描的根。
-    pub(in crate::watcher) scan_paths: Vec<PathBuf>,
-    pub(in crate::watcher) include_hidden: bool,
-}
-
-fn watch_paths_for_roots(
-    scan_paths: &[PathBuf],
-    has_fda: bool,
-    protected: &[PathBuf],
-) -> Vec<PathBuf> {
-    scan_paths
-        .iter()
-        .filter(|path| has_fda || !scanner::is_protected_or_descendant(path, protected))
-        .cloned()
-        .collect()
-}
+/// 当前配置决定的监听范围，统一复用 `PrimaryScope`。
+pub(in crate::watcher) type Scope = PrimaryScope;
 
 impl Scope {
     pub(in crate::watcher) fn new(config: &AppConfig) -> Self {
         let access = check_disk_access();
-        Self::new_with_access(config, access.has_fda, &access.granted_protected_dirs())
+        Self::from_local_config(config, access.has_fda, &access.granted_protected_dirs())
     }
 
     #[allow(dead_code)]
     #[cfg(test)]
     pub(in crate::watcher) fn new_with_fda(config: &AppConfig, has_fda: bool) -> Self {
-        Self::new_with_access(config, has_fda, &[])
-    }
-
-    pub(in crate::watcher) fn new_with_access(
-        config: &AppConfig,
-        has_fda: bool,
-        granted_protected_dirs: &[String],
-    ) -> Self {
-        let normalized_granted = if has_fda {
-            Vec::new()
-        } else {
-            granted_protected_dirs.to_vec()
-        };
-        let protected = scanner::active_protected_paths(has_fda, &normalized_granted);
-        let scan_paths = config.resolve_paths_with_protected(&protected);
-        let filter = CompiledFilter::from_config(config);
-        let watch_paths = watch_paths_for_roots(&scan_paths, has_fda, &protected);
-        let snapshot = PrimaryScopeSnapshot::from_inputs_with_granted(
-            config,
-            &scan_paths,
-            &[],
-            has_fda,
-            &normalized_granted,
-        );
-        let fingerprint = snapshot.fingerprint_fnv1a();
-        let granted_protected_dirs = snapshot.granted_protected_dirs.clone();
-        Self {
-            snapshot,
-            fingerprint,
-            filter,
-            has_fda,
-            granted_protected_dirs,
-            protected,
-            watch_paths,
-            scan_paths,
-            include_hidden: config.index.include_hidden,
-        }
+        Self::from_local_config(config, has_fda, &[])
     }
 
     pub(in crate::watcher) fn new_primary(config: &AppConfig, volumes_dir: &Path) -> Self {
         let access = check_disk_access();
-        let granted = access.granted_protected_dirs();
-        let active_protected = scanner::active_protected_paths(access.has_fda, &granted);
-        let (primary_paths, excluded_mount_roots) =
-            primary_scope_inputs_with_protected(config, volumes_dir, &active_protected);
-        Self::new_primary_with_access(
-            config,
-            primary_paths,
-            excluded_mount_roots,
-            access.has_fda,
-            &granted,
-        )
+        Self::resolve_from_dir(config, &access, volumes_dir)
     }
 
     #[allow(dead_code)]
@@ -104,9 +34,10 @@ impl Scope {
         excluded_mount_roots: Vec<PathBuf>,
         has_fda: bool,
     ) -> Self {
-        Self::new_primary_with_access(config, primary_paths, excluded_mount_roots, has_fda, &[])
+        Self::from_parts(config, primary_paths, excluded_mount_roots, has_fda, &[])
     }
 
+    #[cfg(test)]
     pub(in crate::watcher) fn new_primary_with_access(
         config: &AppConfig,
         primary_paths: Vec<PathBuf>,
@@ -114,51 +45,13 @@ impl Scope {
         has_fda: bool,
         granted_protected_dirs: &[String],
     ) -> Self {
-        let filter =
-            CompiledFilter::from_primary_config(config, &primary_paths, &excluded_mount_roots);
-        let snapshot = PrimaryScopeSnapshot::from_inputs_with_granted(
+        Self::from_parts(
             config,
-            &primary_paths,
-            &excluded_mount_roots,
+            primary_paths,
+            excluded_mount_roots,
             has_fda,
             granted_protected_dirs,
-        );
-        let protected =
-            scanner::active_protected_paths(snapshot.has_fda, &snapshot.granted_protected_dirs);
-        let watch_paths = watch_paths_for_roots(&primary_paths, snapshot.has_fda, &protected);
-        let fingerprint = snapshot.fingerprint_fnv1a();
-        let granted_protected_dirs = snapshot.granted_protected_dirs.clone();
-        let has_fda = snapshot.has_fda;
-        Self {
-            snapshot,
-            fingerprint,
-            filter,
-            has_fda,
-            granted_protected_dirs,
-            protected,
-            watch_paths,
-            scan_paths: primary_paths,
-            include_hidden: config.index.include_hidden,
-        }
-    }
-
-    #[inline]
-    pub(in crate::watcher) fn is_protected_blocked(&self, path: &Path) -> bool {
-        !self.has_fda && scanner::is_protected_or_descendant(path, &self.protected)
-    }
-
-    /// 内存裁剪统一谓词：先做低成本前缀/规则过滤挡掉海量噪声（如 `~/Library`），
-    /// 再校验有效受保护目录，避免无谓扫描几十条 TCC 规则。
-    pub(in crate::watcher) fn retains_entry(&self, path: &Path, is_dir: bool) -> bool {
-        self.filter
-            .evaluate_with_hidden(path, is_dir, self.include_hidden)
-            != ScopeDecision::HardDrop
-            && !self.is_protected_blocked(path)
-    }
-
-    /// 事件是否该处理：先剔除受保护路径与策略硬丢弃项，免得逐条 stat（受保护路径还会触发 TCC 弹窗）。
-    pub(in crate::watcher) fn admits(&self, path: &Path) -> bool {
-        self.retains_entry(path, true)
+        )
     }
 }
 
@@ -204,75 +97,6 @@ pub(in crate::watcher) fn apply_missing_root_grace(
     }
 }
 
-pub(crate) fn primary_scope_inputs(
-    config: &AppConfig,
-    volumes_dir: &Path,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    primary_scope_inputs_with_protected(config, volumes_dir, &[])
-}
-
-pub(crate) fn primary_scope_inputs_with_protected(
-    config: &AppConfig,
-    volumes_dir: &Path,
-    active_protected: &[PathBuf],
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let manifest = crate::volumes::VolumeManifest::load_from_dir(volumes_dir);
-    // 仅需挂载点路径做域划分，采用免 getattrlist 的轻量内核快照，绝不唤醒休眠外置机械硬盘。
-    let mounts = crate::volumes::list_mounted_volumes_fast();
-    primary_scope_inputs_with_and_protected(config, &manifest, &mounts, active_protected)
-}
-
-#[allow(dead_code)]
-#[cfg(test)]
-pub(crate) fn primary_scope_inputs_with(
-    config: &AppConfig,
-    manifest: &crate::volumes::VolumeManifest,
-    mounts: &[crate::volumes::MountedFsInfo],
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    primary_scope_inputs_with_and_protected(config, manifest, mounts, &[])
-}
-
-pub(crate) fn primary_scope_inputs_with_and_protected(
-    config: &AppConfig,
-    manifest: &crate::volumes::VolumeManifest,
-    mounts: &[crate::volumes::MountedFsInfo],
-    active_protected: &[PathBuf],
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let partition = crate::volumes::partition_index_paths_with_protected(
-        config,
-        manifest,
-        mounts,
-        active_protected,
-    );
-    // Excluded mount roots track stable configured mount targets; active mount points are added
-    // only when nested under a primary root so unmounts or -1 mount drift do not churn the primary
-    // domain fingerprint.
-    let mut excluded_mount_roots: Vec<PathBuf> = Vec::new();
-    for target in &partition.mounted_targets {
-        if !excluded_mount_roots
-            .iter()
-            .any(|p| paths_equal_ci(p, &target.configured_path))
-        {
-            excluded_mount_roots.push(target.configured_path.clone());
-        }
-        if let Some(ref resolved) = target.mounted {
-            if partition
-                .primary_paths
-                .iter()
-                .any(|root| crate::path_utils::path_starts_with_ci(&resolved.mount_root, root))
-                && !excluded_mount_roots
-                    .iter()
-                    .any(|p| paths_equal_ci(p, &resolved.mount_root))
-            {
-                excluded_mount_roots.push(resolved.mount_root.clone());
-            }
-        }
-    }
-    excluded_mount_roots.sort();
-    excluded_mount_roots.dedup();
-    (partition.primary_paths, excluded_mount_roots)
-}
-
 /// 刚获得完全磁盘访问时，原先受保护、现在可读且在索引范围内的目录。
 #[cfg(test)]
 pub(in crate::watcher) fn newly_readable(protected: &[PathBuf], scope: &Scope) -> Vec<PathBuf> {
@@ -282,47 +106,6 @@ pub(in crate::watcher) fn newly_readable(protected: &[PathBuf], scope: &Scope) -
         .filter(|path| path.exists() && scope.admits(path))
         .cloned()
         .collect()
-}
-
-/// 全量对账扫描期间每 50ms 推送一次实时扫描计数的 RAII 轮询器。
-pub(in crate::watcher) struct ReconcileProgressPoller {
-    pub(in crate::watcher) done: Arc<AtomicBool>,
-    pub(in crate::watcher) handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ReconcileProgressPoller {
-    pub(in crate::watcher) fn start(
-        progress: Arc<AtomicUsize>,
-        callback: ReconcileProgressCallback,
-    ) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let poll_done = Arc::clone(&done);
-        let handle = std::thread::spawn(move || {
-            while !poll_done.load(Ordering::Relaxed) {
-                let count = progress.load(Ordering::Relaxed);
-                callback("rebuilding", count as u64);
-                std::thread::park_timeout(Duration::from_millis(50));
-            }
-        });
-        Self {
-            done,
-            handle: Some(handle),
-        }
-    }
-
-    pub(in crate::watcher) fn finish(&mut self) {
-        self.done.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for ReconcileProgressPoller {
-    fn drop(&mut self) {
-        self.finish();
-    }
 }
 
 /// 主索引事件流对单个事件的处置。
@@ -410,19 +193,12 @@ pub(in crate::watcher) struct Service<F, P> {
     pub(in crate::watcher) events: mpsc::Receiver<Vec<crate::fsevents::Event>>,
     pub(in crate::watcher) wake_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<Vec<crate::fsevents::Event>>>>>,
     pub(in crate::watcher) control: mpsc::Receiver<Control>,
-    pub(in crate::watcher) applied: Arc<AtomicU64>,
-    /// 索引内容对应的范围指纹；与 `scope.fingerprint` 不同即索引落后于配置，需全量对账。
-    pub(in crate::watcher) fingerprint: Arc<AtomicU64>,
-    /// 索引当前已完整对齐的结构化快照。
-    pub(in crate::watcher) applied_snapshot: Arc<RwLock<PrimaryScopeSnapshot>>,
+    pub(in crate::watcher) state: Arc<PrimaryCheckpointState>,
     /// 补扫完成后才生效的新快照（新增根、移除嵌套卷、获得 FDA 等增量补扫期间）。
     pub(in crate::watcher) pending_snapshot: Option<PrimaryScopeSnapshot>,
     /// 延后至 `flush()` 执行的增量前裁剪标记：未 flush 前保持 `store` 与 `applied_snapshot` 严格一致，
     /// 防止补扫未完成时配置来回切换（如 `[A,B]→[A,C]→[A,B]` 或 `[A,B,D]`）造成提前裁掉的条目永久丢失。
     pub(in crate::watcher) pending_prune: bool,
-    pub(in crate::watcher) pending_snapshot_active: Arc<AtomicBool>,
-    pub(in crate::watcher) scope_dirty_seq: Arc<AtomicU64>,
-    pub(in crate::watcher) applied_scope_seq: Arc<AtomicU64>,
     pub(in crate::watcher) pending_scope_seq: Option<u64>,
     /// 纯 15 秒周期自检中本地主根首次缺失的时刻表，超 `MISSING_ROOT_GRACE` 后停止补回。
     pub(in crate::watcher) missing_root_since: Vec<(PathBuf, Instant)>,
@@ -473,14 +249,11 @@ where
     P: Fn(&[u8], crate::cache::Checkpoint, &PrimaryScopeSnapshot),
 {
     pub(in crate::watcher) fn can_persist(&self) -> bool {
-        self.pending_snapshot.is_none()
-            && self.scope_dirty_seq.load(Ordering::Acquire)
-                == self.applied_scope_seq.load(Ordering::Acquire)
+        self.pending_snapshot.is_none() && !self.state.is_scope_dirty().1
     }
 
     pub(in crate::watcher) fn set_pending_snapshot(&mut self, snapshot: Option<PrimaryScopeSnapshot>, seq: Option<u64>) {
-        self.pending_snapshot_active
-            .store(snapshot.is_some(), Ordering::Release);
+        self.state.set_pending_snapshot_active(snapshot.is_some());
         self.pending_snapshot = snapshot;
         self.pending_scope_seq = seq;
     }
@@ -494,9 +267,7 @@ where
                 needs_v6_persist,
             } if event_id <= crate::fsevents::current_event_id() => {
                 if let Some(saved) = saved_snapshot {
-                    let saved_fp = saved.fingerprint_fnv1a();
-                    *self.applied_snapshot.write() = saved.clone();
-                    self.fingerprint.store(saved_fp, Ordering::Release);
+                    self.state.set_applied_snapshot(saved.clone());
                     match diff_primary_scope_runtime(&saved, &self.scope.snapshot) {
                         PrimaryScopeAction::NoOp => {
                             self.catching_up = true;
@@ -506,9 +277,7 @@ where
                                 self.set_pending_snapshot(Some(self.scope.snapshot.clone()), None);
                                 self.batch.restart_window();
                             } else {
-                                *self.applied_snapshot.write() = self.scope.snapshot.clone();
-                                self.fingerprint
-                                    .store(self.scope.fingerprint, Ordering::Release);
+                                self.state.set_applied_snapshot(self.scope.snapshot.clone());
                                 if needs_v6_persist {
                                     self.dirty = true;
                                     self.persist_after_catchup = true;
@@ -517,7 +286,7 @@ where
                         }
                         PrimaryScopeAction::PruneOnly => {
                             // 裁剪前先置位 pending_snapshot_active，阻断并发退出 persist_index 写出“已裁索引 + 旧快照”
-                            self.pending_snapshot_active.store(true, Ordering::Release);
+                            self.state.set_pending_snapshot_active(true);
                             self.store.retain_paths(|path, is_dir| {
                                 self.scope.retains_entry(Path::new(path), is_dir)
                             });
@@ -529,10 +298,8 @@ where
                                 self.set_pending_snapshot(Some(self.scope.snapshot.clone()), None);
                                 self.batch.restart_window();
                             } else {
-                                *self.applied_snapshot.write() = self.scope.snapshot.clone();
-                                self.fingerprint
-                                    .store(self.scope.fingerprint, Ordering::Release);
-                                self.pending_snapshot_active.store(false, Ordering::Release);
+                                self.state
+                                    .commit_incremental_snapshot(self.scope.snapshot.clone(), None);
                                 self.dirty = true;
                                 self.persist_after_catchup = true;
                             }
@@ -554,7 +321,7 @@ where
                             self.batch.restart_window();
                         }
                         PrimaryScopeAction::FullRebuild => {
-                            self.applied.store(0, Ordering::Release);
+                            self.state.set_applied(0);
                             self.reconcile_all();
                         }
                     }
@@ -573,7 +340,7 @@ where
             }
             // 事件 ID 比系统当前还新或无检查点：先全量对账。
             _ => {
-                self.applied.store(0, Ordering::Release);
+                self.state.set_applied(0);
                 self.reconcile_all();
             }
         }
@@ -634,15 +401,7 @@ where
             return;
         }
         if let Some(path) = self.persist_v7_path.clone() {
-            let event_id = self.applied.load(Ordering::Acquire);
-            let payload = (event_id != 0).then(|| {
-                let snapshot = self.applied_snapshot.read().clone();
-                let checkpoint = crate::cache::Checkpoint {
-                    event_id,
-                    fingerprint: self.fingerprint.load(Ordering::Acquire),
-                };
-                (checkpoint, snapshot)
-            });
+            let payload = self.state.checkpoint_with_snapshot();
             if !self.can_persist() {
                 self.dirty = true;
                 return;
@@ -652,18 +411,14 @@ where
             self.last_persist = Instant::now();
             if let Some((checkpoint, snapshot)) = payload {
                 let pending_none = self.pending_snapshot.is_none();
-                let scope_dirty_seq = &self.scope_dirty_seq;
-                let applied_scope_seq = &self.applied_scope_seq;
-                if let Err(error) = self.store.persist_v7_and_maybe_remmap_with_guard(
+                let state = &self.state;
+                if let Err(error) = crate::store_persist::persist_with_guard(
+                    &self.store,
                     Some(checkpoint),
                     Some(&snapshot),
                     &path,
                     remmap_min_entries,
-                    || {
-                        pending_none
-                            && scope_dirty_seq.load(Ordering::Acquire)
-                                == applied_scope_seq.load(Ordering::Acquire)
-                    },
+                    || pending_none && !state.is_scope_dirty().1,
                 ) {
                     eprintln!("[Lokii] index cache save failed: {error}");
                 }
@@ -678,15 +433,9 @@ where
         // 防止在 parking_lot::RwLock 写优先策略下因慢磁盘 fsync 引发写锁与 UI 搜索读锁的级联阻塞。
         let payload = {
             let index = self.store.read();
-            let event_id = self.applied.load(Ordering::Acquire);
-            (event_id != 0).then(|| {
-                let snapshot = self.applied_snapshot.read().clone();
-                let checkpoint = crate::cache::Checkpoint {
-                    event_id,
-                    fingerprint: self.fingerprint.load(Ordering::Acquire),
-                };
-                (crate::cache::encode_compact(&index), checkpoint, snapshot)
-            })
+            self.state
+                .checkpoint_with_snapshot()
+                .map(|(checkpoint, snapshot)| (crate::cache::encode_compact(&index), checkpoint, snapshot))
         };
         // 编码后再次校验脏序号，防止编码瞬间并发配置预裁混入已裁剪内存索引
         if !self.can_persist() {
@@ -707,7 +456,7 @@ where
             .pending_snapshot
             .as_ref()
             .is_some_and(|snap| snap.fingerprint_fnv1a() == self.scope.fingerprint);
-        let stale_scope = self.fingerprint.load(Ordering::Acquire) != self.scope.fingerprint
+        let stale_scope = self.state.fingerprint() != self.scope.fingerprint
             && !pending_matches_scope;
         self.full_reconcile
             || stale_scope
@@ -854,22 +603,18 @@ where
         }
         let mut completed_incremental_snapshot = false;
         if let Some(snapshot) = self.pending_snapshot.take() {
-            let fp = snapshot.fingerprint_fnv1a();
-            *self.applied_snapshot.write() = snapshot;
-            self.fingerprint.store(fp, Ordering::Release);
-            self.pending_snapshot_active.store(false, Ordering::Release);
-            if let Some(seq) = self.pending_scope_seq.take() {
-                self.applied_scope_seq.fetch_max(seq, Ordering::Release);
-            }
+            let applied_seq = self.pending_scope_seq.take();
+            self.state
+                .commit_incremental_snapshot(snapshot, applied_seq);
             self.dirty = true;
             completed_incremental_snapshot = true;
         }
         if !self.gap.is_frozen() && self.batch.is_empty() {
-            self.applied.fetch_max(self.seen, Ordering::Release);
+            self.state.advance_applied(self.seen);
         }
         if std::mem::take(&mut self.root_changed_restart) {
             // 原位替换监听根后重开流，确保 FSEventStream 绑定到新目录 inode 持续接后续实时事件
-            self.restart(self.applied.load(Ordering::Acquire));
+            self.restart(self.state.applied());
         }
         if changed || pruned || completed_incremental_snapshot {
             self.last_mutation_at = Instant::now();
@@ -913,12 +658,16 @@ where
             self.reconcile_retry = Some(Instant::now() + RECONCILE_RETRY);
             return;
         };
-        let target_seq = self.scope_dirty_seq.load(Ordering::Acquire);
+        let target_seq = self.state.scope_dirty_seq();
         let progress = Arc::new(AtomicUsize::new(0));
-        let poller = self
-            .on_reconcile_progress
-            .as_ref()
-            .map(|cb| ReconcileProgressPoller::start(Arc::clone(&progress), Arc::clone(cb)));
+        let poller = self.on_reconcile_progress.as_ref().map(|cb| {
+            let cb = Arc::clone(cb);
+            crate::primary_index::ProgressPoller::start(
+                "rebuilding",
+                Arc::clone(&progress),
+                Arc::new(move |phase, count| cb(phase, count)),
+            )
+        });
         let scan_res = crate::primary_index::scan(
             self.scope.snapshot.clone(),
             &self.scope.scan_paths,
@@ -930,8 +679,7 @@ where
         match scan_res {
             Ok(fresh) => {
                 self.swap_in(fresh.index, fresh.checkpoint, fresh.snapshot);
-                self.applied_scope_seq
-                    .fetch_max(target_seq, Ordering::Release);
+                self.state.advance_applied_scope_seq(target_seq);
             }
             Err(error) => {
                 let message = format!("full reconciliation failed: {error}");
@@ -968,14 +716,10 @@ where
                     hook();
                 }
             });
-            self.applied.store(from, Ordering::Release);
-            *self.applied_snapshot.write() = snapshot;
-            self.fingerprint
-                .store(checkpoint.fingerprint, Ordering::Release);
+            self.state.commit_swap(checkpoint, snapshot);
             self.pending_prune = false;
             self.pending_snapshot = None;
             self.pending_scope_seq = None;
-            self.pending_snapshot_active.store(false, Ordering::Release);
         });
         self.last_mutation_at = Instant::now();
         self.resync(from);
@@ -993,7 +737,7 @@ where
         self.rescans.clear();
         self.scope_rescans.clear();
         self.root_changed_restart = false;
-        self.applied.store(from, Ordering::Release);
+        self.state.set_applied(from);
         self.restart(from);
     }
 
@@ -1021,12 +765,13 @@ where
                         snapshot,
                         done,
                     } = *cmd;
-                    let target_seq = self.scope_dirty_seq.load(Ordering::Acquire);
+                    let target_seq = self.state.scope_dirty_seq();
                     self.swap_in(index, checkpoint, snapshot);
-                    if self.applied_snapshot.read().fingerprint_fnv1a() == self.scope.fingerprint {
-                        self.applied_scope_seq
-                            .fetch_max(target_seq, Ordering::Release);
-                    }
+                    self.state
+                        .advance_applied_scope_seq_if_fingerprint_matches(
+                            self.scope.fingerprint,
+                            target_seq,
+                        );
                     // 先应答再预热：重建线程（及其后等着存盘退出的主线程）不必等预热。
                     let _ = done.send(self.store.mutation_epoch());
                     self.store.warm_query_index();
@@ -1060,8 +805,7 @@ where
         }
         self.scope_checked = Instant::now();
 
-        let target_seq = self.scope_dirty_seq.load(Ordering::Acquire);
-        let dirty_seq_pending = target_seq != self.applied_scope_seq.load(Ordering::Acquire);
+        let (target_seq, dirty_seq_pending) = self.state.is_scope_dirty();
 
         let changed_config = {
             let guard = self.config_store.read();
@@ -1126,11 +870,11 @@ where
                 self.missing_root_since.clear();
             }
             let active_protected =
-                scanner::active_protected_paths(current_has_fda, &current_granted);
+                crate::permissions::active_protected_paths(current_has_fda, &current_granted);
             match &self.primary_volumes_dir {
                 Some(volumes_dir) => {
                     let (mut primary_paths, excluded_mount_roots) =
-                        primary_scope_inputs_with_protected(
+                        PrimaryScope::resolve_inputs_from_dir(
                             &config,
                             volumes_dir,
                             &active_protected,
@@ -1155,12 +899,18 @@ where
                         &current_granted,
                     );
                     if next_snap != self.scope.snapshot {
-                        Some(Scope::new_primary_with_access(
+                        let filter = CompiledFilter::from_primary_config(
                             &config,
+                            &primary_paths,
+                            &excluded_mount_roots,
+                        );
+                        Some(PrimaryScope::from_resolved_snapshot(
+                            &config,
+                            next_snap,
                             primary_paths,
                             excluded_mount_roots,
-                            current_has_fda,
-                            &current_granted,
+                            active_protected,
+                            filter,
                         ))
                     } else {
                         None
@@ -1187,20 +937,14 @@ where
                     );
                     if next_snap != self.scope.snapshot {
                         let filter = CompiledFilter::from_primary_config(&config, &paths, &[]);
-                        let watch_paths =
-                            watch_paths_for_roots(&paths, next_snap.has_fda, &active_protected);
-                        let fingerprint = next_snap.fingerprint_fnv1a();
-                        Some(Scope {
-                            snapshot: next_snap.clone(),
-                            fingerprint,
+                        Some(PrimaryScope::from_resolved_snapshot(
+                            &config,
+                            next_snap,
+                            paths,
+                            Vec::new(),
+                            active_protected,
                             filter,
-                            has_fda: next_snap.has_fda,
-                            granted_protected_dirs: next_snap.granted_protected_dirs,
-                            protected: active_protected,
-                            watch_paths,
-                            scan_paths: paths,
-                            include_hidden: config.index.include_hidden,
-                        })
+                        ))
                     } else {
                         None
                     }
@@ -1210,7 +954,7 @@ where
 
         if let Some(next_scope) = next_scope {
             let previous = std::mem::replace(&mut self.scope, next_scope);
-            let old_applied = self.applied_snapshot.read().clone();
+            let old_applied = self.state.current_applied_snapshot();
             let index_matched_previous = old_applied.fingerprint_fnv1a() == previous.fingerprint
                 || self.pending_snapshot.is_some();
 
@@ -1219,7 +963,7 @@ where
                 self.scope_rescans.clear();
                 self.pending_prune = false;
                 self.set_pending_snapshot(None, None);
-                self.restart(self.applied.load(Ordering::Acquire));
+                self.restart(self.state.applied());
                 if force {
                     self.flush();
                 }
@@ -1237,20 +981,18 @@ where
                     });
                     if !self.rescans.is_empty() {
                         // 仍有未 flush 的升级补扫或事件回扫：保留 pending_snapshot 直到 flush 完成，绝不丢弃回扫
-                        self.restart(self.applied.load(Ordering::Acquire));
+                        self.restart(self.state.applied());
                         self.set_pending_snapshot(Some(self.scope.snapshot.clone()), Some(target_seq));
                         self.batch.restart_window();
                         if force {
                             self.flush();
                         }
                     } else {
-                        self.set_pending_snapshot(None, None);
-                        *self.applied_snapshot.write() = self.scope.snapshot.clone();
-                        self.fingerprint
-                            .store(self.scope.fingerprint, Ordering::Release);
-                        self.applied_scope_seq
-                            .fetch_max(target_seq, Ordering::Release);
-                        self.restart(self.applied.load(Ordering::Acquire));
+                        self.pending_snapshot = None;
+                        self.pending_scope_seq = None;
+                        self.state
+                            .commit_incremental_snapshot(self.scope.snapshot.clone(), Some(target_seq));
+                        self.restart(self.state.applied());
                         if force || dirty_seq_pending {
                             if let Some(ref scope_cb) = self.on_scope_applied {
                                 scope_cb();
@@ -1263,7 +1005,7 @@ where
                     self.pending_prune = false;
                     // 裁剪前置位 pending_snapshot_active，确保周期自检/FDA 撤销/宽限到期路径下
                     // 并发退出 persist_index() 绝不会写出“已裁索引 + 旧快照”
-                    self.pending_snapshot_active.store(true, Ordering::Release);
+                    self.state.set_pending_snapshot_active(true);
                     self.store.retain_paths(|path, is_dir| {
                         self.scope.retains_entry(Path::new(path), is_dir)
                     });
@@ -1273,7 +1015,7 @@ where
                                 || self.scope.scan_paths.iter().any(|r| paths_equal_ci(r, dir)))
                     });
                     self.dirty = true;
-                    self.restart(self.applied.load(Ordering::Acquire));
+                    self.restart(self.state.applied());
                     if !self.rescans.is_empty() {
                         self.set_pending_snapshot(Some(self.scope.snapshot.clone()), Some(target_seq));
                         self.batch.restart_window();
@@ -1282,12 +1024,10 @@ where
                             self.flush();
                         }
                     } else {
-                        *self.applied_snapshot.write() = self.scope.snapshot.clone();
-                        self.fingerprint
-                            .store(self.scope.fingerprint, Ordering::Release);
-                        self.applied_scope_seq
-                            .fetch_max(target_seq, Ordering::Release);
-                        self.set_pending_snapshot(None, None);
+                        self.pending_snapshot = None;
+                        self.pending_scope_seq = None;
+                        self.state
+                            .commit_incremental_snapshot(self.scope.snapshot.clone(), Some(target_seq));
                         (self.on_batch)(self.store.len());
                         if let Some(ref scope_cb) = self.on_scope_applied {
                             scope_cb();
@@ -1301,7 +1041,7 @@ where
                     prune_first,
                     scan_roots,
                 } => {
-                    self.restart(self.applied.load(Ordering::Acquire));
+                    self.restart(self.state.applied());
                     self.scope_rescans = scan_roots;
                     self.pending_prune = prune_first;
                     self.set_pending_snapshot(Some(self.scope.snapshot.clone()), Some(target_seq));
@@ -1316,7 +1056,7 @@ where
                     self.pending_prune = false;
                     self.root_changed_restart = false;
                     self.set_pending_snapshot(None, None);
-                    self.restart(self.applied.load(Ordering::Acquire));
+                    self.restart(self.state.applied());
                     if force {
                         self.flush();
                     }
@@ -1324,8 +1064,7 @@ where
             }
         } else if dirty_seq_pending && self.pending_snapshot.is_none() && !self.reconcile_pending() {
             // 配置改动不影响主索引范围（如仅改外置卷或 network_rescan_minutes），立即放行存盘序号
-            self.applied_scope_seq
-                .fetch_max(target_seq, Ordering::Release);
+            self.state.advance_applied_scope_seq(target_seq);
         }
     }
 
@@ -1336,7 +1075,7 @@ where
                 self.demand_reconcile(self.seen);
                 self.flush();
             }
-            Some(GapDecision::Replay) => self.restart(self.applied.load(Ordering::Acquire)),
+            Some(GapDecision::Replay) => self.restart(self.state.applied()),
         }
     }
 }

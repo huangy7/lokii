@@ -75,6 +75,19 @@ final class DiskAccessTests: XCTestCase {
             folderAccessEntries: entries,
             homeDirectory: home
         ))
+        // macOS Data volume alias must match the same protection rules as /Users/...
+        XCTAssertTrue(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "/System/Volumes/Data\(home)/Desktop/secret.txt",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
+        XCTAssertFalse(PreferencesViewModel.isUnderBlockedProtectedFolder(
+            "/System/Volumes/Data\(home)/Downloads/spec.pdf",
+            hasFullDiskAccess: false,
+            folderAccessEntries: entries,
+            homeDirectory: home
+        ))
     }
 
     func testDiagnosticIndividuallyGrantableFolderDetection() {

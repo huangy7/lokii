@@ -343,31 +343,9 @@ final class SearchSession {
     }
 
     /// 「为什么搜不到」引导：从查询中提取首个包含 `/` 的路径词元（兼容 `in:` 前缀与带引号的含空格路径），
-    /// 交给偏好设置的路径诊断预填
+    /// 交给偏好设置的路径诊断预填（由 Rust 核心统一分词提取）
     static func diagnosticPathCandidate(from query: String) -> String? {
-        var tokens: [String] = []
-        var current = ""
-        var inQuotes = false
-        for ch in query {
-            if ch == "\"" {
-                inQuotes.toggle()
-                continue
-            }
-            if ch.isWhitespace && !inQuotes {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-            } else {
-                current.append(ch)
-            }
-        }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-        return tokens
-            .map { $0.hasPrefix("in:") ? String($0.dropFirst(3)) : $0 }
-            .first { $0.contains("/") }
+        analyzeQuery(query: query, mode: .auto).diagnosticPathCandidate
     }
 }
 
