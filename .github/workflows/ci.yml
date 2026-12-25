@@ -96,6 +96,14 @@ jobs:
       - name: verify UniFFI bindings are committed
         run: git diff --exit-code -- Lokii/Lokii/lokii_core.swift Lokii/LokiiCore/Headers
 
+      # 校验 Lokii.xcodeproj 与 project.yml 同步，避免新增或拆分 Swift 文件后遗漏提交工程文件
+      - name: verify Xcode project sync
+        if: matrix.arch == 'arm64'
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd Lokii && xcodegen generate
+          cd .. && git diff --exit-code -- Lokii/Lokii.xcodeproj/project.pbxproj
+
       # 验证 macOS AppKit 前端 release 模式编译、静态链接与 .app 组装（常规 PR/push 快速门禁）
       - name: build release
         if: github.event_name != 'workflow_dispatch'
@@ -110,6 +118,10 @@ jobs:
       - name: package app and dmg
         if: github.event_name == 'workflow_dispatch'
         run: make package ARCH=${{ matrix.arch }}
+
+      # 对 release / 打包产物执行结构完整性、版本一致性、签名与内置 CLI 冒烟检查
+      - name: smoke test release bundle
+        run: ./scripts/smoke-app.sh output/Lokii.app ${{ matrix.arch }}
 
       # 上传构建产物至工作流 Artifacts，便于测试包下载验证（仅手动触发打包时执行）
       - name: upload workflow artifact

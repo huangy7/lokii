@@ -650,15 +650,8 @@ final class FloatingSearchBarTests: XCTestCase {
             XCTAssertTrue(enContent.contains("\"\(key)\""), "en 必须包含 \(key)")
         }
 
-        // 自动扫描悬浮条全部源码中使用的多语言 Key，防止再次漏配或拼写错误
-        let auditedFiles = [
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Delegates.swift",
-            "Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift",
-            "Lokii/Lokii/FloatingBar/FloatingBarInlineViews.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchResultCellView.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchPanel.swift",
+        // 自动扫描悬浮条目录全部源码中使用的多语言 Key，防止新增/拆分文件后漏配或拼写错误
+        let auditedFiles = try TestFixture.repoSwiftFilePaths(inDirectory: "Lokii/Lokii/FloatingBar") + [
             "Lokii/Lokii/App/WindowPresentationMode.swift",
         ]
         let keyRegex = try NSRegularExpression(pattern: #"(?:L\(|localizedKey:\s*|titleKey:\s*)"([^"]+)""#)
@@ -678,12 +671,7 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertTrue(zhContent.contains("当前搜索条件没有匹配的文件，试试调整关键词或筛选条件。"))
         XCTAssertTrue(zhContent.contains("清除筛选条件"))
 
-        let controllerSource = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Delegates.swift",
-            "Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift",
-        ])
+        let controllerSource = try TestFixture.readRepoSwiftFiles(inDirectory: "Lokii/Lokii/FloatingBar")
         XCTAssertFalse(controllerSource.contains("\"search.ctx.reveal\""))
         XCTAssertFalse(controllerSource.contains("\"search.empty.excludedTitle\""))
         XCTAssertFalse(controllerSource.contains("FilterPopoverController"))

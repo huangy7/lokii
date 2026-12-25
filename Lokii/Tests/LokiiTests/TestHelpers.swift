@@ -39,6 +39,48 @@ enum TestFixture {
             .joined(separator: "\n")
     }
 
+    static func repoSwiftFilePaths(
+        inDirectory relativeDirectory: String,
+        excluding excludedFilenames: Set<String> = [],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> [String] {
+        let dirURL = repoFileURL(relativeDirectory)
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir)
+        XCTAssertTrue(
+            exists && isDir.boolValue,
+            "找不到源码目录 \(relativeDirectory)",
+            file: file,
+            line: line
+        )
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dirURL.path)
+            .filter { $0.hasSuffix(".swift") && !excludedFilenames.contains($0) }
+            .sorted()
+        XCTAssertFalse(
+            entries.isEmpty,
+            "目录 \(relativeDirectory) 下未找到任何 .swift 文件",
+            file: file,
+            line: line
+        )
+        return entries.map { "\(relativeDirectory)/\($0)" }
+    }
+
+    static func readRepoSwiftFiles(
+        inDirectory relativeDirectory: String,
+        excluding excludedFilenames: Set<String> = [],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> String {
+        let paths = try repoSwiftFilePaths(
+            inDirectory: relativeDirectory,
+            excluding: excludedFilenames,
+            file: file,
+            line: line
+        )
+        return try readRepoFiles(paths, file: file, line: line)
+    }
+
     static func searchResult(
         name: String,
         path: String,
