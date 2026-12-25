@@ -17,10 +17,6 @@
 "menu.paste" = "Paste";
 "menu.selectAll" = "Select All";
 
-/* AppDelegate - main menu: search */
-"menu.search" = "Search";
-"menu.matchPath" = "Match Path";
-
 /* AppDelegate - main menu: window */
 "menu.window" = "Window";
 "menu.close" = "Close";
@@ -200,12 +196,15 @@
 "search.empty.action.tryFuzzy.subtitle" = "Allow flexible typo-tolerant hits";
 "search.empty.action.tryFuzzy.activeSubtitle" = "Fuzzy match is already active";
 "search.empty.action.tryMatchPath.title" = "Enable Match Path";
-"search.empty.action.tryMatchPath.subtitle" = "Search across folder and file names together (⌥P)";
+"search.empty.action.tryMatchPath.subtitle" = "Search across folder and file names together (/)";
 "search.empty.action.tryMatchPath.activeSubtitle" = "Match Path is already active";
 "search.empty.action.checkFilters.title" = "Check filters";
 "search.empty.action.checkFilters.subtitle" = "Adjust file type, size, or modified date limits";
 "search.empty.action.checkScope.title" = "Verify index scope";
 "search.empty.action.checkScope.subtitle" = "Ensure target folders are indexed";
+"search.empty.action.enableExternalVolumes.title" = "Index External Volumes";
+"search.empty.action.enableExternalVolumes.single" = "“%@” isn’t indexed yet. Click to enable it.";
+"search.empty.action.enableExternalVolumes.multiple" = "“%@” and %d other volumes aren’t indexed yet.";
 "search.empty.excluded.title" = "This Location Isn’t Indexed";
 "search.empty.excluded.subtitle" = "The search path matches an index exclusion rule. Files in this location can’t be searched yet.";
 "search.empty.excluded.tag" = "Exclusion Rule";
@@ -220,6 +219,17 @@
 "search.empty.idle.section.syntax" = "Try searching with";
 "search.empty.idle.section.recent" = "Recent Searches";
 "search.empty.idle.clearHistory" = "Clear History";
+"search.empty.idle.section.volumes" = "External Volumes";
+"search.empty.idle.manageVolumes" = "Manage";
+"search.empty.idle.volumes.syncing" = "Indexing";
+"search.empty.idle.volumes.offline" = "Offline";
+"search.empty.idle.volumes.needsConfirm" = "Confirm";
+"search.empty.idle.volumes.unindexed" = "Not Indexed";
+"search.empty.idle.volumes.tip.online" = "%1$@\n%2$@ items indexed · Click to search this volume";
+"search.empty.idle.volumes.tip.offline" = "%1$@\nOffline (%2$@ cached items) · Click to search offline cache";
+"search.empty.idle.volumes.tip.syncing" = "%1$@\nIndexing (%2$@ items scanned) · Click to search this volume";
+"search.empty.idle.volumes.tip.needsConfirm" = "%1$@\nPending confirmation · Click to open settings";
+"search.empty.idle.volumes.tip.unindexed" = "%1$@\nNot indexed yet · Click to enable";
 "search.empty.idle.tip.wildcard" = "Find PDF files";
 "search.empty.idle.tip.ext" = "Filter extensions";
 "search.empty.idle.tip.or" = "Match either term";
@@ -238,10 +248,10 @@
 "search.regex.locked" = "Regular Expression Mode Locked (All text treated as regex)";
 "search.fuzzy.inactive" = "Fuzzy Match (Off, click to also show subsequence matches)";
 "search.fuzzy.locked" = "Fuzzy Match On (Subsequence matches shown after regular results)";
-"search.matchPath.inactive" = "Match Full Path (⌥P, filename only by default)";
-"search.matchPath.pausedInFuzzy" = "Match Full Path (paused in Fuzzy mode; click or press ⌥P to switch and enable)";
-"search.matchPath.autoActive" = "Match Full Path (auto-active via path syntax, press ⌥P to lock)";
-"search.matchPath.locked" = "Match Full Path (locked, includes folder names, press ⌥P to turn off)";
+"search.matchPath.inactive" = "Match Full Path (filename only by default)";
+"search.matchPath.pausedInFuzzy" = "Match Full Path (paused in Fuzzy mode; click to switch and enable)";
+"search.matchPath.autoActive" = "Match Full Path (auto-active via path syntax, click to lock)";
+"search.matchPath.locked" = "Match Full Path (locked, includes folder names, click to turn off)";
 "search.history.title" = "Recent Searches";
 "search.history.empty" = "No Recent Searches";
 "search.history.clear" = "Clear Search History";

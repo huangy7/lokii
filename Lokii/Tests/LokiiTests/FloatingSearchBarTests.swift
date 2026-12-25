@@ -354,9 +354,12 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(cell.nameLabel.stringValue, "ReportFinal.pdf")
         XCTAssertTrue(cell.pathLabel.stringValue.contains("Finance"))
         XCTAssertTrue(cell.pathLabel.stringValue.contains(" · "))
+        XCTAssertFalse(cell.pathLabel.stringValue.contains("~/…/"))
+        XCTAssertTrue(cell.volumeBadgeView.isHidden)
+        XCTAssertEqual(cell.toolTip, fileResult.path)
         XCTAssertFalse(cell.isRowSelected)
         XCTAssertEqual(cell.nameLabel.alphaValue, 1.0, accuracy: 0.001)
-        // 验证文件名横跨完整内容区宽度，不被次行内容拽窄截断
+        // 验证本机在线行隐藏右侧卷标后，文件名横跨完整内容区宽度
         XCTAssertGreaterThan(cell.nameLabel.frame.width, 400)
 
         // 选中行切入强调态高对比白色字样
@@ -371,7 +374,39 @@ final class FloatingSearchBarTests: XCTestCase {
             NSColor.white.withAlphaComponent(0.94)
         )
 
-        // 离线条目附加离线标识并整体降透明
+        // 在线外置盘与网络卷在右侧显示轻量卷标胶囊，次行保持原版紧凑格式
+        let ssdOnline = TestFixture.searchResult(
+            name: "财务报表.xlsx",
+            path: "/Volumes/LokiiMockSSD/Backup/2025/财务报表.xlsx",
+            extension: "xlsx",
+            size: 4096,
+            isOffline: false,
+            volumeName: "LokiiMockSSD"
+        )
+        cell.configure(result: ssdOnline, icon: nil, isOffline: false, volumeKind: "local_external")
+        cell.setRowSelected(false)
+        XCTAssertFalse(cell.volumeBadgeView.isHidden)
+        XCTAssertEqual(cell.volumeBadgeLabel.stringValue, "LokiiMockSSD")
+        XCTAssertTrue(cell.pathLabel.stringValue.hasSuffix(" · 2025"))
+        XCTAssertFalse(cell.pathLabel.stringValue.contains("LokiiMockSSD"))
+        XCTAssertFalse(cell.pathLabel.stringValue.contains("~/…/"))
+        XCTAssertEqual(cell.toolTip, ssdOnline.path)
+
+        let nasOnline = TestFixture.searchResult(
+            name: "财务报表.xlsx",
+            path: "/Volumes/SynologyNAS/Backup/2025/财务报表.xlsx",
+            extension: "xlsx",
+            size: 4096,
+            isOffline: false,
+            volumeName: "SynologyNAS"
+        )
+        cell.configure(result: nasOnline, icon: nil, isOffline: false, volumeKind: "network")
+        XCTAssertFalse(cell.volumeBadgeView.isHidden)
+        XCTAssertEqual(cell.volumeBadgeLabel.stringValue, "SynologyNAS")
+        XCTAssertTrue(cell.pathLabel.stringValue.hasSuffix(" · 2025"))
+        XCTAssertFalse(cell.pathLabel.stringValue.contains("SynologyNAS"))
+
+        // 离线条目在右侧卷标呈现离线状态与卷名，主体降透明而卷标保持可读
         let dirOfflineResult = TestFixture.searchResult(
             name: "Archive",
             path: "/Volumes/NAS/Archive",
@@ -383,9 +418,61 @@ final class FloatingSearchBarTests: XCTestCase {
         cell.setRowSelected(true)
 
         XCTAssertEqual(cell.nameLabel.stringValue, "Archive")
-        XCTAssertTrue(cell.pathLabel.stringValue.contains("NAS"))
-        XCTAssertTrue(cell.pathLabel.stringValue.contains(L("search.result.offline")))
+        XCTAssertFalse(cell.volumeBadgeView.isHidden)
+        XCTAssertEqual(cell.volumeBadgeLabel.stringValue, "\(L("search.result.offline")) · NAS")
+        XCTAssertEqual(cell.volumeBadgeLabel.textColor, NSColor.white.withAlphaComponent(0.92))
         XCTAssertEqual(cell.iconView.alphaValue, 0.55, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(cell.volumeBadgeView.alphaValue, 0.9)
+
+        // 两块离线卷同名子目录通过右侧卷标胶囊清晰区分，次行不堆砌卷名前缀
+        let diskA = TestFixture.searchResult(
+            name: "doc.pdf",
+            path: "/Volumes/DiskA/Backup/2025/doc.pdf",
+            extension: "pdf",
+            size: 1024,
+            isOffline: true,
+            volumeName: "DiskA"
+        )
+        let diskB = TestFixture.searchResult(
+            name: "doc.pdf",
+            path: "/Volumes/DiskB/Backup/2025/doc.pdf",
+            extension: "pdf",
+            size: 1024,
+            isOffline: true,
+            volumeName: "DiskB"
+        )
+        cell.configure(result: diskA, icon: nil, isOffline: true)
+        XCTAssertEqual(cell.volumeBadgeLabel.stringValue, "\(L("search.result.offline")) · DiskA")
+        XCTAssertFalse(cell.pathLabel.stringValue.contains(L("search.result.offline")))
+        XCTAssertTrue(cell.pathLabel.stringValue.hasSuffix(" · 2025"))
+
+        cell.configure(result: diskB, icon: nil, isOffline: true)
+        XCTAssertEqual(cell.volumeBadgeLabel.stringValue, "\(L("search.result.offline")) · DiskB")
+        XCTAssertFalse(cell.pathLabel.stringValue.contains(L("search.result.offline")))
+        XCTAssertTrue(cell.pathLabel.stringValue.hasSuffix(" · 2025"))
+
+        // 离线卷带父目录高亮时，高亮偏移量必须精确落在目标子串字节范围
+        let offlineParent = "/Volumes/NAS/Projects/Design"
+        let designStart = UInt32("/Volumes/NAS/Projects/".utf8.count)
+        let designEnd = UInt32(offlineParent.utf8.count)
+        let highlightedOffline = TestFixture.searchResult(
+            name: "logo.svg",
+            path: "\(offlineParent)/logo.svg",
+            extension: "svg",
+            size: 512,
+            parentMatchPositions: [FfiMatchRange(start: designStart, end: designEnd)],
+            isOffline: true,
+            volumeName: "NAS"
+        )
+        cell.configure(result: highlightedOffline, icon: nil, isOffline: true)
+        let attr = cell.pathLabel.attributedStringValue
+        var highlighted = ""
+        attr.enumerateAttribute(.font, in: NSRange(location: 0, length: attr.length)) { value, range, _ in
+            if let font = value as? NSFont, font.fontDescriptor.symbolicTraits.contains(.bold) {
+                highlighted += (attr.string as NSString).substring(with: range)
+            }
+        }
+        XCTAssertEqual(highlighted, "Design")
     }
 
     func testFloatingInlineFilterBarAndGlassEmptyState() {

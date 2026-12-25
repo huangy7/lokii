@@ -91,9 +91,11 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        window?.contentView = nil
         if Self.current === self {
             Self.current = nil
         }
+        MemoryReclaimer.reclaimProcessMemory()
     }
 
     private func handleDismiss(dontShowAgain: Bool) {

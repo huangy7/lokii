@@ -281,6 +281,10 @@ extension FloatingSearchWindowController {
         result.isOffline || engine.isPathOffline(result.path)
     }
 
+    func volumeKind(for result: FfiSearchResult) -> String? {
+        SettingsPathStatusResolver.matchVolumeStatus(forPath: result.path, in: engine.volumeStatuses)?.kind
+    }
+
     func openSelectedAndDismiss() {
         guard let item = currentSelectedResult else { return }
         if isResultOffline(item) {

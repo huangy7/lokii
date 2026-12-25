@@ -22,6 +22,11 @@ protocol PresentationSurface: AnyObject {
     func dismiss()
     func handoffState() -> SearchHandoffState
     func apply(_ state: SearchHandoffState)
+    func releaseIdleBuffers()
+}
+
+extension PresentationSurface {
+    func releaseIdleBuffers() {}
 }
 
 /// 检索视窗呈现控制器：把托盘点击、全局快捷键、失焦、Dock 重新打开与模式切换
@@ -190,6 +195,7 @@ final class PresentationController {
         let source = surface(for: target == .floatingBar ? .standardWindow : .floatingBar)
         let destination = surface(for: target)
         source.dismiss()
+        source.releaseIdleBuffers()
         destination.apply(handoff)
         destination.present(anchorRect: nil)
     }
@@ -203,6 +209,7 @@ final class PresentationController {
         clearTransientResignState()
         let handoff = source.handoffState()
         source.dismiss()
+        source.releaseIdleBuffers()
         destination.apply(handoff)
         destination.present(anchorRect: nil)
     }

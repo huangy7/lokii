@@ -13,7 +13,6 @@ final class FloatingSearchPanel: NSPanel {
     var onEscape: (() -> Void)?
     var onCommandShiftM: (() -> Void)?
     var onOptionF: (() -> Void)?
-    var onOptionP: (() -> Void)?
     var onCommandF: (() -> Void)?
     var onCommandReturn: (() -> Void)?
     var onCommandShiftC: (() -> Void)?
@@ -54,14 +53,8 @@ final class FloatingSearchPanel: NSPanel {
         if event.type == .keyDown {
             let hasMarkedText = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
             if !hasMarkedText {
-                // Bare Option+letter routes directly to field-editor keyDown as text input ("π"/"ƒ")
+                // Bare Option+F routes directly to field-editor keyDown as text input ("ƒ")
                 // instead of performKeyEquivalent, so intercept before AppKit inserts characters.
-                if matchesOptionShortcut(event, letter: "p", keyCode: 35), let onOptionP = onOptionP {
-                    if !event.isARepeat {
-                        onOptionP()
-                    }
-                    return
-                }
                 if matchesOptionShortcut(event, letter: "f", keyCode: 3), let onOptionF = onOptionF {
                     if !event.isARepeat {
                         onOptionF()
@@ -95,10 +88,6 @@ final class FloatingSearchPanel: NSPanel {
         }
         if matchesOptionShortcut(event, letter: "f", keyCode: 3) {
             onOptionF?()
-            return true
-        }
-        if matchesOptionShortcut(event, letter: "p", keyCode: 35) {
-            onOptionP?()
             return true
         }
         if flags == .command && key == "f" {

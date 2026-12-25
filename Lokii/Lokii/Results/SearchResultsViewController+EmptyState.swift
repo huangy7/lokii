@@ -41,6 +41,7 @@ extension SearchResultsViewController {
         recentSearchQueries = clamped
         rebuildRecentSearchChips()
         renderEmptyState()
+        emptyStateScrollView.syncDocumentFrame()
 
         guard view.window != nil,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
@@ -50,7 +51,7 @@ extension SearchResultsViewController {
         }
         emptyRecentChipsContainer.layoutSubtreeIfNeeded()
         emptyRecentChipsContainer.recalculateLayout()
-        for chip in recentSearchChips {
+        for chip in recentSearchChips where !chip.isHidden {
             if let oldFrame = oldFrames[chip.query] {
                 let targetOrigin = chip.frame.origin
                 if abs(oldFrame.origin.x - targetOrigin.x) > 0.5 || abs(oldFrame.origin.y - targetOrigin.y) > 0.5 {
@@ -88,6 +89,153 @@ extension SearchResultsViewController {
             noMatchActionCards[1].isCardEnabled = !isFuzzyActive
         }
         renderEmptyState()
+    }
+
+    /// 检测到已挂载但未纳入索引的真实外置/网络卷时，动态强化第 4 张无结果建议卡片并同步首页外置卷胶囊。
+    func updateUnindexedExternalVolumes(_ volumes: [MountedVolumeEntry]) {
+        unindexedExternalVolumes = volumes
+        applyUnindexedVolumeCardOverride()
+        rebuildIdleVolumeChips()
+        renderEmptyState()
+        emptyStateScrollView.syncDocumentFrame()
+    }
+
+    /// 同步已追踪外部卷状态，刷新首页（空搜索态）「外置卷」状态胶囊区。
+    func updateTrackedVolumeStatuses(_ statuses: [FfiVolumeStatus]) {
+        trackedVolumeStatuses = statuses
+        rebuildIdleVolumeChips()
+        renderEmptyState()
+        emptyStateScrollView.syncDocumentFrame()
+    }
+
+    /// 纯函数：合并已追踪卷状态与未索引挂载卷，生成去重且按优先级排序的首页胶囊列表。
+    static func buildIdleVolumeChips(
+        trackedStatuses: [FfiVolumeStatus],
+        unindexedVolumes: [MountedVolumeEntry]
+    ) -> [IdleVolumeChipItem] {
+        var items: [IdleVolumeChipItem] = []
+        var coveredKeys: Set<String> = []
+
+        for status in trackedStatuses {
+            let normalizedConfig = SettingsPathStatusResolver.normalizePath(status.configuredPath)
+            guard SettingsPathStatusResolver.isVolumeRootPath(normalizedConfig) else { continue }
+            if status.state == .missing && status.entryCount == 0 {
+                continue
+            }
+
+            let configKey = normalizedConfig.lowercased()
+            coveredKeys.insert(configKey)
+            let normalizedActive = status.activePath.map(SettingsPathStatusResolver.normalizePath)
+            if let activeKey = normalizedActive?.lowercased() {
+                coveredKeys.insert(activeKey)
+            }
+
+            let targetPath = normalizedActive ?? normalizedConfig
+            let displayName = status.displayName.isEmpty
+                ? (normalizedConfig as NSString).lastPathComponent
+                : status.displayName
+            let chipStatus: IdleVolumeChipStatus
+            switch status.state {
+            case .online:
+                chipStatus = .online(entryCount: status.entryCount)
+            case .syncing:
+                chipStatus = .syncing(scannedCount: status.scannedCount)
+            case .needsConfirmation:
+                chipStatus = .needsConfirmation
+            case .offline, .missing:
+                chipStatus = .offline(entryCount: status.entryCount)
+            }
+
+            items.append(IdleVolumeChipItem(
+                id: configKey,
+                displayName: displayName,
+                targetPath: targetPath,
+                kind: status.kind,
+                status: chipStatus
+            ))
+        }
+
+        for mounted in unindexedVolumes where !mounted.isDiskImage {
+            let normalized = SettingsPathStatusResolver.normalizePath(mounted.path)
+            guard SettingsPathStatusResolver.isVolumeRootPath(normalized) else { continue }
+            let key = normalized.lowercased()
+            guard !coveredKeys.contains(key) else { continue }
+            coveredKeys.insert(key)
+
+            items.append(IdleVolumeChipItem(
+                id: key,
+                displayName: mounted.displayName.isEmpty
+                    ? (normalized as NSString).lastPathComponent
+                    : mounted.displayName,
+                targetPath: normalized,
+                kind: mounted.kind,
+                status: .unindexed
+            ))
+        }
+
+        return items.sorted { lhs, rhs in
+            if lhs.status.sortPriority != rhs.status.sortPriority {
+                return lhs.status.sortPriority < rhs.status.sortPriority
+            }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    func rebuildIdleVolumeChips(force: Bool = false) {
+        let items = Self.buildIdleVolumeChips(
+            trackedStatuses: trackedVolumeStatuses,
+            unindexedVolumes: unindexedExternalVolumes
+        )
+        if !force && items == idleVolumeChips.map(\.item) {
+            return
+        }
+
+        for subview in emptyVolumesChipsContainer.subviews {
+            subview.removeFromSuperview()
+        }
+        idleVolumeChips.removeAll()
+
+        for item in items {
+            let chip = IdleVolumeChipView(item: item)
+            chip.onClick = { [weak self] clicked in
+                guard let self else { return }
+                switch clicked.status {
+                case .online, .syncing, .offline:
+                    self.onSelectVolumeScope?(clicked.targetPath)
+                case .needsConfirmation, .unindexed:
+                    self.onManageIndexRules?()
+                }
+            }
+            idleVolumeChips.append(chip)
+            emptyVolumesChipsContainer.addSubview(chip)
+        }
+        emptyVolumesChipsContainer.recalculateLayout()
+    }
+
+    func applyUnindexedVolumeCardOverride() {
+        guard noMatchActionCards.count > 3 else { return }
+        let card = noMatchActionCards[3]
+        if let first = unindexedExternalVolumes.first {
+            card.overrideSymbol = "externaldrive.badge.plus"
+            card.overrideTitle = L("search.empty.action.enableExternalVolumes.title")
+            if unindexedExternalVolumes.count == 1 {
+                card.overrideSubtitle = String(
+                    format: L("search.empty.action.enableExternalVolumes.single"),
+                    first.displayName
+                )
+            } else {
+                card.overrideSubtitle = String(
+                    format: L("search.empty.action.enableExternalVolumes.multiple"),
+                    first.displayName,
+                    unindexedExternalVolumes.count - 1
+                )
+            }
+        } else {
+            card.overrideSymbol = nil
+            card.overrideTitle = nil
+            card.overrideSubtitle = nil
+        }
+        card.refreshContent()
     }
 
     /// 供自动化测试触发“清空历史”动作，与用户点击按钮走同一路径
@@ -132,7 +280,9 @@ extension SearchResultsViewController {
         } else if let savedHeader = savedHeaderView, tableView.headerView !== savedHeader {
             tableView.headerView = savedHeader
         }
-        emptyStateContainer.isHidden = !results.isEmpty || (emptyState == .noMatches && !hasAppliedResults)
+        let hideEmpty = !results.isEmpty || (emptyState == .noMatches && !hasAppliedResults)
+        emptyStateContainer.isHidden = hideEmpty
+        emptyStateScrollView.isHidden = hideEmpty
         guard results.isEmpty else { return }
 
         let isExcluded: Bool
@@ -156,6 +306,9 @@ extension SearchResultsViewController {
                     card.isCardEnabled = !(isMatchPathModeActive && !isFuzzyModeActive)
                 } else if index == 1 {
                     card.isCardEnabled = !isFuzzyModeActive
+                } else if index == 3 {
+                    applyUnindexedVolumeCardOverride()
+                    continue
                 }
                 card.refreshContent()
             }
@@ -194,7 +347,9 @@ extension SearchResultsViewController {
             emptyIconImageView.image = Self.idleSearchSymbolImage
             emptySyntaxSectionTitle.stringValue = L("search.empty.idle.section.syntax")
             emptyRecentTitleLabel.stringValue = L("search.empty.idle.section.recent")
+            emptyVolumesTitleLabel.stringValue = L("search.empty.idle.section.volumes")
             updateClearRecentButtonTitle()
+            updateManageVolumesButtonTitle()
             for card in syntaxTipButtons {
                 card.refreshLocalization()
             }
@@ -211,15 +366,20 @@ extension SearchResultsViewController {
         emptyManageRulesButton.isHidden = !isExcluded
         emptySyntaxSection.isHidden = !isIdleEmpty
         emptyRecentSection.isHidden = !(isIdleEmpty && !recentSearchQueries.isEmpty)
+        emptyVolumesSection.isHidden = !(isIdleEmpty && !idleVolumeChips.isEmpty)
         emptyNoMatchActionsGrid.isHidden = !isNoMatches
+        emptyStateScrollView.syncDocumentFrame()
     }
 
     func setupEmptyState(in containerView: NSView) {
+        containerView.addSubview(emptyStateScrollView)
+        emptyStateScrollView.contentStackView = emptyStateContainer
+
         emptyStateContainer.translatesAutoresizingMaskIntoConstraints = false
         emptyStateContainer.orientation = .vertical
         emptyStateContainer.alignment = .centerX
         emptyStateContainer.spacing = 8
-        containerView.addSubview(emptyStateContainer)
+        emptyStateScrollView.documentContainer.addSubview(emptyStateContainer)
 
         emptyTitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
         emptyTitleLabel.textColor = .labelColor
@@ -290,11 +450,11 @@ extension SearchResultsViewController {
         emptySyntaxSection.addArrangedSubview(emptySyntaxSectionTitle)
         emptySyntaxSection.addArrangedSubview(emptySyntaxGrid)
 
-        // 2. 「最近搜索」分区（仅存在历史记录时显示）
+        // 2. 「最近搜索」分区（仅存在历史记录时显示，单行收敛避免首页底部过重）
         emptyRecentSection.translatesAutoresizingMaskIntoConstraints = false
         emptyRecentSection.orientation = .vertical
         emptyRecentSection.alignment = .leading
-        emptyRecentSection.spacing = 8
+        emptyRecentSection.spacing = 7
 
         emptyRecentDivider.translatesAutoresizingMaskIntoConstraints = false
         emptyRecentDivider.boxType = .separator
@@ -330,10 +490,56 @@ extension SearchResultsViewController {
         emptyRecentHeaderRow.addArrangedSubview(emptyClearRecentButton)
 
         emptyRecentChipsContainer.translatesAutoresizingMaskIntoConstraints = false
+        emptyRecentChipsContainer.maxLines = 1
         emptyRecentSection.addArrangedSubview(emptyRecentDivider)
         emptyRecentSection.addArrangedSubview(emptyRecentHeaderRow)
         emptyRecentSection.addArrangedSubview(emptyRecentChipsContainer)
-        emptyRecentSection.setCustomSpacing(12, after: emptyRecentDivider)
+        emptyRecentSection.setCustomSpacing(10, after: emptyRecentDivider)
+
+        // 2.5 「外置卷」分区（仅存在已追踪外部卷或未索引挂载卷时显示）
+        emptyVolumesSection.translatesAutoresizingMaskIntoConstraints = false
+        emptyVolumesSection.orientation = .vertical
+        emptyVolumesSection.alignment = .leading
+        emptyVolumesSection.spacing = 7
+
+        emptyVolumesDivider.translatesAutoresizingMaskIntoConstraints = false
+        emptyVolumesDivider.boxType = .separator
+
+        emptyVolumesHeaderRow.translatesAutoresizingMaskIntoConstraints = false
+        emptyVolumesHeaderRow.orientation = .horizontal
+        emptyVolumesHeaderRow.alignment = .centerY
+        emptyVolumesHeaderRow.spacing = 8
+
+        emptyVolumesTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyVolumesTitleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        emptyVolumesTitleLabel.textColor = .secondaryLabelColor
+
+        let volumesSpacer = NSView()
+        volumesSpacer.translatesAutoresizingMaskIntoConstraints = false
+        volumesSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        emptyManageVolumesButton.translatesAutoresizingMaskIntoConstraints = false
+        emptyManageVolumesButton.isBordered = false
+        emptyManageVolumesButton.focusRingType = .none
+        emptyManageVolumesButton.contentTintColor = .secondaryLabelColor
+        let manageIconConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .regular)
+        emptyManageVolumesButton.image = NSImage(systemSymbolName: "arrow.up.right", accessibilityDescription: nil)?
+            .withSymbolConfiguration(manageIconConfig)
+        emptyManageVolumesButton.imagePosition = .imageTrailing
+        emptyManageVolumesButton.imageHugsTitle = true
+        emptyManageVolumesButton.target = self
+        emptyManageVolumesButton.action = #selector(manageIndexRulesClicked)
+        updateManageVolumesButtonTitle()
+
+        emptyVolumesHeaderRow.addArrangedSubview(emptyVolumesTitleLabel)
+        emptyVolumesHeaderRow.addArrangedSubview(volumesSpacer)
+        emptyVolumesHeaderRow.addArrangedSubview(emptyManageVolumesButton)
+
+        emptyVolumesChipsContainer.translatesAutoresizingMaskIntoConstraints = false
+        emptyVolumesSection.addArrangedSubview(emptyVolumesDivider)
+        emptyVolumesSection.addArrangedSubview(emptyVolumesHeaderRow)
+        emptyVolumesSection.addArrangedSubview(emptyVolumesChipsContainer)
+        emptyVolumesSection.setCustomSpacing(10, after: emptyVolumesDivider)
 
         // 3. 无匹配结果 2x2 可点击行动建议卡片
         emptyNoMatchActionsGrid.translatesAutoresizingMaskIntoConstraints = false
@@ -382,17 +588,25 @@ extension SearchResultsViewController {
         }
 
         noMatchActionCards = [matchPathCard, fuzzyCard, filterCard, scopeCard]
+        var actionEqualWidthConstraints: [NSLayoutConstraint] = []
         for rowIndex in stride(from: 0, to: noMatchActionCards.count, by: 2) {
             let rowStack = NSStackView()
             rowStack.translatesAutoresizingMaskIntoConstraints = false
             rowStack.orientation = .horizontal
             rowStack.distribution = .fillEqually
             rowStack.spacing = 12
-            rowStack.addArrangedSubview(noMatchActionCards[rowIndex])
-            rowStack.addArrangedSubview(noMatchActionCards[rowIndex + 1])
+            let leftCard = noMatchActionCards[rowIndex]
+            let rightCard = noMatchActionCards[rowIndex + 1]
+            rowStack.addArrangedSubview(leftCard)
+            rowStack.addArrangedSubview(rightCard)
             emptyNoMatchActionsGrid.addArrangedSubview(rowStack)
             rowStack.widthAnchor.constraint(equalTo: emptyNoMatchActionsGrid.widthAnchor).isActive = true
+            actionEqualWidthConstraints.append(leftCard.widthAnchor.constraint(equalTo: rightCard.widthAnchor))
         }
+        actionEqualWidthConstraints.append(
+            noMatchActionCards[2].widthAnchor.constraint(equalTo: noMatchActionCards[0].widthAnchor)
+        )
+        NSLayoutConstraint.activate(actionEqualWidthConstraints)
 
         for element in [
             emptyIconBadge,
@@ -402,22 +616,49 @@ extension SearchResultsViewController {
             emptyManageRulesButton,
             emptySyntaxSection,
             emptyRecentSection,
+            emptyVolumesSection,
             emptyNoMatchActionsGrid,
         ] {
             element.translatesAutoresizingMaskIntoConstraints = false
             emptyStateContainer.addArrangedSubview(element)
         }
-        emptyStateContainer.setCustomSpacing(10, after: emptyIconBadge)
-        emptyStateContainer.setCustomSpacing(5, after: emptyTitleLabel)
-        emptyStateContainer.setCustomSpacing(18, after: emptySubtitleLabel)
-        emptyStateContainer.setCustomSpacing(16, after: emptyRuleRow)
-        emptyStateContainer.setCustomSpacing(16, after: emptySyntaxSection)
+        emptyStateContainer.setCustomSpacing(8, after: emptyIconBadge)
+        emptyStateContainer.setCustomSpacing(4, after: emptyTitleLabel)
+        emptyStateContainer.setCustomSpacing(14, after: emptySubtitleLabel)
+        emptyStateContainer.setCustomSpacing(14, after: emptyRuleRow)
+        emptyStateContainer.setCustomSpacing(12, after: emptySyntaxSection)
+        emptyStateContainer.setCustomSpacing(12, after: emptyRecentSection)
 
         let preferredWidth = emptyStateContainer.widthAnchor.constraint(equalToConstant: 560)
         preferredWidth.priority = .defaultHigh
+        let maxWidthConstraint = emptyStateContainer.widthAnchor.constraint(
+            lessThanOrEqualTo: emptyStateScrollView.documentContainer.widthAnchor,
+            constant: -56
+        )
+        maxWidthConstraint.priority = NSLayoutConstraint.Priority(751)
+        let centerYConstraint = emptyStateContainer.centerYAnchor.constraint(
+            equalTo: emptyStateScrollView.documentContainer.centerYAnchor,
+            constant: -24
+        )
+        centerYConstraint.priority = NSLayoutConstraint.Priority(300)
+        let bottomPaddingConstraint = emptyStateContainer.bottomAnchor.constraint(
+            lessThanOrEqualTo: emptyStateScrollView.documentContainer.bottomAnchor,
+            constant: -16
+        )
+        bottomPaddingConstraint.priority = .defaultHigh
+        let topPaddingConstraint = emptyStateContainer.topAnchor.constraint(
+            greaterThanOrEqualTo: emptyStateScrollView.documentContainer.topAnchor,
+            constant: 16
+        )
+        topPaddingConstraint.priority = NSLayoutConstraint.Priority(999)
         let actionsWidth = emptyNoMatchActionsGrid.widthAnchor.constraint(equalToConstant: 560)
         actionsWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
+            emptyStateContainer.centerXAnchor.constraint(equalTo: emptyStateScrollView.documentContainer.centerXAnchor),
+            centerYConstraint,
+            topPaddingConstraint,
+            bottomPaddingConstraint,
+            maxWidthConstraint,
             preferredWidth,
             emptyTitleLabel.widthAnchor.constraint(equalTo: emptyStateContainer.widthAnchor),
             emptySubtitleLabel.widthAnchor.constraint(equalTo: emptyStateContainer.widthAnchor),
@@ -428,6 +669,10 @@ extension SearchResultsViewController {
             emptyRecentDivider.widthAnchor.constraint(equalTo: emptyRecentSection.widthAnchor),
             emptyRecentHeaderRow.widthAnchor.constraint(equalTo: emptyRecentSection.widthAnchor),
             emptyRecentChipsContainer.widthAnchor.constraint(equalTo: emptyRecentSection.widthAnchor),
+            emptyVolumesSection.widthAnchor.constraint(equalTo: emptyStateContainer.widthAnchor),
+            emptyVolumesDivider.widthAnchor.constraint(equalTo: emptyVolumesSection.widthAnchor),
+            emptyVolumesHeaderRow.widthAnchor.constraint(equalTo: emptyVolumesSection.widthAnchor),
+            emptyVolumesChipsContainer.widthAnchor.constraint(equalTo: emptyVolumesSection.widthAnchor),
             actionsWidth,
             emptyNoMatchActionsGrid.widthAnchor.constraint(lessThanOrEqualTo: emptyStateContainer.widthAnchor),
         ])
@@ -444,6 +689,18 @@ extension SearchResultsViewController {
             ]
         )
         emptyClearRecentButton.setAccessibilityLabel(title)
+    }
+
+    func updateManageVolumesButtonTitle() {
+        let title = L("search.empty.idle.manageVolumes")
+        emptyManageVolumesButton.attributedTitle = NSAttributedString(
+            string: title + " ",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        emptyManageVolumesButton.setAccessibilityLabel(title)
     }
 
     @objc func manageIndexRulesClicked() {

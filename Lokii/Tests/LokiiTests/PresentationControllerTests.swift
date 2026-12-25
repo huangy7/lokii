@@ -33,6 +33,10 @@ final class PresentationControllerTests: XCTestCase {
             applied.append(state)
             handoff = state
         }
+
+        func releaseIdleBuffers() {
+            log.append("releaseIdleBuffers")
+        }
     }
 
     private var standard: FakeSurface!
@@ -347,5 +351,18 @@ final class PresentationControllerTests: XCTestCase {
         // 已在前台再按一次快捷键则收起
         controller.toggle(source: .hotkey)
         XCTAssertEqual(floating.log, ["present", "present", "dismiss"])
+    }
+
+    func testSwitchModeReleasesInactiveSurfaceBuffers() {
+        let controller = makeController()
+        store.currentMode = .standardWindow
+        controller.presentInitial()
+        controller.switchMode(
+            to: .floatingBar,
+            handoff: SearchHandoffState(query: "report", mode: .auto, caseSensitivity: .auto)
+        )
+        XCTAssertTrue(standard.log.contains("dismiss"))
+        XCTAssertTrue(standard.log.contains("releaseIdleBuffers"))
+        XCTAssertEqual(floating.applied.last?.query, "report")
     }
 }

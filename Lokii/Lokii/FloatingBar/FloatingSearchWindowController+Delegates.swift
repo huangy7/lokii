@@ -149,7 +149,7 @@ extension FloatingSearchWindowController: NSTableViewDataSource, NSTableViewDele
                 return created
             }()
 
-        cell.configure(result: result, icon: icon, isOffline: offline)
+        cell.configure(result: result, icon: icon, isOffline: offline, volumeKind: volumeKind(for: result))
         cell.setRowSelected(tableView.selectedRow == row)
         loadCustomBundleIconIfNeeded(for: result, isOffline: offline, into: cell)
         return cell

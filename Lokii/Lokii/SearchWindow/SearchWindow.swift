@@ -80,6 +80,11 @@ final class SearchWindow: NSWindowController {
     var onFindLargeFilesInDirectory: ((String) -> Void)?
     /// 淡出隐藏动画世代令牌：快速重新唤起时递增，取消尚未落地的旧淡出回调防止误收起。
     var hideAnimationToken: UInt64 = 0
+    /// 视窗隐藏空闲超过阈值后回收结果缓冲，重新唤起时按需补搜恢复。
+    static var idleBufferTrimDelay: TimeInterval = 300
+    private var idleTrimWorkItem: DispatchWorkItem?
+    private(set) var didTrimResultsWhileHidden = false
+    private var unindexedVolumeMonitor: UnindexedVolumeMonitor?
 
     @objc func togglePin() {
         isPinned.toggle()
@@ -183,9 +188,6 @@ final class SearchWindow: NSWindowController {
             }
             self.filterPopoverController.toggle(relativeTo: self.filterButton)
         }
-        window.onOptionP = { [weak self] in
-            self?.toggleMatchPath()
-        }
         window.onCommandP = { [weak self] in
             self?.togglePin()
         }
@@ -203,6 +205,9 @@ final class SearchWindow: NSWindowController {
         setupNotifications()
         onLanguageChanged()
         updateEmptyState()
+        unindexedVolumeMonitor = UnindexedVolumeMonitor(engine: engine) { [weak self] volumes in
+            self?.searchResultsViewController.updateUnindexedExternalVolumes(volumes)
+        }
 
         searchResultsViewController.onManageIndexRules = { [weak self] in
             let pathHint: String?
@@ -239,6 +244,10 @@ final class SearchWindow: NSWindowController {
                 self?.refreshVolumeBanner(with: statuses)
             }
         refreshVolumeBanner(with: engine.getVolumeStatuses())
+        searchResultsViewController.onSelectVolumeScope = { [weak self] path in
+            let scopedQuery = path.contains(" ") ? "in:\"\(path)\" " : "in:\(path) "
+            self?.applySyntaxExample(scopedQuery)
+        }
         searchResultsViewController.onSelectSyntaxExample = { [weak self] example in
             self?.applySyntaxExample(example)
         }
@@ -359,6 +368,7 @@ final class SearchWindow: NSWindowController {
             dismissals: bannerDismissals
         )
         searchResultsViewController.updateVolumeBanner(state: bannerState)
+        searchResultsViewController.updateTrackedVolumeStatuses(statuses)
 
         // 卷扫描进度与本地重建同在底栏右侧呈现，顶部提示条只留给需要用户决定的事
         let syncing = VolumeScanProgress.syncingVolumes(in: statuses)
@@ -411,8 +421,14 @@ final class SearchWindow: NSWindowController {
         }
         
         super.showWindow(sender)
+        idleTrimWorkItem?.cancel()
+        idleTrimWorkItem = nil
         syncRecentSearchesUI()
-        if needsSearchRefreshOnShow {
+        if didTrimResultsWhileHidden {
+            didTrimResultsWhileHidden = false
+            needsSearchRefreshOnShow = false
+            refreshCurrentResults()
+        } else if needsSearchRefreshOnShow {
             needsSearchRefreshOnShow = false
             if let query = searchField?.stringValue,
                !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -501,6 +517,7 @@ final class SearchWindow: NSWindowController {
             window.alphaValue = 1.0
             window.contentView?.layer?.transform = CATransform3DIdentity
             onDidHide?()
+            scheduleIdleBufferTrim()
             return
         }
 
@@ -515,7 +532,27 @@ final class SearchWindow: NSWindowController {
             self.window?.alphaValue = 1.0
             self.window?.contentView?.layer?.transform = CATransform3DIdentity
             self.onDidHide?()
+            self.scheduleIdleBufferTrim()
         })
+    }
+
+    private func scheduleIdleBufferTrim() {
+        idleTrimWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.releaseIdleBuffers()
+        }
+        idleTrimWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleBufferTrimDelay, execute: work)
+    }
+
+    /// 隐藏态空闲后释放结果数组，保留搜索框关键词以便下次唤起时无缝补搜。
+    func releaseIdleBuffers() {
+        idleTrimWorkItem?.cancel()
+        idleTrimWorkItem = nil
+        guard window?.isVisible != true, !splitViewController.rawResults.isEmpty else { return }
+        splitViewController.updateSearchResults(rawResults: [], tree: nil, deferTreeBuild: true)
+        didTrimResultsWhileHidden = true
+        MemoryReclaimer.reclaimProcessMemory()
     }
 
     @objc func hideWindowWithAnimation() {

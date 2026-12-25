@@ -1854,4 +1854,196 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertTrue(controller.previewPanel(nil, handle: down))
         XCTAssertEqual(controller.tableView.selectedRowIndexes.count, 1)
     }
+
+    func testUnindexedVolumeFilterAndDynamicEmptyStateCard() {
+        let mounted = [
+            MountedVolumeEntry(path: "/Volumes/Installer", displayName: "Installer", kind: "local_external", isDiskImage: true),
+            MountedVolumeEntry(path: "/Volumes/IndexedSSD", displayName: "IndexedSSD", kind: "local_external", isDiskImage: false),
+            MountedVolumeEntry(path: "/Volumes/BackupHDD", displayName: "BackupHDD", kind: "local_external", isDiskImage: false),
+            MountedVolumeEntry(path: "/Volumes/OfficeNAS", displayName: "OfficeNAS", kind: "network", isDiskImage: false),
+        ]
+        let unindexed = UnindexedVolumeMonitor.filterUnindexedVolumes(
+            mounted: mounted,
+            configuredIndexPaths: ["/volumes/indexedssd"],
+            trackedVolumePaths: []
+        )
+        XCTAssertEqual(unindexed.map(\.displayName), ["BackupHDD", "OfficeNAS"])
+
+        let controller = SearchResultsViewController()
+        _ = controller.view
+        XCTAssertEqual(controller.noMatchActionCards.count, 4)
+
+        // 1 个未索引卷
+        controller.updateUnindexedExternalVolumes([unindexed[0]])
+        XCTAssertEqual(
+            controller.noMatchActionCards[3].overrideTitle,
+            L("search.empty.action.enableExternalVolumes.title")
+        )
+        XCTAssertEqual(
+            controller.noMatchActionCards[3].overrideSubtitle,
+            String(format: L("search.empty.action.enableExternalVolumes.single"), "BackupHDD")
+        )
+
+        // 多个未索引卷
+        controller.updateUnindexedExternalVolumes(unindexed)
+        XCTAssertEqual(
+            controller.noMatchActionCards[3].overrideSubtitle,
+            String(format: L("search.empty.action.enableExternalVolumes.multiple"), "BackupHDD", 1)
+        )
+
+        // 无未索引卷：恢复默认文案
+        controller.updateUnindexedExternalVolumes([])
+        XCTAssertNil(controller.noMatchActionCards[3].overrideTitle)
+        XCTAssertNil(controller.noMatchActionCards[3].overrideSubtitle)
+    }
+
+    func testNoMatchActionCardsAreEqualWidthAndIdleVolumeChipsSection() {
+        let controller = SearchResultsViewController()
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
+        controller.view.frame = host.bounds
+        host.addSubview(controller.view)
+
+        // 1. 无结果页 2×2 卡片在含长副标题（开启匹配完整路径 / 开启外置卷索引）时必须严格等宽
+        controller.emptyState = .noMatches
+        controller.updateUnindexedExternalVolumes([
+            MountedVolumeEntry(
+                path: "/Volumes/SynologyNAS",
+                displayName: "SynologyNAS",
+                kind: "network",
+                isDiskImage: false
+            ),
+        ])
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(controller.noMatchActionCards.count, 4)
+        let baseWidth = controller.noMatchActionCards[0].frame.width
+        XCTAssertGreaterThan(baseWidth, 200)
+        for card in controller.noMatchActionCards {
+            XCTAssertEqual(card.frame.width, baseWidth, accuracy: 1.0)
+        }
+
+        // 2. 首页无外置卷时隐藏「外置卷」分区
+        controller.emptyState = .idleEmpty
+        controller.updateUnindexedExternalVolumes([])
+        controller.updateTrackedVolumeStatuses([])
+        XCTAssertTrue(controller.emptyVolumesSection.isHidden)
+
+        // 3. 注入在线外置盘、离线卷、已消失无缓存卷与未索引网络卷（含重复挂载卷与 DMG）
+        let tracked = [
+            FfiVolumeStatus(
+                volumeId: "ssd-1",
+                configuredPath: "/Volumes/LokiiMockSSD",
+                activePath: "/Volumes/LokiiMockSSD",
+                displayName: "LokiiMockSSD",
+                kind: "local_external",
+                state: .online,
+                entryCount: 12,
+                lastSyncAt: 100,
+                isRemounted: false,
+                hasCache: true,
+                confirmReason: nil,
+                scannedCount: 0,
+                supportsPersistentJournal: true,
+                updateMode: .live,
+                networkLiveWatchState: .disabled
+            ),
+            FfiVolumeStatus(
+                volumeId: "hdd-1",
+                configuredPath: "/Volumes/BackupHDD",
+                activePath: nil,
+                displayName: "BackupHDD",
+                kind: "local_external",
+                state: .offline,
+                entryCount: 420,
+                lastSyncAt: 90,
+                isRemounted: false,
+                hasCache: true,
+                confirmReason: nil,
+                scannedCount: 0,
+                supportsPersistentJournal: true,
+                updateMode: .live,
+                networkLiveWatchState: .disabled
+            ),
+            FfiVolumeStatus(
+                volumeId: "gone-1",
+                configuredPath: "/Volumes/GhostDisk",
+                activePath: nil,
+                displayName: "GhostDisk",
+                kind: "local_external",
+                state: .missing,
+                entryCount: 0,
+                lastSyncAt: nil,
+                isRemounted: false,
+                hasCache: false,
+                confirmReason: nil,
+                scannedCount: 0,
+                supportsPersistentJournal: false,
+                updateMode: .manual(reason: .noEventJournal, explicit: false),
+                networkLiveWatchState: .disabled
+            ),
+        ]
+        let mounted = [
+            MountedVolumeEntry(path: "/Volumes/LokiiMockSSD", displayName: "LokiiMockSSD", kind: "local_external", isDiskImage: false),
+            MountedVolumeEntry(path: "/Volumes/Installer", displayName: "Installer", kind: "local_external", isDiskImage: true),
+            MountedVolumeEntry(path: "/Volumes/SynologyNAS", displayName: "SynologyNAS", kind: "network", isDiskImage: false),
+        ]
+
+        controller.updateTrackedVolumeStatuses(tracked)
+        controller.updateUnindexedExternalVolumes(mounted)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(controller.emptyVolumesSection.isHidden)
+        XCTAssertEqual(
+            controller.idleVolumeChips.map(\.item.displayName),
+            ["LokiiMockSSD", "BackupHDD", "SynologyNAS"]
+        )
+        XCTAssertEqual(
+            controller.idleVolumeChips.map(\.item.status),
+            [.online(entryCount: 12), .offline(entryCount: 420), .unindexed]
+        )
+
+        // 4. 点击已索引卷触发限定卷搜索，点击未索引卷触发管理索引设置
+        var scopedPaths: [String] = []
+        var manageCalls = 0
+        controller.onSelectVolumeScope = { scopedPaths.append($0) }
+        controller.onManageIndexRules = { manageCalls += 1 }
+
+        controller.idleVolumeChips[0].simulateClick()
+        controller.idleVolumeChips[1].simulateClick()
+        controller.idleVolumeChips[2].simulateClick()
+        XCTAssertEqual(scopedPaths, ["/Volumes/LokiiMockSSD", "/Volumes/BackupHDD"])
+        XCTAssertEqual(manageCalls, 1)
+
+        // 5. 切回无结果态时自动隐藏首页「外置卷」分区
+        controller.emptyState = .noMatches
+        XCTAssertTrue(controller.emptyVolumesSection.isHidden)
+
+        // 6. 小窗口高度下空态首页严格裁剪在滚动容器内并支持纵向滚动，不顶穿顶部也不压住底栏；最近搜索胶囊收敛为单行
+        controller.emptyState = .idleEmpty
+        controller.updateRecentSearches(["cwbb", "企业", "kfg", "outline", "strongswan-config-20261224.md"])
+        host.frame = NSRect(x: 0, y: 0, width: 760, height: 360)
+        controller.view.frame = host.bounds
+        host.layoutSubtreeIfNeeded()
+        controller.emptyStateScrollView.syncDocumentFrame()
+        XCTAssertEqual(controller.emptyRecentChipsContainer.intrinsicContentSize.height, 28, accuracy: 0.5)
+        XCTAssertTrue(controller.recentSearchChips.contains(where: \.isHidden))
+        XCTAssertEqual(controller.emptyStateScrollView.frame.minY, controller.tableScrollView.frame.minY, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(controller.emptyStateScrollView.frame.minY, controller.bottomBar.frame.maxY - 0.5)
+        XCTAssertLessThanOrEqual(controller.emptyStateScrollView.frame.maxY, host.bounds.maxY + 0.5)
+        XCTAssertGreaterThanOrEqual(controller.emptyStateContainer.frame.minY, 15.5)
+        XCTAssertGreaterThan(
+            controller.emptyStateScrollView.documentContainer.frame.height,
+            controller.emptyStateScrollView.contentView.bounds.height
+        )
+
+        // 拉大窗口后恢复居中且无需滚动
+        host.frame = NSRect(x: 0, y: 0, width: 960, height: 720)
+        controller.view.frame = host.bounds
+        host.layoutSubtreeIfNeeded()
+        controller.emptyStateScrollView.syncDocumentFrame()
+        XCTAssertEqual(
+            controller.emptyStateScrollView.documentContainer.frame.height,
+            controller.emptyStateScrollView.contentView.bounds.height,
+            accuracy: 0.5
+        )
+    }
 }
