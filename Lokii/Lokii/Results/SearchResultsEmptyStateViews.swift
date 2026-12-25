@@ -44,7 +44,7 @@ final class EmptyIconBadgeView: NSView {
         super.updateLayer()
         guard let layer else { return }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerRadius = 24
+        layer.cornerRadius = 22
         layer.borderWidth = 1.0
         layer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.065 : 0.042).cgColor
         layer.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.065).cgColor
@@ -62,12 +62,12 @@ final class EmptyIconBadgeView: NSView {
         addSubview(imageView)
 
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 48),
-            heightAnchor.constraint(equalToConstant: 48),
+            widthAnchor.constraint(equalToConstant: 44),
+            heightAnchor.constraint(equalToConstant: 44),
             imageView.centerXAnchor.constraint(equalTo: centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            imageView.widthAnchor.constraint(equalToConstant: 24),
-            imageView.heightAnchor.constraint(equalToConstant: 24),
+            imageView.widthAnchor.constraint(equalToConstant: 21),
+            imageView.heightAnchor.constraint(equalToConstant: 21),
         ])
     }
 }
@@ -411,11 +411,13 @@ final class RecentSearchChipView: NSView {
     }
 }
 
-/// 纯 AppKit 自动换行流式布局容器，承载最近搜索胶囊在不同窗口宽度下的自然折行
+/// 纯 AppKit 自动换行流式布局容器，承载胶囊在不同窗口宽度下的自然折行（支持 maxLines 限制最大行数并自动隐藏溢出项）
 final class FlowWrapView: NSView {
     var horizontalSpacing: CGFloat = 8
     var verticalSpacing: CGFloat = 8
+    var maxLines: Int? = nil
     private var cachedHeight: CGFloat = 0
+    private var overflowHiddenViews: Set<ObjectIdentifier> = []
 
     override var isFlipped: Bool { true }
 
@@ -430,24 +432,52 @@ final class FlowWrapView: NSView {
 
     func recalculateLayout() {
         let availableWidth = bounds.width > 0 ? bounds.width : 560
+        let liveIds = Set(subviews.map { ObjectIdentifier($0) })
+        overflowHiddenViews.formIntersection(liveIds)
+
         var cursorX: CGFloat = 0
         var cursorY: CGFloat = 0
         var rowHeight: CGFloat = 0
+        var currentLine = 0
+        var reachedLineLimit = false
+        var hasVisibleItem = false
 
-        for subview in subviews where !subview.isHidden {
+        for subview in subviews {
+            let oid = ObjectIdentifier(subview)
+            let isEligible = !subview.isHidden || overflowHiddenViews.contains(oid)
+            guard isEligible else { continue }
+
+            if reachedLineLimit {
+                subview.isHidden = true
+                overflowHiddenViews.insert(oid)
+                continue
+            }
+
             let size = subview.fittingSize
             let clampedWidth = min(size.width, availableWidth)
             if cursorX > 0 && cursorX + clampedWidth > availableWidth {
+                if let maxLines, currentLine + 1 >= maxLines {
+                    reachedLineLimit = true
+                    subview.isHidden = true
+                    overflowHiddenViews.insert(oid)
+                    continue
+                }
+                currentLine += 1
                 cursorX = 0
                 cursorY += rowHeight + verticalSpacing
                 rowHeight = 0
             }
+
+            if overflowHiddenViews.remove(oid) != nil {
+                subview.isHidden = false
+            }
             subview.frame = NSRect(x: cursorX, y: cursorY, width: clampedWidth, height: size.height)
             cursorX += clampedWidth + horizontalSpacing
             rowHeight = max(rowHeight, size.height)
+            hasVisibleItem = true
         }
 
-        let totalHeight = subviews.contains(where: { !$0.isHidden }) ? (cursorY + rowHeight) : 0
+        let totalHeight = hasVisibleItem ? (cursorY + rowHeight) : 0
         if abs(totalHeight - cachedHeight) > 0.5 {
             cachedHeight = totalHeight
             invalidateIntrinsicContentSize()
@@ -462,6 +492,9 @@ final class EmptyActionCardView: NSView {
     let titleKey: String
     let subtitleKey: String
     let disabledSubtitleKey: String?
+    var overrideSymbol: String?
+    var overrideTitle: String?
+    var overrideSubtitle: String?
     var onAction: (() -> Void)?
 
     private let iconWell = NSView()
@@ -619,17 +652,18 @@ final class EmptyActionCardView: NSView {
     }
 
     func refreshContent() {
-        let title = L(titleKey)
+        let title = overrideTitle ?? L(titleKey)
         let activeSubtitleKey = (!isCardEnabled && disabledSubtitleKey != nil) ? disabledSubtitleKey! : subtitleKey
-        let subtitle = L(activeSubtitleKey)
+        let subtitle = overrideSubtitle ?? L(activeSubtitleKey)
         titleLabel.stringValue = title
         subtitleLabel.stringValue = subtitle
 
-        let symbolName = (!isCardEnabled && disabledSymbol != nil) ? disabledSymbol! : normalSymbol
+        let symbolName = overrideSymbol ?? ((!isCardEnabled && disabledSymbol != nil) ? disabledSymbol! : normalSymbol)
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
         iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(config)
 
+        toolTip = "\(title) — \(subtitle)"
         setAccessibilityEnabled(isCardEnabled)
         setAccessibilityLabel("\(title), \(subtitle)")
         needsDisplay = true
@@ -638,6 +672,7 @@ final class EmptyActionCardView: NSView {
     private func setupView() {
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
 
@@ -655,18 +690,25 @@ final class EmptyActionCardView: NSView {
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
+        titleLabel.cell?.wraps = false
+        titleLabel.cell?.isScrollable = false
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         subtitleLabel.font = .systemFont(ofSize: 11, weight: .regular)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.maximumNumberOfLines = 1
+        subtitleLabel.cell?.wraps = false
+        subtitleLabel.cell?.isScrollable = false
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let textStack = NSStackView(views: [titleLabel, subtitleLabel])
         textStack.translatesAutoresizingMaskIntoConstraints = false
         textStack.orientation = .vertical
         textStack.alignment = .leading
         textStack.spacing = 2
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         addSubview(iconWell)
         addSubview(textStack)
@@ -694,6 +736,12 @@ final class StatusFeedbackCapsuleView: NSView {
     let iconContainer = SearchResultsCenterSpinContainerView()
     let iconView = NSImageView()
     var onClick: (() -> Void)?
+    var isInteractive: Bool = true {
+        didSet {
+            guard isInteractive != oldValue else { return }
+            window?.invalidateCursorRects(for: self)
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -718,10 +766,13 @@ final class StatusFeedbackCapsuleView: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
+        if isInteractive {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isInteractive else { return }
         onClick?()
     }
 
@@ -822,6 +873,390 @@ extension CALayer {
         anim.timingFunction = CAMediaTimingFunction(name: .linear)
         anim.isRemovedOnCompletion = false
         add(anim, forKey: "spin")
+    }
+}
+
+/// 首页外置卷胶囊状态模型
+enum IdleVolumeChipStatus: Equatable {
+    case online(entryCount: UInt64)
+    case syncing(scannedCount: UInt64)
+    case offline(entryCount: UInt64)
+    case needsConfirmation
+    case unindexed
+
+    var sortPriority: Int {
+        switch self {
+        case .online, .syncing, .needsConfirmation:
+            return 0
+        case .offline:
+            return 1
+        case .unindexed:
+            return 2
+        }
+    }
+
+    var shortStatusText: String? {
+        switch self {
+        case .online:
+            return nil
+        case .syncing:
+            return L("search.empty.idle.volumes.syncing")
+        case .offline:
+            return L("search.empty.idle.volumes.offline")
+        case .needsConfirmation:
+            return L("search.empty.idle.volumes.needsConfirm")
+        case .unindexed:
+            return L("search.empty.idle.volumes.unindexed")
+        }
+    }
+}
+
+/// 首页外置卷胶囊数据项
+struct IdleVolumeChipItem: Equatable {
+    let id: String
+    let displayName: String
+    let targetPath: String
+    let kind: String
+    let status: IdleVolumeChipStatus
+}
+
+/// 首页（空搜索态）外置卷轻量状态胶囊：沿用「最近搜索」胶囊视觉语言，展示在线/同步/离线/待确认/未索引态
+final class IdleVolumeChipView: NSView {
+    let item: IdleVolumeChipItem
+    var onClick: ((IdleVolumeChipItem) -> Void)?
+
+    private let dotView = NSView()
+    private let plusIconView = NSImageView()
+    private let driveIconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "")
+
+    private var isHovered = false {
+        didSet { needsDisplay = true }
+    }
+    private var isPressed = false {
+        didSet { needsDisplay = true }
+    }
+
+    private var isUnindexed: Bool {
+        if case .unindexed = item.status { return true }
+        return false
+    }
+
+    private var isOffline: Bool {
+        if case .offline = item.status { return true }
+        return false
+    }
+
+    init(item: IdleVolumeChipItem) {
+        self.item = item
+        super.init(frame: .zero)
+        setupView()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        guard let layer else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        layer.cornerRadius = 8
+        layer.borderWidth = 1.0
+        alphaValue = isOffline ? 0.72 : 1.0
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if isDark {
+                let bgAlpha: CGFloat = isPressed ? 0.12 : (isHovered ? 0.085 : 0.048)
+                layer.backgroundColor = NSColor.white.withAlphaComponent(bgAlpha).cgColor
+                if isHovered {
+                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.48).cgColor
+                } else if isUnindexed {
+                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.32).cgColor
+                } else {
+                    layer.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+                }
+            } else {
+                if isPressed {
+                    layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
+                } else if isHovered {
+                    layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.04).cgColor
+                } else {
+                    layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
+                }
+                if isHovered {
+                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                } else if isUnindexed {
+                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.32).cgColor
+                } else {
+                    layer.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+                }
+            }
+
+            dotView.layer?.cornerRadius = 3
+            switch item.status {
+            case .online:
+                dotView.layer?.backgroundColor = NSColor.systemGreen.cgColor
+            case .syncing:
+                dotView.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            case .needsConfirmation:
+                dotView.layer?.backgroundColor = NSColor.systemOrange.cgColor
+            case .offline:
+                dotView.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+            case .unindexed:
+                break
+            }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let location = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(location) else { return }
+        isPressed = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
+        isPressed = false
+        guard wasPressed else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        if bounds.contains(location) {
+            onClick?(item)
+        }
+    }
+
+    func simulateClick() {
+        onClick?(item)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?(item)
+        return true
+    }
+
+    private func formattedCount(_ count: UInt64) -> String {
+        NumberFormatter.localizedString(from: NSNumber(value: count), number: .decimal)
+    }
+
+    private func resolvedToolTip() -> String {
+        switch item.status {
+        case .online(let count):
+            return String(format: L("search.empty.idle.volumes.tip.online"), item.targetPath, formattedCount(count))
+        case .offline(let count):
+            return String(format: L("search.empty.idle.volumes.tip.offline"), item.targetPath, formattedCount(count))
+        case .syncing(let scanned):
+            return String(format: L("search.empty.idle.volumes.tip.syncing"), item.targetPath, formattedCount(scanned))
+        case .needsConfirmation:
+            return String(format: L("search.empty.idle.volumes.tip.needsConfirm"), item.targetPath)
+        case .unindexed:
+            return String(format: L("search.empty.idle.volumes.tip.unindexed"), item.targetPath)
+        }
+    }
+
+    private func setupView() {
+        wantsLayer = true
+        // 由 FlowWrapView 直接基于 frame 自动折行排布
+        translatesAutoresizingMaskIntoConstraints = true
+        let tip = resolvedToolTip()
+        toolTip = tip
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(
+            item.status.shortStatusText.map { "\(item.displayName), \($0)" } ?? item.displayName
+        )
+
+        let indicatorView: NSView
+        if isUnindexed {
+            let plusConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            plusIconView.translatesAutoresizingMaskIntoConstraints = false
+            plusIconView.image = NSImage(systemSymbolName: "plus.circle", accessibilityDescription: nil)?
+                .withSymbolConfiguration(plusConfig)
+            plusIconView.contentTintColor = .controlAccentColor
+            plusIconView.setAccessibilityElement(false)
+            indicatorView = plusIconView
+        } else {
+            dotView.wantsLayer = true
+            dotView.translatesAutoresizingMaskIntoConstraints = false
+            dotView.setAccessibilityElement(false)
+            indicatorView = dotView
+        }
+
+        let symbolName = item.kind == "network"
+            ? "externaldrive.connected.to.line.below"
+            : "externaldrive"
+        let driveConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+        driveIconView.translatesAutoresizingMaskIntoConstraints = false
+        driveIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(driveConfig)
+        driveIconView.contentTintColor = isUnindexed ? .controlAccentColor : .secondaryLabelColor
+        driveIconView.setAccessibilityElement(false)
+
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.stringValue = item.displayName
+        nameLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        nameLabel.textColor = .labelColor
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.maximumNumberOfLines = 1
+        nameLabel.cell?.wraps = false
+        nameLabel.cell?.isScrollable = false
+
+        addSubview(indicatorView)
+        addSubview(driveIconView)
+        addSubview(nameLabel)
+
+        let indicatorSize: CGFloat = isUnindexed ? 11 : 6
+        var constraints: [NSLayoutConstraint] = [
+            indicatorView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            indicatorView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            indicatorView.widthAnchor.constraint(equalToConstant: indicatorSize),
+            indicatorView.heightAnchor.constraint(equalToConstant: indicatorSize),
+
+            driveIconView.leadingAnchor.constraint(equalTo: indicatorView.trailingAnchor, constant: 5),
+            driveIconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            driveIconView.widthAnchor.constraint(equalToConstant: 12),
+            driveIconView.heightAnchor.constraint(equalToConstant: 12),
+
+            nameLabel.leadingAnchor.constraint(equalTo: driveIconView.trailingAnchor, constant: 5),
+            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            nameLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 140),
+        ]
+
+        if let statusText = item.status.shortStatusText, !statusText.isEmpty {
+            statusLabel.translatesAutoresizingMaskIntoConstraints = false
+            statusLabel.stringValue = statusText
+            statusLabel.font = .systemFont(ofSize: 11, weight: .regular)
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.lineBreakMode = .byTruncatingTail
+            statusLabel.maximumNumberOfLines = 1
+            statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+            addSubview(statusLabel)
+            constraints.append(contentsOf: [
+                statusLabel.leadingAnchor.constraint(equalTo: nameLabel.trailingAnchor, constant: 5),
+                statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+                statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        } else {
+            constraints.append(
+                nameLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
+            )
+        }
+
+        NSLayoutConstraint.activate(constraints)
+    }
+
+    override var fittingSize: NSSize {
+        let indicatorWidth: CGFloat = isUnindexed ? 11 : 6
+        let nameWidth = min(ceil(nameLabel.intrinsicContentSize.width), 140)
+        let statusWidth: CGFloat
+        if item.status.shortStatusText != nil {
+            statusWidth = 5 + ceil(statusLabel.intrinsicContentSize.width)
+        } else {
+            statusWidth = 0
+        }
+        return NSSize(width: 10 + indicatorWidth + 5 + 12 + 5 + nameWidth + statusWidth + 10, height: 28)
+    }
+}
+
+/// 顶左坐标系的空态滚动文档容器：确保内容高度超出视口时从顶部向下自然排布并支持纵向滚动
+final class FlippedEmptyStateDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 透明无边框空态滚动容器：大窗口下内容垂直居中且无滚动条，小窗口下严格裁剪在正文区内平滑滚动，永不侵入顶部搜索栏与底栏
+final class EmptyStateScrollView: NSScrollView {
+    let documentContainer = FlippedEmptyStateDocumentView()
+    weak var contentStackView: NSView?
+    private var isSyncingDocumentFrame = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupView()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupView()
+    }
+
+    private func setupView() {
+        translatesAutoresizingMaskIntoConstraints = false
+        drawsBackground = false
+        borderType = .noBorder
+        hasVerticalScroller = true
+        hasHorizontalScroller = false
+        autohidesScrollers = true
+        scrollerStyle = .overlay
+        automaticallyAdjustsContentInsets = false
+        contentInsets = NSEdgeInsetsZero
+
+        documentContainer.translatesAutoresizingMaskIntoConstraints = true
+        documentContainer.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+        documentView = documentContainer
+    }
+
+    override func layout() {
+        super.layout()
+        syncDocumentFrame()
+    }
+
+    func syncDocumentFrame() {
+        guard !isSyncingDocumentFrame else { return }
+        let viewport = contentView.bounds.size
+        guard viewport.width > 0, viewport.height > 0 else { return }
+
+        isSyncingDocumentFrame = true
+        defer { isSyncingDocumentFrame = false }
+
+        if abs(documentContainer.frame.width - viewport.width) > 0.5 {
+            documentContainer.frame.size.width = viewport.width
+        }
+        documentContainer.layoutSubtreeIfNeeded()
+
+        let measuredHeight = contentStackView.map { ceil($0.fittingSize.height) } ?? 0
+        let contentHeight = measuredHeight > 0 ? (measuredHeight + 32) : 0
+        let targetHeight = max(viewport.height, contentHeight)
+
+        if abs(documentContainer.frame.width - viewport.width) > 0.5
+            || abs(documentContainer.frame.height - targetHeight) > 0.5 {
+            documentContainer.frame = NSRect(x: 0, y: 0, width: viewport.width, height: targetHeight)
+            documentContainer.layoutSubtreeIfNeeded()
+        }
+
+        if contentHeight <= viewport.height + 0.5 && contentView.bounds.origin != .zero {
+            contentView.scroll(to: .zero)
+            reflectScrolledClipView(contentView)
+        }
     }
 }
 

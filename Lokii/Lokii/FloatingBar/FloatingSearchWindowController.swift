@@ -26,6 +26,9 @@ final class FloatingSearchWindowController: NSWindowController {
     var isApplyingProgrammaticFrame = false
 
     var hideAnimationToken: UInt64 = 0
+    /// 悬浮条隐藏空闲超过阈值后清空结果缓冲，重新唤起时按需补搜。
+    static var idleBufferTrimDelay: TimeInterval = 300
+    private var idleTrimWorkItem: DispatchWorkItem?
     var temporaryStatusWorkItem: DispatchWorkItem?
     var isLiveScrolling = false
     var isSnappingScroll = false
@@ -98,9 +101,6 @@ final class FloatingSearchWindowController: NSWindowController {
         panel.onOptionF = { [weak self] in
             self?.toggleFilterBar()
         }
-        panel.onOptionP = { [weak self] in
-            self?.toggleMatchPath()
-        }
         panel.onCommandF = { [weak self] in self?.focusSearchField() }
         panel.onCommandReturn = { [weak self] in self?.revealSelectedAndDismiss() }
         panel.onCommandShiftC = { [weak self] in self?.copySelectedPathAndDismiss() }
@@ -130,6 +130,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     deinit {
         session.invalidate()
+        idleTrimWorkItem?.cancel()
         temporaryStatusWorkItem?.cancel()
         scrollSnapWorkItem?.cancel()
         volumeStatusCancellable?.cancel()
@@ -181,6 +182,8 @@ final class FloatingSearchWindowController: NSWindowController {
         }
 
         super.showWindow(nil)
+        idleTrimWorkItem?.cancel()
+        idleTrimWorkItem = nil
         if needsSearchRefreshOnShow {
             needsSearchRefreshOnShow = false
             let query = searchField.stringValue
@@ -234,6 +237,7 @@ final class FloatingSearchWindowController: NSWindowController {
             panel.orderOut(nil)
             panel.alphaValue = 1.0
             contentContainer.layer?.transform = CATransform3DIdentity
+            scheduleIdleBufferTrim()
             return
         }
 
@@ -246,7 +250,27 @@ final class FloatingSearchWindowController: NSWindowController {
             self.window?.orderOut(nil)
             self.window?.alphaValue = 1.0
             self.contentContainer.layer?.transform = CATransform3DIdentity
+            self.scheduleIdleBufferTrim()
         })
+    }
+
+    private func scheduleIdleBufferTrim() {
+        idleTrimWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.releaseIdleBuffers()
+        }
+        idleTrimWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleBufferTrimDelay, execute: work)
+    }
+
+    func releaseIdleBuffers() {
+        idleTrimWorkItem?.cancel()
+        idleTrimWorkItem = nil
+        guard window?.isVisible != true, !results.isEmpty else { return }
+        results = []
+        tableView.reloadData()
+        needsSearchRefreshOnShow = !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        MemoryReclaimer.reclaimProcessMemory()
     }
 
     /// 清除已记忆的悬浮搜索条坐标，若当前可见则平滑复位至屏幕中上位置

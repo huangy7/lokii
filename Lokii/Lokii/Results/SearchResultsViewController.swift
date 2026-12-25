@@ -315,11 +315,13 @@ final class SearchResultsViewController: NSViewController {
     var onSelectRecentSearch: ((String) -> Void)?
     var onRemoveRecentSearch: ((String) -> Void)?
     var onClearRecentSearches: (() -> Void)?
+    var onSelectVolumeScope: ((String) -> Void)?
     var onFocusSearchField: (() -> Void)?
     var onEnableMatchPath: (() -> Void)?
     var onEnableFuzzyMode: (() -> Void)?
     var onOpenFilterPopover: (() -> Void)?
 
+    let emptyStateScrollView = EmptyStateScrollView()
     let emptyStateContainer = NSStackView()
     let emptyIconBadge = EmptyIconBadgeView()
     var emptyIconImageView: NSImageView { emptyIconBadge.imageView }
@@ -345,8 +347,18 @@ final class SearchResultsViewController: NSViewController {
     var recentSearchQueries: [String] = []
     static let maxEmptyStateRecentChips = 5
 
+    let emptyVolumesSection = NSStackView()
+    let emptyVolumesDivider = NSBox()
+    let emptyVolumesHeaderRow = NSStackView()
+    let emptyVolumesTitleLabel = NSTextField(labelWithString: "")
+    let emptyManageVolumesButton = InteractiveHintButton()
+    let emptyVolumesChipsContainer = FlowWrapView()
+    var idleVolumeChips: [IdleVolumeChipView] = []
+    var trackedVolumeStatuses: [FfiVolumeStatus] = []
+
     let emptyNoMatchActionsGrid = NSStackView()
     var noMatchActionCards: [EmptyActionCardView] = []
+    var unindexedExternalVolumes: [MountedVolumeEntry] = []
     var emptyContextQuery: String = ""
     var isFuzzyModeActive: Bool = false
     var isMatchPathModeActive: Bool = false
@@ -361,13 +373,13 @@ final class SearchResultsViewController: NSViewController {
     ]
 
     static let idleSearchSymbolImage = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 22, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
     static let noMatchSymbolImage = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 22, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
     static let excludedSymbolImage = NSImage(systemSymbolName: "folder.badge.minus", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 22, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
     static let indexingSymbolImage = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 22, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
 
     /// 首次结果集是否已写入；建库完成到默认列表返回之间结果仍为空，此时不能把空态当成「未找到匹配项」闪出来
     var hasAppliedResults = false
@@ -453,9 +465,10 @@ final class SearchResultsViewController: NSViewController {
             bottomBar.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
             bottomBar.heightAnchor.constraint(equalToConstant: 28),
 
-            emptyStateContainer.centerXAnchor.constraint(equalTo: tableScrollView.centerXAnchor),
-            emptyStateContainer.centerYAnchor.constraint(equalTo: tableScrollView.centerYAnchor, constant: -12),
-            emptyStateContainer.widthAnchor.constraint(lessThanOrEqualTo: tableScrollView.widthAnchor, constant: -56),
+            emptyStateScrollView.topAnchor.constraint(equalTo: tableScrollView.topAnchor),
+            emptyStateScrollView.leadingAnchor.constraint(equalTo: tableScrollView.leadingAnchor),
+            emptyStateScrollView.trailingAnchor.constraint(equalTo: tableScrollView.trailingAnchor),
+            emptyStateScrollView.bottomAnchor.constraint(equalTo: tableScrollView.bottomAnchor),
         ])
 
         self.view = containerView

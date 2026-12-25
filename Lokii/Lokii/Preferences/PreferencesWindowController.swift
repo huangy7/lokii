@@ -26,6 +26,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     private let engine: SearchEngine
     private var viewModel: PreferencesViewModel?
     private var allowCloseAfterUnsavedPrompt = false
+    var onClosed: (() -> Void)?
 
     init(engine: SearchEngine) {
         self.engine = engine
@@ -54,6 +55,10 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     @objc private func onLanguageChanged() {
@@ -91,6 +96,16 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         }
         
         return false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.contentViewController = nil
+        viewModel = nil
+        let callback = onClosed
+        onClosed = nil
+        DispatchQueue.main.async {
+            callback?()
+        }
     }
 
     private func handleUnsavedIndexChangesIfNeeded(completion: @escaping (Bool) -> Void) {

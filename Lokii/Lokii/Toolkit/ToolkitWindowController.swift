@@ -14,6 +14,7 @@ final class ToolkitWindowController: NSWindowController, NSWindowDelegate {
 
     private let navigationState: ToolkitNavigationState
     private(set) var largeFilesViewModel: LargeFilesViewModel
+    var onClosed: (() -> Void)?
 
     init(
         engine: LargeFilesEngineClient,
@@ -128,5 +129,11 @@ final class ToolkitWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         cancelActiveOperations()
+        window?.contentViewController = nil
+        let callback = onClosed
+        onClosed = nil
+        DispatchQueue.main.async {
+            callback?()
+        }
     }
 }

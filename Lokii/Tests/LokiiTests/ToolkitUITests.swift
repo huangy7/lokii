@@ -552,4 +552,27 @@ final class ToolkitUITests: XCTestCase {
         // 非上下键返回 false
         XCTAssertFalse(coordinator.previewPanel(nil, handle: escape))
     }
+
+    @MainActor
+    func testWindowControllersReleaseContentAndNotifyOnClose() {
+        let toolkit = ToolkitWindowController(engine: MockLargeFilesEngine())
+        var toolkitClosed = false
+        toolkit.onClosed = { toolkitClosed = true }
+        toolkit.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: toolkit.window))
+        XCTAssertNil(toolkit.window?.contentViewController)
+
+        let prefs = PreferencesWindowController(engine: SearchEngine())
+        var prefsClosed = false
+        prefs.onClosed = { prefsClosed = true }
+        prefs.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: prefs.window))
+        XCTAssertNil(prefs.window?.contentViewController)
+
+        let exp = expectation(description: "onClosed callbacks invoked")
+        DispatchQueue.main.async {
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertTrue(toolkitClosed)
+        XCTAssertTrue(prefsClosed)
+    }
 }

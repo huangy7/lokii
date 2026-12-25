@@ -38,13 +38,16 @@ final class FloatingGlassRowView: NSTableRowView {
     }
 }
 
-/// 悬浮搜索条单列双行结果单元格：首行展示 32pt 图标与高亮文件名，次行展示类型、体积、修改时间与目录元数据
+/// 悬浮搜索条单列双行结果单元格：首行展示 32pt 图标与高亮文件名，次行展示类型、体积、修改时间与目录名，非主盘或离线条目在右侧显示轻量卷标胶囊
 final class FloatingSearchResultCellView: NSTableCellView {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("FloatingSearchResultCell")
 
     let iconView = NSImageView()
     let nameLabel = NSTextField(labelWithString: "")
     let pathLabel = NSTextField(labelWithString: "")
+    let volumeBadgeView = NSView()
+    let volumeBadgeIconView = NSImageView()
+    let volumeBadgeLabel = NSTextField(labelWithString: "")
 
     var representedPath: String?
     private(set) var isRowSelected = false
@@ -54,11 +57,14 @@ final class FloatingSearchResultCellView: NSTableCellView {
     private var pathString = ""
     private var pathRanges: [NSRange] = []
     private var isOfflineItem = false
+    private var textContainerTrailingToCell: NSLayoutConstraint?
+    private var textContainerTrailingToBadge: NSLayoutConstraint?
 
     private static let nameFont = NSFont.systemFont(ofSize: 14.5, weight: .regular)
     private static let nameBoldFont = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
     private static let pathFont = NSFont.systemFont(ofSize: 12, weight: .regular)
     private static let pathBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let badgeFont = NSFont.systemFont(ofSize: 11, weight: .medium)
 
     private static var kindDescriptionCache: [String: String] = [:]
     private static let dateFormatter: DateFormatter = {
@@ -104,7 +110,12 @@ final class FloatingSearchResultCellView: NSTableCellView {
         renderText()
     }
 
-    func configure(result: FfiSearchResult, icon: NSImage?, isOffline: Bool) {
+    func configure(
+        result: FfiSearchResult,
+        icon: NSImage?,
+        isOffline: Bool,
+        volumeKind: String? = nil
+    ) {
         representedPath = result.path
         isOfflineItem = isOffline
 
@@ -116,24 +127,60 @@ final class FloatingSearchResultCellView: NSTableCellView {
             byteRanges: result.matchPositions.map { (Int($0.start), Int($0.end)) }
         )
 
-        let (metadataLine, mappedParentRanges) = buildMetadataLine(for: result, isOffline: isOffline)
+        let (metadataLine, mappedParentRanges) = buildMetadataLine(for: result)
         pathString = metadataLine
         pathRanges = SearchHighlightCellView.nsRanges(in: metadataLine, byteRanges: mappedParentRanges)
+
+        let volumeName = Self.resolvedVolumeName(for: result)
+        let shouldShowBadge = (volumeName != nil) || isOffline
+        volumeBadgeView.isHidden = !shouldShowBadge
+        if shouldShowBadge {
+            textContainerTrailingToCell?.isActive = false
+            textContainerTrailingToBadge?.isActive = true
+        } else {
+            textContainerTrailingToBadge?.isActive = false
+            textContainerTrailingToCell?.isActive = true
+        }
+
+        if shouldShowBadge {
+            if isOffline, let volumeName {
+                volumeBadgeLabel.stringValue = "\(L("search.result.offline")) · \(volumeName)"
+            } else if isOffline {
+                volumeBadgeLabel.stringValue = L("search.result.offline")
+            } else if let volumeName {
+                volumeBadgeLabel.stringValue = volumeName
+            }
+            let symbolName = volumeKind == "network"
+                ? "externaldrive.connected.to.line.below"
+                : "externaldrive"
+            let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            volumeBadgeIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(config)
+        } else {
+            volumeBadgeLabel.stringValue = ""
+            volumeBadgeIconView.image = nil
+        }
 
         let alpha: CGFloat = isOffline ? 0.55 : 1.0
         iconView.alphaValue = alpha
         nameLabel.alphaValue = alpha
         pathLabel.alphaValue = alpha
+        volumeBadgeView.alphaValue = isOffline ? 0.95 : 1.0
 
         toolTip = result.path
         renderText()
     }
 
+    static func resolvedVolumeName(for result: FfiSearchResult) -> String? {
+        if let explicit = result.volumeName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        return volumeNameFromVolumesPath(result.path)
+    }
+
     /// 纯内存组装次行紧凑元数据：`类型 · 体积 · 修改时间 · 目录名/高亮路径`
-    private func buildMetadataLine(
-        for result: FfiSearchResult,
-        isOffline: Bool
-    ) -> (String, [(start: Int, end: Int)]) {
+    private func buildMetadataLine(for result: FfiSearchResult) -> (String, [(start: Int, end: Int)]) {
         var prefixParts: [String] = []
 
         if let kind = localizedKindDescription(for: result), !kind.isEmpty {
@@ -176,11 +223,15 @@ final class FloatingSearchResultCellView: NSTableCellView {
             }
         }
 
-        if isOffline {
-            line += line.isEmpty ? L("search.result.offline") : " · \(L("search.result.offline"))"
-        }
-
         return (line, shiftedParentRanges)
+    }
+
+    private static func volumeNameFromVolumesPath(_ path: String) -> String? {
+        guard path.hasPrefix("/Volumes/") else { return nil }
+        let rest = path.dropFirst("/Volumes/".count)
+        guard !rest.isEmpty else { return nil }
+        let name = rest.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true).first
+        return name.map(String.init)
     }
 
     private func localizedKindDescription(for result: FfiSearchResult) -> String? {
@@ -224,6 +275,33 @@ final class FloatingSearchResultCellView: NSTableCellView {
         addSubview(textContainer)
         self.textField = nameLabel
 
+        volumeBadgeView.translatesAutoresizingMaskIntoConstraints = false
+        volumeBadgeView.wantsLayer = true
+        volumeBadgeView.layer?.cornerRadius = 6
+        volumeBadgeView.layer?.cornerCurve = .continuous
+        volumeBadgeView.isHidden = true
+        volumeBadgeView.setContentHuggingPriority(.required, for: .horizontal)
+        volumeBadgeView.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        volumeBadgeIconView.translatesAutoresizingMaskIntoConstraints = false
+        volumeBadgeIconView.imageScaling = .scaleProportionallyDown
+        volumeBadgeIconView.setContentHuggingPriority(.required, for: .horizontal)
+        volumeBadgeIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        configureLabel(volumeBadgeLabel, font: Self.badgeFont, lineBreakMode: .byTruncatingTail)
+        volumeBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        volumeBadgeLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        volumeBadgeView.addSubview(volumeBadgeIconView)
+        volumeBadgeView.addSubview(volumeBadgeLabel)
+        addSubview(volumeBadgeView)
+
+        let trailingToCell = textContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20)
+        let trailingToBadge = textContainer.trailingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: -10)
+        trailingToBadge.isActive = false
+        textContainerTrailingToCell = trailingToCell
+        textContainerTrailingToBadge = trailingToBadge
+
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -231,7 +309,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
             iconView.heightAnchor.constraint(equalToConstant: 32),
 
             textContainer.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-            textContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            trailingToCell,
             textContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             nameLabel.topAnchor.constraint(equalTo: textContainer.topAnchor),
@@ -242,6 +320,20 @@ final class FloatingSearchResultCellView: NSTableCellView {
             pathLabel.leadingAnchor.constraint(equalTo: textContainer.leadingAnchor),
             pathLabel.trailingAnchor.constraint(equalTo: textContainer.trailingAnchor),
             pathLabel.bottomAnchor.constraint(equalTo: textContainer.bottomAnchor),
+
+            volumeBadgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            volumeBadgeView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            volumeBadgeView.heightAnchor.constraint(equalToConstant: 22),
+            volumeBadgeView.widthAnchor.constraint(lessThanOrEqualToConstant: 165),
+
+            volumeBadgeIconView.leadingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: 7),
+            volumeBadgeIconView.centerYAnchor.constraint(equalTo: volumeBadgeView.centerYAnchor),
+            volumeBadgeIconView.widthAnchor.constraint(equalToConstant: 12),
+            volumeBadgeIconView.heightAnchor.constraint(equalToConstant: 12),
+
+            volumeBadgeLabel.leadingAnchor.constraint(equalTo: volumeBadgeIconView.trailingAnchor, constant: 4),
+            volumeBadgeLabel.trailingAnchor.constraint(equalTo: volumeBadgeView.trailingAnchor, constant: -7),
+            volumeBadgeLabel.centerYAnchor.constraint(equalTo: volumeBadgeView.centerYAnchor),
         ])
     }
 
@@ -264,18 +356,30 @@ final class FloatingSearchResultCellView: NSTableCellView {
         let nameHighlightColor: NSColor
         let pathBaseColor: NSColor
         let pathHighlightColor: NSColor
+        let badgeBackgroundColor: NSColor
+        let badgeForegroundColor: NSColor
 
         if isRowSelected {
             nameBaseColor = NSColor.white.withAlphaComponent(0.94)
             nameHighlightColor = .white
             pathBaseColor = NSColor.white.withAlphaComponent(0.80)
             pathHighlightColor = .white
+            badgeBackgroundColor = NSColor.white.withAlphaComponent(0.18)
+            badgeForegroundColor = NSColor.white.withAlphaComponent(0.92)
         } else {
             nameBaseColor = .labelColor
             nameHighlightColor = isDark ? .controlAccentColor : .labelColor
             pathBaseColor = .secondaryLabelColor
             pathHighlightColor = isDark ? .controlAccentColor : .labelColor
+            badgeBackgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.09 : 0.055)
+            badgeForegroundColor = .secondaryLabelColor
         }
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            volumeBadgeView.layer?.backgroundColor = badgeBackgroundColor.cgColor
+        }
+        volumeBadgeIconView.contentTintColor = badgeForegroundColor
+        volumeBadgeLabel.textColor = badgeForegroundColor
 
         applyHighlightedText(
             to: nameLabel,
