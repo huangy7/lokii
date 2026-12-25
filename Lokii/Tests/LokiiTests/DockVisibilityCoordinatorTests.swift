@@ -392,6 +392,7 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
     func testSearchWindowReopenDuringFadeOutRestoresOpacity() throws {
         _ = NSApplication.shared
         let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { false }
         let window = try XCTUnwrap(searchWindow.window)
         defer { window.orderOut(nil) }
 
@@ -418,6 +419,7 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
     func testSearchWindowShowDoesNotScaleContentLayerIndependently() throws {
         _ = NSApplication.shared
         let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { false }
         let window = try XCTUnwrap(searchWindow.window)
         defer { window.orderOut(nil) }
 
@@ -429,6 +431,31 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
 
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         XCTAssertEqual(window.alphaValue, 1.0, accuracy: 0.01)
+    }
+
+    func testSearchWindowRespectsReduceMotionOnShowAndHide() throws {
+        _ = NSApplication.shared
+        let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { true }
+        let window = try XCTUnwrap(searchWindow.window)
+        defer { window.orderOut(nil) }
+
+        var didHideCount = 0
+        searchWindow.onDidHide = {
+            didHideCount += 1
+        }
+
+        searchWindow.showWindow(nil)
+
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.alphaValue, 1.0, accuracy: 0.01)
+        XCTAssertTrue(CATransform3DIsIdentity(window.contentView?.layer?.transform ?? CATransform3DIdentity))
+
+        searchWindow.hideWindow(animated: true)
+
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(window.alphaValue, 1.0, accuracy: 0.01)
+        XCTAssertEqual(didHideCount, 1)
     }
 
     @MainActor

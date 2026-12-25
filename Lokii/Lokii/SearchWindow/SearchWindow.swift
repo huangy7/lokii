@@ -80,6 +80,10 @@ final class SearchWindow: NSWindowController {
     var onFindLargeFilesInDirectory: ((String) -> Void)?
     /// 淡出隐藏动画世代令牌：快速重新唤起时递增，取消尚未落地的旧淡出回调防止误收起。
     var hideAnimationToken: UInt64 = 0
+    /// 读取系统「减弱动态效果」无障碍设置；默认查询 NSWorkspace，单测可覆写以稳定覆盖动画与零动画路径。
+    var shouldReduceMotion: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
     /// 视窗隐藏空闲超过阈值后回收结果缓冲，重新唤起时按需补搜恢复。
     static var idleBufferTrimDelay: TimeInterval = 300
     private var idleTrimWorkItem: DispatchWorkItem?
@@ -416,7 +420,7 @@ final class SearchWindow: NSWindowController {
         hideAnimationToken &+= 1
         let showToken = hideAnimationToken
         let upgradedToRegular = onWillShow?() ?? false
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = shouldReduceMotion()
 
         if window.isMiniaturized {
             window.deminiaturize(nil)
@@ -527,7 +531,7 @@ final class SearchWindow: NSWindowController {
         hideAnimationToken &+= 1
         let hideToken = hideAnimationToken
 
-        guard animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        guard animated && !shouldReduceMotion() else {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0
                 window.animator().alphaValue = 1.0
@@ -983,7 +987,7 @@ final class SearchWindow: NSWindowController {
         guard let window else { return }
         isApplyingProgrammaticFrame = true
         defer { isApplyingProgrammaticFrame = false }
-        let shouldAnimate = animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let shouldAnimate = animate && !shouldReduceMotion()
         window.setFrame(frame, display: display, animate: shouldAnimate)
     }
 
