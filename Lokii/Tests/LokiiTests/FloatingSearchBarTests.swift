@@ -888,4 +888,32 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertFalse(panel.isVisible)
         XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
     }
+
+    func testFloatingSearchResultCellViewRendersLocalizedDisplayNameWithDualHighlights() {
+        let cell = FloatingSearchResultCellView(frame: NSRect(x: 0, y: 0, width: 520, height: 54))
+        let result = TestFixture.searchResult(
+            name: "WeChat.app",
+            path: "/Applications/WeChat.app",
+            extension: "app",
+            isDir: true,
+            matchPositions: [FfiMatchRange(start: 0, end: 2)],
+            displayName: "微信",
+            displayMatchPositions: [FfiMatchRange(start: 0, end: 6)]
+        )
+        cell.configure(result: result, icon: nil, isOffline: false)
+
+        XCTAssertEqual(cell.nameLabel.stringValue, "微信  WeChat.app")
+        XCTAssertEqual(cell.toolTip, "微信 (WeChat.app) · /Applications/WeChat.app")
+
+        let attr = cell.nameLabel.attributedStringValue
+        let primaryFont = attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        let secondaryHitFont = attr.attribute(.font, at: 4, effectiveRange: nil) as? NSFont
+        let secondaryTailFont = attr.attribute(.font, at: 7, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(primaryFont?.pointSize, 14.5)
+        XCTAssertTrue(primaryFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
+        XCTAssertEqual(secondaryHitFont?.pointSize, 12.5)
+        XCTAssertTrue(secondaryHitFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
+        XCTAssertEqual(secondaryTailFont?.pointSize, 12.5)
+        XCTAssertFalse(secondaryTailFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? true)
+    }
 }

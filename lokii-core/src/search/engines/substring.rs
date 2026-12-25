@@ -988,13 +988,13 @@ fn materialize_substring_results(
                 let name_folded = crate::cjk::fold_cow(view.name);
                 find_positions(view.name, name_folded.as_ref(), &kw_refs)
             };
-            AdvancedSearchResult {
-                entry: view.materialize(),
+            AdvancedSearchResult::from_disk_hit(
+                view.materialize(),
                 score,
                 match_positions,
-                parent_match_positions: Vec::new(),
-                search_mode: SearchMode::Substring,
-            }
+                Vec::new(),
+                SearchMode::Substring,
+            )
         })
         .collect();
     (results, ordinals)

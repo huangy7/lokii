@@ -302,13 +302,13 @@ pub(in super::super) fn search_substring_full_path<'a>(
         let parent = split_path(&entry.path).0;
         let (match_positions, parent_match_positions) =
             compute_full_path_highlights(parent, &entry.name, &terms, is_case_sensitive);
-        channel2.push(AdvancedSearchResult {
+        channel2.push(AdvancedSearchResult::from_disk_hit(
             entry,
             score,
             match_positions,
             parent_match_positions,
-            search_mode: SearchMode::Substring,
-        });
+            SearchMode::Substring,
+        ));
     }
 
     merge_channel_results(channel1, channel2, max_results, sort)
@@ -875,13 +875,13 @@ fn search_substring_full_path_many_terms(
         .to_f64();
         let (match_positions, parent_match_positions) =
             compute_full_path_highlights(parent, &entry.name, terms, is_case_sensitive);
-        channel2.push(AdvancedSearchResult {
+        channel2.push(AdvancedSearchResult::from_disk_hit(
             entry,
             score,
             match_positions,
             parent_match_positions,
-            search_mode: SearchMode::Substring,
-        });
+            SearchMode::Substring,
+        ));
     }
     merge_channel_results(channel1, channel2, max_results, sort)
 }

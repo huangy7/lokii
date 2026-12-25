@@ -624,6 +624,31 @@ pub struct AdvancedSearchResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parent_match_positions: Vec<(usize, usize)>,
     pub search_mode: SearchMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display_match_positions: Vec<(usize, usize)>,
+}
+
+impl AdvancedSearchResult {
+    /// 构建仅基于磁盘路径与文件名命中的检索结果，可选展示元数据默认留空。
+    pub(crate) fn from_disk_hit(
+        entry: FileEntry,
+        score: f64,
+        match_positions: Vec<(usize, usize)>,
+        parent_match_positions: Vec<(usize, usize)>,
+        search_mode: SearchMode,
+    ) -> Self {
+        Self {
+            entry,
+            score,
+            match_positions,
+            parent_match_positions,
+            search_mode,
+            display_name: None,
+            display_match_positions: Vec::new(),
+        }
+    }
 }
 
 /// 基于结构化正向词元判断自动检索模式；被引号保护的词元不触发正则、通配符或管道语法。

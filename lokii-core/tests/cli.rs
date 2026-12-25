@@ -63,6 +63,7 @@ fn double_dash_allows_queries_starting_with_dash_and_alfred_gets_match() {
             is_case_sensitive: None,
             offline_indices: vec![],
             hint: None,
+            display_names: Default::default(),
         };
         (&stream).write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).unwrap();
         request
@@ -104,6 +105,7 @@ fn online_only_flag_sends_include_offline_false() {
             is_case_sensitive: Some(false),
             offline_indices: vec![],
             hint: None,
+            display_names: Default::default(),
         };
         (&stream)
             .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
@@ -149,6 +151,7 @@ fn alfred_format_omits_icon_and_prefixes_offline_subtitle_for_offline_indices() 
             is_case_sensitive: Some(false),
             offline_indices: vec![1],
             hint: None,
+            display_names: std::collections::HashMap::from([(0usize, "本地展示".to_string())]),
         };
         (&stream)
             .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
@@ -160,6 +163,7 @@ fn alfred_format_omits_icon_and_prefixes_offline_subtitle_for_offline_indices() 
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let items = json["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["title"], "本地展示 (online.txt)");
     assert_eq!(items[0]["subtitle"], "/Users/me/online.txt");
     assert!(items[0].get("icon").is_some());
     assert_eq!(items[1]["subtitle"], "[Offline] /Volumes/NAS/offline.txt");
@@ -183,6 +187,7 @@ fn empty_results_print_exclusion_hint_to_stderr() {
             is_case_sensitive: None,
             offline_indices: vec![],
             hint: Some("node_modules".into()),
+            display_names: Default::default(),
         };
         (&stream).write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes()).unwrap();
     });
@@ -215,6 +220,7 @@ fn match_path_flags_send_match_path_true_and_expand_descendants_end_to_end() {
                 is_case_sensitive: Some(false),
                 offline_indices: vec![],
                 hint: None,
+                display_names: Default::default(),
             };
             (&stream)
                 .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())

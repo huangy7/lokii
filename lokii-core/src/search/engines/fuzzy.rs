@@ -27,7 +27,7 @@ pub fn search(
 /// 将 `nucleo_matcher` 产出的索引位置转换为原始字符串 `orig` 中的安全 UTF-8 字符簇字节区间。
 /// 纯 ASCII 走零分配直接坐标映射；非 ASCII 外层单次收集 `orig` 与 `norm` 字符簇数组，
 /// 消除循环内重复 `grapheme_indices().collect()` 堆分配。
-fn map_fuzzy_indices_to_orig(
+pub(crate) fn map_fuzzy_indices_to_orig(
     orig: &str,
     norm: &str,
     haystack: Utf32Str<'_>,
@@ -349,13 +349,13 @@ fn search_index_tokens_inner(
                     indices.dedup();
                     map_fuzzy_indices_to_orig(view.name, &name_folded, folded_haystack, &indices)
                 };
-                let result = AdvancedSearchResult {
-                    entry: view.materialize(),
+                let result = AdvancedSearchResult::from_disk_hit(
+                    view.materialize(),
                     score,
-                    match_positions: positions,
-                    parent_match_positions: Vec::new(),
-                    search_mode: SearchMode::Fuzzy,
-                };
+                    positions,
+                    Vec::new(),
+                    SearchMode::Fuzzy,
+                );
                 (result, raw_score)
             })
             .collect()

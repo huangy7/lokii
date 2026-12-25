@@ -1256,9 +1256,9 @@ fn materialize_to_heap_preserves_base_delta_and_raw_paths_with_dir_map() {
     .unwrap();
 
     let materialized = match &mmap.backing {
-        IndexBacking::MmapV7(state) => CompactIndex {
-            backing: IndexBacking::Heap(Box::new(state.materialize_to_heap().unwrap())),
-        },
+        IndexBacking::MmapV7(state) => CompactIndex::with_backing(IndexBacking::Heap(Box::new(
+            state.materialize_to_heap().unwrap(),
+        ))),
         IndexBacking::Heap(_) => panic!("expected MmapV7 backing"),
     };
     materialized.validate().unwrap();

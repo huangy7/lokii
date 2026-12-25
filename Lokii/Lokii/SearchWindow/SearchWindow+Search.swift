@@ -108,7 +108,11 @@ extension SearchWindow {
             // 循环外一次性预归一化卷状态快照；无外部卷且后端已返回空高亮区间时零拷贝直通
             let volumeStatuses = engine.getVolumeStatuses()
             let items: [FfiSearchResult]
-            if volumeStatuses.isEmpty && sorted.allSatisfy({ $0.matchPositions.isEmpty && $0.parentMatchPositions.isEmpty }) {
+            if volumeStatuses.isEmpty && sorted.allSatisfy({
+                $0.matchPositions.isEmpty
+                    && $0.parentMatchPositions.isEmpty
+                    && $0.displayMatchPositions.isEmpty
+            }) {
                 items = sorted
             } else {
                 let matcher = SettingsPathStatusResolver.VolumeStatusMatcher(volumeStatuses: volumeStatuses)
@@ -129,7 +133,9 @@ extension SearchWindow {
                         parentMatchPositions: [],
                         searchMode: item.searchMode,
                         isOffline: offline,
-                        volumeName: resolvedVolumeName
+                        volumeName: resolvedVolumeName,
+                        displayName: item.displayName,
+                        displayMatchPositions: []
                     )
                 }
             }

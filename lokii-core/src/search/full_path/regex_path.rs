@@ -403,13 +403,13 @@ pub(in super::super) fn search_compiled_regex_full_path(
             match_positions = compiled.highlight_spans(&entry.name);
         }
         let name_len = entry.name.len();
-        ch2.push(AdvancedSearchResult {
+        ch2.push(AdvancedSearchResult::from_disk_hit(
             entry,
             score,
-            match_positions: merge_highlight_spans(match_positions, name_len),
-            parent_match_positions: merge_highlight_spans(parent_match_positions, p_disp_len),
-            search_mode: SearchMode::Regex,
-        });
+            merge_highlight_spans(match_positions, name_len),
+            merge_highlight_spans(parent_match_positions, p_disp_len),
+            SearchMode::Regex,
+        ));
     }
     merge_channel_results(channel1, ch2, max_results, sort)
 }
@@ -585,13 +585,13 @@ fn scan_regex_dir_dfs<'a>(
         let parent = split_path(&entry.path).0;
         let match_positions = compiled.highlight_spans(&entry.name);
         let parent_match_positions = compiled.highlight_spans(parent_display(parent));
-        channel2.push(AdvancedSearchResult {
+        channel2.push(AdvancedSearchResult::from_disk_hit(
             entry,
             score,
             match_positions,
             parent_match_positions,
-            search_mode: SearchMode::Regex,
-        });
+            SearchMode::Regex,
+        ));
     }
     merge_channel_results(channel1, channel2, max_results, sort)
 }

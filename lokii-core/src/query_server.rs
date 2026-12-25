@@ -1,6 +1,7 @@
 //! 外部查询通道：本地 Unix socket，一行 JSON 请求 → 一行 JSON 响应。
 //! `lokii` CLI 及 Alfred / Raycast / 快捷指令等第三方脚本都经由此处查询 App 内存中的实时索引。
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -41,6 +42,9 @@ pub struct Response {
     /// 零命中且查询路径命中排除规则时的规则片段，与界面空态提示同源
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// 按结果下标映射的本地化展示名称，供 CLI / Alfred 展示而不破坏既有 `results` 结构
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub display_names: HashMap<usize, String>,
 }
 
 pub fn socket_path() -> PathBuf {
@@ -206,6 +210,35 @@ fn serve_loop(
     }
 }
 
+fn build_search_response<T>(
+    items: Vec<T>,
+    error: Option<String>,
+    is_case_sensitive: bool,
+    mut unpack: impl FnMut(T) -> (search::AdvancedSearchResult, bool),
+) -> Response {
+    let mut results = Vec::with_capacity(items.len());
+    let mut offline_indices = Vec::new();
+    let mut display_names = HashMap::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let (result, is_offline) = unpack(item);
+        if is_offline {
+            offline_indices.push(idx);
+        }
+        if let Some(dn) = result.display_name {
+            display_names.insert(idx, dn);
+        }
+        results.push(result.entry);
+    }
+    Response {
+        results,
+        error,
+        is_case_sensitive: Some(is_case_sensitive),
+        offline_indices,
+        hint: None,
+        display_names,
+    }
+}
+
 fn handle_connection(
     stream: UnixStream,
     store: &IndexStore,
@@ -238,31 +271,21 @@ fn handle_connection(
             let mut response = match coordinator {
                 Some(coord) => {
                     let outcome = coord.search_all(store, &search_request, include_offline);
-                    let mut results = Vec::with_capacity(outcome.results.len());
-                    let mut offline_indices = Vec::new();
-                    for (idx, item) in outcome.results.into_iter().enumerate() {
-                        if item.is_offline {
-                            offline_indices.push(idx);
-                        }
-                        results.push(item.result.entry);
-                    }
-                    Response {
-                        results,
-                        error: outcome.error,
-                        is_case_sensitive: Some(outcome.is_case_sensitive),
-                        offline_indices,
-                        hint: None,
-                    }
+                    build_search_response(
+                        outcome.results,
+                        outcome.error,
+                        outcome.is_case_sensitive,
+                        |item| (item.result, item.is_offline),
+                    )
                 }
                 None => {
                     let outcome = search::search_store(store, &search_request);
-                    Response {
-                        results: outcome.results.into_iter().map(|r| r.entry).collect(),
-                        error: outcome.error,
-                        is_case_sensitive: Some(outcome.is_case_sensitive),
-                        offline_indices: Vec::new(),
-                        hint: None,
-                    }
+                    build_search_response(
+                        outcome.results,
+                        outcome.error,
+                        outcome.is_case_sensitive,
+                        |item| (item, false),
+                    )
                 }
             };
             response.hint =
@@ -275,6 +298,7 @@ fn handle_connection(
             is_case_sensitive: None,
             offline_indices: Vec::new(),
             hint: None,
+            display_names: HashMap::new(),
         },
     };
     let mut out = serde_json::to_vec(&response)?;
@@ -616,5 +640,38 @@ mod tests {
         let created_desc: Request =
             serde_json::from_str(r#"{"q":"movie","sort":"created_desc"}"#).unwrap();
         assert_eq!(created_desc.sort, Some(search::SearchSort::CreatedDesc));
+    }
+
+    #[test]
+    fn populates_display_names_for_localized_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("WeChat.app");
+        let lproj = app_dir.join("Contents/Resources/zh-Hans.lproj");
+        std::fs::create_dir_all(&lproj).unwrap();
+        std::fs::write(
+            lproj.join("InfoPlist.strings"),
+            "\"CFBundleDisplayName\" = \"微信\";\n",
+        )
+        .unwrap();
+
+        let sock_path = dir.path().join("query.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let store = IndexStore::new();
+        store.replace(vec![FileEntry {
+            name: "WeChat.app".to_string(),
+            path: app_dir.to_string_lossy().into_owned(),
+            is_dir: true,
+            size: 0,
+            modified: 1700000000,
+            created_at: 1700000000,
+            extension: "app".to_string(),
+        }]);
+        let config_store = ConfigStore::new(AppConfig::default());
+        std::thread::spawn(move || serve(listener, store, config_store, MAX_CONNECTIONS));
+
+        let resp = query(&sock_path, r#"{"q":"微信"}"#);
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].name, "WeChat.app");
+        assert_eq!(resp.display_names.get(&0).map(String::as_str), Some("微信"));
     }
 }

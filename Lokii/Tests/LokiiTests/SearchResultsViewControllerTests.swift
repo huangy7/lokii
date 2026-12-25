@@ -2049,4 +2049,127 @@ final class SearchResultsViewControllerTests: XCTestCase {
             accuracy: 0.5
         )
     }
+
+    @MainActor
+    func testLocalizedAppDisplayNameAndDualSegmentHighlighting() throws {
+        let controller = SearchResultsViewController()
+        _ = controller.view
+
+        let aliasHit = TestFixture.searchResult(
+            name: "WeChat.app",
+            path: "/Applications/WeChat.app",
+            extension: "app",
+            isDir: true,
+            displayName: "微信",
+            displayMatchPositions: [FfiMatchRange(start: 0, end: 6)]
+        )
+        let diskHit = TestFixture.searchResult(
+            name: "Lark.app",
+            path: "/Applications/Lark.app",
+            extension: "app",
+            isDir: true,
+            matchPositions: [FfiMatchRange(start: 0, end: 4)],
+            displayName: "飞书"
+        )
+        controller.displayResults([aliasHit, diskHit], preserveSelection: false)
+
+        let row0 = try XCTUnwrap(
+            controller.tableView(controller.tableView, viewFor: controller.tableView.tableColumns[0], row: 0)
+                as? SearchNameTableCellView
+        )
+        let tf0 = try XCTUnwrap(row0.textField)
+        XCTAssertEqual(tf0.stringValue, "微信  WeChat.app")
+        XCTAssertEqual(row0.toolTip, "微信 (WeChat.app)")
+
+        let attr0 = tf0.attributedStringValue
+        let boldFont = row0.boldFont
+        let firstFont = attr0.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        let suffixFont = attr0.attribute(.font, at: 4, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(firstFont, boldFont)
+        XCTAssertEqual(suffixFont, row0.regularFont)
+
+        let row1 = try XCTUnwrap(
+            controller.tableView(controller.tableView, viewFor: controller.tableView.tableColumns[0], row: 1)
+                as? SearchNameTableCellView
+        )
+        let tf1 = try XCTUnwrap(row1.textField)
+        XCTAssertEqual(tf1.stringValue, "飞书  Lark.app")
+        let attr1 = tf1.attributedStringValue
+        let leadFont = attr1.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        let diskHitFont = attr1.attribute(.font, at: 4, effectiveRange: nil) as? NSFont
+        let tailExtFont = attr1.attribute(.font, at: 9, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(leadFont, row1.regularFont)
+        XCTAssertEqual(diskHitFont, boldFont)
+        XCTAssertEqual(tailExtFont, row1.regularFont)
+    }
+
+    func testResultTitleFormatterHandlesFastPathUtf8AndDualSegmentOffsets() throws {
+        let regular = NSFont.systemFont(ofSize: 13, weight: .regular)
+        let bold = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let secondaryRegular = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        let secondaryBold = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let style = SearchResultTitleFormatter.RenderStyle(
+            primaryFont: regular,
+            primaryBoldFont: bold,
+            primaryColor: .labelColor,
+            secondaryFont: secondaryRegular,
+            secondaryBoldFont: secondaryBold,
+            secondaryColor: .secondaryLabelColor,
+            highlightColor: .controlAccentColor,
+            paragraphStyle: nil
+        )
+
+        // 单段且无高亮走纯文本快路径
+        let plain = SearchResultTitleFormatter.resolve(
+            diskName: "Notes.txt",
+            diskMatchPositions: [],
+            displayName: nil,
+            displayMatchPositions: []
+        )
+        XCTAssertEqual(plain.primary, "Notes.txt")
+        XCTAssertNil(plain.secondary)
+        XCTAssertNil(SearchResultTitleFormatter.attributedString(for: plain, style: style))
+
+        // CJK UTF-8 字节偏移与双段拼接后次级段高亮偏移
+        let dualPrimaryHit = SearchResultTitleFormatter.resolve(
+            diskName: "WeChat.app",
+            diskMatchPositions: [],
+            displayName: "微信",
+            displayMatchPositions: [FfiMatchRange(start: 0, end: 6)]
+        )
+        let attrPrimary = try XCTUnwrap(SearchResultTitleFormatter.attributedString(for: dualPrimaryHit, style: style))
+        XCTAssertEqual(attrPrimary.string, "微信  WeChat.app")
+        XCTAssertEqual(attrPrimary.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, bold)
+        XCTAssertEqual(attrPrimary.attribute(.font, at: 4, effectiveRange: nil) as? NSFont, secondaryRegular)
+
+        let dualSecondaryHit = SearchResultTitleFormatter.resolve(
+            diskName: "Lark.app",
+            diskMatchPositions: [FfiMatchRange(start: 0, end: 4)],
+            displayName: "飞书",
+            displayMatchPositions: []
+        )
+        let attrSecondary = try XCTUnwrap(SearchResultTitleFormatter.attributedString(for: dualSecondaryHit, style: style))
+        XCTAssertEqual(attrSecondary.string, "飞书  Lark.app")
+        XCTAssertEqual(attrSecondary.attribute(.font, at: 0, effectiveRange: nil) as? NSFont, regular)
+        XCTAssertEqual(attrSecondary.attribute(.font, at: 4, effectiveRange: nil) as? NSFont, secondaryBold)
+        XCTAssertEqual(attrSecondary.attribute(.font, at: 8, effectiveRange: nil) as? NSFont, secondaryRegular)
+
+        // Tooltip 格式（主表无 path / 浮窗含 path）
+        XCTAssertEqual(
+            SearchResultTitleFormatter.toolTip(diskName: "WeChat.app", displayName: "微信"),
+            "微信 (WeChat.app)"
+        )
+        XCTAssertEqual(
+            SearchResultTitleFormatter.toolTip(diskName: "WeChat.app", displayName: "微信", path: "/Applications/WeChat.app"),
+            "微信 (WeChat.app) · /Applications/WeChat.app"
+        )
+        XCTAssertEqual(
+            SearchResultTitleFormatter.toolTip(diskName: "Notes.txt", displayName: nil, path: "/tmp/Notes.txt"),
+            "/tmp/Notes.txt"
+        )
+        XCTAssertEqual(
+            SearchResultTitleFormatter.toolTip(diskName: "Notes.txt", displayName: nil),
+            "Notes.txt"
+        )
+    }
 }

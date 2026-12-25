@@ -18,6 +18,8 @@ pub struct FfiSearchResult {
     pub search_mode: FfiSearchMode,
     pub is_offline: bool,
     pub volume_name: Option<String>,
+    pub display_name: Option<String>,
+    pub display_match_positions: Vec<FfiMatchRange>,
 }
 
 /// A byte range for match highlighting.
@@ -714,6 +716,8 @@ pub(super) fn convert_multi_results(results: Vec<MultiSearchResult>) -> Vec<FfiS
             search_mode: item.result.search_mode.into(),
             is_offline: item.is_offline,
             volume_name: item.volume_name,
+            display_name: item.result.display_name,
+            display_match_positions: convert_ranges(item.result.display_match_positions),
         })
         .collect()
 }

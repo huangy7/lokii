@@ -266,8 +266,8 @@ fn test_dispatch_auto_prefers_substring() {
 
 #[test]
 fn test_advanced_search_result_serializes_camelcase() {
-    let result = AdvancedSearchResult {
-        entry: crate::indexer::FileEntry {
+    let result = AdvancedSearchResult::from_disk_hit(
+        crate::indexer::FileEntry {
             name: "test.rs".to_string(),
             path: "/test.rs".to_string(),
             is_dir: false,
@@ -276,11 +276,11 @@ fn test_advanced_search_result_serializes_camelcase() {
             created_at: 0,
             extension: "rs".to_string(),
         },
-        score: 0.75,
-        match_positions: vec![(0, 4)],
-        parent_match_positions: Vec::new(),
-        search_mode: SearchMode::Substring,
-    };
+        0.75,
+        vec![(0, 4)],
+        Vec::new(),
+        SearchMode::Substring,
+    );
     let json = serde_json::to_string(&result).unwrap();
     assert!(
         json.contains("matchPositions"),

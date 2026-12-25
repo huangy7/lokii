@@ -687,13 +687,13 @@ pub(in super::super) fn search_wildcard_full_path<'a>(
         let match_positions = find_substring_spans(&entry.name, &hl_terms, is_case_sensitive);
         let parent_match_positions =
             find_substring_spans(parent_display(parent), &hl_terms, is_case_sensitive);
-        channel2.push(AdvancedSearchResult {
+        channel2.push(AdvancedSearchResult::from_disk_hit(
             entry,
             score,
             match_positions,
             parent_match_positions,
-            search_mode: SearchMode::Wildcard,
-        });
+            SearchMode::Wildcard,
+        ));
     }
 
     merge_channel_results(channel1, channel2, max_results, sort)

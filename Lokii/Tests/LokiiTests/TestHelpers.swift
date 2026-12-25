@@ -94,7 +94,9 @@ enum TestFixture {
         parentMatchPositions: [FfiMatchRange] = [],
         searchMode: FfiSearchMode = .auto,
         isOffline: Bool = false,
-        volumeName: String? = nil
+        volumeName: String? = nil,
+        displayName: String? = nil,
+        displayMatchPositions: [FfiMatchRange] = []
     ) -> FfiSearchResult {
         FfiSearchResult(
             name: name,
@@ -109,7 +111,9 @@ enum TestFixture {
             parentMatchPositions: parentMatchPositions,
             searchMode: searchMode,
             isOffline: isOffline,
-            volumeName: volumeName
+            volumeName: volumeName,
+            displayName: displayName,
+            displayMatchPositions: displayMatchPositions
         )
     }
 
