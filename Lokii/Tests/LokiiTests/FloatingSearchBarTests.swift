@@ -832,4 +832,28 @@ final class FloatingSearchBarTests: XCTestCase {
 
         XCTAssertFalse(controller.previewPanel(nil, handle: space))
     }
+
+    func testFloatingBarShowDoesNotScaleContentLayerAndRestoresOpacityOnReopen() throws {
+        _ = NSApplication.shared
+        let controller = FloatingSearchWindowController(engine: SearchEngine())
+        let panel = try XCTUnwrap(controller.window)
+        defer { panel.orderOut(nil) }
+
+        controller.showWindow(anchorRect: nil)
+
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertNil(controller.contentContainer.layer?.animation(forKey: "floatingSpringScale"))
+        XCTAssertTrue(CATransform3DIsIdentity(controller.contentContainer.layer?.transform ?? CATransform3DIdentity))
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
+
+        controller.hideWindow(animated: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        controller.showWindow(anchorRect: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.alphaValue, 1.0, accuracy: 0.01)
+    }
 }

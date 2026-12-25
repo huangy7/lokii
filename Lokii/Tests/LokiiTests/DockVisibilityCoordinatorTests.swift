@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 import XCTest
 @testable import LokiiAppLib
 
@@ -412,6 +413,22 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         XCTAssertTrue(window.isVisible)
         XCTAssertEqual(window.alphaValue, 1.0, accuracy: 0.01)
         XCTAssertEqual(didHideCount, 0)
+    }
+
+    func testSearchWindowShowDoesNotScaleContentLayerIndependently() throws {
+        _ = NSApplication.shared
+        let searchWindow = SearchWindow(engine: SearchEngine())
+        let window = try XCTUnwrap(searchWindow.window)
+        defer { window.orderOut(nil) }
+
+        searchWindow.showWindow(nil)
+
+        XCTAssertTrue(window.isVisible)
+        XCTAssertNil(window.contentView?.layer?.animation(forKey: "springScale"))
+        XCTAssertTrue(CATransform3DIsIdentity(window.contentView?.layer?.transform ?? CATransform3DIdentity))
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(window.alphaValue, 1.0, accuracy: 0.01)
     }
 
     @MainActor
