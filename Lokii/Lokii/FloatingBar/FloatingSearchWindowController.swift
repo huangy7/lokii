@@ -175,6 +175,7 @@ final class FloatingSearchWindowController: NSWindowController {
         guard let panel = window as? FloatingSearchPanel else { return }
         hideAnimationToken &+= 1
         let isFirstAppear = !panel.isVisible
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if isFirstAppear {
             let anchorScreen: NSScreen? = anchorRect.flatMap { rect in
@@ -196,16 +197,9 @@ final class FloatingSearchWindowController: NSWindowController {
                 )
                 applyProgrammaticFrame(targetFrame, display: false, animate: false)
             }
-            panel.alphaValue = 0.0
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-               let layer = contentContainer.layer {
-                let center = CGPoint(x: layer.bounds.midX, y: layer.bounds.midY)
-                var transform = CATransform3DIdentity
-                transform = CATransform3DTranslate(transform, center.x, center.y, 0)
-                transform = CATransform3DScale(transform, 0.96, 0.96, 1.0)
-                transform = CATransform3DTranslate(transform, -center.x, -center.y, 0)
-                layer.transform = transform
-            }
+            // 在窗口显现前完成首帧布局定型，避免玻璃外框先定格而内部内容区单独缩放弹跳。
+            panel.layoutIfNeeded()
+            panel.alphaValue = reduceMotion ? 1.0 : 0.0
         }
 
         super.showWindow(nil)
@@ -223,28 +217,22 @@ final class FloatingSearchWindowController: NSWindowController {
         focusSearchField(selectAll: !searchField.stringValue.isEmpty)
         panel.invalidateShadow()
 
-        if isFirstAppear && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if isFirstAppear && !reduceMotion {
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.14
+                ctx.duration = 0.12
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().alphaValue = 1.0
             }, completionHandler: { [weak self] in
                 self?.window?.invalidateShadow()
             })
-            if let layer = contentContainer.layer {
-                let spring = CASpringAnimation(keyPath: "transform")
-                spring.fromValue = layer.transform
-                spring.toValue = CATransform3DIdentity
-                spring.damping = 22
-                spring.stiffness = 340
-                spring.mass = 0.9
-                spring.duration = spring.settlingDuration
-                layer.transform = CATransform3DIdentity
-                layer.add(spring, forKey: "floatingSpringScale")
-            }
         } else {
+            // 窗口可能正处于淡出收起动画中途（isVisible 仍为 true）；用零时长动画覆盖在途的透明度衰减，
+            // 防止旧淡出回调被令牌取消后悬浮条停留在透明态。
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                panel.animator().alphaValue = 1.0
+            }
             panel.alphaValue = 1.0
-            contentContainer.layer?.transform = CATransform3DIdentity
         }
     }
 
@@ -264,9 +252,12 @@ final class FloatingSearchWindowController: NSWindowController {
         let token = hideAnimationToken
 
         guard animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                panel.animator().alphaValue = 1.0
+            }
             panel.orderOut(nil)
             panel.alphaValue = 1.0
-            contentContainer.layer?.transform = CATransform3DIdentity
             scheduleIdleBufferTrim()
             return
         }
@@ -279,7 +270,6 @@ final class FloatingSearchWindowController: NSWindowController {
             guard let self, self.hideAnimationToken == token else { return }
             self.window?.orderOut(nil)
             self.window?.alphaValue = 1.0
-            self.contentContainer.layer?.transform = CATransform3DIdentity
             self.scheduleIdleBufferTrim()
         })
     }

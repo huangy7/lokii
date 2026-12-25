@@ -416,6 +416,7 @@ final class SearchWindow: NSWindowController {
         hideAnimationToken &+= 1
         let showToken = hideAnimationToken
         let upgradedToRegular = onWillShow?() ?? false
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if window.isMiniaturized {
             window.deminiaturize(nil)
@@ -426,6 +427,10 @@ final class SearchWindow: NSWindowController {
         if window.isVisible && !window.isOnActiveSpace {
             window.orderOut(nil)
         }
+
+        idleTrimWorkItem?.cancel()
+        idleTrimWorkItem = nil
+        syncRecentSearchesUI()
 
         let isFirstAppear = !window.isVisible
         if isFirstAppear {
@@ -442,21 +447,13 @@ final class SearchWindow: NSWindowController {
                 applyProgrammaticFrame(newFrame, display: false, animate: false)
             }
 
-            window.alphaValue = 0.0
-            if let layer = window.contentView?.layer {
-                let center = CGPoint(x: layer.bounds.midX, y: layer.bounds.midY)
-                var transform = CATransform3DIdentity
-                transform = CATransform3DTranslate(transform, center.x, center.y, 0)
-                transform = CATransform3DScale(transform, 0.9, 0.9, 1.0) // Start smaller for more pop
-                transform = CATransform3DTranslate(transform, -center.x, -center.y, 0)
-                layer.transform = transform
-            }
+            // 在窗口显现前完成首帧布局定型，并跳过仅作用于 contentView 的缩放动画，
+            // 避免外框/统一工具栏先以 100% 出现而内部列表区二次弹跳。
+            window.layoutIfNeeded()
+            window.alphaValue = reduceMotion ? 1.0 : 0.0
         }
-        
+
         super.showWindow(sender)
-        idleTrimWorkItem?.cancel()
-        idleTrimWorkItem = nil
-        syncRecentSearchesUI()
         if didTrimResultsWhileHidden {
             didTrimResultsWhileHidden = false
             needsSearchRefreshOnShow = false
@@ -486,25 +483,12 @@ final class SearchWindow: NSWindowController {
                 window.makeFirstResponder(self.searchField)
             }
         }
-        
-        if isFirstAppear {
-            // Quick fade in
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.15
+
+        if isFirstAppear && !reduceMotion {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 window.animator().alphaValue = 1.0
-            })
-            
-            // 窗口弹出采用弹性阻尼微动效，增强视觉响应与交互质感
-            if let layer = window.contentView?.layer {
-                let spring = CASpringAnimation(keyPath: "transform")
-                spring.fromValue = layer.transform
-                spring.toValue = CATransform3DIdentity
-                spring.damping = 20
-                spring.stiffness = 300
-                spring.mass = 1.0
-                spring.duration = spring.settlingDuration
-                layer.transform = CATransform3DIdentity
-                layer.add(spring, forKey: "springScale")
             }
         } else {
             // 窗口可能正处于淡出收起动画中途（isVisible 仍为 true）；用零时长动画覆盖在途的透明度衰减，
@@ -514,7 +498,6 @@ final class SearchWindow: NSWindowController {
                 window.animator().alphaValue = 1.0
             }
             window.alphaValue = 1.0
-            window.contentView?.layer?.transform = CATransform3DIdentity
         }
     }
 
@@ -544,14 +527,13 @@ final class SearchWindow: NSWindowController {
         hideAnimationToken &+= 1
         let hideToken = hideAnimationToken
 
-        guard animated else {
+        guard animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0
                 window.animator().alphaValue = 1.0
             }
             window.orderOut(nil)
             window.alphaValue = 1.0
-            window.contentView?.layer?.transform = CATransform3DIdentity
             onDidHide?()
             scheduleIdleBufferTrim()
             return
@@ -566,7 +548,6 @@ final class SearchWindow: NSWindowController {
             guard let self, self.hideAnimationToken == hideToken else { return }
             self.window?.orderOut(nil)
             self.window?.alphaValue = 1.0
-            self.window?.contentView?.layer?.transform = CATransform3DIdentity
             self.onDidHide?()
             self.scheduleIdleBufferTrim()
         })
