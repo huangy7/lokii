@@ -210,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toolkitController: ToolkitWindowController?
     private var dockCoordinator: DockVisibilityCoordinator?
     private var rebuildMenuController: IndexRebuildMenuController?
+    private var pendingDeepLink: LokiiDeepLink?
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -311,7 +312,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         self.presentation = presentation
-        presentation.presentInitial()
+        if let pending = pendingDeepLink {
+            pendingDeepLink = nil
+            handleDeepLink(pending)
+        } else {
+            presentation.presentInitial()
+        }
 
         // 热启动直接就绪场景下，延迟 0.3 秒主动弹出授权提醒浮窗
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -340,6 +346,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         presentation?.reopen()
         return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let link = urls.compactMap(LokiiDeepLink.parse).last else { return }
+        if presentation != nil {
+            handleDeepLink(link)
+        } else {
+            pendingDeepLink = link
+        }
+    }
+
+    private func handleDeepLink(_ link: LokiiDeepLink) {
+        switch link {
+        case let .search(request):
+            presentation?.presentExternalSearch(request)
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

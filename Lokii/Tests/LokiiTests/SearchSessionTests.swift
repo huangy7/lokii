@@ -60,6 +60,7 @@ final class SearchSessionTests: XCTestCase {
         clock: ManualClock,
         notificationCenter: NotificationCenter = NotificationCenter(),
         defaultSort: FfiSearchSort = .relevance,
+        isIndexReady: @escaping () -> Bool = { true },
         onSearch: @escaping (SearchSession.Request) -> FfiSearchResponse
     ) -> SearchSession {
         SearchSession(
@@ -68,7 +69,8 @@ final class SearchSessionTests: XCTestCase {
             scheduler: clock.scheduler,
             defaults: defaults,
             notificationCenter: notificationCenter,
-            defaultSort: defaultSort
+            defaultSort: defaultSort,
+            isIndexReady: isIndexReady
         )
     }
 
@@ -362,5 +364,116 @@ final class SearchSessionTests: XCTestCase {
         XCTAssertTrue(title.hasPrefix("aaaa"))
         XCTAssertTrue(title.hasSuffix("bbbb"))
         XCTAssertTrue(title.contains("…"))
+    }
+
+    func testApplyExternalSearchResetsModesPreservesMatchPathUnlessSpecified() {
+        let session = makeSession(clock: ManualClock(), defaultSort: .modifiedDesc) { [unowned self] _ in
+            self.response([])
+        }
+        session.toggleMode(.regex)
+        session.cycleCaseSensitivity()
+        session.setMatchPath(true)
+        session.sort = .sizeAsc
+
+        // 传入新查询但省略 mode/case/matchPath/sort：重置旧锁定的 mode/case/sort，保留既有 matchPath 持久化偏好
+        let effect1 = session.applyExternalSearch(
+            ExternalSearchRequest(query: "report", selectPath: "/tmp/report.pdf"),
+            currentQuery: ""
+        )
+        XCTAssertEqual(effect1, .applyQuery("report"))
+        XCTAssertEqual(session.mode, .auto)
+        XCTAssertEqual(session.caseSensitivity, .auto)
+        XCTAssertTrue(session.matchPath)
+        XCTAssertTrue(defaults.bool(forKey: SearchSession.matchPathDefaultsKey))
+        XCTAssertEqual(session.sort, .modifiedDesc)
+        XCTAssertFalse(session.noteQuery("report"))
+
+        // 显式传参时全量覆盖并同步 matchPath
+        let effect2 = session.applyExternalSearch(
+            ExternalSearchRequest(
+                query: "cfg",
+                selectPath: "/etc/cfg",
+                searchMode: .fuzzy,
+                caseSensitivity: .sensitive,
+                matchPath: false,
+                sort: .sizeDesc
+            ),
+            currentQuery: "report"
+        )
+        XCTAssertEqual(effect2, .applyQuery("cfg"))
+        XCTAssertEqual(session.mode, .fuzzy)
+        XCTAssertEqual(session.caseSensitivity, .sensitive)
+        XCTAssertFalse(session.matchPath)
+        XCTAssertFalse(defaults.bool(forKey: SearchSession.matchPathDefaultsKey))
+        XCTAssertEqual(session.sort, .sizeDesc)
+        XCTAssertEqual(session.pendingSelectionPath, "/etc/cfg")
+
+        // 仅唤醒不传新查询时：无参数变化返回 activateOnly，参数变更且当前查询非空返回 refreshCurrentQuery
+        XCTAssertEqual(
+            session.applyExternalSearch(ExternalSearchRequest(), currentQuery: "cfg"),
+            .activateOnly
+        )
+        XCTAssertEqual(
+            session.applyExternalSearch(ExternalSearchRequest(matchPath: true), currentQuery: "  "),
+            .activateOnly
+        )
+        XCTAssertEqual(
+            session.applyExternalSearch(ExternalSearchRequest(matchPath: false), currentQuery: "cfg"),
+            .refreshCurrentQuery
+        )
+        XCTAssertEqual(
+            session.applyExternalSearch(ExternalSearchRequest(matchPath: true), currentQuery: "cfg"),
+            .refreshCurrentQuery
+        )
+        XCTAssertEqual(session.mode, .auto)
+        XCTAssertTrue(session.matchPath)
+    }
+
+    func testPendingSelectionDefersUntilIndexReadyAndClearsOnQueryMutations() {
+        var ready = false
+        let session = makeSession(clock: ManualClock(), isIndexReady: { ready }) { [unowned self] _ in
+            self.response([])
+        }
+
+        _ = session.applyExternalSearch(
+            ExternalSearchRequest(query: "report", selectPath: "/Users/me/report.pdf"),
+            currentQuery: ""
+        )
+        XCTAssertEqual(session.consumePendingSelectionPath(), "/Users/me/report.pdf")
+        XCTAssertEqual(session.pendingSelectionPath, "/Users/me/report.pdf", "索引未就绪前应保留待定位路径")
+
+        ready = true
+        XCTAssertEqual(session.consumePendingSelectionPath(), "/Users/me/report.pdf")
+        XCTAssertNil(session.pendingSelectionPath, "索引就绪并消费后应自动清空")
+
+        // noteQuery / adoptQuery / apply / invalidate 均自动作废挂起的预选路径
+        ready = false
+        _ = session.applyExternalSearch(
+            ExternalSearchRequest(query: "a", selectPath: "/tmp/a.txt"),
+            currentQuery: ""
+        )
+        XCTAssertTrue(session.noteQuery("ab"))
+        XCTAssertNil(session.pendingSelectionPath)
+
+        _ = session.applyExternalSearch(
+            ExternalSearchRequest(query: "a", selectPath: "/tmp/a.txt"),
+            currentQuery: ""
+        )
+        session.adoptQuery("history-item")
+        XCTAssertNil(session.pendingSelectionPath)
+
+        _ = session.applyExternalSearch(
+            ExternalSearchRequest(query: "a", selectPath: "/tmp/a.txt"),
+            currentQuery: ""
+        )
+        session.apply(SearchHandoffState(query: "handoff", mode: .auto, caseSensitivity: .auto))
+        XCTAssertNil(session.pendingSelectionPath)
+
+        _ = session.applyExternalSearch(
+            ExternalSearchRequest(query: "a", selectPath: "/tmp/a.txt"),
+            currentQuery: ""
+        )
+        session.invalidate()
+        XCTAssertNil(session.pendingSelectionPath)
     }
 }

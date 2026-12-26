@@ -110,9 +110,24 @@ lokii search --online-only --limit 20 "report"
 # 4. 指定检索模式并输出结构化 JSON
 lokii search --json --mode fuzzy "lokii"
 
-# 5. Alfred Workflow 格式接入
+# 5. Alfred Workflow 格式接入（每条结果自动附带 variables.lokii_url 供 Open URL 一键接力主窗）
 lokii search --alfred "query"
+
+# 6. 经由 lokii:// URL Scheme 唤起窗口并自动高亮定位指定路径
+lokii open --window standard --select "/path/to/report.pdf" "report"
+lokii open --window floating --mode fuzzy "lokii"
 ```
+
+### URL Scheme 外部接力（`lokii://`）
+
+支持通过 `lokii://search?...` 从外部启动器或快捷指令直达 Lokii 窗口并延续搜索上下文：
+
+- `q`：搜索关键词（省略但提供 `select` 时自动取文件名检索；均省略时仅唤醒聚焦）
+- `select`：可选完整路径，结果返回后自动高亮并居中滚动定位该行
+- `window`：可选 `standard` 或 `floating`，作为一次性窗口形态覆盖（不修改设置中的默认偏好）
+- `mode` / `case` / `match_path` / `sort`：可选检索模式（`auto|substring|wildcard|regex|fuzzy`）、大小写策略（`auto|sensitive|insensitive`）、完整路径匹配（`1|0`）与排序方式（如 `size_desc`）
+
+例如：`lokii://search?q=report&select=%2FUsers%2Fme%2Freport.pdf&window=standard`；`lokii search --alfred` 也会在每条结果的 `variables.lokii_url` 中附带该接力链接，在 Alfred Workflow 中配置 Open URL `{var:lokii_url}` 即可切换至标准窗口继续筛选或清理。
 
 ## 为什么选择 Lokii？
 

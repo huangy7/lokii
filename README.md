@@ -110,9 +110,24 @@ lokii search --online-only --limit 20 "report"
 # 4. Structured JSON output with explicit search mode
 lokii search --json --mode fuzzy "lokii"
 
-# 5. Alfred Workflow integration
+# 5. Alfred Workflow integration (each item includes variables.lokii_url for one-click Open URL handoff)
 lokii search --alfred "query"
+
+# 6. Hand off to Lokii window with query and pre-selected path via lokii:// URL Scheme
+lokii open --window standard --select "/path/to/report.pdf" "report"
+lokii open --window floating --mode fuzzy "lokii"
 ```
+
+### URL Scheme Handoff (`lokii://`)
+
+External launchers and Shortcuts can hand off search context directly into Lokii via `lokii://search?...`:
+
+- `q`: Search query (when omitted while `select` is provided, defaults to the file name; when both are omitted, activates and focuses the window)
+- `select`: Optional full path to highlight and scroll into view once results load
+- `window`: Optional `standard` or `floating` one-shot window target override without altering your saved default presentation mode
+- `mode` / `case` / `match_path` / `sort`: Optional search mode (`auto|substring|wildcard|regex|fuzzy`), case sensitivity (`auto|sensitive|insensitive`), full-path matching (`1|0`), and sort order (e.g. `size_desc`)
+
+For example: `lokii://search?q=report&select=%2FUsers%2Fme%2Freport.pdf&window=standard`. `lokii search --alfred` also attaches this link in each item's `variables.lokii_url` so an Alfred Open URL `{var:lokii_url}` action can jump straight to the standard window.
 
 ## Why Lokii?
 

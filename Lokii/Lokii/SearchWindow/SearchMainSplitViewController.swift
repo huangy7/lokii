@@ -178,7 +178,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
         autoSelectFirstRow: Bool = false,
         preserveSortDescriptors: Bool = false,
         skipLocalSort: Bool = false,
-        activeServerSort: FfiSearchSort? = nil
+        activeServerSort: FfiSearchSort? = nil,
+        preferredSelectionPath: String? = nil
     ) {
         isUpdatingSearchResults = true
         defer { isUpdatingSearchResults = false }
@@ -202,8 +203,14 @@ final class SearchMainSplitViewController: NSSplitViewController {
             byDirectoryPrefix: activePrefix,
             preserveSortDescriptors: preserveSortDescriptors,
             skipLocalSort: skipLocalSort,
-            activeServerSort: activeServerSort
+            activeServerSort: activeServerSort,
+            preferredSelectionPath: preferredSelectionPath
         )
+    }
+
+    /// 清除左侧目录树残留的目录过滤，使外部跳转带入的目标文件不会被旧作用域滤掉。
+    func clearDirectoryFilter() {
+        sidebarTreeViewController.clearDirectoryFilterSilently()
     }
 
     /// 按目录作用域裁剪全量结果并刷新主列表，供首轮渲染、侧边栏选择与面包屑过滤共用
@@ -211,7 +218,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
         byDirectoryPrefix path: String?,
         preserveSortDescriptors: Bool = false,
         skipLocalSort: Bool = false,
-        activeServerSort: FfiSearchSort? = nil
+        activeServerSort: FfiSearchSort? = nil,
+        preferredSelectionPath: String? = nil
     ) {
         let filtered = ResultDirectoryTree.filter(results: rawResults, byDirectoryPrefix: path)
         searchResultsViewController.displayResults(
@@ -220,7 +228,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
             autoSelectFirstRow: autoSelectFirstResult,
             preserveSortDescriptors: preserveSortDescriptors,
             skipLocalSort: skipLocalSort,
-            activeServerSort: activeServerSort
+            activeServerSort: activeServerSort,
+            preferredSelectionPath: preferredSelectionPath
         )
         delegate?.searchMainSplitViewDidFilterResults(
             filteredCount: filtered.count,

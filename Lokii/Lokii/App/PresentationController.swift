@@ -7,6 +7,12 @@ enum ToggleSource {
     case statusItem
 }
 
+/// 视窗显现时搜索输入框的初始焦点策略，显式跨越 `PresentationSurface` 接缝以免时序耦合。
+enum SearchFieldFocusBehavior: Equatable {
+    case selectAll
+    case cursorAtEnd
+}
+
 /// 可被呈现控制器调度的检索视窗（标准视窗或悬浮搜索条）。
 /// 视窗自身只负责淡入淡出与布局，显示、收起、切换的决策全部集中在 `PresentationController`。
 protocol PresentationSurface: AnyObject {
@@ -18,14 +24,19 @@ protocol PresentationSurface: AnyObject {
     var isOnScreen: Bool { get }
     /// 失焦时是否应当自动收起（钉住、关闭失焦隐藏或正在拖出文件时保持显示）
     var hidesOnResign: Bool { get }
-    func present(anchorRect: NSRect?)
+    func present(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior)
     func dismiss()
     func handoffState() -> SearchHandoffState
     func apply(_ state: SearchHandoffState)
+    func applyExternalSearch(_ request: ExternalSearchRequest)
     func releaseIdleBuffers()
 }
 
 extension PresentationSurface {
+    func present(anchorRect: NSRect?) {
+        present(anchorRect: anchorRect, focusBehavior: .selectAll)
+    }
+
     func releaseIdleBuffers() {}
 }
 
@@ -213,6 +224,24 @@ final class PresentationController {
         destination.apply(handoff)
         destination.present(anchorRect: nil)
     }
+
+    /// 外部深链接接力：按一次性目标形态呈现（未指定时跟随当前配置），不改写用户持久化的默认形态偏好。
+    func presentExternalSearch(_ request: ExternalSearchRequest) {
+        clearTransientResignState()
+        let targetMode = request.windowMode ?? currentMode
+        let destination = surface(for: targetMode)
+        let other = surface(for: targetMode == .floatingBar ? .standardWindow : .floatingBar)
+        if other.isOnScreen {
+            other.dismiss()
+            other.releaseIdleBuffers()
+        }
+        let focusBehavior: SearchFieldFocusBehavior = (request.query != nil || request.selectPath != nil)
+            ? .cursorAtEnd
+            : .selectAll
+        destination.applyExternalSearch(request)
+        destination.present(anchorRect: nil, focusBehavior: focusBehavior)
+        activateApp()
+    }
 }
 
 // MARK: - Surface Adapters
@@ -247,13 +276,19 @@ extension SearchWindow: PresentationSurface {
         !isPinned && hideOnBlurEnabled && !isReconnectingOrConfirming && window?.attachedSheet == nil
     }
 
-    func present(anchorRect: NSRect?) { showWindow(nil) }
+    func present(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior) {
+        showWindow(nil, focusBehavior: focusBehavior)
+    }
 
     func dismiss() { hideWindow(animated: false) }
 
     func handoffState() -> SearchHandoffState { currentHandoffState() }
 
     func apply(_ state: SearchHandoffState) { applyHandoffState(state) }
+
+    func applyExternalSearch(_ request: ExternalSearchRequest) {
+        applyExternalSearchRequest(request)
+    }
 }
 
 extension FloatingSearchWindowController: PresentationSurface {
@@ -274,11 +309,17 @@ extension FloatingSearchWindowController: PresentationSurface {
         !isDraggingOut && !isReconnectingOrConfirming && window?.attachedSheet == nil
     }
 
-    func present(anchorRect: NSRect?) { showWindow(anchorRect: anchorRect) }
+    func present(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior) {
+        showWindow(anchorRect: anchorRect, focusBehavior: focusBehavior)
+    }
 
     func dismiss() { hideWindow(animated: false) }
 
     func handoffState() -> SearchHandoffState { currentHandoffState() }
 
     func apply(_ state: SearchHandoffState) { applyHandoffState(state) }
+
+    func applyExternalSearch(_ request: ExternalSearchRequest) {
+        applyExternalSearchRequest(request)
+    }
 }

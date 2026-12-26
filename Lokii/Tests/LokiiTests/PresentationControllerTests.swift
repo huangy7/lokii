@@ -11,13 +11,18 @@ final class PresentationControllerTests: XCTestCase {
         var hidesOnResign = true
         var handoff = SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto)
         private(set) var applied: [SearchHandoffState] = []
+        private(set) var appliedExternalRequests: [ExternalSearchRequest] = []
         private(set) var log: [String] = []
 
-        func present(anchorRect: NSRect?) {
+        func present(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior) {
             isPresented = true
             isForeground = true
             isOnScreen = true
-            log.append(anchorRect == nil ? "present" : "present@anchor")
+            if focusBehavior == .cursorAtEnd {
+                log.append("present@cursorAtEnd")
+            } else {
+                log.append(anchorRect == nil ? "present" : "present@anchor")
+            }
         }
 
         func dismiss() {
@@ -32,6 +37,10 @@ final class PresentationControllerTests: XCTestCase {
         func apply(_ state: SearchHandoffState) {
             applied.append(state)
             handoff = state
+        }
+
+        func applyExternalSearch(_ request: ExternalSearchRequest) {
+            appliedExternalRequests.append(request)
         }
 
         func releaseIdleBuffers() {
@@ -364,5 +373,56 @@ final class PresentationControllerTests: XCTestCase {
         XCTAssertTrue(standard.log.contains("dismiss"))
         XCTAssertTrue(standard.log.contains("releaseIdleBuffers"))
         XCTAssertEqual(floating.applied.last?.query, "report")
+    }
+
+    func testPresentExternalSearchOverridesWindowOneShotWithoutMutatingStoredPreference() {
+        let controller = makeController()
+        store.currentMode = .floatingBar
+        controller.presentInitial()
+        XCTAssertTrue(floating.isPresented)
+
+        let request = ExternalSearchRequest(
+            query: "report",
+            selectPath: "/Users/me/report.pdf",
+            windowMode: .standardWindow
+        )
+        controller.presentExternalSearch(request)
+
+        XCTAssertEqual(store.currentMode, .floatingBar, "一次性外部指定窗体不得覆盖持久化的默认形态")
+        XCTAssertFalse(floating.isOnScreen)
+        XCTAssertTrue(floating.log.contains("releaseIdleBuffers"))
+        XCTAssertTrue(standard.isPresented)
+        XCTAssertEqual(standard.appliedExternalRequests, [request])
+        XCTAssertEqual(standard.log.last, "present@cursorAtEnd")
+        XCTAssertEqual(activations, 2)
+
+        // 收起临时展示的标准窗后，下一次快捷键唤醒仍遵循原本的悬浮条偏好
+        controller.toggle(source: .hotkey)
+        XCTAssertFalse(standard.isPresented)
+        controller.toggle(source: .hotkey)
+        XCTAssertTrue(floating.isPresented)
+    }
+
+    func testPresentExternalSearchDefaultsToStoredModeWhenWindowOmitted() {
+        let controller = makeController()
+        store.currentMode = .floatingBar
+        let request = ExternalSearchRequest(query: "main.rs")
+        controller.presentExternalSearch(request)
+
+        XCTAssertTrue(floating.isPresented)
+        XCTAssertFalse(standard.isPresented)
+        XCTAssertEqual(floating.appliedExternalRequests, [request])
+        XCTAssertEqual(floating.log.last, "present@cursorAtEnd")
+    }
+
+    func testPresentExternalSearchActivateOnlyUsesSelectAllFocus() {
+        let controller = makeController()
+        store.currentMode = .floatingBar
+        let request = ExternalSearchRequest(windowMode: .standardWindow)
+        controller.presentExternalSearch(request)
+
+        XCTAssertTrue(standard.isPresented)
+        XCTAssertEqual(standard.appliedExternalRequests, [request])
+        XCTAssertEqual(standard.log.last, "present")
     }
 }

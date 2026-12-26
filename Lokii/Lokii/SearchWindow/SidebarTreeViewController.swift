@@ -211,6 +211,17 @@ final class SidebarTreeViewController: NSViewController {
         notifySelectionChanged()
     }
 
+    /// 静默清空左侧目录过滤选区，不触发代理回调，供外部深链接接力前消除残留目录筛选。
+    func clearDirectoryFilterSilently() {
+        selectedPath = nil
+        guard currentTree != nil else { return }
+        let wasUpdating = isUpdatingTree
+        isUpdatingTree = true
+        defer { isUpdatingTree = wasUpdating }
+        outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        outlineView.scrollRowToVisible(0)
+    }
+
     /// 编程式选中指定路径目录并触发范围过滤（支持命中单链紧凑折叠节点中的祖先路径）
     func selectDirectory(path: String) {
         guard let tree = currentTree else { return }

@@ -365,6 +365,8 @@ final class SearchWindow: NSWindowController {
     }
 
     func applyHandoffState(_ state: SearchHandoffState) {
+        didTrimResultsWhileHidden = false
+        needsSearchRefreshOnShow = false
         session.apply(state)
         searchField.stringValue = state.query
         updateCaseSensitivityButtonState()
@@ -379,6 +381,51 @@ final class SearchWindow: NSWindowController {
             loadDefaultResults()
         } else {
             performSearch(query: state.query)
+        }
+    }
+
+    /// 接收外部深链接参数：按会话裁决的渲染意图填充或刷新窗口状态。
+    func applyExternalSearchRequest(_ request: ExternalSearchRequest) {
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.close()
+        }
+        if filterPopoverController.isShown {
+            filterPopoverController.close()
+        }
+
+        switch session.applyExternalSearch(request, currentQuery: searchField.stringValue) {
+        case let .applyQuery(targetQuery):
+            didTrimResultsWhileHidden = false
+            needsSearchRefreshOnShow = false
+            splitViewController.clearDirectoryFilter()
+
+            searchField.stringValue = targetQuery
+            updateCaseSensitivityButtonState()
+            updateFuzzyModeButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
+            updateFilterButtonState(forQuery: targetQuery)
+            applyQuerySyntaxHighlighting()
+            updateEmptyState()
+
+            if targetQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                loadDefaultResults()
+            } else {
+                performSearch(query: targetQuery)
+            }
+        case .refreshCurrentQuery:
+            didTrimResultsWhileHidden = false
+            needsSearchRefreshOnShow = false
+            updateCaseSensitivityButtonState()
+            updateFuzzyModeButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
+            performSearch(query: searchField.stringValue)
+        case .activateOnly:
+            updateCaseSensitivityButtonState()
+            updateFuzzyModeButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
         }
     }
 
@@ -415,6 +462,10 @@ final class SearchWindow: NSWindowController {
     }
 
     override func showWindow(_ sender: Any?) {
+        showWindow(sender, focusBehavior: .selectAll)
+    }
+
+    func showWindow(_ sender: Any?, focusBehavior: SearchFieldFocusBehavior) {
         guard let window = window else { return }
 
         hideAnimationToken &+= 1
@@ -471,9 +522,13 @@ final class SearchWindow: NSWindowController {
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        window.makeFirstResponder(searchField)
-        if let editor = searchField.currentEditor() {
-            editor.selectAll(nil)
+        if focusBehavior == .cursorAtEnd {
+            focusSearchField()
+        } else {
+            window.makeFirstResponder(searchField)
+            if let editor = searchField.currentEditor() {
+                editor.selectAll(nil)
+            }
         }
 
         // 从 `.accessory` 升格到 `.regular` 时，若系统异步完成进程类型变换导致首帧未夺回焦点，
@@ -484,7 +539,11 @@ final class SearchWindow: NSWindowController {
                       let window = self.window, window.isVisible, !NSApp.isActive else { return }
                 NSApp.activate(ignoringOtherApps: true)
                 window.makeKeyAndOrderFront(nil)
-                window.makeFirstResponder(self.searchField)
+                if focusBehavior == .cursorAtEnd {
+                    self.focusSearchField()
+                } else {
+                    window.makeFirstResponder(self.searchField)
+                }
             }
         }
 

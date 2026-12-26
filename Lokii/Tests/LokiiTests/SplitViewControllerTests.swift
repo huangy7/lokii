@@ -221,4 +221,30 @@ final class SplitViewControllerTests: XCTestCase {
         XCTAssertEqual(recursionDelegate.observedUpdatingFlags, [false, true])
         XCTAssertEqual(recursionSplitVC.searchResultsViewController.emptyState, .idleEmpty)
     }
+
+    func testClearDirectoryFilterAllowsPreferredExternalSelectionAcrossFullResults() {
+        let splitVC = SearchMainSplitViewController()
+        _ = splitVC.view
+
+        let itemA = TestFixture.searchResult(name: "report.pdf", path: "/workspace/src/report.pdf")
+        let itemB = TestFixture.searchResult(name: "report.pdf", path: "/workspace/docs/report.pdf")
+        let initial = [itemA, itemB]
+        splitVC.updateSearchResults(rawResults: initial, tree: ResultDirectoryTree.build(from: initial))
+
+        // 先按 /workspace/src 过滤
+        splitVC.sidebarDidSelectDirectory(path: "/workspace/src")
+        XCTAssertEqual(splitVC.searchResultsViewController.results, [itemA])
+
+        // 外部跳转前清除目录过滤并更新结果：/workspace/docs/report.pdf 不应被旧目录筛选吞掉
+        splitVC.clearDirectoryFilter()
+        splitVC.updateSearchResults(
+            rawResults: initial,
+            tree: ResultDirectoryTree.build(from: initial),
+            autoSelectFirstRow: true,
+            preferredSelectionPath: itemB.path
+        )
+        XCTAssertNil(splitVC.sidebarTreeViewController.selectedPath)
+        XCTAssertEqual(splitVC.searchResultsViewController.results, initial)
+        XCTAssertEqual(splitVC.searchResultsViewController.selectedResult, itemB)
+    }
 }

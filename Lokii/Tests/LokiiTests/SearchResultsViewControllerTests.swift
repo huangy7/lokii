@@ -2172,4 +2172,35 @@ final class SearchResultsViewControllerTests: XCTestCase {
             "Notes.txt"
         )
     }
+
+    func testDisplayResultsSelectsPreferredExternalPathAndFallsBackToFirstRowWhenMissing() {
+        let vc = SearchResultsViewController()
+        _ = vc.view
+        let delegate = MockDelegate()
+        vc.delegate = delegate
+
+        let first = TestFixture.searchResult(name: "report.pdf", path: "/Users/me/Desktop/report.pdf")
+        let target = TestFixture.searchResult(name: "report.pdf", path: "/Users/me/Archive/2026/report.pdf")
+        let third = TestFixture.searchResult(name: "report.pdf", path: "/Users/me/Downloads/report.pdf")
+
+        vc.displayResults(
+            [first, target, third],
+            preserveSelection: false,
+            autoSelectFirstRow: true,
+            preferredSelectionPath: "/users/me/archive/2026/report.pdf/"
+        )
+        XCTAssertEqual(vc.tableView.selectedRow, 1)
+        XCTAssertEqual(vc.selectedResult, target)
+        XCTAssertEqual(delegate.selectedResult, target)
+
+        vc.displayResults(
+            [first, target, third],
+            preserveSelection: false,
+            autoSelectFirstRow: true,
+            preferredSelectionPath: "/Users/me/nonexistent/report.pdf"
+        )
+        XCTAssertEqual(vc.tableView.selectedRow, 0)
+        XCTAssertEqual(vc.selectedResult, first)
+        XCTAssertEqual(delegate.selectedResult, first)
+    }
 }

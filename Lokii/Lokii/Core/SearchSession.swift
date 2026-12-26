@@ -50,12 +50,20 @@ final class SearchSession {
     /// 完整路径匹配开关变更广播，用于在标准窗口、悬浮搜索条与菜单栏之间即时同步状态
     static let matchPathDidChangeNotification = Notification.Name("LokiiMatchPathDidChange")
 
+    /// 外部深链接应用后的渲染意图，由视窗适配器消费。
+    enum ExternalSearchEffect: Equatable {
+        case applyQuery(String)
+        case refreshCurrentQuery
+        case activateOnly
+    }
+
     private(set) var mode: FfiSearchMode = .auto
     private(set) var caseSensitivity: FfiCaseSensitivity = .auto
     private(set) var matchPath: Bool
     private(set) var defaultSort: FfiSearchSort
     var sort: FfiSearchSort
     private(set) var lastQuery: String = ""
+    private(set) var pendingSelectionPath: String?
 
     let history: RecentSearchHistory
 
@@ -63,6 +71,7 @@ final class SearchSession {
     private let scheduler: Scheduler
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
+    private let isIndexReady: () -> Bool
     private let generationLock = NSLock()
     private var latestGeneration: UInt64 = 0
     private var pendingWorkItem: DispatchWorkItem?
@@ -73,13 +82,15 @@ final class SearchSession {
         scheduler: Scheduler = .live,
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
-        defaultSort: FfiSearchSort = .relevance
+        defaultSort: FfiSearchSort = .relevance,
+        isIndexReady: @escaping () -> Bool = { true }
     ) {
         self.search = search
         self.history = history
         self.scheduler = scheduler
         self.defaults = defaults
         self.notificationCenter = notificationCenter
+        self.isIndexReady = isIndexReady
         self.matchPath = defaults.bool(forKey: Self.matchPathDefaultsKey)
         self.defaultSort = defaultSort
         self.sort = defaultSort
@@ -100,26 +111,30 @@ final class SearchSession {
                     matchPath: request.matchPath
                 )
             },
-            defaultSort: initialDefaultSort
+            defaultSort: initialDefaultSort,
+            isIndexReady: { [weak engine] in engine?.stats.isReady ?? false }
         )
     }
 
     // MARK: - Query Intent
 
     /// 记录输入框文本；返回 false 表示文本未变化，调用方无需重检索。
-    /// 文本变化时排序回落为默认排序，避免旧列排序套用在新结果集上。
+    /// 文本变化时排序回落为默认排序，并清掉尚未消费的外部预选路径。
     @discardableResult
     func noteQuery(_ query: String) -> Bool {
         guard query != lastQuery else { return false }
         lastQuery = query
         sort = defaultSort
+        pendingSelectionPath = nil
         return true
     }
 
-    /// 程序化写入查询（历史回填、移交）时同步基准文本，防止随后的文本变更回调重复触发检索
+    /// 程序化写入查询（历史回填、移交）时同步基准文本，防止随后的文本变更回调重复触发检索，
+    /// 同时作废旧的外部预选路径，避免历史回填沿用先前的定位目标。
     func adoptQuery(_ query: String) {
         lastQuery = query
         sort = defaultSort
+        pendingSelectionPath = nil
     }
 
     /// 将当前会话排序重置为默认排序
@@ -220,12 +235,77 @@ final class SearchSession {
         adoptQuery(state.query)
     }
 
+    /// 应用外部深链接检索参数并产出渲染意图。
+    ///
+    /// 当外部链接携带新查询或定位路径时，未显式指定的模式与大小写锁定状态复位为自动，
+    /// `matchPath` 仅在外部显式传入时更新（未传则保留持久化偏好），并托管外部预选路径；
+    /// 当外部链接仅用于唤醒时，仅覆盖显式参数，并告知视窗是否需按新选项重查当前输入。
+    func applyExternalSearch(_ request: ExternalSearchRequest, currentQuery: String) -> ExternalSearchEffect {
+        if request.query != nil || request.selectPath != nil {
+            let targetQuery = request.query ?? ""
+            let nextMode = request.searchMode ?? .auto
+            let nextCase = request.caseSensitivity ?? .auto
+            let nextSort = request.sort ?? defaultSort
+
+            mode = nextMode
+            caseSensitivity = nextCase
+            if let explicitMatchPath = request.matchPath, matchPath != explicitMatchPath {
+                setMatchPath(explicitMatchPath)
+            }
+            adoptQuery(targetQuery)
+            sort = nextSort
+            pendingSelectionPath = targetQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil
+                : request.selectPath
+            return .applyQuery(targetQuery)
+        }
+
+        var optionsChanged = false
+        if let explicitMode = request.searchMode, mode != explicitMode {
+            mode = explicitMode
+            optionsChanged = true
+        }
+        if let explicitCase = request.caseSensitivity, caseSensitivity != explicitCase {
+            caseSensitivity = explicitCase
+            optionsChanged = true
+        }
+        if let explicitMatchPath = request.matchPath {
+            if explicitMatchPath && mode == .fuzzy && request.searchMode == nil {
+                mode = .auto
+                optionsChanged = true
+            }
+            if matchPath != explicitMatchPath {
+                setMatchPath(explicitMatchPath)
+                optionsChanged = true
+            }
+        }
+        if let explicitSort = request.sort, sort != explicitSort {
+            sort = explicitSort
+            optionsChanged = true
+        }
+        if optionsChanged && !currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .refreshCurrentQuery
+        }
+        return .activateOnly
+    }
+
+    /// 读取当前待消费的外部预选路径；仅在索引初始化就绪后才清除挂起状态，
+    /// 确保冷启动建库尚未完成期间到达的深链接能在首次索引就绪重查后完成高亮定位。
+    func consumePendingSelectionPath() -> String? {
+        let target = pendingSelectionPath
+        if target != nil && isIndexReady() {
+            pendingSelectionPath = nil
+        }
+        return target
+    }
+
     // MARK: - Execution
 
     /// 作废全部在途检索与待触发的防抖任务；用于清空输入或切换到不需要检索结果的空态
     func invalidate() {
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
+        pendingSelectionPath = nil
         _ = nextGeneration()
     }
 

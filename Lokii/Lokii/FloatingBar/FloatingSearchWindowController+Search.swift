@@ -52,6 +52,7 @@ extension FloatingSearchWindowController {
         needsSearchRefreshOnShow = false
         session.run(session.request(for: query), debounce: debounce) { [weak self] response in
             guard let self else { return }
+            let preferredSelectionPath = self.session.consumePendingSelectionPath()
             self.results = response.results
             self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
             self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
@@ -62,15 +63,47 @@ extension FloatingSearchWindowController {
                 self.configureMessageView(for: response)
                 self.applyExpansionState(.message, animate: true)
             } else {
-                self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                self.tableView.scrollRowToVisible(0)
-                self.updateSelectedPreviewBadge(for: response.results.first)
+                let targetRow = preferredSelectionPath.flatMap {
+                    LokiiDeepLink.matchingRowIndex(forPath: $0, in: response.results)
+                } ?? 0
+                // 先按结果数量展开面板视口高度，再居中滚到目标行并做整行对齐。
                 self.applyExpansionState(.results(count: response.results.count), animate: true)
+                self.bodyContainer.layoutSubtreeIfNeeded()
+                self.tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                self.scrollFloatingRowToCenterIfNeeded(targetRow)
+                self.updateSelectedPreviewBadge(for: response.results[targetRow])
             }
             if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
                 QLPreviewPanel.shared().reloadData()
             }
         }
+    }
+
+    private func scrollFloatingRowToCenterIfNeeded(_ row: Int) {
+        guard row >= 0, row < results.count else { return }
+        let clipView = tableScrollView.contentView
+        let viewportHeight = clipView.bounds.height
+        let contentHeight = tableView.bounds.height
+        guard viewportHeight > 0, contentHeight > viewportHeight else {
+            tableView.scrollRowToVisible(row)
+            return
+        }
+        let rowRect = tableView.rect(ofRow: row)
+        guard !rowRect.isEmpty else {
+            tableView.scrollRowToVisible(row)
+            return
+        }
+        if clipView.bounds.contains(rowRect) {
+            return
+        }
+        let rawY = rowRect.midY - viewportHeight / 2.0
+        let targetY = FloatingSearchBarLayout.snappedScrollOffsetY(
+            currentY: rawY,
+            contentHeight: contentHeight,
+            viewportHeight: viewportHeight
+        )
+        clipView.setBoundsOrigin(NSPoint(x: 0, y: targetY))
+        tableScrollView.reflectScrolledClipView(clipView)
     }
 
     func updateSelectedPreviewBadge(for result: FfiSearchResult?) {
