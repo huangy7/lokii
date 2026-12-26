@@ -293,6 +293,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let floatingSearchWindow = FloatingSearchWindowController(engine: engine)
         self.floatingSearchWindow = floatingSearchWindow
+        floatingSearchWindow.onWillShow = { [weak self] panel in
+            self?.dockCoordinator?.prepareForFloatingPresentation(for: panel) ?? false
+        }
+        floatingSearchWindow.onWillHide = { [weak self] in
+            self?.dockCoordinator?.cancelActiveWindowPreservation()
+        }
         floatingSearchWindow.onRequestSwitchToStandardWindow = { [weak self] state in
             self?.presentation?.switchMode(to: .standardWindow, handoff: state)
         }

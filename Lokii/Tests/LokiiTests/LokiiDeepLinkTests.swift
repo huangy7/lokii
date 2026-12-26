@@ -124,4 +124,25 @@ final class LokiiDeepLinkTests: XCTestCase {
         XCTAssertNil(LokiiDeepLink.matchingRowIndex(forPath: "/tmp/missing.txt", in: results))
         XCTAssertNil(LokiiDeepLink.matchingRowIndex(forPath: "   ", in: results))
     }
+
+    func testCliIntegrationGuideSampleURLsAndLocalizationKeysAreValid() throws {
+        XCTAssertFalse(CliIntegrationGuideContent.sections.isEmpty)
+        XCTAssertFalse(CliIntegrationGuideContent.sampleDeepLinkURLs.isEmpty)
+
+        for rawURL in CliIntegrationGuideContent.sampleDeepLinkURLs {
+            let url = try XCTUnwrap(URL(string: rawURL), "Invalid guide URL: \(rawURL)")
+            let parsed = LokiiDeepLink.parse(url)
+            guard case let .search(req)? = parsed else {
+                return XCTFail("Expected parsed search request for \(rawURL)")
+            }
+            XCTAssertTrue(req.query != nil || req.selectPath != nil)
+        }
+
+        let zhContent = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
+        let enContent = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
+        for key in CliIntegrationGuideContent.allLocalizationKeys {
+            XCTAssertTrue(zhContent.contains("\"\(key)\""), "Missing \(key) in zh-Hans Localizable.strings")
+            XCTAssertTrue(enContent.contains("\"\(key)\""), "Missing \(key) in en Localizable.strings")
+        }
+    }
 }

@@ -432,7 +432,7 @@
 "filter.button.tooltip" = "过滤条件 (⌥F)";
 "filter.button.tooltip.active" = "过滤条件: %d 项已激活 (⌥F)";
 "prefs.cli" = "命令行工具";
-"prefs.cli.description" = "在 /usr/local/bin 安装 lokii 命令，供终端、Alfred、Raycast、快捷指令查询索引。";
+"prefs.cli.description" = "在 /usr/local/bin 安装 lokii 命令，供终端、Alfred、Raycast、快捷指令查询索引或唤起窗口。";
 "prefs.cli.install" = "安装";
 "prefs.cli.missing" = "未在应用包中找到 %@";
 "prefs.cli.conflict" = "%@ 已存在且不是软链接，请先手动移除。";
@@ -458,6 +458,25 @@
 "prefs.cli.error.permission" = "管理员权限授权失败";
 "prefs.cli.error.uninstallFailed" = "卸载命令行工具失败";
 "prefs.cli.error.notOurSymlink" = "目标软链接不属于本应用";
+"prefs.cli.guide.button" = "使用说明";
+"prefs.cli.guide.title" = "命令行与外部集成";
+"prefs.cli.guide.subtitle" = "安装命令行工具后可在终端与脚本中直接检索；lokii:// 链接无需安装命令行工具即可使用。";
+"prefs.cli.guide.section.search" = "终端与脚本检索（lokii search）";
+"prefs.cli.guide.example.searchBasic" = "常规路径输出（兼容管道与 fzf）";
+"prefs.cli.guide.example.searchJson" = "JSON 结构化输出（适合脚本与 Raycast）";
+"prefs.cli.guide.example.searchAlfred" = "Alfred Script Filter 输出（内置 variables.lokii_url 接力链接）";
+"prefs.cli.guide.example.searchMatchPath" = "启用完整路径匹配（-p / --match-path）";
+"prefs.cli.guide.section.open" = "从终端唤起窗口定位（lokii open）";
+"prefs.cli.guide.example.openQuery" = "唤起标准窗口并填入查询词";
+"prefs.cli.guide.example.openSelect" = "唤起悬浮搜索条并居中高亮目标文件";
+"prefs.cli.guide.section.urlScheme" = "URL Scheme 外部接力（lokii://）";
+"prefs.cli.guide.urlScheme.note" = "无需安装命令行工具；仅填充搜索词并高亮定位，不自动打开或执行文件。";
+"prefs.cli.guide.example.urlStandard" = "一次性指定标准窗口，不改写默认窗口偏好";
+"prefs.cli.guide.example.urlSelect" = "仅传 select 自动按文件名检索并在悬浮条高亮定位";
+"prefs.cli.guide.urlScheme.paramsTitle" = "支持的参数";
+"prefs.cli.guide.urlScheme.params" = "q · select · window (standard | floating) · mode (auto | substring | wildcard | regex | fuzzy) · case (auto | sensitive | insensitive) · match_path (0 | 1) · sort";
+"prefs.cli.guide.copyCommand" = "拷贝命令";
+"prefs.cli.guide.footerHint" = "运行 lokii --help 或 lokii open --help 查看完整选项";
 
 /* Mounted Volumes & Offline Search */
 "search.result.offline" = "未连接";

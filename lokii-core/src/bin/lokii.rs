@@ -50,12 +50,19 @@ struct OpenArgs {
     sort: Option<SearchSort>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OpenAction {
+    Help,
+    Open(OpenArgs),
+}
+
 fn main() {
     // args_os + lossy：非 UTF-8 文件名（如 `lokii search *`）不应让进程 panic
     let mut args = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned());
     match args.next().as_deref() {
+        Some("--help" | "-h") => println!("{USAGE}"),
         Some("search") => run_search(args),
         Some("open") => run_open(args),
         _ => fail(USAGE, 64),
@@ -71,6 +78,10 @@ fn run_search(mut args: impl Iterator<Item = String>) {
     let mut words = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{SEARCH_USAGE}");
+                return;
+            }
             "--json" => format = Format::Json,
             "--alfred" => format = Format::Alfred,
             "--online-only" => online_only = true,
@@ -160,7 +171,13 @@ fn run_search(mut args: impl Iterator<Item = String>) {
 }
 
 fn run_open(args: impl Iterator<Item = String>) {
-    let parsed = parse_open_args(args).unwrap_or_else(|msg| fail(&msg, 64));
+    let parsed = match parse_open_args(args).unwrap_or_else(|msg| fail(&msg, 64)) {
+        OpenAction::Help => {
+            println!("{OPEN_USAGE}");
+            return;
+        }
+        OpenAction::Open(parsed) => parsed,
+    };
     let url = build_open_url(&parsed);
     let status = Command::new("/usr/bin/open")
         .arg(&url)
@@ -171,11 +188,12 @@ fn run_open(args: impl Iterator<Item = String>) {
     }
 }
 
-fn parse_open_args(mut args: impl Iterator<Item = String>) -> Result<OpenArgs, String> {
+fn parse_open_args(mut args: impl Iterator<Item = String>) -> Result<OpenAction, String> {
     let mut parsed = OpenArgs::default();
     let mut words = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--help" | "-h" => return Ok(OpenAction::Help),
             "--window" => {
                 let value = args.next().ok_or_else(|| OPEN_USAGE.to_string())?;
                 parsed.window = Some(match value.as_str() {
@@ -221,7 +239,7 @@ fn parse_open_args(mut args: impl Iterator<Item = String>) -> Result<OpenArgs, S
     if !words.is_empty() {
         parsed.q = Some(words.join(" "));
     }
-    Ok(parsed)
+    Ok(OpenAction::Open(parsed))
 }
 
 fn build_alfred_item(
@@ -413,7 +431,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed,
-            OpenArgs {
+            OpenAction::Open(OpenArgs {
                 q: Some("-dash query".to_string()),
                 select: Some("/tmp/a b.txt".to_string()),
                 window: Some(WindowTarget::Standard),
@@ -421,10 +439,25 @@ mod tests {
                 case_sensitivity: Some(CaseSensitivity::Insensitive),
                 match_path: Some(true),
                 sort: Some(SearchSort::ModifiedDesc),
-            }
+            })
         );
 
-        assert_eq!(parse_open_args(vec_args(&[])).unwrap(), OpenArgs::default());
+        assert_eq!(
+            parse_open_args(vec_args(&[])).unwrap(),
+            OpenAction::Open(OpenArgs::default())
+        );
+        assert_eq!(
+            parse_open_args(vec_args(&["--help"])).unwrap(),
+            OpenAction::Help
+        );
+        assert_eq!(parse_open_args(vec_args(&["-h"])).unwrap(), OpenAction::Help);
+        assert_eq!(
+            parse_open_args(vec_args(&["--", "--help"])).unwrap(),
+            OpenAction::Open(OpenArgs {
+                q: Some("--help".to_string()),
+                ..Default::default()
+            })
+        );
         assert!(parse_open_args(vec_args(&["--window", "popup"])).is_err());
         assert!(parse_open_args(vec_args(&["--mode", "standard"])).is_err());
         assert!(parse_open_args(vec_args(&["--sort", "invalid"])).is_err());

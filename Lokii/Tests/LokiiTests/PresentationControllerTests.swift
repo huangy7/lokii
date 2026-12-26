@@ -425,4 +425,36 @@ final class PresentationControllerTests: XCTestCase {
         XCTAssertEqual(standard.appliedExternalRequests, [request])
         XCTAssertEqual(standard.log.last, "present")
     }
+
+    func testPresentExternalSearchStandardToFloatingSurvivesSuppressedResign() {
+        let controller = makeController()
+        let standardRequest = ExternalSearchRequest(
+            selectPath: "/Applications/Safari.app",
+            windowMode: .standardWindow
+        )
+        controller.presentExternalSearch(standardRequest)
+        XCTAssertTrue(standard.isPresented)
+        XCTAssertFalse(floating.isPresented)
+
+        let floatingRequest = ExternalSearchRequest(
+            selectPath: "/Applications/Safari.app",
+            windowMode: .floatingBar
+        )
+        controller.presentExternalSearch(floatingRequest)
+        XCTAssertFalse(standard.isOnScreen)
+        XCTAssertTrue(floating.isPresented)
+
+        // 模拟策略从 .regular 回落 .accessory 期间系统派发异步失焦通知：保活抑制期内悬浮条保持显示
+        suppressed = true
+        controller.willResignActive()
+        floating.isForeground = false
+        controller.resignActive()
+        XCTAssertTrue(floating.isPresented)
+        XCTAssertTrue(floating.isOnScreen)
+
+        // 保活稳定期结束后用户真实切走焦点：悬浮条正常失焦收起
+        suppressed = false
+        controller.resignActive()
+        XCTAssertFalse(floating.isOnScreen)
+    }
 }

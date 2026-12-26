@@ -15,6 +15,7 @@
 		0BA3BA702E4B6802E3E9E05F /* FloatingSearchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 720C8B492EBB612EF83B128B /* FloatingSearchPanel.swift */; };
 		0CD06FF91FD17D63CF839523 /* VolumeScopePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E00E3E8C44578C3A802BE52 /* VolumeScopePicker.swift */; };
 		0D3501BDE61DEEAF99A7BD7A /* Key.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFAD6916CAB8EDC0C1974B6F /* Key.swift */; };
+		10EC9A4BB44A04916DA30592 /* CliIntegrationGuideSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 669F5A08A52C52C712408B6A /* CliIntegrationGuideSheet.swift */; };
 		1258D3B0A5731A393DDBE8AF /* PreferencesViewModel+Diagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73A821386DBEA0D5E78A735B /* PreferencesViewModel+Diagnostics.swift */; };
 		15AAEC0CDA3C27720C7F2E18 /* KeyboardShortcuts in Frameworks */ = {isa = PBXBuildFile; productRef = 484225E67DB191B3777194BF /* KeyboardShortcuts */; };
 		1B4BCC5BF4FE72D28BAEF0A4 /* Name.swift in Sources */ = {isa = PBXBuildFile; fileRef = 927DA1B3D54D6EE81E6EE89C /* Name.swift */; };
@@ -100,6 +101,7 @@
 		DAFB47F1708847C79C91C0F4 /* VolumeBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B99B468642074266EDA04726 /* VolumeBannerView.swift */; };
 		DB72F207E9C6F823A2970A05 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 732101997548517319E501C8 /* Sparkle */; };
 		DBB2CDE7B822E6A5DCBEA6EF /* SearchEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A62802FDD4072A8CFFFDC20 /* SearchEngine.swift */; };
+		E1F903977A002C9668936C49 /* LokiiDeepLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F4AACD772B97BE28719AF9A /* LokiiDeepLink.swift */; };
 		E2BF7F19195F9E6FCF55C972 /* SystemVolumeDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEB08490F5FBDBE992A68161 /* SystemVolumeDiscovery.swift */; };
 		E37443B80A706E0F4E33E147 /* FileIconResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE96EDBFD2D02E9FAA7D9CC5 /* FileIconResolver.swift */; };
 		E3F2007EE2CD42EF077F3A42 /* SettingsPathRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 060640E0A86FDD47786B2AE9 /* SettingsPathRow.swift */; };
@@ -158,6 +160,7 @@
 		49121E53ED164EBCB195B916 /* PreferencesViewModel+System.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PreferencesViewModel+System.swift"; sourceTree = "<group>"; };
 		4A65D6D7FB0C4A51A795D8DE /* DockVisibilityCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DockVisibilityCoordinator.swift; sourceTree = "<group>"; };
 		4DA89C31BAA12806D874CFA3 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		4F4AACD772B97BE28719AF9A /* LokiiDeepLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LokiiDeepLink.swift; sourceTree = "<group>"; };
 		53AD1BB516C47939C54B91E0 /* KeyboardShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardShortcuts.swift; sourceTree = "<group>"; };
 		5EE4C872E1E6B48550E312B3 /* TerminalLauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalLauncher.swift; sourceTree = "<group>"; };
 		5FAA8FDD397F9E3C45FCF7FC /* LargeFilesSupportingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LargeFilesSupportingViews.swift; sourceTree = "<group>"; };
@@ -167,6 +170,7 @@
 		61ED5E49D9E97188A0326A0C /* CommandLineToolInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandLineToolInstaller.swift; sourceTree = "<group>"; };
 		6579113F04D766A7D5A4F29C /* SearchResultsEmptyStateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchResultsEmptyStateViews.swift; sourceTree = "<group>"; };
 		65BA160DCBC72B8377D8BDE6 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		669F5A08A52C52C712408B6A /* CliIntegrationGuideSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CliIntegrationGuideSheet.swift; sourceTree = "<group>"; };
 		68D427AA85BF8AB8E316D9E2 /* SearchResultsViewController+Actions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SearchResultsViewController+Actions.swift"; sourceTree = "<group>"; };
 		6A9B3DCD6374FFBF2A70DCED /* SearchResultsViewController+EmptyState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SearchResultsViewController+EmptyState.swift"; sourceTree = "<group>"; };
 		6B0E9FB15B7270DD49E1230A /* VolumeReconnectService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeReconnectService.swift; sourceTree = "<group>"; };
@@ -410,6 +414,7 @@
 				4613CF25815F82AC1452200D /* IndexRebuildMenuController.swift */,
 				7F23585647A689BF2E2EE2B8 /* L10n.swift */,
 				BD68D473E80829DB37DAF2A3 /* LocalizedMenu.swift */,
+				4F4AACD772B97BE28719AF9A /* LokiiDeepLink.swift */,
 				BA353689F9FDA1695FAD72E6 /* PresentationController.swift */,
 				5EE4C872E1E6B48550E312B3 /* TerminalLauncher.swift */,
 				2890CA092F84F64910634A50 /* ThemeManager.swift */,
@@ -422,6 +427,7 @@
 		FC2A4E303189BD8555BB8DD2 /* Preferences */ = {
 			isa = PBXGroup;
 			children = (
+				669F5A08A52C52C712408B6A /* CliIntegrationGuideSheet.swift */,
 				61ED5E49D9E97188A0326A0C /* CommandLineToolInstaller.swift */,
 				612B28C589B635A90302FB50 /* IndexInputSheets.swift */,
 				61070512AF89D70F50D944D4 /* IndexPathDiagnosticSection.swift */,
@@ -573,6 +579,7 @@
 				CF133463ADFC2123EE0CDB10 /* BreadcrumbPathControl.swift in Sources */,
 				857357554A566F644A6F6348 /* CarbonKeyboardShortcuts.swift in Sources */,
 				6B0F60B9ABCA4F91EFADBEE5 /* CaseSensitivityButton.swift in Sources */,
+				10EC9A4BB44A04916DA30592 /* CliIntegrationGuideSheet.swift in Sources */,
 				B8288757C4CF93538C429CE9 /* CommandLineToolInstaller.swift in Sources */,
 				8C6247942732DE287DE623E5 /* DockVisibilityCoordinator.swift in Sources */,
 				A01BCBD11DD9B29E36ADDD77 /* FDAGuideView.swift in Sources */,
@@ -606,6 +613,7 @@
 				1C72F47DFEB4F7268E11BD4F /* LargeFilesViewModel.swift in Sources */,
 				4DB805DEBE0F682AFBCD51C8 /* LocalizedMenu.swift in Sources */,
 				58922C6A07052C1109342E6A /* LokiiConfigModels.swift in Sources */,
+				E1F903977A002C9668936C49 /* LokiiDeepLink.swift in Sources */,
 				46C91CB6E2A74EDACD4E8FBC /* LokiiWindow.swift in Sources */,
 				89029A113A4200511B043D6D /* ManagedVolumeRows.swift in Sources */,
 				855974A30F49BC3DA35F32C0 /* MatchPathButton.swift in Sources */,

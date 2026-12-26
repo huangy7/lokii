@@ -41,7 +41,9 @@ if [[ "$architecture" == "$host_arch" ]]; then
 else
     cli_help="$(arch -"$architecture" "$cli_bin" --help 2>&1 || true)"
 fi
-if ! printf '%s' "$cli_help" | grep -q 'usage: lokii search'; then
+if ! printf '%s\n' "$cli_help" | grep -q '^usage:' \
+    || ! printf '%s\n' "$cli_help" | grep -q 'lokii search' \
+    || ! printf '%s\n' "$cli_help" | grep -q 'lokii open'; then
     printf '[FAIL] 内置 CLI --help 输出异常:\n%s\n' "$cli_help" >&2
     exit 1
 fi
