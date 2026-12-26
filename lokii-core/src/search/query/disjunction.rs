@@ -56,7 +56,7 @@ impl DisjunctionQuery {
         let content_tokens: Vec<_> = parsed
             .positive_tokens
             .iter()
-            .filter(|t| !(!t.quoted && t.text.starts_with("in:")))
+            .filter(|t| t.quoted || !t.text.starts_with("in:"))
             .cloned()
             .collect();
 

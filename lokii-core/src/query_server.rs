@@ -17,7 +17,9 @@ use crate::indexer::{FileEntry, IndexStore};
 use crate::search::{self, SearchMode};
 use crate::volume_manager::VolumeCoordinator;
 
-#[derive(Debug, Serialize, Deserialize)]
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Request {
     pub q: String,
     pub mode: Option<SearchMode>,
@@ -26,12 +28,44 @@ pub struct Request {
     #[serde(default)]
     pub include_offline: Option<bool>,
     #[serde(default)]
-    pub sort: Option<search::SearchSort>,
+    pub sort: Option<search::QuerySort>,
     #[serde(default)]
     pub match_path: Option<bool>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub count_only: bool,
+    #[serde(default)]
+    pub max_results: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl Request {
+    fn to_enumerate_request(
+        &self,
+        limit: usize,
+        cursor: Option<String>,
+        max_results: Option<usize>,
+    ) -> search::EnumerateRequest {
+        search::EnumerateRequest {
+            q: self.q.clone(),
+            mode: self.mode.unwrap_or(SearchMode::Auto),
+            limit,
+            case_sensitivity: self.case_sensitivity.unwrap_or_default(),
+            include_offline: self.include_offline.unwrap_or(true),
+            sort: self.sort,
+            match_path: self.match_path.unwrap_or(false),
+            scope: self.scope.clone(),
+            cursor,
+            max_results,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Response {
     pub results: Vec<FileEntry>,
     pub error: Option<String>,
@@ -45,6 +79,83 @@ pub struct Response {
     /// 按结果下标映射的本地化展示名称，供 CLI / Alfred 展示而不破坏既有 `results` 结构
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub display_names: HashMap<usize, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_mode: Option<SearchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_sort: Option<search::QuerySort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<usize>,
+}
+
+impl Response {
+    fn error_only(message: impl Into<String>) -> Self {
+        Self {
+            results: Vec::new(),
+            error: Some(message.into()),
+            is_case_sensitive: None,
+            offline_indices: Vec::new(),
+            hint: None,
+            display_names: HashMap::new(),
+            effective_mode: None,
+            effective_sort: None,
+            has_more: None,
+            truncated: None,
+            next_cursor: None,
+            total_count: None,
+        }
+    }
+}
+
+/// NDJSON 流式全量响应帧：先输出 0..N 个 `Batch`，末帧恒为单个 `Done`。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamFrame {
+    Batch {
+        results: Vec<FileEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        offline_indices: Vec<usize>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        display_names: HashMap<usize, String>,
+    },
+    Done {
+        emitted: usize,
+        truncated: bool,
+        has_more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_case_sensitive: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_mode: Option<SearchMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_sort: Option<search::QuerySort>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+impl StreamFrame {
+    fn done_error(message: impl Into<String>) -> Self {
+        Self::Done {
+            emitted: 0,
+            truncated: false,
+            has_more: false,
+            next_cursor: None,
+            is_case_sensitive: None,
+            effective_mode: None,
+            effective_sort: None,
+            hint: None,
+            error: Some(message.into()),
+        }
+    }
 }
 
 pub fn socket_path() -> PathBuf {
@@ -210,33 +321,27 @@ fn serve_loop(
     }
 }
 
-fn build_search_response<T>(
-    items: Vec<T>,
-    error: Option<String>,
-    is_case_sensitive: bool,
-    mut unpack: impl FnMut(T) -> (search::AdvancedSearchResult, bool),
-) -> Response {
-    let mut results = Vec::with_capacity(items.len());
-    let mut offline_indices = Vec::new();
-    let mut display_names = HashMap::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        let (result, is_offline) = unpack(item);
-        if is_offline {
-            offline_indices.push(idx);
-        }
-        if let Some(dn) = result.display_name {
-            display_names.insert(idx, dn);
-        }
-        results.push(result.entry);
+fn write_json_line(stream: &UnixStream, payload: &impl Serialize) -> std::io::Result<()> {
+    let mut out = serde_json::to_vec(payload)?;
+    out.push(b'\n');
+    (&*stream).write_all(&out)
+}
+
+fn compute_empty_hint(
+    result_count: usize,
+    query: &str,
+    scope: Option<&str>,
+    config: &AppConfig,
+) -> Option<String> {
+    if result_count != 0 {
+        return None;
     }
-    Response {
-        results,
-        error,
-        is_case_sensitive: Some(is_case_sensitive),
-        offline_indices,
-        hint: None,
-        display_names,
-    }
+    crate::filter::empty_results_hint(0, query, config).or_else(|| {
+        scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| crate::filter::exclusion_hint(s, config))
+    })
 }
 
 fn handle_connection(
@@ -253,57 +358,180 @@ fn handle_connection(
     if line.trim().is_empty() {
         return Ok(());
     }
-    let response = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => {
-            // 调用方的 limit 不能突破配置上限，否则一个宽容的 limit 会让 app 内存随匹配数增长
-            let max_results = config_store.read().index.max_results;
-            let limit = request.limit.unwrap_or(max_results).min(max_results);
-            let mode = request.mode.unwrap_or(SearchMode::Auto);
-            let case_sensitivity = request.case_sensitivity.unwrap_or_default();
-            let include_offline = request.include_offline.unwrap_or(true);
-            let search_request = search::SearchRequest {
-                mode,
-                case_sensitivity,
-                sort: request.sort.unwrap_or_default(),
-                match_path: request.match_path.unwrap_or(false),
-                ..search::SearchRequest::new(&request.q, limit)
-            };
-            let mut response = match coordinator {
-                Some(coord) => {
-                    let outcome = coord.search_all(store, &search_request, include_offline);
-                    build_search_response(
-                        outcome.results,
-                        outcome.error,
-                        outcome.is_case_sensitive,
-                        |item| (item.result, item.is_offline),
-                    )
-                }
-                None => {
-                    let outcome = search::search_store(store, &search_request);
-                    build_search_response(
-                        outcome.results,
-                        outcome.error,
-                        outcome.is_case_sensitive,
-                        |item| (item, false),
-                    )
-                }
-            };
-            response.hint =
-                crate::filter::empty_results_hint(response.results.len(), &request.q, &config_store.read());
-            response
+
+    let request = match serde_json::from_str::<Request>(&line) {
+        Ok(req) => req,
+        Err(e) => {
+            return write_json_line(&stream, &Response::error_only(format!("invalid request: {e}")));
         }
-        Err(e) => Response {
-            results: Vec::new(),
-            error: Some(format!("invalid request: {e}")),
-            is_case_sensitive: None,
-            offline_indices: Vec::new(),
-            hint: None,
-            display_names: HashMap::new(),
-        },
     };
-    let mut out = serde_json::to_vec(&response)?;
-    out.push(b'\n');
-    (&stream).write_all(&out)
+
+    if request.stream {
+        stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT))?;
+        if request.count_only {
+            return write_json_line(
+                &stream,
+                &StreamFrame::done_error("stream and count_only cannot be combined"),
+            );
+        }
+        if request.cursor.is_some() {
+            return write_json_line(
+                &stream,
+                &StreamFrame::done_error("stream and cursor cannot be combined"),
+            );
+        }
+
+        let enum_req =
+            request.to_enumerate_request(search::CLI_MAX_PAGE_LIMIT, None, request.max_results);
+        let shards = search::collect_shards(store, coordinator, enum_req.include_offline);
+        let summary = match search::execute_stream(&shards, &enum_req, |batch| {
+            write_json_line(
+                &stream,
+                &StreamFrame::Batch {
+                    results: batch.results,
+                    offline_indices: batch.offline_indices,
+                    display_names: batch.display_names,
+                },
+            )
+        }) {
+            Ok(summary) => summary,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+
+        let hint = if summary.error.is_none() {
+            compute_empty_hint(
+                summary.emitted,
+                &request.q,
+                request.scope.as_deref(),
+                &config_store.read(),
+            )
+        } else {
+            None
+        };
+        return match write_json_line(
+            &stream,
+            &StreamFrame::Done {
+                emitted: summary.emitted,
+                truncated: summary.truncated,
+                has_more: summary.has_more,
+                next_cursor: None,
+                is_case_sensitive: Some(summary.is_case_sensitive),
+                effective_mode: Some(summary.effective_mode),
+                effective_sort: summary.effective_sort,
+                hint,
+                error: summary.error,
+            },
+        ) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        };
+    }
+
+    if request.count_only {
+        if request.cursor.is_some() {
+            return write_json_line(
+                &stream,
+                &Response::error_only("count_only and cursor cannot be combined"),
+            );
+        }
+        let enum_req =
+            request.to_enumerate_request(search::CLI_MAX_PAGE_LIMIT, None, request.max_results);
+        let shards = search::collect_shards(store, coordinator, enum_req.include_offline);
+        let count_outcome = search::execute_count(&shards, &enum_req);
+        let hint = if count_outcome.error.is_none() {
+            compute_empty_hint(
+                count_outcome.total_count,
+                &request.q,
+                request.scope.as_deref(),
+                &config_store.read(),
+            )
+        } else {
+            None
+        };
+        let response = Response {
+            results: Vec::new(),
+            error: count_outcome.error,
+            is_case_sensitive: Some(count_outcome.is_case_sensitive),
+            offline_indices: Vec::new(),
+            hint,
+            display_names: HashMap::new(),
+            effective_mode: Some(count_outcome.effective_mode),
+            effective_sort: Some(count_outcome.effective_sort),
+            has_more: None,
+            truncated: count_outcome.truncated.then_some(true),
+            next_cursor: None,
+            total_count: Some(count_outcome.total_count),
+        };
+        return write_json_line(&stream, &response);
+    }
+
+    let response = if request.limit == Some(0) {
+        Response::error_only("limit must be >= 1")
+    } else {
+        // 未指定 limit 时沿用既有配置默认值，显式指定时使用独立于 GUI 的 CLI 上限。
+        let config_max_results = config_store.read().index.max_results;
+        let limit = match request.limit {
+            Some(n) => n.min(search::CLI_MAX_PAGE_LIMIT),
+            None => config_max_results,
+        };
+        let enum_req = request.to_enumerate_request(limit, request.cursor.clone(), None);
+        let shards = search::collect_shards(store, coordinator, enum_req.include_offline);
+        let page = search::execute_page(&shards, &enum_req);
+        if let Some(error) = page.error {
+            Response {
+                results: Vec::new(),
+                error: Some(error),
+                is_case_sensitive: Some(page.is_case_sensitive),
+                offline_indices: Vec::new(),
+                hint: None,
+                display_names: HashMap::new(),
+                effective_mode: Some(page.effective_mode),
+                effective_sort: Some(page.effective_sort),
+                has_more: None,
+                truncated: None,
+                next_cursor: None,
+                total_count: None,
+            }
+        } else {
+            let hint = compute_empty_hint(
+                page.results.len(),
+                &request.q,
+                request.scope.as_deref(),
+                &config_store.read(),
+            );
+            Response {
+                results: page.results,
+                error: None,
+                is_case_sensitive: Some(page.is_case_sensitive),
+                offline_indices: page.offline_indices,
+                hint,
+                display_names: page.display_names,
+                effective_mode: Some(page.effective_mode),
+                effective_sort: Some(page.effective_sort),
+                has_more: Some(page.has_more),
+                truncated: Some(page.truncated),
+                next_cursor: page.next_cursor,
+                total_count: None,
+            }
+        }
+    };
+    write_json_line(&stream, &response)
 }
 
 #[cfg(test)]
@@ -631,15 +859,122 @@ mod tests {
         assert_eq!(legacy.sort, None);
 
         let size_desc: Request = serde_json::from_str(r#"{"q":"movie","sort":"size_desc"}"#).unwrap();
-        assert_eq!(size_desc.sort, Some(search::SearchSort::SizeDesc));
+        assert_eq!(size_desc.sort, Some(search::QuerySort::SizeDesc));
 
         let modified_asc: Request =
             serde_json::from_str(r#"{"q":"movie","sort":"modified_asc"}"#).unwrap();
-        assert_eq!(modified_asc.sort, Some(search::SearchSort::ModifiedAsc));
+        assert_eq!(modified_asc.sort, Some(search::QuerySort::ModifiedAsc));
 
         let created_desc: Request =
             serde_json::from_str(r#"{"q":"movie","sort":"created_desc"}"#).unwrap();
-        assert_eq!(created_desc.sort, Some(search::SearchSort::CreatedDesc));
+        assert_eq!(created_desc.sort, Some(search::QuerySort::CreatedDesc));
+
+        let path_asc: Request = serde_json::from_str(r#"{"q":"movie","sort":"path_asc"}"#).unwrap();
+        assert_eq!(path_asc.sort, Some(search::QuerySort::PathAsc));
+    }
+
+    #[test]
+    fn supports_decoupled_cli_limit_cursor_count_only_and_ndjson_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("query.sock");
+        let store = IndexStore::new();
+        let entries: Vec<_> = (0..1_200usize)
+            .map(|i| entry(&format!("f{i:04}.rs"), &format!("/repo/sub/f{i:04}.rs")))
+            .collect();
+        store.replace(entries);
+
+        let mut cfg = AppConfig::default();
+        cfg.index.max_results = 50; // 故意把 GUI 配置上限设得很低，验证显式 CLI limit 与之解耦
+        cfg.index.exclude.push("secret_excluded".to_string());
+        let config_store = ConfigStore::new(cfg);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::thread::spawn(move || serve(listener, store, config_store, MAX_CONNECTIONS));
+
+        // 1. 未传 limit 时沿用 config.index.max_results = 50，且给出 has_more/next_cursor
+        let default_page = query(&sock_path, r#"{"q":"ext:rs","sort":"path_asc"}"#);
+        assert_eq!(default_page.error, None);
+        assert_eq!(default_page.results.len(), 50);
+        assert_eq!(default_page.has_more, Some(true));
+        assert_eq!(default_page.truncated, Some(true));
+        assert!(default_page.next_cursor.is_some());
+
+        // 2. 显式传入 limit = 700 > 50（config.max_results），验证解耦生效并通过游标翻到尾页
+        let page1 = query(&sock_path, r#"{"q":"ext:rs","limit":700,"sort":"path_asc"}"#);
+        assert_eq!(page1.error, None);
+        assert_eq!(page1.results.len(), 700);
+        assert_eq!(page1.has_more, Some(true));
+        let cursor = page1.next_cursor.unwrap();
+
+        let page2_req = serde_json::json!({
+            "q": "ext:rs",
+            "limit": 700,
+            "sort": "path_asc",
+            "cursor": cursor,
+        });
+        let page2 = query(&sock_path, &page2_req.to_string());
+        assert_eq!(page2.error, None);
+        assert_eq!(page2.results.len(), 500);
+        assert_eq!(page2.has_more, Some(false));
+        assert_eq!(page2.truncated, Some(false));
+        assert!(page2.next_cursor.is_none());
+
+        // 3. limit = 0 与冲突参数必须返回明确 error
+        let zero_limit = query(&sock_path, r#"{"q":"ext:rs","limit":0}"#);
+        assert!(zero_limit.error.as_deref().unwrap_or("").contains("limit"));
+        let bad_combo = query(&sock_path, r#"{"q":"ext:rs","count_only":true,"cursor":"abc"}"#);
+        assert!(bad_combo.error.is_some());
+
+        // 4. count_only 准确统计与 scope 排除规则 hint
+        let count_resp = query(&sock_path, r#"{"q":"*","scope":"/repo/sub","count_only":true}"#);
+        assert_eq!(count_resp.error, None);
+        assert_eq!(count_resp.total_count, Some(1_200));
+        assert!(count_resp.results.is_empty());
+
+        let excluded_resp = query(
+            &sock_path,
+            r#"{"q":"*","scope":"/repo/secret_excluded","count_only":true}"#,
+        );
+        assert_eq!(excluded_resp.total_count, Some(0));
+        assert_eq!(excluded_resp.hint.as_deref(), Some("secret_excluded"));
+
+        // 5. NDJSON 流式分批接收全量结果（每批 <= STREAM_BATCH_SIZE）
+        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        stream
+            .write_all(br#"{"q":"*","scope":"/repo/sub","stream":true}"#)
+            .unwrap();
+        stream.write_all(b"\n").unwrap();
+        let reader = BufReader::new(&stream);
+        let mut batch_sizes = Vec::new();
+        let mut streamed_total = 0usize;
+        let mut saw_done = false;
+        for line in reader.lines() {
+            let frame: StreamFrame = serde_json::from_str(&line.unwrap()).unwrap();
+            match frame {
+                StreamFrame::Batch { results, .. } => {
+                    assert!(results.len() <= search::STREAM_BATCH_SIZE);
+                    batch_sizes.push(results.len());
+                    streamed_total += results.len();
+                }
+                StreamFrame::Done {
+                    emitted,
+                    truncated,
+                    has_more,
+                    error,
+                    ..
+                } => {
+                    assert_eq!(error, None);
+                    assert_eq!(emitted, 1_200);
+                    assert!(!truncated);
+                    assert!(!has_more);
+                    saw_done = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_done);
+        assert_eq!(streamed_total, 1_200);
+        assert!(batch_sizes.len() >= 3);
     }
 
     #[test]

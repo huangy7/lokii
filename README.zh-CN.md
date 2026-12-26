@@ -105,15 +105,22 @@ lokii search -p "src/main.rs"
 lokii search "ext:pdf,md size:>1m mtime:<30d"
 
 # 3. 仅搜索在线卷并限制返回条数
-lokii search --online-only --limit 20 "report"
+lokii search --online-only -n 20 "report"
 
-# 4. 指定检索模式并输出结构化 JSON
+# 4. 结构化 JSON / 排序 / 游标分页输出
 lokii search --json --mode fuzzy "lokii"
+lokii search --format envelope --sort path_asc --limit 100 "ext:rs"
+lokii search --format envelope --cursor "<nextCursor>" --limit 100 "ext:rs"
 
-# 5. Alfred Workflow 格式接入（每条结果自动附带 variables.lokii_url 供 Open URL 一键接力主窗）
+# 5. 基于当前工作目录限域与流式全量导出（替代 find）
+lokii search --in . --count
+lokii search --in ./src ext:rs --all -0 | xargs -0 wc -l
+lokii search --in . "size:>10mb" --all --jsonl -o large_files.jsonl
+
+# 6. Alfred Workflow 格式接入（每条结果自动附带 variables.lokii_url 供 Open URL 一键接力主窗）
 lokii search --alfred "query"
 
-# 6. 经由 lokii:// URL Scheme 唤起窗口并自动高亮定位指定路径
+# 7. 经由 lokii:// URL Scheme 唤起窗口并自动高亮定位指定路径
 lokii open --window standard --select "/path/to/report.pdf" "report"
 lokii open --window floating --mode fuzzy "lokii"
 ```

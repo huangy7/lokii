@@ -358,6 +358,27 @@ pub(crate) fn build_scope_candidates_from_tokens(tokens: &[QueryToken]) -> Vec<P
     scope_candidates
 }
 
+/// 将行内 `in:` 作用域与外部根作用域（`--in`）分别按分片挂载漂移重写为独立的交集候选组。
+pub(crate) fn build_shard_scope_groups(
+    inline: &[PathCandidate],
+    root: &[PathCandidate],
+    drift: Option<&DriftRewrite>,
+) -> Vec<Vec<PathCandidate>> {
+    let mut groups = Vec::new();
+    for raw in [inline, root] {
+        if !raw.is_empty() {
+            let rewritten = match drift {
+                Some(d) => d.rewrite_candidates(raw),
+                None => raw.to_vec(),
+            };
+            if !rewritten.is_empty() {
+                groups.push(rewritten);
+            }
+        }
+    }
+    groups
+}
+
 #[inline]
 pub(crate) fn starts_with_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     haystack.len() >= needle_lower.len()

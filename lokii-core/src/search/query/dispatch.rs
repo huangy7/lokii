@@ -71,6 +71,7 @@ pub(super) fn try_posix_colon_fallback(
     path_query: &path_query::PathQuery,
     effective_filter: &QueryFilter,
     compiled_filter: &CompiledRecordFilter,
+    scope_groups: &[Vec<path_query::PathCandidate>],
     case_sensitivity: CaseSensitivity,
     base_case_sensitive: bool,
     explicit_lock: bool,
@@ -118,7 +119,12 @@ pub(super) fn try_posix_colon_fallback(
     let filter_ref = if fallback_cs == base_case_sensitive {
         compiled_filter
     } else {
-        recompiled = CompiledRecordFilter::compile_with_case(read, effective_filter, fallback_cs);
+        recompiled = CompiledRecordFilter::compile_with_case_and_scope_groups(
+            read,
+            effective_filter,
+            fallback_cs,
+            scope_groups,
+        );
         &recompiled
     };
 
@@ -524,6 +530,7 @@ fn try_path_fallbacks(
     plan: &QueryPlan,
     path_query: &path_query::PathQuery,
     compiled_filter: &CompiledRecordFilter,
+    scope_groups: &[Vec<path_query::PathCandidate>],
     max_results: usize,
     shard_context: Option<(&SearchShard<'_>, &[SearchShard<'_>])>,
     rank_ctx: ranking::RecordRankContext,
@@ -534,6 +541,7 @@ fn try_path_fallbacks(
         path_query,
         &plan.effective_filter,
         compiled_filter,
+        scope_groups,
         plan.case_sensitivity,
         plan.is_case_sensitive,
         plan.explicit_lock,
@@ -580,18 +588,27 @@ pub(super) fn execute_plan_on_shard(
             .iter()
             .map(|clause| {
                 let clause_filter = clause.filter.merged_with(&plan.base_filter);
-                let clause_scopes =
-                    scope_candidates_for_shard(&clause.scope_candidates, drift.as_ref());
-                CompiledRecordFilter::compile_with_case_and_scope(
+                let clause_scope_groups = path_query::build_shard_scope_groups(
+                    &clause.scope_candidates,
+                    &plan.root_scope_candidates,
+                    drift.as_ref(),
+                );
+                CompiledRecordFilter::compile_with_case_and_scope_groups(
                     read,
                     &clause_filter,
                     clause.is_case_sensitive,
-                    &clause_scopes,
+                    &clause_scope_groups,
                 )
             })
             .collect();
-        let fallback_filter =
-            CompiledRecordFilter::compile_with_case(read, &plan.base_filter, plan.is_case_sensitive);
+        let fallback_scope_groups =
+            path_query::build_shard_scope_groups(&[], &plan.root_scope_candidates, drift.as_ref());
+        let fallback_filter = CompiledRecordFilter::compile_with_case_and_scope_groups(
+            read,
+            &plan.base_filter,
+            plan.is_case_sensitive,
+            &fallback_scope_groups,
+        );
         let mut results = if plan.full_path_active {
             full_path::search_disjunction_full_path(
                 read,
@@ -626,11 +643,16 @@ pub(super) fn execute_plan_on_shard(
 
     let filter_scope_candidates =
         scope_candidates_for_shard(&plan.raw_scope_candidates, drift.as_ref());
-    let compiled_filter = CompiledRecordFilter::compile_with_case_and_scope(
+    let filter_scope_groups = path_query::build_shard_scope_groups(
+        &plan.raw_scope_candidates,
+        &plan.root_scope_candidates,
+        drift.as_ref(),
+    );
+    let compiled_filter = CompiledRecordFilter::compile_with_case_and_scope_groups(
         read,
         &plan.effective_filter,
         plan.is_case_sensitive,
-        &filter_scope_candidates,
+        &filter_scope_groups,
     );
 
     if let Some(base_path_query) = &plan.base_path_query {
@@ -662,6 +684,7 @@ pub(super) fn execute_plan_on_shard(
             plan,
             &path_query,
             &compiled_filter,
+            &filter_scope_groups,
             max_results,
             shard_context,
             ranking::RecordRankContext::default(),
@@ -698,6 +721,7 @@ pub(super) fn execute_plan_on_shard(
                             plan,
                             &path_query,
                             &compiled_filter,
+                            &filter_scope_groups,
                             max_results,
                             shard_context,
                             ranking::RecordRankContext::full_path(),
@@ -846,11 +870,16 @@ pub(super) fn execute_fuzzy_jump_on_shard(
     let alias_overlay = super::localized_alias::AliasOverlay::new(read, shard_context);
     let filter_scope_candidates =
         scope_candidates_for_shard(&plan.raw_scope_candidates, drift.as_ref());
-    let compiled_filter = CompiledRecordFilter::compile_with_case_and_scope(
+    let filter_scope_groups = path_query::build_shard_scope_groups(
+        &plan.raw_scope_candidates,
+        &plan.root_scope_candidates,
+        drift.as_ref(),
+    );
+    let compiled_filter = CompiledRecordFilter::compile_with_case_and_scope_groups(
         read,
         &plan.effective_filter,
         plan.is_case_sensitive,
-        &filter_scope_candidates,
+        &filter_scope_groups,
     );
     let mut raw = fuzzy::search_index_tokens_raw_with_sort(
         read,

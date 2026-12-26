@@ -1,4 +1,5 @@
 pub mod engines;
+pub mod enumerate;
 pub mod filter;
 pub(crate) mod full_path;
 pub mod query;
@@ -44,6 +45,11 @@ pub(crate) use matching::{
     map_norm_span_to_orig, map_norm_span_with_graphemes, rank_ordered_slice_relevance,
     rank_ordered_slice_sorted, rank_ranked_names_relevance_columnar, rank_unique_names,
     rank_unique_names_sorted, scan_csr_bucket_relevance,
+};
+pub use enumerate::{
+    collect_shards, compute_query_hash, execute_count, execute_page, execute_stream,
+    CountOutcome, EnumerateRequest, KeysetCursor, PageOutcome, QuerySort, ShardHandle,
+    StreamBatch, StreamSummary, CLI_MAX_PAGE_LIMIT, DEFAULT_STREAM_MAX_RESULTS, STREAM_BATCH_SIZE,
 };
 pub use multi::{dispatch_multi, dispatch_multi_with_sort, search_shards};
 pub use plan::{detect_mode, extract_content_terms_for_smart_case, has_effective_uppercase, preview_query_flags, resolve_case_sensitive, AdvancedSearchResult, CaseSensitivity, MultiSearchResult, QueryPreview, SearchMode, SearchShard, SearchSort};

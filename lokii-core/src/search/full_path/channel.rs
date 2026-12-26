@@ -633,7 +633,7 @@ pub(super) fn eval_parent_against_terms(
 pub(super) fn strip_scope_tokens(tokens: &[QueryToken]) -> Vec<QueryToken> {
     tokens
         .iter()
-        .filter(|t| !(!t.quoted && t.text.starts_with("in:")))
+        .filter(|t| t.quoted || !t.text.starts_with("in:"))
         .cloned()
         .collect()
 }

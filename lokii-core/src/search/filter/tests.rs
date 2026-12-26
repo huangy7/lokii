@@ -1790,3 +1790,80 @@ fn sanitize_diagnostic_input_unwraps_quotes_and_normalizes_file_uri() {
     assert_eq!(sanitize_diagnostic_input("\"file://\""), "");
     assert_eq!(sanitize_diagnostic_input("file://localhost"), "");
 }
+
+#[test]
+fn scope_dir_intersects_inline_in_scope_disjunctions_and_hidden_directories() {
+    let store = crate::indexer::IndexStore::new();
+    let file = |name: &str, path: &str, ext: &str| FileEntry {
+        name: name.to_string(),
+        path: path.to_string(),
+        is_dir: false,
+        size: 64,
+        modified: 1_700_000_000,
+        created_at: 1_700_000_000,
+        extension: ext.to_string(),
+    };
+    store.replace(vec![
+        file("a.rs", "/ws/proj/src/a.rs", "rs"),
+        file("b.toml", "/ws/proj/Cargo.toml", "toml"),
+        file("c.rs", "/ws/other/src/c.rs", "rs"),
+        file("d.rs", "/ws/proj/tests/d.rs", "rs"),
+        file("config", "/ws/proj/.git/config", ""),
+    ]);
+
+    // 1. `--in /ws/proj` 与行内 `in:src` 严格取交集，排除 `/ws/other/src/c.rs` 与 `/ws/proj/tests/d.rs`
+    let req_intersect = crate::search::SearchRequest {
+        query: "in:src ext:rs",
+        mode: crate::search::SearchMode::Auto,
+        filter: QueryFilter {
+            scope_dir: Some("/ws/proj".to_string()),
+            ..Default::default()
+        },
+        case_sensitivity: crate::search::CaseSensitivity::Auto,
+        max_results: 20,
+        sort: crate::search::SearchSort::Relevance,
+        match_path: false,
+    };
+    let paths_intersect: Vec<_> = crate::search::search_store(&store, &req_intersect)
+        .results
+        .into_iter()
+        .map(|r| r.entry.path)
+        .collect();
+    assert_eq!(paths_intersect, vec!["/ws/proj/src/a.rs"]);
+
+    // 2. `--in /ws/proj` 同时约束 `|` 并集两端，不越界命中 `/ws/other/src/c.rs`
+    let req_union = crate::search::SearchRequest {
+        query: "*.rs | *.toml",
+        mode: crate::search::SearchMode::Auto,
+        filter: QueryFilter {
+            scope_dir: Some("/ws/proj".to_string()),
+            ..Default::default()
+        },
+        case_sensitivity: crate::search::CaseSensitivity::Auto,
+        max_results: 20,
+        sort: crate::search::SearchSort::Relevance,
+        match_path: true,
+    };
+    let paths_union: Vec<_> = crate::search::search_store(&store, &req_union)
+        .results
+        .into_iter()
+        .map(|r| r.entry.path)
+        .collect();
+    assert!(paths_union.contains(&"/ws/proj/src/a.rs".to_string()));
+    assert!(paths_union.contains(&"/ws/proj/Cargo.toml".to_string()));
+    assert!(!paths_union.contains(&"/ws/other/src/c.rs".to_string()));
+
+    // 3. 显式指向隐藏目录 `--in /ws/proj/.git` 可穿透隐藏目录限制
+    let read = store.read();
+    let hidden_filter = CompiledRecordFilter::compile_with_case_and_scope(
+        &read,
+        &QueryFilter {
+            scope_dir: Some("/ws/proj/.git".to_string()),
+            ..Default::default()
+        },
+        false,
+        &[],
+    );
+    assert!(hidden_filter.targets_hidden_scope());
+    assert!(hidden_filter.has_positive_filter());
+}
