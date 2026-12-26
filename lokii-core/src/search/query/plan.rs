@@ -375,27 +375,28 @@ pub(super) fn resolve_single_clause_semantics(
 }
 
 /// 不依赖具体分片索引的完整查询计划：每次检索请求仅构造一次，复用至预览与所有分片执行。
-pub(super) struct QueryPlan {
-    pub(super) parsed: ParsedQuery,
-    pub(super) disjunction: Option<DisjunctionQuery>,
-    pub(super) single_extension_exists: Option<bool>,
-    pub(super) case_sensitivity: CaseSensitivity,
-    pub(super) explicit_lock: bool,
-    pub(super) effective_mode: SearchMode,
-    pub(super) is_case_sensitive: bool,
-    pub(super) effective_sort: SearchSort,
-    pub(super) base_filter: QueryFilter,
-    pub(super) effective_filter: QueryFilter,
-    pub(super) full_path_active: bool,
-    pub(super) raw_scope_candidates: Vec<path_query::PathCandidate>,
-    pub(super) base_path_query: Option<path_query::PathQuery>,
-    pub(super) compiled_regex: Option<Result<Option<super::super::regex::UserRegex>, String>>,
-    pub(super) fuzzy_tokens: Option<Vec<QueryToken>>,
+pub(crate) struct QueryPlan {
+    pub(crate) parsed: ParsedQuery,
+    pub(crate) disjunction: Option<DisjunctionQuery>,
+    pub(crate) single_extension_exists: Option<bool>,
+    pub(crate) case_sensitivity: CaseSensitivity,
+    pub(crate) explicit_lock: bool,
+    pub(crate) effective_mode: SearchMode,
+    pub(crate) is_case_sensitive: bool,
+    pub(crate) effective_sort: SearchSort,
+    pub(crate) base_filter: QueryFilter,
+    pub(crate) effective_filter: QueryFilter,
+    pub(crate) full_path_active: bool,
+    pub(crate) raw_scope_candidates: Vec<path_query::PathCandidate>,
+    pub(crate) root_scope_candidates: Vec<path_query::PathCandidate>,
+    pub(crate) base_path_query: Option<path_query::PathQuery>,
+    pub(crate) compiled_regex: Option<Result<Option<super::super::regex::UserRegex>, String>>,
+    pub(crate) fuzzy_tokens: Option<Vec<QueryToken>>,
 }
 
 impl QueryPlan {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn build(
+    pub(crate) fn build(
         query: &str,
         mode: SearchMode,
         filter: &QueryFilter,
@@ -439,6 +440,13 @@ impl QueryPlan {
         };
 
         let base_filter = filter.clone();
+        let root_scope_candidates = base_filter
+            .scope_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| path_query::build_dir_candidates(raw, true))
+            .unwrap_or_default();
         if let Some(ref dis) = disjunction {
             let is_case_sensitive = if dis.is_empty() {
                 false
@@ -467,6 +475,7 @@ impl QueryPlan {
                 base_filter,
                 full_path_active: match_path,
                 raw_scope_candidates: Vec::new(),
+                root_scope_candidates,
                 base_path_query: None,
                 compiled_regex: None,
                 fuzzy_tokens: None,
@@ -528,7 +537,7 @@ impl QueryPlan {
                 parsed
                     .positive_tokens
                     .iter()
-                    .filter(|t| !(!t.quoted && t.text.starts_with("in:")))
+                    .filter(|t| t.quoted || !t.text.starts_with("in:"))
                     .cloned()
                     .collect(),
             )
@@ -549,13 +558,14 @@ impl QueryPlan {
             effective_filter,
             full_path_active,
             raw_scope_candidates,
+            root_scope_candidates,
             base_path_query,
             compiled_regex,
             fuzzy_tokens,
         }
     }
 
-    pub(super) fn fuzzy_tokens(&self) -> &[QueryToken] {
+    pub(crate) fn fuzzy_tokens(&self) -> &[QueryToken] {
         self.fuzzy_tokens
             .as_deref()
             .unwrap_or(&self.parsed.positive_tokens)

@@ -64,10 +64,8 @@ impl NameSignature {
             } else if is_digit {
                 let bit = 26 + (folded - b'0') as u32;
                 lo |= 1u64 << bit;
-            } else {
-                if let Some(sym_bit) = symbol_bit(b) {
-                    lo |= 1u64 << sym_bit;
-                }
+            } else if let Some(sym_bit) = symbol_bit(b) {
+                lo |= 1u64 << sym_bit;
             }
 
             let is_alnum = is_alpha || is_digit;

@@ -774,6 +774,7 @@ pub(crate) fn parse_query_structured_at(input: &str, now_secs: u64) -> ParsedQue
             exclude_terms,
             exclude_exts,
             exclude_paths,
+            scope_dir: None,
         },
     }
 }

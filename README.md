@@ -105,15 +105,22 @@ lokii search -p "src/main.rs"
 lokii search "ext:pdf,md size:>1m mtime:<30d"
 
 # 3. Exclude offline external/network volume results and limit output count
-lokii search --online-only --limit 20 "report"
+lokii search --online-only -n 20 "report"
 
-# 4. Structured JSON output with explicit search mode
+# 4. Structured JSON / JSONL / Pagination envelope output
 lokii search --json --mode fuzzy "lokii"
+lokii search --format envelope --sort path_asc --limit 100 "ext:rs"
+lokii search --format envelope --cursor "<nextCursor>" --limit 100 "ext:rs"
 
-# 5. Alfred Workflow integration (each item includes variables.lokii_url for one-click Open URL handoff)
+# 5. Directory scoping (cwd-aware replacement for find) & full streaming export
+lokii search --in . --count
+lokii search --in ./src ext:rs --all -0 | xargs -0 wc -l
+lokii search --in . "size:>10mb" --all --jsonl -o large_files.jsonl
+
+# 6. Alfred Workflow integration (each item includes variables.lokii_url for one-click Open URL handoff)
 lokii search --alfred "query"
 
-# 6. Hand off to Lokii window with query and pre-selected path via lokii:// URL Scheme
+# 7. Hand off to Lokii window with query and pre-selected path via lokii:// URL Scheme
 lokii open --window standard --select "/path/to/report.pdf" "report"
 lokii open --window floating --mode fuzzy "lokii"
 ```

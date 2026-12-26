@@ -426,10 +426,7 @@ pub(super) fn search_scoped_empty_tokens_full_path<'a>(
 ) -> Vec<AdvancedSearchResult> {
     let store = read.record_store();
     let pcsr = read.parent_csr();
-    let targets_hidden = filter
-        .scope_candidates()
-        .iter()
-        .any(|c| c.pattern.split('/').any(|seg| seg.starts_with('.')));
+    let targets_hidden = filter.targets_hidden_scope();
     let mut top_rel: TopK<'a, RankScore> = TopK::new(max_results);
     let mut top_sort: TopK<'a, u64> = TopK::new(max_results);
 

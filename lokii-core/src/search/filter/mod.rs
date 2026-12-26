@@ -232,9 +232,24 @@ pub struct QueryFilter {
     pub exclude_exts: Vec<String>,
     /// 通过 `!dir/` / `!src/test` / `!"my dir/"` 指定排除的路径分量或子路径（已剥离尾随 `/`）。
     pub exclude_paths: Vec<String>,
+    /// 外部传入的目录作用域（如 CLI `--in <dir>`，已解析为绝对或用户目录路径），
+    /// 在索引编译期与查询串内联的 `in:` 作用域取严格交集。
+    pub scope_dir: Option<String>,
 }
 
 impl QueryFilter {
+    /// 是否包含至少一项正向过滤约束（类别、扩展名、大小、修改时间或外部目录作用域）。
+    #[inline]
+    pub fn has_positive_constraint(&self) -> bool {
+        self.file_type != FileType::All
+            || self.file_types.iter().any(|&ft| ft != FileType::All)
+            || self.custom_ext.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.custom_exts.iter().any(|s| !s.trim().is_empty())
+            || !self.size_filter.is_unconstrained()
+            || !self.modified_filter.is_unconstrained()
+            || self.scope_dir.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
     /// 将内联过滤条件与外层传入条件合并（内联类别/扩展/大小覆盖外层默认值，否定条件取并集）。
     pub fn merged_with(&self, caller: &QueryFilter) -> QueryFilter {
         let effective_file_type =
@@ -313,6 +328,7 @@ impl QueryFilter {
             exclude_terms,
             exclude_exts,
             exclude_paths,
+            scope_dir: self.scope_dir.clone().or_else(|| caller.scope_dir.clone()),
         }
     }
 }

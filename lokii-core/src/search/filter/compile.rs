@@ -141,6 +141,7 @@ pub struct CompiledRecordFilter {
     has_explicit_type_all: bool,
     has_scope_filter: bool,
     scope_candidates: Vec<crate::search::path_query::PathCandidate>,
+    scope_groups: Vec<Vec<crate::search::path_query::PathCandidate>>,
     scope_parent_mask: Vec<bool>,
     scope_raw_path_mask: Vec<bool>,
     has_negative_filter: bool,
@@ -179,6 +180,7 @@ impl Default for CompiledRecordFilter {
             has_explicit_type_all: false,
             has_scope_filter: false,
             scope_candidates: Vec::new(),
+            scope_groups: Vec::new(),
             scope_parent_mask: Vec::new(),
             scope_raw_path_mask: Vec::new(),
             has_negative_filter: false,
@@ -240,7 +242,7 @@ impl CompiledRecordFilter {
 
     #[inline]
     pub(crate) fn targets_hidden_scope(&self) -> bool {
-        self.scope_candidates.iter().any(|c| {
+        self.scope_groups.iter().flat_map(|g| g.iter()).any(|c| {
             c.pattern
                 .split(['/', '\\'])
                 .any(|seg| seg.starts_with('.'))
@@ -271,16 +273,21 @@ impl CompiledRecordFilter {
         &self.scope_candidates
     }
 
-    /// 收集当前 `in:<scope>` 作用域覆盖的非空且未受排除父目录 ID（`(pid, is_direct)`）。
+    /// 收集当前 `in:<scope>` / `--in` 作用域覆盖的非空且未受排除父目录 ID（`(pid, is_direct)`）。
     ///
-    /// 绝对路径作用域直接通过目录树 DFS 连续子树区间定位，避免在局部 `in:` 查询中扫描全盘父目录或唯一名表。
+    /// 若任一作用域组为绝对路径，直接通过目录树 DFS 连续子树区间定位并用交集后的 `allows_parent_id` 过滤，
+    /// 避免在局部作用域查询中扫描全盘父目录表。
     pub(crate) fn collect_scope_parent_ids(&self, index: &CompactIndex) -> Option<Vec<(u32, bool)>> {
         if !self.has_scope_filter {
             return None;
         }
         let mut out = Vec::new();
-        if self.scope_candidates.iter().all(|c| c.is_absolute) {
-            for cand in &self.scope_candidates {
+        if let Some(abs_group) = self
+            .scope_groups
+            .iter()
+            .find(|group| !group.is_empty() && group.iter().all(|c| c.is_absolute))
+        {
+            for cand in abs_group {
                 index.for_each_subtree_parent_folded(&cand.pattern, |pid, is_direct| {
                     if self.allows_parent_id(pid) && index.parent_ref_count(pid) > 0 {
                         out.push((pid, is_direct));
@@ -350,13 +357,63 @@ impl CompiledRecordFilter {
         Self::compile_with_case_and_scope(index, filter, case_sensitive, &[])
     }
 
-    /// 针对特定紧凑索引、大小写敏感状态与 `in:<scope>` 作用域候选编译记录过滤器。
-    /// 将 `in:` 目录约束预投影为 `parents` / `raw_paths` 位掩码，使正则、模糊、并集等模式均以 O(1) 查表正交复用作用域过滤。
+    /// 针对特定紧凑索引、大小写敏感状态与单组作用域候选编译记录过滤器（自动并入 `filter.scope_dir` 取交集）。
     pub(crate) fn compile_with_case_and_scope(
         index: &CompactIndex,
         filter: &QueryFilter,
         case_sensitive: bool,
         scope_candidates: &[crate::search::path_query::PathCandidate],
+    ) -> Self {
+        let mut groups: Vec<Vec<crate::search::path_query::PathCandidate>> = Vec::new();
+        if !scope_candidates.is_empty() {
+            groups.push(scope_candidates.to_vec());
+        }
+        if let Some(raw_scope) = filter
+            .scope_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let root_group = crate::search::path_query::build_dir_candidates(raw_scope, true);
+            if !root_group.is_empty() {
+                groups.push(root_group);
+            }
+        }
+        Self::compile_with_case_and_scope_groups(index, filter, case_sensitive, &groups)
+    }
+
+    fn compile_single_scope_masks(
+        index: &CompactIndex,
+        scope_candidates: &[crate::search::path_query::PathCandidate],
+    ) -> (Vec<bool>, Vec<bool>) {
+        let parent_mask = if scope_candidates.iter().all(|c| c.is_absolute) {
+            let patterns: Vec<&str> = scope_candidates
+                .iter()
+                .map(|cand| cand.pattern.as_str())
+                .collect();
+            index.collect_subtree_parent_mask(&patterns)
+        } else {
+            index.evaluate_parents_dfs(false, |parent| {
+                let matched =
+                    crate::search::path_query::match_scope_candidates_raw(parent, scope_candidates);
+                (matched, matched && parent.len() > 1)
+            })
+        };
+        let raw_mask = index.evaluate_raw_path_mask(|raw| {
+            let (parent, _) = crate::compact_index::split_path(raw);
+            crate::search::path_query::match_scope_candidates_raw(parent, scope_candidates)
+        });
+        (parent_mask, raw_mask)
+    }
+
+    /// 针对特定紧凑索引、大小写敏感状态与多组作用域候选编译记录过滤器。
+    /// 每组内部候选按别名/漂移取并集，多组之间（如 `--in <dir>` 与行内 `in:`）严格取交集，
+    /// 并将结果预投影为 `parents` / `raw_paths` 位掩码，使各检索模式均以 O(1) 查表正交复用作用域过滤。
+    pub(crate) fn compile_with_case_and_scope_groups(
+        index: &CompactIndex,
+        filter: &QueryFilter,
+        case_sensitive: bool,
+        scope_groups: &[Vec<crate::search::path_query::PathCandidate>],
     ) -> Self {
         let empty_ext_id = index.extension_id("");
 
@@ -565,30 +622,31 @@ impl CompiledRecordFilter {
             })
         };
 
-        // 4. 编译 `in:<scope>` 作用域位掩码（绝对路径走目录树子树区间零 formatting 投影，相对路径走 DFS 剪枝）
-        let has_scope_filter = !scope_candidates.is_empty();
-        let (scope_parent_mask, scope_raw_path_mask) = if has_scope_filter {
-            let parent_mask = if scope_candidates.iter().all(|c| c.is_absolute) {
-                let patterns: Vec<&str> = scope_candidates
-                    .iter()
-                    .map(|cand| cand.pattern.as_str())
-                    .collect();
-                index.collect_subtree_parent_mask(&patterns)
-            } else {
-                index.evaluate_parents_dfs(false, |parent| {
-                    let matched =
-                        crate::search::path_query::match_scope_candidates_raw(parent, scope_candidates);
-                    (matched, matched && parent.len() > 1)
-                })
-            };
-            let raw_mask = index.evaluate_raw_path_mask(|raw| {
-                let (parent, _) = crate::compact_index::split_path(raw);
-                crate::search::path_query::match_scope_candidates_raw(parent, scope_candidates)
-            });
+        // 4. 编译多组作用域位掩码（绝对路径走目录树子树区间零 formatting 投影，相对路径走 DFS 剪枝；多组间取交集）
+        let non_empty_groups: Vec<Vec<crate::search::path_query::PathCandidate>> = scope_groups
+            .iter()
+            .filter(|group| !group.is_empty())
+            .cloned()
+            .collect();
+        let has_scope_filter = !non_empty_groups.is_empty();
+        let (scope_parent_mask, scope_raw_path_mask) = if let Some((first, rest)) =
+            non_empty_groups.split_first()
+        {
+            let (mut parent_mask, mut raw_mask) = Self::compile_single_scope_masks(index, first);
+            for group in rest {
+                let (p2, r2) = Self::compile_single_scope_masks(index, group);
+                for (a, b) in parent_mask.iter_mut().zip(p2.iter()) {
+                    *a &= *b;
+                }
+                for (a, b) in raw_mask.iter_mut().zip(r2.iter()) {
+                    *a &= *b;
+                }
+            }
             (parent_mask, raw_mask)
         } else {
             (Vec::new(), Vec::new())
         };
+        let scope_candidates = non_empty_groups.first().cloned().unwrap_or_default();
 
         Self {
             has_custom_ext,
@@ -608,7 +666,8 @@ impl CompiledRecordFilter {
             has_modified_filter,
             has_explicit_type_all: filter.has_explicit_type_all,
             has_scope_filter,
-            scope_candidates: scope_candidates.to_vec(),
+            scope_candidates,
+            scope_groups: non_empty_groups,
             scope_parent_mask,
             scope_raw_path_mask,
             has_negative_filter,
@@ -641,9 +700,9 @@ impl CompiledRecordFilter {
         if self.has_scope_filter {
             let parent = view_parent_cow.as_deref().unwrap_or("");
             let parent_folded = crate::cjk::fold_cow(parent);
-            if crate::search::path_query::match_scope_candidates(&parent_folded, &self.scope_candidates)
-                .is_none()
-            {
+            if !self.scope_groups.iter().all(|group| {
+                crate::search::path_query::match_scope_candidates(&parent_folded, group).is_some()
+            }) {
                 return false;
             }
         }
