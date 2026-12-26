@@ -631,7 +631,8 @@ final class SearchResultsViewController: NSViewController {
         autoSelectFirstRow: Bool = false,
         preserveSortDescriptors: Bool = false,
         skipLocalSort: Bool = false,
-        activeServerSort: FfiSearchSort? = nil
+        activeServerSort: FfiSearchSort? = nil,
+        preferredSelectionPath: String? = nil
     ) {
         let previousPath = preserveSelection ? selectedResult?.path : nil
         self.results = results
@@ -655,8 +656,12 @@ final class SearchResultsViewController: NSViewController {
         // 高频击键刷新直接整表重绘，规避每次按键触发 150ms 离屏图层淡入合成与视觉残影
         tableView.reloadData()
 
-        if let previousPath,
-           let matchIndex = self.results.firstIndex(where: { $0.path == previousPath }) {
+        if let preferredSelectionPath,
+           let matchIndex = LokiiDeepLink.matchingRowIndex(forPath: preferredSelectionPath, in: self.results) {
+            tableView.selectRowIndexes(IndexSet(integer: matchIndex), byExtendingSelection: false)
+            scrollRowToCenterIfNeeded(matchIndex)
+        } else if let previousPath,
+                  let matchIndex = self.results.firstIndex(where: { $0.path == previousPath }) {
             tableView.selectRowIndexes(IndexSet(integer: matchIndex), byExtendingSelection: false)
             tableView.scrollRowToVisible(matchIndex)
         } else if !preserveSelection && autoSelectFirstRow && !self.results.isEmpty {
@@ -671,6 +676,30 @@ final class SearchResultsViewController: NSViewController {
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().reloadData()
         }
+    }
+
+    private func scrollRowToCenterIfNeeded(_ row: Int) {
+        guard row >= 0, row < results.count else { return }
+        tableView.layoutSubtreeIfNeeded()
+        let clipView = tableScrollView.contentView
+        let viewportHeight = clipView.bounds.height
+        let contentHeight = tableView.bounds.height
+        guard viewportHeight > 0, contentHeight > viewportHeight else {
+            tableView.scrollRowToVisible(row)
+            return
+        }
+        let rowRect = tableView.rect(ofRow: row)
+        guard !rowRect.isEmpty else {
+            tableView.scrollRowToVisible(row)
+            return
+        }
+        if clipView.bounds.contains(rowRect) {
+            return
+        }
+        let maxScrollY = max(0, contentHeight - viewportHeight)
+        let targetY = max(0, min(rowRect.midY - viewportHeight / 2.0, maxScrollY))
+        clipView.setBoundsOrigin(NSPoint(x: clipView.bounds.origin.x, y: targetY))
+        tableScrollView.reflectScrolledClipView(clipView)
     }
 
     /// 选中首行并滚动至可见视野

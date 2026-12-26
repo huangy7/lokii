@@ -181,6 +181,7 @@ extension SearchWindow {
         }, deliver: { [weak self] payload in
             guard let self, self.indexingState != .failed else { return }
             let response = payload.response
+            let preferredSelectionPath = self.session.consumePendingSelectionPath()
             self.lastExclusionHint = response.hint
             self.lastSearchError = response.error
             self.updateEmptyState()
@@ -191,7 +192,8 @@ extension SearchWindow {
                 autoSelectFirstRow: autoSelectFirstRow,
                 preserveSortDescriptors: request.sort != .relevance,
                 skipLocalSort: request.sort != .relevance,
-                activeServerSort: request.sort
+                activeServerSort: request.sort,
+                preferredSelectionPath: preferredSelectionPath
             )
             self.updateFilterButtonState(forQuery: self.searchField.stringValue)
             self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)

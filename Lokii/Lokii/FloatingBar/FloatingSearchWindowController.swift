@@ -172,10 +172,10 @@ final class FloatingSearchWindowController: NSWindowController {
     // MARK: - Show / Hide / Position Memory
 
     override func showWindow(_ sender: Any?) {
-        showWindow(anchorRect: nil)
+        showWindow(anchorRect: nil, focusBehavior: .selectAll)
     }
 
-    func showWindow(anchorRect: NSRect?) {
+    func showWindow(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior = .selectAll) {
         guard let panel = window as? FloatingSearchPanel else { return }
         hideAnimationToken &+= 1
         let isFirstAppear = !panel.isVisible
@@ -218,7 +218,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        focusSearchField(selectAll: !searchField.stringValue.isEmpty)
+        focusSearchField(selectAll: focusBehavior == .selectAll && !searchField.stringValue.isEmpty)
         panel.invalidateShadow()
 
         if isFirstAppear && !reduceMotion {
@@ -364,6 +364,7 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     func applyHandoffState(_ state: SearchHandoffState) {
+        needsSearchRefreshOnShow = false
         session.apply(state)
         searchField.stringValue = state.query
         clearButton.isHidden = state.query.isEmpty
@@ -384,6 +385,51 @@ final class FloatingSearchWindowController: NSWindowController {
             applyExpansionState(.collapsed, animate: false)
         } else {
             performSearch(query: state.query)
+        }
+    }
+
+    /// 接收外部深链接参数，按会话裁决的渲染意图填充或刷新悬浮搜索条状态。
+    func applyExternalSearchRequest(_ request: ExternalSearchRequest) {
+        if recentSearchDropdownController.isShown {
+            recentSearchDropdownController.close()
+        }
+
+        switch session.applyExternalSearch(request, currentQuery: searchField.stringValue) {
+        case let .applyQuery(targetQuery):
+            needsSearchRefreshOnShow = false
+            searchField.stringValue = targetQuery
+            clearButton.isHidden = targetQuery.isEmpty
+            updateCaseSensitivityButtonState()
+            updateFuzzyModeButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
+            updateFilterButtonState(forQuery: targetQuery)
+            applyQuerySyntaxHighlighting()
+
+            let trimmed = targetQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let filterState = FilterQuerySyncCoordinator.deserialize(query: targetQuery).state
+            inlineFilterBar.update(state: filterState)
+
+            if trimmed.isEmpty && filterState.isUnconstrained {
+                results = []
+                updateSelectedPreviewBadge(for: nil)
+                tableView.reloadData()
+                applyExpansionState(.collapsed, animate: false)
+            } else {
+                performSearch(query: targetQuery)
+            }
+        case .refreshCurrentQuery:
+            needsSearchRefreshOnShow = false
+            updateCaseSensitivityButtonState()
+            updateFuzzyModeButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
+            performSearch(query: searchField.stringValue)
+        case .activateOnly:
+            updateCaseSensitivityButtonState()
+            updateFuzzyModeButtonState()
+            updateRegexModeButtonState()
+            updateMatchPathButtonState()
         }
     }
 

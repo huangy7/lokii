@@ -280,6 +280,19 @@ build_app() {
     <string>$(/usr/libexec/PlistBuddy -c 'Print :NSDocumentsFolderUsageDescription' "$repo_root/Lokii/Lokii/Info.plist")</string>
     <key>NSDownloadsFolderUsageDescription</key>
     <string>$(/usr/libexec/PlistBuddy -c 'Print :NSDownloadsFolderUsageDescription' "$repo_root/Lokii/Lokii/Info.plist")</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.lokii.app.url</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>lokii</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF
