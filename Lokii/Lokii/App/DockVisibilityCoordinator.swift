@@ -10,6 +10,7 @@ struct DockWindowSnapshot: Equatable {
     let isMiniaturized: Bool
     let hasTitledStyle: Bool
     let isExcludedAuxiliary: Bool
+    let isFloatingSearchPanel: Bool
 
     init(
         identifier: ObjectIdentifier? = nil,
@@ -18,7 +19,8 @@ struct DockWindowSnapshot: Equatable {
         isVisible: Bool,
         isMiniaturized: Bool = false,
         hasTitledStyle: Bool = true,
-        isExcludedAuxiliary: Bool = false
+        isExcludedAuxiliary: Bool = false,
+        isFloatingSearchPanel: Bool = false
     ) {
         self.identifier = identifier
         self.className = className
@@ -27,6 +29,7 @@ struct DockWindowSnapshot: Equatable {
         self.isMiniaturized = isMiniaturized
         self.hasTitledStyle = hasTitledStyle
         self.isExcludedAuxiliary = isExcludedAuxiliary
+        self.isFloatingSearchPanel = isFloatingSearchPanel
     }
 
     init(window: NSWindow) {
@@ -40,7 +43,8 @@ struct DockWindowSnapshot: Equatable {
             isVisible: window.isVisible,
             isMiniaturized: window.isMiniaturized,
             hasTitledStyle: window.styleMask.contains(.titled),
-            isExcludedAuxiliary: excludedByClass || isQuickLook
+            isExcludedAuxiliary: excludedByClass || isQuickLook,
+            isFloatingSearchPanel: window is FloatingSearchPanel
         )
     }
 
@@ -59,6 +63,11 @@ struct DockWindowSnapshot: Equatable {
         guard level.rawValue < NSWindow.Level.mainMenu.rawValue else { return false }
         return hasTitledStyle
     }
+
+    /// 可见的悬浮搜索条：不计入程序坞常驻用户窗口，但在 `.regular -> .accessory` 降级期间需要保活与复焦。
+    var countsAsVisibleFloatingPanel: Bool {
+        isVisible && isFloatingSearchPanel && !isExcludedAuxiliary
+    }
 }
 
 /// 集中协调 macOS 应用激活策略（`.regular` / `.accessory`）与窗口生命周期。
@@ -66,6 +75,17 @@ struct DockWindowSnapshot: Equatable {
 /// 仅在窗口呈现前、收起/关闭后与配置变更等离散事件上触发策略评估，
 /// 不运行轮询定时器，且在目标策略与当前一致时直接短路，避免多余的系统调用。
 final class DockVisibilityCoordinator {
+    /// 策略切换至 `.accessory` 时的前台窗口保活语义，用显式枚举收敛原本分散的布尔开关与可选回调。
+    private enum AccessoryPreservation {
+        case none
+        case activeWindowIfFocused
+        case floatingPanel(NSWindow?)
+    }
+
+    /// 策略由 `.regular` 切至 `.accessory` 后，SkyLight 异步派发失焦广播的典型窗口期较单轮主线程更长；
+    /// 保留短暂稳定窗口以避免异步到达的失焦通知误关闭刚切出的悬浮搜索条。
+    static let defaultPreserveSettleDuration: TimeInterval = 0.35
+
     private(set) var mode: LokiiConfig.DockIconMode
     /// 正在执行 `.regular -> .accessory` 切换并保活前台窗口期间为 `true`，供 `applicationDidResignActive` 屏蔽失焦隐藏抖动。
     private(set) var isPreservingActiveWindow = false
@@ -74,12 +94,14 @@ final class DockVisibilityCoordinator {
     private var syncGeneration: UInt64 = 0
     private var preserveWindowGeneration: UInt64 = 0
     private var pendingExcludedWindowIds: Set<ObjectIdentifier> = []
+    private var pendingTransitionRestorer: (() -> Void)?
 
     private let policyReader: () -> NSApplication.ActivationPolicy
     private let policySetter: (NSApplication.ActivationPolicy) -> Bool
     private let windowSnapshotProvider: () -> [DockWindowSnapshot]
     private let activeWindowRestorerBuilder: () -> (() -> Void)?
     private let asyncScheduler: (@escaping () -> Void) -> Void
+    private let preserveSettleScheduler: (@escaping () -> Void) -> Void
     private let notificationCenter: NotificationCenter
     private var observers: [NSObjectProtocol] = []
 
@@ -95,9 +117,8 @@ final class DockVisibilityCoordinator {
         activeWindowRestorerBuilder: @escaping () -> (() -> Void)? = {
             DockVisibilityCoordinator.makeFrontWindowRestorer()
         },
-        asyncScheduler: @escaping (@escaping () -> Void) -> Void = { block in
-            DispatchQueue.main.async(execute: block)
-        }
+        asyncScheduler: ((@escaping () -> Void) -> Void)? = nil,
+        preserveSettleScheduler: ((@escaping () -> Void) -> Void)? = nil
     ) {
         self.mode = initialMode
         self.notificationCenter = notificationCenter
@@ -105,7 +126,20 @@ final class DockVisibilityCoordinator {
         self.policySetter = policySetter
         self.windowSnapshotProvider = windowSnapshotProvider
         self.activeWindowRestorerBuilder = activeWindowRestorerBuilder
-        self.asyncScheduler = asyncScheduler
+        let resolvedAsync = asyncScheduler ?? { block in
+            DispatchQueue.main.async(execute: block)
+        }
+        self.asyncScheduler = resolvedAsync
+        if let preserveSettleScheduler {
+            self.preserveSettleScheduler = preserveSettleScheduler
+        } else if asyncScheduler != nil {
+            // 单测仅注入自定义异步调度器时复用它以保持稳定期解除的可预测性
+            self.preserveSettleScheduler = resolvedAsync
+        } else {
+            self.preserveSettleScheduler = { block in
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.defaultPreserveSettleDuration, execute: block)
+            }
+        }
 
         if observeWindowNotifications {
             installWindowObservers()
@@ -146,6 +180,19 @@ final class DockVisibilityCoordinator {
         }
     }
 
+    /// 判断窗口快照集合（剔除正在关闭的窗口）中是否存在可见的悬浮搜索条。
+    static func hasVisibleFloatingPanel(
+        in snapshots: [DockWindowSnapshot],
+        excluding excludedIds: Set<ObjectIdentifier> = []
+    ) -> Bool {
+        snapshots.contains { snapshot in
+            if let id = snapshot.identifier, excludedIds.contains(id) {
+                return false
+            }
+            return snapshot.countsAsVisibleFloatingPanel
+        }
+    }
+
     /// 窗口呈现前同步调用：在 `makeKeyAndOrderFront` 与 `NSApp.activate` 之前完成策略升格，
     /// 规避从 `.accessory` 切 `.regular` 时的焦点抢占时序竞争。
     /// - Returns: 若本次调用实际将策略切换至 `.regular`，返回 `true`。
@@ -157,8 +204,34 @@ final class DockVisibilityCoordinator {
         pendingExcludedWindowIds.removeAll()
         syncScheduled = false
         let desired = Self.targetPolicy(for: mode, hasOpenUserWindow: true)
-        let changed = applyPolicyIfNeeded(desired, preserveActiveWindow: false)
+        let changed = applyPolicyIfNeeded(desired, preservation: .none)
         return changed && desired == .regular
+    }
+
+    /// 悬浮搜索条呈现前同步调用：若无其他常规用户窗口且策略需从 `.regular` 回落至 `.accessory`，
+    /// 同步完成降级并启动失焦保护与窗口复焦，防止策略回落触发的失焦广播将悬浮条误关闭。
+    /// - Returns: 若本次调用实际将策略切换至 `.accessory`，返回 `true`。
+    @discardableResult
+    func prepareForFloatingPresentation(for targetWindow: NSWindow? = nil) -> Bool {
+        guard !isTerminating else { return false }
+        syncGeneration &+= 1
+        pendingExcludedWindowIds.removeAll()
+        syncScheduled = false
+        let snapshots = windowSnapshotProvider()
+        let hasOpenWindow = Self.hasOpenUserWindow(in: snapshots)
+        let desired = Self.targetPolicy(for: mode, hasOpenUserWindow: hasOpenWindow)
+        let applied = applyPolicyIfNeeded(
+            desired,
+            preservation: desired == .accessory ? .floatingPanel(targetWindow) : .none
+        )
+        return applied && desired == .accessory
+    }
+
+    /// 主动取消失焦保活保护与挂起的复焦回调（如悬浮条自行收起或终止时）。
+    func cancelActiveWindowPreservation() {
+        preserveWindowGeneration &+= 1
+        isPreservingActiveWindow = false
+        pendingTransitionRestorer = nil
     }
 
     /// 更新用户配置的程序坞图标模式并立即生效（无需重启）。
@@ -197,13 +270,24 @@ final class DockVisibilityCoordinator {
         guard !isTerminating else { return }
         let snapshots = windowSnapshotProvider()
         let hasOpenWindow = Self.hasOpenUserWindow(in: snapshots, excluding: excludedIds)
+        let hasFloatingPanel = Self.hasVisibleFloatingPanel(in: snapshots, excluding: excludedIds)
         let desired = Self.targetPolicy(for: mode, hasOpenUserWindow: hasOpenWindow)
-        // 仅当用户在设置窗等前台界面中主动切入 `.never`（切为 `.accessory` 且仍有可见窗口）时保活前台焦点；
-        // 最后一个窗口收起/关闭导致的 `.accessory` 切换不应抢夺焦点，以便自然交还给前一个前台应用。
-        let shouldPreserveWindow = preserveActiveWindowIfDroppingToAccessory
-            && desired == .accessory
-            && hasOpenWindow
-        applyPolicyIfNeeded(desired, preserveActiveWindow: shouldPreserveWindow)
+        // 仅当用户在设置窗等前台界面中主动切入 `.never`（切为 `.accessory` 且仍有可见窗口），
+        // 或因关闭最后一个常规窗口而回落 `.accessory` 且屏幕上仍有可见悬浮搜索条时，保活前台焦点；
+        // 最后一个窗口全部收起/关闭导致的 `.accessory` 切换不应抢夺焦点，以便自然交还给前一个前台应用。
+        let preservation: AccessoryPreservation
+        if desired == .accessory {
+            if hasFloatingPanel {
+                preservation = .floatingPanel(nil)
+            } else if preserveActiveWindowIfDroppingToAccessory && hasOpenWindow {
+                preservation = .activeWindowIfFocused
+            } else {
+                preservation = .none
+            }
+        } else {
+            preservation = .none
+        }
+        applyPolicyIfNeeded(desired, preservation: preservation)
     }
 
     /// 应用进入退出流程时调用，阻止销毁窗口阶段再触发无意义的程序坞图标回落动画。
@@ -212,6 +296,7 @@ final class DockVisibilityCoordinator {
         syncGeneration &+= 1
         preserveWindowGeneration &+= 1
         isPreservingActiveWindow = false
+        pendingTransitionRestorer = nil
         pendingExcludedWindowIds.removeAll()
         syncScheduled = false
     }
@@ -219,31 +304,57 @@ final class DockVisibilityCoordinator {
     @discardableResult
     private func applyPolicyIfNeeded(
         _ target: NSApplication.ActivationPolicy,
-        preserveActiveWindow: Bool
+        preservation: AccessoryPreservation = .none
     ) -> Bool {
         let current = policyReader()
         guard current != target else { return false }
         // 在切换策略之前先捕获前台窗口状态，避免 `setActivationPolicy(.accessory)` 同步清掉 `NSApp.isActive`
-        let restoreFrontWindow = preserveActiveWindow ? activeWindowRestorerBuilder() : nil
-        let shouldSuppressBlur = restoreFrontWindow != nil
+        let restoreFrontWindow: (() -> Void)?
+        let shouldSuppressBlur: Bool
+        switch preservation {
+        case .none:
+            restoreFrontWindow = nil
+            shouldSuppressBlur = false
+        case .activeWindowIfFocused:
+            restoreFrontWindow = activeWindowRestorerBuilder()
+            shouldSuppressBlur = (restoreFrontWindow != nil)
+        case .floatingPanel(let targetWindow):
+            restoreFrontWindow = targetWindow.map(Self.makeWindowRestorer(for:)) ?? activeWindowRestorerBuilder()
+            shouldSuppressBlur = true
+        }
         var preserveToken: UInt64 = 0
         if shouldSuppressBlur {
             preserveWindowGeneration &+= 1
             preserveToken = preserveWindowGeneration
             isPreservingActiveWindow = true
+            pendingTransitionRestorer = restoreFrontWindow
+        } else if target == .regular {
+            cancelActiveWindowPreservation()
         }
         let applied = policySetter(target)
-        if applied, let restoreFrontWindow {
-            restoreFrontWindow()
-            // 延后一轮主线程调度解除失焦隐藏抑制，覆盖系统在切换激活策略后异步派发的 `didResignActiveNotification`。
-            asyncScheduler { [weak self] in
+        if applied, shouldSuppressBlur {
+            restoreFrontWindow?()
+            // 延后解除失焦隐藏抑制，覆盖系统在切换激活策略后异步派发的 `didResignActiveNotification`。
+            preserveSettleScheduler { [weak self] in
                 guard let self, self.preserveWindowGeneration == preserveToken else { return }
                 self.isPreservingActiveWindow = false
+                self.pendingTransitionRestorer = nil
             }
         } else if shouldSuppressBlur, preserveWindowGeneration == preserveToken {
             isPreservingActiveWindow = false
+            pendingTransitionRestorer = nil
         }
         return applied
+    }
+
+    private func handleApplicationDidResignActive() {
+        guard !isTerminating, isPreservingActiveWindow, let restorer = pendingTransitionRestorer else { return }
+        pendingTransitionRestorer = nil
+        let token = preserveWindowGeneration
+        asyncScheduler { [weak self] in
+            guard let self, !self.isTerminating, self.preserveWindowGeneration == token else { return }
+            restorer()
+        }
     }
 
     private func installWindowObservers() {
@@ -276,23 +387,38 @@ final class DockVisibilityCoordinator {
             self?.schedulePolicySync()
         }
 
-        observers = [willClose, didBecomeKey, didDeminiaturize]
+        let didResignActive = notificationCenter.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleApplicationDidResignActive()
+        }
+
+        observers = [willClose, didBecomeKey, didDeminiaturize, didResignActive]
     }
 
-    /// 在 `.regular -> .accessory` 切换前捕获当前前台窗口；切换完成后保持该窗口置前并维持激活态，
-    /// 防止用户在设置窗口切换为“从不”时窗口被系统自动退至其他应用后方。
+    /// 在 `.regular -> .accessory` 切换前捕获当前前台窗口或可见的悬浮搜索条；
+    /// 切换完成后保持该窗口置前并维持激活态，防止系统在策略回落时退至其他应用后方。
     private static func makeFrontWindowRestorer() -> (() -> Void)? {
-        guard NSApp.isActive else { return nil }
-        let frontWindow = NSApp.keyWindow ?? NSApp.mainWindow
-        guard let frontWindow, frontWindow.isVisible else { return nil }
-        return { [weak frontWindow] in
-            guard let frontWindow, frontWindow.isVisible else { return }
+        if NSApp.isActive, let frontWindow = NSApp.keyWindow ?? NSApp.mainWindow, frontWindow.isVisible {
+            return makeWindowRestorer(for: frontWindow)
+        }
+        if let floatingPanel = NSApp.windows.first(where: { $0 is FloatingSearchPanel && $0.isVisible }) {
+            return makeWindowRestorer(for: floatingPanel)
+        }
+        return nil
+    }
+
+    private static func makeWindowRestorer(for window: NSWindow) -> () -> Void {
+        return { [weak window] in
+            guard let window, window.isVisible else { return }
             NSApp.activate(ignoringOtherApps: true)
-            frontWindow.makeKeyAndOrderFront(nil)
-            DispatchQueue.main.async { [weak frontWindow] in
-                guard let frontWindow, frontWindow.isVisible else { return }
+            window.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak window] in
+                guard let window, window.isVisible else { return }
                 NSApp.activate(ignoringOtherApps: true)
-                frontWindow.makeKeyAndOrderFront(nil)
+                window.makeKeyAndOrderFront(nil)
             }
         }
     }

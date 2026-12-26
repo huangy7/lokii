@@ -11,6 +11,10 @@ final class FloatingSearchWindowController: NSWindowController {
 
     var onRequestSwitchToStandardWindow: ((SearchHandoffState) -> Void)?
     var onOpenIndexPreferences: ((String?) -> Void)?
+    /// 悬浮搜索条即将显现前的钩子：用于同步回落激活策略并开启失焦保护；返回 `true` 表示本次从 `.regular` 切至 `.accessory`。
+    var onWillShow: ((NSWindow) -> Bool)?
+    /// 悬浮搜索条主动收起前的钩子：用于及时撤销窗口保活状态。
+    var onWillHide: (() -> Void)?
     var isDraggingOut: Bool = false
     var isReconnectingOrConfirming: Bool = false
     var volumeReconnectService: VolumeReconnectService = .shared
@@ -178,6 +182,8 @@ final class FloatingSearchWindowController: NSWindowController {
     func showWindow(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior = .selectAll) {
         guard let panel = window as? FloatingSearchPanel else { return }
         hideAnimationToken &+= 1
+        let showToken = hideAnimationToken
+        let droppedToAccessory = onWillShow?(panel) ?? false
         let isFirstAppear = !panel.isVisible
         let reduceMotion = shouldReduceMotion()
 
@@ -218,8 +224,24 @@ final class FloatingSearchWindowController: NSWindowController {
         }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        focusSearchField(selectAll: focusBehavior == .selectAll && !searchField.stringValue.isEmpty)
+        let shouldSelectAll = focusBehavior == .selectAll && !searchField.stringValue.isEmpty
+        focusSearchField(selectAll: shouldSelectAll)
         panel.invalidateShadow()
+
+        if droppedToAccessory {
+            // 从 `.regular` 回落至 `.accessory` 时系统可能异步短暂失活当前应用；
+            // 补做两次轻量前推以确保悬浮搜索条稳固保持聚焦与可输入态。
+            let restoreFocusIfNeeded: () -> Void = { [weak self] in
+                guard let self, self.hideAnimationToken == showToken,
+                      let panel = self.window, panel.isVisible,
+                      (!NSApp.isActive || !panel.isKeyWindow) else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                panel.makeKeyAndOrderFront(nil)
+                self.focusSearchField(selectAll: shouldSelectAll)
+            }
+            DispatchQueue.main.async(execute: restoreFocusIfNeeded)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: restoreFocusIfNeeded)
+        }
 
         if isFirstAppear && !reduceMotion {
             NSAnimationContext.runAnimationGroup({ ctx in
@@ -248,6 +270,7 @@ final class FloatingSearchWindowController: NSWindowController {
             QLPreviewPanel.shared().orderOut(nil)
         }
         guard let panel = window, panel.isVisible else { return }
+        onWillHide?()
         if let sheet = panel.attachedSheet {
             panel.endSheet(sheet, returnCode: .cancel)
         }
@@ -331,6 +354,9 @@ final class FloatingSearchWindowController: NSWindowController {
             QLPreviewPanel.shared().orderOut(nil)
         }
         hideAnimationToken &+= 1
+        if window?.isVisible == true {
+            onWillHide?()
+        }
         window?.orderOut(nil)
         window?.alphaValue = 1.0
         contentContainer.layer?.transform = CATransform3DIdentity

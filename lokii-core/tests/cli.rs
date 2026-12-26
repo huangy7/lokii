@@ -275,3 +275,28 @@ fn match_path_flags_send_match_path_true_and_expand_descendants_end_to_end() {
     assert!(on_lines.contains(&"/Users/dev/docs"));
     assert!(on_lines.contains(&"/Users/dev/docs/readme.md"));
 }
+
+#[test]
+fn help_flags_print_usage_and_exit_zero() {
+    let home = tempfile::tempdir().unwrap();
+    for (args, expected_fragment) in [
+        (&["--help"][..], "lokii open"),
+        (&["-h"][..], "lokii search"),
+        (&["search", "--help"][..], "usage: lokii search"),
+        (&["open", "--help"][..], "usage: lokii open"),
+    ] {
+        let os_args: Vec<_> = args.iter().map(OsStr::new).collect();
+        let out = lokii(home.path(), &os_args);
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "help output must go cleanly to stdout, got stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected_fragment),
+            "expected '{expected_fragment}' in stdout: {stdout}"
+        );
+    }
+}

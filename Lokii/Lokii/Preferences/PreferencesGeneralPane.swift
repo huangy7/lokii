@@ -221,6 +221,7 @@ struct CliSettingRow: View {
     @ObservedObject var viewModel: PreferencesViewModel
     @State private var showingErrorSheet = false
     @State private var showingUninstallConfirm = false
+    @State private var showingGuideSheet = false
 
     var body: some View {
         // 使用 HStack(.center) 避免 LabeledContent 默认按首行基线对齐导致按钮在右上方悬空
@@ -264,9 +265,19 @@ struct CliSettingRow: View {
 
             Spacer(minLength: 12)
 
-            actionButton
+            HStack(spacing: 8) {
+                Button(L("prefs.cli.guide.button")) {
+                    showingGuideSheet = true
+                }
+                .buttonStyle(.bordered)
+
+                actionButton
+            }
         }
         .padding(.vertical, 2)
+        .sheet(isPresented: $showingGuideSheet) {
+            CliIntegrationGuideSheet(isPresented: $showingGuideSheet)
+        }
         .alert(
             L("prefs.cli.uninstallConfirm.title"),
             isPresented: $showingUninstallConfirm

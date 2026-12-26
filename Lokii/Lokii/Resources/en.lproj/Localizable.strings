@@ -432,7 +432,7 @@
 "filter.button.tooltip" = "Filters (⌥F)";
 "filter.button.tooltip.active" = "Filters: %d active (⌥F)";
 "prefs.cli" = "Command Line Tool";
-"prefs.cli.description" = "Install the lokii command in /usr/local/bin so Terminal, Alfred, Raycast and Shortcuts can query the index.";
+"prefs.cli.description" = "Install the lokii command in /usr/local/bin so Terminal, Alfred, Raycast and Shortcuts can query the index or open Lokii.";
 "prefs.cli.install" = "Install";
 "prefs.cli.missing" = "%@ was not found in the app bundle.";
 "prefs.cli.conflict" = "%@ already exists and is not a symlink. Please remove it first.";
@@ -458,6 +458,25 @@
 "prefs.cli.error.permission" = "Administrator authorization failed";
 "prefs.cli.error.uninstallFailed" = "Failed to uninstall command line tool";
 "prefs.cli.error.notOurSymlink" = "Symlink does not belong to Lokii";
+"prefs.cli.guide.button" = "Usage Guide";
+"prefs.cli.guide.title" = "CLI & URL Scheme Guide";
+"prefs.cli.guide.subtitle" = "Install the CLI to query from Terminal and scripts; lokii:// URLs work out of the box without installing the CLI.";
+"prefs.cli.guide.section.search" = "Terminal & Script Search (lokii search)";
+"prefs.cli.guide.example.searchBasic" = "Plain path output (pipe and fzf friendly)";
+"prefs.cli.guide.example.searchJson" = "Structured JSON output (for scripts and Raycast)";
+"prefs.cli.guide.example.searchAlfred" = "Alfred Script Filter output (includes variables.lokii_url handoff URL)";
+"prefs.cli.guide.example.searchMatchPath" = "Match against full paths (-p / --match-path)";
+"prefs.cli.guide.section.open" = "Open & Highlight in Window (lokii open)";
+"prefs.cli.guide.example.openQuery" = "Open the standard window with a query";
+"prefs.cli.guide.example.openSelect" = "Open the floating bar and highlight a specific path";
+"prefs.cli.guide.section.urlScheme" = "URL Scheme Handoff (lokii://)";
+"prefs.cli.guide.urlScheme.note" = "Works without installing the CLI; populates the search bar and highlights the row without opening or running files.";
+"prefs.cli.guide.example.urlStandard" = "One-shot standard window without changing your default preference";
+"prefs.cli.guide.example.urlSelect" = "Pass select alone to derive the filename query and highlight it in the floating bar";
+"prefs.cli.guide.urlScheme.paramsTitle" = "Supported Parameters";
+"prefs.cli.guide.urlScheme.params" = "q · select · window (standard | floating) · mode (auto | substring | wildcard | regex | fuzzy) · case (auto | sensitive | insensitive) · match_path (0 | 1) · sort";
+"prefs.cli.guide.copyCommand" = "Copy Command";
+"prefs.cli.guide.footerHint" = "Run lokii --help or lokii open --help for all options";
 
 /* Mounted Volumes & Offline Search */
 "search.result.offline" = "Offline";

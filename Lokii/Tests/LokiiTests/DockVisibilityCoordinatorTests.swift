@@ -541,4 +541,214 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         XCTAssertFalse(secondItem === firstItem)
         XCTAssertEqual(createCount, 2)
     }
+
+    func testFloatingSearchPanelSnapshotCountsAsFloatingButNotOpenUserWindow() {
+        let visibleFloating = DockWindowSnapshot(
+            className: "FloatingSearchPanel",
+            level: .floating,
+            isVisible: true,
+            hasTitledStyle: false,
+            isExcludedAuxiliary: false,
+            isFloatingSearchPanel: true
+        )
+        XCTAssertFalse(visibleFloating.countsAsOpenUserWindow)
+        XCTAssertTrue(visibleFloating.countsAsVisibleFloatingPanel)
+
+        let hiddenFloating = DockWindowSnapshot(
+            className: "FloatingSearchPanel",
+            level: .floating,
+            isVisible: false,
+            hasTitledStyle: false,
+            isExcludedAuxiliary: false,
+            isFloatingSearchPanel: true
+        )
+        XCTAssertFalse(hiddenFloating.countsAsOpenUserWindow)
+        XCTAssertFalse(hiddenFloating.countsAsVisibleFloatingPanel)
+
+        _ = NSApplication.shared
+        let realPanel = FloatingSearchPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 58))
+        let realSnapshot = DockWindowSnapshot(window: realPanel)
+        XCTAssertTrue(realSnapshot.isFloatingSearchPanel)
+        XCTAssertFalse(realSnapshot.countsAsOpenUserWindow)
+    }
+
+    func testPrepareForFloatingPresentationDropsFromRegularWithPreservationAndHandlesResignOnce() {
+        let center = NotificationCenter()
+        var currentPolicy: NSApplication.ActivationPolicy = .regular
+        var appliedPolicies: [NSApplication.ActivationPolicy] = []
+        var preservingDuringSetter = false
+        var scheduledAsyncBlocks: [() -> Void] = []
+        var scheduledSettleBlocks: [() -> Void] = []
+        var restorerInvocations = 0
+
+        var coordinator: DockVisibilityCoordinator!
+        coordinator = DockVisibilityCoordinator(
+            initialMode: .whenOpen,
+            notificationCenter: center,
+            observeWindowNotifications: true,
+            policyReader: { currentPolicy },
+            policySetter: { next in
+                preservingDuringSetter = coordinator.isPreservingActiveWindow
+                currentPolicy = next
+                appliedPolicies.append(next)
+                return true
+            },
+            windowSnapshotProvider: { [] },
+            activeWindowRestorerBuilder: {
+                { restorerInvocations += 1 }
+            },
+            asyncScheduler: { block in
+                scheduledAsyncBlocks.append(block)
+            },
+            preserveSettleScheduler: { block in
+                scheduledSettleBlocks.append(block)
+            }
+        )
+
+        // 先排队一个旧的延迟回落同步任务，模拟前一个窗口隐藏后的异步调度
+        coordinator.schedulePolicySync()
+        XCTAssertEqual(scheduledAsyncBlocks.count, 1)
+
+        let dropped = coordinator.prepareForFloatingPresentation()
+        XCTAssertTrue(dropped)
+        XCTAssertEqual(currentPolicy, .accessory)
+        XCTAssertEqual(appliedPolicies, [.accessory])
+        XCTAssertTrue(preservingDuringSetter)
+        XCTAssertTrue(coordinator.isPreservingActiveWindow)
+        XCTAssertEqual(restorerInvocations, 1)
+        XCTAssertEqual(scheduledSettleBlocks.count, 1)
+
+        // 旧的同步任务因世代号过期应空转退出，不再重复切换策略或触发恢复
+        scheduledAsyncBlocks.removeFirst()()
+        XCTAssertEqual(appliedPolicies, [.accessory])
+        XCTAssertEqual(restorerInvocations, 1)
+
+        // 模拟 WindowServer 在策略切到 .accessory 后异步派发失焦广播：应补做一次复焦且仅一次
+        center.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertEqual(scheduledAsyncBlocks.count, 1)
+        scheduledAsyncBlocks.removeFirst()()
+        XCTAssertEqual(restorerInvocations, 2)
+
+        // 稳定窗口到期前再次收到失焦广播，不应重复排入复焦回调
+        center.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertTrue(scheduledAsyncBlocks.isEmpty)
+
+        // 稳定窗口期结束后解除失焦隐藏抑制
+        scheduledSettleBlocks.removeFirst()()
+        XCTAssertFalse(coordinator.isPreservingActiveWindow)
+    }
+
+    func testCancelActiveWindowPreservationStopsLateResignRestore() {
+        let center = NotificationCenter()
+        var currentPolicy: NSApplication.ActivationPolicy = .regular
+        var scheduledAsyncBlocks: [() -> Void] = []
+        var scheduledSettleBlocks: [() -> Void] = []
+        var restorerInvocations = 0
+
+        let coordinator = DockVisibilityCoordinator(
+            initialMode: .whenOpen,
+            notificationCenter: center,
+            observeWindowNotifications: true,
+            policyReader: { currentPolicy },
+            policySetter: { next in
+                currentPolicy = next
+                return true
+            },
+            windowSnapshotProvider: { [] },
+            activeWindowRestorerBuilder: {
+                { restorerInvocations += 1 }
+            },
+            asyncScheduler: { block in
+                scheduledAsyncBlocks.append(block)
+            },
+            preserveSettleScheduler: { block in
+                scheduledSettleBlocks.append(block)
+            }
+        )
+
+        XCTAssertTrue(coordinator.prepareForFloatingPresentation())
+        XCTAssertTrue(coordinator.isPreservingActiveWindow)
+        XCTAssertEqual(restorerInvocations, 1)
+
+        coordinator.cancelActiveWindowPreservation()
+        XCTAssertFalse(coordinator.isPreservingActiveWindow)
+
+        center.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertTrue(scheduledAsyncBlocks.isEmpty)
+        XCTAssertEqual(restorerInvocations, 1)
+
+        // 已被取消的旧稳定回调落地时不得产生任何副作用
+        scheduledSettleBlocks.removeFirst()()
+        XCTAssertFalse(coordinator.isPreservingActiveWindow)
+    }
+
+    func testSchedulePolicySyncPreservesVisibleFloatingPanelWhenLastTitledWindowCloses() {
+        let center = NotificationCenter()
+        let closingWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 120),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: true
+        )
+        let closingId = ObjectIdentifier(closingWindow)
+
+        var currentPolicy: NSApplication.ActivationPolicy = .regular
+        var preservingDuringSetter = false
+        var scheduledAsyncBlocks: [() -> Void] = []
+        var scheduledSettleBlocks: [() -> Void] = []
+        var restorerInvocations = 0
+
+        var coordinator: DockVisibilityCoordinator!
+        coordinator = DockVisibilityCoordinator(
+            initialMode: .whenOpen,
+            notificationCenter: center,
+            observeWindowNotifications: true,
+            policyReader: { currentPolicy },
+            policySetter: { next in
+                preservingDuringSetter = coordinator.isPreservingActiveWindow
+                currentPolicy = next
+                return true
+            },
+            windowSnapshotProvider: {
+                [
+                    DockWindowSnapshot(
+                        identifier: closingId,
+                        className: "PreferencesWindow",
+                        level: .normal,
+                        isVisible: true
+                    ),
+                    DockWindowSnapshot(
+                        className: "FloatingSearchPanel",
+                        level: .floating,
+                        isVisible: true,
+                        hasTitledStyle: false,
+                        isExcludedAuxiliary: false,
+                        isFloatingSearchPanel: true
+                    ),
+                ]
+            },
+            activeWindowRestorerBuilder: {
+                { restorerInvocations += 1 }
+            },
+            asyncScheduler: { block in
+                scheduledAsyncBlocks.append(block)
+            },
+            preserveSettleScheduler: { block in
+                scheduledSettleBlocks.append(block)
+            }
+        )
+
+        center.post(name: NSWindow.willCloseNotification, object: closingWindow)
+        XCTAssertEqual(scheduledAsyncBlocks.count, 1)
+        scheduledAsyncBlocks.removeFirst()()
+
+        XCTAssertEqual(currentPolicy, .accessory)
+        XCTAssertTrue(preservingDuringSetter)
+        XCTAssertTrue(coordinator.isPreservingActiveWindow)
+        XCTAssertEqual(restorerInvocations, 1)
+        XCTAssertEqual(scheduledSettleBlocks.count, 1)
+
+        scheduledSettleBlocks.removeFirst()()
+        XCTAssertFalse(coordinator.isPreservingActiveWindow)
+    }
 }
