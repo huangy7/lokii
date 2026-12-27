@@ -2,49 +2,98 @@ import Cocoa
 
 // MARK: - SidebarTreeViewControllerDelegate
 
-/// 左侧目录聚合树事件代理协议
+/// 左侧双分区侧边栏事件代理协议
 protocol SidebarTreeViewControllerDelegate: AnyObject {
-    /// 目录树单选变更回调；选中“全部结果”时回调 nil，选中具体目录时回调完整路径
+    /// 选中「位置」分组条目（全部位置 / 本机 / 本机多根目录 / 外置或网络卷）
+    func sidebarDidSelectLocation(
+        _ location: FfiSearchLocation,
+        displayName: String?,
+        preferredDirectoryPath: String?
+    )
+    /// 目录分布单选变更回调；选中顶节点（全部目录或当前聚焦根）时回调 nil，选中具体子目录时回调完整路径
     func sidebarDidSelectDirectory(path: String?)
+    /// 右键请求将指定目录聚焦为下区目录分布的新根节点
+    func sidebarDidRequestFocusDirectory(path: String)
+    /// 右键请求以 `in:` 条件写入搜索框
+    func sidebarDidRequestInsertInScope(path: String)
+    /// 右键请求在访达中定位路径
+    func sidebarDidRequestRevealInFinder(path: String)
+    /// 点击尚未产生缓存的待确认卷，请求打开索引规则设置页完成确认
+    func sidebarDidRequestManageIndexRules()
+}
+
+extension SidebarTreeViewControllerDelegate {
+    func sidebarDidSelectLocation(
+        _ location: FfiSearchLocation,
+        displayName: String?,
+        preferredDirectoryPath: String?
+    ) {}
+    func sidebarDidRequestFocusDirectory(path: String) {}
+    func sidebarDidRequestInsertInScope(path: String) {}
+    func sidebarDidRequestRevealInFinder(path: String) {}
+    func sidebarDidRequestManageIndexRules() {}
 }
 
 // MARK: - SidebarAllResultsItem
 
-/// “全部结果”根节点模型
-///
-/// 作为 NSOutlineView 的顶层固定根条目，汇聚展示当前检索命中的全量条目总数。
+/// 「目录分布」顶节点模型（默认展示「全部目录」，聚焦子树时展示聚焦目录名）
 final class SidebarAllResultsItem: NSObject {
     var count: Int
+    var hasMore: Bool
 
-    init(count: Int = 0) {
+    init(count: Int = 0, hasMore: Bool = false) {
         self.count = count
+        self.hasMore = hasMore
     }
 }
 
 // MARK: - SidebarTreeViewController
 
-/// 左侧目录聚合树控制器与空状态占位
+/// 原生 AppKit `.sourceList` 双分区侧边栏控制器
 ///
-/// 承载基于即时检索结果动态构建的前缀聚合树（ResultDirectoryTree）。
-/// 提供 .sourceList 风格树形导航、单链空目录折叠展现、高频打字下的展开态静默恢复与单选作用域过滤。
+/// 上区「位置」常驻显示全部位置、本机及外置/网络卷，在空态即可预选检索范围；
+/// 下区「目录分布」仅在存在有效结果树时动态展现，并配合锚点高亮维持当前位置上下文可见。
 final class SidebarTreeViewController: NSViewController {
     weak var delegate: SidebarTreeViewControllerDelegate?
 
     let outlineView = SidebarOutlineView()
     let scrollView = NSScrollView()
-    let emptyLabel = NSTextField(wrappingLabelWithString: "")
+    let contextMenu = NSMenu()
 
+    let locationsSectionItem = SidebarSectionHeaderItem(
+        kind: .locations,
+        title: L("search.sidebar.section.locations")
+    )
+    let directoriesSectionItem = SidebarSectionHeaderItem(
+        kind: .directories,
+        title: L("search.sidebar.section.directories")
+    )
     let allResultsItem = SidebarAllResultsItem()
+
+    private(set) var locationsSnapshot = SidebarLocationsSnapshot(items: [], localRoots: [])
+    private(set) var showLocationCounts = true
+    private(set) var activeLocation: FfiSearchLocation = .all
+    private(set) var activeLocationDirectoryRoot: String?
+
     private(set) var currentTree: ResultDirectoryTree?
+    private(set) var currentHasMore = false
+    private(set) var currentFocusedRoot: String?
     private(set) var selectedPath: String?
     private(set) var expandedPathSet: Set<String> = []
 
+    private var expandedLocationIds: Set<String> = []
+    private var collapsedLocationIds: Set<String> = []
     private var isUpdatingTree = false
-    private var allResultsTitle = L("search.sidebar.allResults")
+    private var allResultsTitle = L("search.sidebar.allDirectories")
 
-    // 单元格图标按类型复用，规避每次刷新重建符号图像
-    private static let allResultsIcon = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "All Results")
-    private static let folderIcon = NSImage(systemSymbolName: "folder", accessibilityDescription: "Folder")
+    private static var symbolCache: [String: NSImage] = [:]
+    private static let allResultsIcon = cachedSymbol(named: "magnifyingglass", description: "All Folders")
+    private static let folderIcon = cachedSymbol(named: "folder", description: "Folder")
+
+    private var hasDirectorySection: Bool {
+        guard let tree = currentTree else { return false }
+        return !tree.rootNodes.isEmpty
+    }
 
     init() {
         super.init(nibName: nil, bundle: nil)
@@ -62,7 +111,6 @@ final class SidebarTreeViewController: NSViewController {
         let containerView = NSView()
         containerView.translatesAutoresizingMaskIntoConstraints = false
 
-        // 1. 滚动视图与目录树
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = outlineView
         scrollView.hasVerticalScroller = true
@@ -72,30 +120,11 @@ final class SidebarTreeViewController: NSViewController {
         scrollView.drawsBackground = false
         containerView.addSubview(scrollView)
 
-        // 2. 空状态居中占位提示
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyLabel.font = .systemFont(ofSize: 12)
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.alignment = .center
-        emptyLabel.isEditable = false
-        emptyLabel.isSelectable = false
-        emptyLabel.drawsBackground = false
-        emptyLabel.isBezeled = false
-        emptyLabel.maximumNumberOfLines = 0
-        emptyLabel.lineBreakMode = .byWordWrapping
-        emptyLabel.stringValue = L("search.sidebar.emptyHint")
-        containerView.addSubview(emptyLabel)
-
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: containerView.topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-
-            emptyLabel.centerXAnchor.constraint(equalTo: containerView.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: containerView.centerYAnchor),
-            emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: containerView.leadingAnchor, constant: 16),
-            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: containerView.trailingAnchor, constant: -16),
         ])
 
         self.view = containerView
@@ -104,10 +133,7 @@ final class SidebarTreeViewController: NSViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         setupOutlineView()
-
-        // 初始为空状态
-        emptyLabel.isHidden = false
-        scrollView.isHidden = true
+        scrollView.isHidden = false
 
         NotificationCenter.default.addObserver(
             self,
@@ -132,102 +158,141 @@ final class SidebarTreeViewController: NSViewController {
         outlineView.addTableColumn(column)
         outlineView.outlineTableColumn = column
 
+        contextMenu.delegate = self
+        outlineView.menu = contextMenu
+
         outlineView.dataSource = self
         outlineView.delegate = self
         outlineView.target = self
         outlineView.action = #selector(outlineViewClicked)
     }
 
-    /// 兜底处理点击“全部结果”行：当此前通过单链祖先或非树内路径激活过滤导致首行仍高亮时，点击首行仍可退出过滤
+    // MARK: - Click & Selection Handling
+
     @objc private func outlineViewClicked() {
-        let clickedRow = outlineView.clickedRow
-        if clickedRow == 0 && selectedPath != nil {
-            selectedPath = nil
-            delegate?.sidebarDidSelectDirectory(path: nil)
+        // 避免双击行时对不可选待确认卷等入口重复派发动作
+        if let event = NSApp.currentEvent, event.type == .leftMouseUp, event.clickCount > 1 {
+            return
+        }
+        handleClickedRow(outlineView.clickedRow)
+    }
+
+    /// 处理单击行动作：兜底拦截不可选的待确认卷、已聚焦状态下重复点击顶节点以及点击本机多根目录子节点
+    func handleClickedRow(_ row: Int) {
+        guard row >= 0, row < outlineView.numberOfRows,
+              let item = outlineView.item(atRow: row) else {
+            return
+        }
+
+        if item is SidebarAllResultsItem {
+            let targetPath = currentFocusedRoot
+            if selectedPath != targetPath {
+                selectedPath = targetPath
+                delegate?.sidebarDidSelectDirectory(path: nil)
+                syncAnchorAppearance()
+            }
+            return
+        }
+
+        if let locItem = item as? SidebarLocationItem {
+            if locItem.needsConfirmationWithoutCache {
+                delegate?.sidebarDidRequestManageIndexRules()
+                return
+            }
+            emitLocationSelectionIfNeeded(for: locItem)
         }
     }
 
     // MARK: - Public API
 
-    /// 更新并渲染动态目录聚合树
-    ///
-    /// - Parameter tree: 即时检索结果构建的前缀聚合树；若为 nil 或无节点则展示空状态占位
-    func updateTree(_ tree: ResultDirectoryTree?) {
+    /// 更新上区「位置」分组快照及当前作用域锚点，不触发代理回调
+    func updateLocations(
+        _ snapshot: SidebarLocationsSnapshot,
+        activeScope: SearchScope,
+        showCounts: Bool
+    ) {
         isUpdatingTree = true
         defer { isUpdatingTree = false }
 
+        locationsSnapshot = snapshot
+        showLocationCounts = showCounts
+        activeLocation = activeScope.location
+        activeLocationDirectoryRoot = activeScope.focusedDirectoryRoot.flatMap { Self.normalizedOrNil($0) }
+        selectedPath = activeScope.directoryPath.flatMap { Self.normalizedOrNil($0) }
+
+        reloadAndRestoreOutline(preferredDirectoryPath: selectedPath)
+    }
+
+    /// 更新下区「目录分布」聚合树；树为空时仅隐藏下区，上区「位置」保持可交互
+    func updateDirectoryTree(
+        _ tree: ResultDirectoryTree?,
+        hasMore: Bool,
+        focusedRoot: String?,
+        activeDirectoryPath: String?
+    ) {
+        isUpdatingTree = true
+        defer { isUpdatingTree = false }
+
+        let normalizedFocused = focusedRoot.flatMap { Self.normalizedOrNil($0) }
+        let normalizedActive = activeDirectoryPath.flatMap { Self.normalizedOrNil($0) }
+
         guard let tree = tree, !tree.rootNodes.isEmpty else {
             currentTree = nil
-            selectedPath = nil
+            currentHasMore = false
+            currentFocusedRoot = nil
+            selectedPath = normalizedActive
             allResultsItem.count = 0
-            outlineView.reloadData()
-            emptyLabel.isHidden = false
-            scrollView.isHidden = true
+            allResultsItem.hasMore = false
+            allResultsTitle = L("search.sidebar.allDirectories")
+            reloadAndRestoreOutline(preferredDirectoryPath: normalizedActive)
             return
         }
 
-        let previousSelectedPath = selectedPath
         currentTree = tree
+        currentHasMore = hasMore
+        currentFocusedRoot = normalizedFocused
         allResultsItem.count = tree.totalMatchCount
+        allResultsItem.hasMore = hasMore
+        allResultsTitle = Self.displayTitle(forFocusedRoot: normalizedFocused)
 
-        emptyLabel.isHidden = true
-        scrollView.isHidden = false
-        outlineView.reloadData()
+        reloadAndRestoreOutline(preferredDirectoryPath: normalizedActive)
+    }
 
-        // 批量包裹根节点与历史展开态恢复，规避逐节点触发多次布局重算
-        outlineView.beginUpdates()
-        outlineView.expandItem(allResultsItem)
-        restoreExpansion(for: tree.rootNodes)
-        outlineView.endUpdates()
+    /// 仅清空下区「目录分布」分组，保留上区「位置」可见与交互态
+    func clearDirectoryTree() {
+        updateDirectoryTree(nil, hasMore: false, focusedRoot: nil, activeDirectoryPath: nil)
+    }
 
-        // 恢复先前选中的目录路径（支持单链折叠祖先匹配）；若该目录已不在新结果集中则安全回退至“全部结果”
-        var targetRow = 0
-        selectedPath = nil
-        if let prevPath = previousSelectedPath,
-           let row = row(matchingScopePath: prevPath) {
-            targetRow = row
-            selectedPath = prevPath
-        }
-
+    /// 选中下区顶节点（全部目录或当前聚焦根）并通知代理清除子目录精筛
+    func selectAllResults() {
+        guard hasDirectorySection else { return }
+        let targetRow = outlineView.row(forItem: allResultsItem)
+        guard targetRow >= 0 else { return }
         outlineView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
         outlineView.scrollRowToVisible(targetRow)
-
-        if selectedPath != previousSelectedPath {
-            delegate?.sidebarDidSelectDirectory(path: selectedPath)
-        }
-    }
-
-    /// 清空聚合树并恢复空状态占位
-    func clear() {
-        expandedPathSet.removeAll()
-        updateTree(nil)
-    }
-
-    /// 选中“全部结果”项并通知代理
-    func selectAllResults() {
-        guard currentTree != nil else { return }
-        outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-        outlineView.scrollRowToVisible(0)
         notifySelectionChanged()
     }
 
-    /// 静默清空左侧目录过滤选区，不触发代理回调，供外部深链接接力前消除残留目录筛选。
+    /// 静默清空目录精筛高亮，不触发代理回调，供外部深链接接力前清除残留目录筛选
     func clearDirectoryFilterSilently() {
-        selectedPath = nil
-        guard currentTree != nil else { return }
+        selectedPath = currentFocusedRoot
         let wasUpdating = isUpdatingTree
         isUpdatingTree = true
         defer { isUpdatingTree = wasUpdating }
-        outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-        outlineView.scrollRowToVisible(0)
+        if let targetRow = preferredSelectionRow(matchingDirectoryPath: nil) {
+            outlineView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+            outlineView.scrollRowToVisible(targetRow)
+        }
+        syncAnchorAppearance()
     }
 
-    /// 编程式选中指定路径目录并触发范围过滤（支持命中单链紧凑折叠节点中的祖先路径）
+    /// 编程式选中指定目录节点并触发范围过滤（支持命中单链折叠段内的祖先路径）
     func selectDirectory(path: String) {
         guard let tree = currentTree else { return }
-        let normalized = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        let normalized = SettingsPathStatusResolver.normalizePath(path)
 
         outlineView.beginUpdates()
+        outlineView.expandItem(directoriesSectionItem)
         expandAncestors(of: normalized, in: tree.rootNodes)
         outlineView.endUpdates()
 
@@ -238,28 +303,233 @@ final class SidebarTreeViewController: NSViewController {
             outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             outlineView.scrollRowToVisible(row)
             isUpdatingTree = wasUpdating
-            selectedPath = normalized
-            if previousPath != normalized {
-                delegate?.sidebarDidSelectDirectory(path: normalized)
+        }
+        selectedPath = normalized
+        syncAnchorAppearance()
+        if previousPath != normalized {
+            delegate?.sidebarDidSelectDirectory(path: normalized)
+        }
+    }
+
+    /// 判断指定位置行当前是否应呈现锚点强调态（蓝选区位于下区目录分布时维持上区激活位置辨识度）
+    func isActiveLocationAnchor(for item: SidebarLocationItem) -> Bool {
+        guard isSelectionInDirectorySection else { return false }
+
+        if case .localRoot(let path) = item.kind {
+            guard activeLocation == .localOnly, let activeRoot = activeLocationDirectoryRoot else {
+                return false
             }
-        } else {
-            // 未找到独立或折叠节点时，记录生效作用域并维持与主列表一致，便于点击“全部结果”退出过滤
-            selectedPath = normalized
-            if previousPath != normalized {
-                delegate?.sidebarDidSelectDirectory(path: normalized)
+            return SettingsPathStatusResolver.normalizePath(path).caseInsensitiveCompare(activeRoot) == .orderedSame
+        }
+
+        if case .localOnly = item.kind {
+            guard activeLocation == .localOnly else { return false }
+            if let activeRoot = activeLocationDirectoryRoot, !item.children.isEmpty {
+                let matchingChild = item.children.first { child in
+                    if case .localRoot(let path) = child.kind {
+                        return SettingsPathStatusResolver.normalizePath(path).caseInsensitiveCompare(activeRoot) == .orderedSame
+                    }
+                    return false
+                }
+                if matchingChild != nil && outlineView.isItemExpanded(item) {
+                    return false
+                }
             }
+            return true
+        }
+
+        return item.location == activeLocation
+    }
+
+    /// 动态填充指定行的上下文菜单条目（由 NSMenuDelegate 与单元测试共同调用）
+    func populateContextMenu(_ menu: NSMenu, forRow row: Int) {
+        menu.removeAllItems()
+        guard row >= 0, row < outlineView.numberOfRows,
+              let item = outlineView.item(atRow: row) else {
+            return
+        }
+
+        if let node = item as? DirectoryTreeNode {
+            addDirectoryMenuItems(to: menu, path: node.fullPath, allowFocus: true)
+            return
+        }
+
+        if let locItem = item as? SidebarLocationItem {
+            switch locItem.kind {
+            case .localRoot(let path):
+                addDirectoryMenuItems(to: menu, path: path, allowFocus: true)
+            case .localOnly:
+                if let path = locItem.targetPath {
+                    addDirectoryMenuItems(to: menu, path: path, allowFocus: true)
+                }
+            case .volume:
+                if !locItem.isOffline, let path = locItem.targetPath {
+                    addDirectoryMenuItems(to: menu, path: path, allowFocus: false)
+                }
+            case .all:
+                break
+            }
+            return
+        }
+
+        if item is SidebarAllResultsItem, let focused = currentFocusedRoot {
+            addDirectoryMenuItems(to: menu, path: focused, allowFocus: false)
         }
     }
 
     // MARK: - Notifications
 
     @objc private func onLanguageChanged() {
-        allResultsTitle = L("search.sidebar.allResults")
-        emptyLabel.stringValue = L("search.sidebar.emptyHint")
-        outlineView.reloadData()
+        locationsSectionItem.title = L("search.sidebar.section.locations")
+        directoriesSectionItem.title = L("search.sidebar.section.directories")
+        allResultsTitle = Self.displayTitle(forFocusedRoot: currentFocusedRoot)
+        for item in locationsSnapshot.items {
+            switch item.kind {
+            case .all:
+                item.title = L("search.sidebar.location.all")
+            case .localOnly:
+                item.title = L("search.sidebar.location.local")
+            case .volume:
+                if item.isOffline {
+                    item.badgeText = L("search.sidebar.location.offlineBadge")
+                } else if item.isSyncing {
+                    item.badgeText = L("search.sidebar.location.syncing")
+                }
+            case .localRoot:
+                break
+            }
+        }
+
+        let wasUpdating = isUpdatingTree
+        isUpdatingTree = true
+        defer { isUpdatingTree = wasUpdating }
+        reloadAndRestoreOutline(preferredDirectoryPath: selectedPath)
+    }
+
+    // MARK: - Context Menu Actions
+
+    @objc private func contextFocusDirectory(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        delegate?.sidebarDidRequestFocusDirectory(path: path)
+    }
+
+    @objc private func contextInsertInScope(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        delegate?.sidebarDidRequestInsertInScope(path: path)
+    }
+
+    @objc private func contextRevealInFinder(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        delegate?.sidebarDidRequestRevealInFinder(path: path)
     }
 
     // MARK: - Private Helpers
+
+    private var isSelectionInDirectorySection: Bool {
+        let row = outlineView.selectedRow
+        guard row >= 0, row < outlineView.numberOfRows else { return false }
+        let selectedItem = outlineView.item(atRow: row)
+        return selectedItem is SidebarAllResultsItem || selectedItem is DirectoryTreeNode
+    }
+
+    private func reloadAndRestoreOutline(preferredDirectoryPath: String?) {
+        outlineView.reloadData()
+
+        outlineView.beginUpdates()
+        outlineView.expandItem(locationsSectionItem)
+        restoreLocationExpansion()
+        if let tree = currentTree, !tree.rootNodes.isEmpty {
+            outlineView.expandItem(directoriesSectionItem)
+            restoreExpansion(for: tree.rootNodes)
+        }
+        outlineView.endUpdates()
+
+        if let dirPath = preferredDirectoryPath, hasDirectorySection {
+            if let focused = currentFocusedRoot,
+               dirPath.caseInsensitiveCompare(focused) == .orderedSame {
+                selectedPath = focused
+            } else if row(matchingScopePath: dirPath) != nil {
+                selectedPath = dirPath
+            } else {
+                selectedPath = currentFocusedRoot
+            }
+        } else if !hasDirectorySection {
+            selectedPath = preferredDirectoryPath
+        } else {
+            selectedPath = currentFocusedRoot
+        }
+
+        if let targetRow = preferredSelectionRow(matchingDirectoryPath: selectedPath) {
+            outlineView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+        }
+        syncAnchorAppearance()
+    }
+
+    private func preferredSelectionRow(matchingDirectoryPath path: String?) -> Int? {
+        if hasDirectorySection {
+            if let path = path {
+                if let focused = currentFocusedRoot,
+                   path.caseInsensitiveCompare(focused) == .orderedSame {
+                    let row = outlineView.row(forItem: allResultsItem)
+                    if row >= 0 { return row }
+                }
+                if let matchedRow = row(matchingScopePath: path) {
+                    return matchedRow
+                }
+            } else if currentFocusedRoot != nil {
+                let row = outlineView.row(forItem: allResultsItem)
+                if row >= 0 { return row }
+            }
+        }
+
+        if let locRow = activeLocationRow() {
+            return locRow
+        }
+
+        if hasDirectorySection {
+            let row = outlineView.row(forItem: allResultsItem)
+            return row >= 0 ? row : nil
+        }
+
+        return nil
+    }
+
+    private func activeLocationRow() -> Int? {
+        if activeLocation == .localOnly, let activeRoot = activeLocationDirectoryRoot {
+            for item in locationsSnapshot.items where item.kind == .localOnly {
+                for child in item.children {
+                    if case .localRoot(let path) = child.kind,
+                       SettingsPathStatusResolver.normalizePath(path).caseInsensitiveCompare(activeRoot) == .orderedSame {
+                        let row = outlineView.row(forItem: child)
+                        if row >= 0 { return row }
+                    }
+                }
+            }
+        }
+
+        if let matchingItem = locationsSnapshot.items.first(where: { $0.location == activeLocation }) {
+            let row = outlineView.row(forItem: matchingItem)
+            if row >= 0 { return row }
+        }
+
+        if let firstLocation = locationsSnapshot.items.first {
+            let row = outlineView.row(forItem: firstLocation)
+            if row >= 0 { return row }
+        }
+
+        return nil
+    }
+
+    private func restoreLocationExpansion() {
+        for item in locationsSnapshot.items where !item.children.isEmpty {
+            let shouldAutoExpand = item.location == activeLocation
+                && activeLocationDirectoryRoot != nil
+                && !collapsedLocationIds.contains(item.id)
+            if expandedLocationIds.contains(item.id) || shouldAutoExpand {
+                outlineView.expandItem(item)
+            }
+        }
+    }
 
     private func restoreExpansion(for nodes: [DirectoryTreeNode]) {
         for node in nodes {
@@ -292,7 +562,7 @@ final class SidebarTreeViewController: NSViewController {
         return nil
     }
 
-    /// 查找精确匹配目录行，或当目标路径落在单链紧凑折叠段内时返回承载该折叠段的唯一节点行
+    /// 查找精确匹配目录行，或当目标路径落在单链折叠段内时返回承载该折叠段的唯一节点行
     private func row(matchingScopePath path: String) -> Int? {
         if let exact = row(forPath: path) {
             return exact
@@ -314,11 +584,139 @@ final class SidebarTreeViewController: NSViewController {
 
     private func notifySelectionChanged() {
         let row = outlineView.selectedRow
-        guard row >= 0, row < outlineView.numberOfRows else { return }
-        let newPath = (outlineView.item(atRow: row) as? DirectoryTreeNode)?.fullPath
-        guard newPath != selectedPath else { return }
-        selectedPath = newPath
-        delegate?.sidebarDidSelectDirectory(path: newPath)
+        guard row >= 0, row < outlineView.numberOfRows,
+              let item = outlineView.item(atRow: row) else {
+            return
+        }
+
+        if let locItem = item as? SidebarLocationItem {
+            if locItem.needsConfirmationWithoutCache {
+                delegate?.sidebarDidRequestManageIndexRules()
+                return
+            }
+            emitLocationSelectionIfNeeded(for: locItem)
+            syncAnchorAppearance()
+            return
+        }
+
+        if item is SidebarAllResultsItem {
+            let targetPath = currentFocusedRoot
+            if selectedPath != targetPath {
+                selectedPath = targetPath
+                delegate?.sidebarDidSelectDirectory(path: nil)
+            }
+            syncAnchorAppearance()
+            return
+        }
+
+        if let node = item as? DirectoryTreeNode {
+            if selectedPath != node.fullPath {
+                selectedPath = node.fullPath
+                delegate?.sidebarDidSelectDirectory(path: node.fullPath)
+            }
+            syncAnchorAppearance()
+        }
+    }
+
+    private func emitLocationSelectionIfNeeded(for item: SidebarLocationItem) {
+        let preferredDirectory: String?
+        if case .localRoot(let path) = item.kind {
+            preferredDirectory = path
+        } else {
+            preferredDirectory = nil
+        }
+
+        let isSameSelection = item.location == activeLocation
+            && preferredDirectory == activeLocationDirectoryRoot
+            && selectedPath == preferredDirectory
+        guard !isSameSelection else { return }
+
+        activeLocation = item.location
+        activeLocationDirectoryRoot = preferredDirectory
+        selectedPath = preferredDirectory
+
+        let displayName: String? = item.kind == .all ? nil : item.title
+        delegate?.sidebarDidSelectLocation(
+            item.location,
+            displayName: displayName,
+            preferredDirectoryPath: preferredDirectory
+        )
+    }
+
+    private func syncAnchorAppearance() {
+        for r in 0..<outlineView.numberOfRows {
+            guard let locItem = outlineView.item(atRow: r) as? SidebarLocationItem,
+                  let cell = outlineView.view(atColumn: 0, row: r, makeIfNecessary: false) as? SidebarTreeCellView else {
+                continue
+            }
+            cell.setActiveAnchor(isActiveLocationAnchor(for: locItem))
+        }
+    }
+
+    private func addDirectoryMenuItems(to menu: NSMenu, path: String, allowFocus: Bool) {
+        if allowFocus {
+            let focusItem = NSMenuItem(
+                title: L("search.sidebar.directoryMenu.focusDirectory"),
+                action: #selector(contextFocusDirectory(_:)),
+                keyEquivalent: ""
+            )
+            focusItem.target = self
+            focusItem.representedObject = path
+            menu.addItem(focusItem)
+        }
+
+        let insertInItem = NSMenuItem(
+            title: L("search.sidebar.directoryMenu.insertIn"),
+            action: #selector(contextInsertInScope(_:)),
+            keyEquivalent: ""
+        )
+        insertInItem.target = self
+        insertInItem.representedObject = path
+        menu.addItem(insertInItem)
+
+        menu.addItem(.separator())
+
+        let revealItem = NSMenuItem(
+            title: L("search.sidebar.locationMenu.revealInFinder"),
+            action: #selector(contextRevealInFinder(_:)),
+            keyEquivalent: ""
+        )
+        revealItem.target = self
+        revealItem.representedObject = path
+        menu.addItem(revealItem)
+    }
+
+    private static func normalizedOrNil(_ path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = SettingsPathStatusResolver.normalizePath(trimmed)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func displayTitle(forFocusedRoot focusedRoot: String?) -> String {
+        guard let focusedRoot = focusedRoot else {
+            return L("search.sidebar.allDirectories")
+        }
+        return SidebarLocationsSnapshot.displayName(forPath: focusedRoot)
+    }
+
+    private static func cachedSymbol(named name: String, description: String) -> NSImage? {
+        if let existing = symbolCache[name] {
+            return existing
+        }
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: description) else {
+            return nil
+        }
+        symbolCache[name] = image
+        return image
+    }
+}
+
+// MARK: - NSMenuDelegate
+
+extension SidebarTreeViewController: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        populateContextMenu(menu, forRow: outlineView.clickedRow)
     }
 }
 
@@ -327,11 +725,19 @@ final class SidebarTreeViewController: NSViewController {
 extension SidebarTreeViewController: NSOutlineViewDataSource {
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         if item == nil {
-            guard let tree = currentTree, !tree.rootNodes.isEmpty else { return 0 }
-            return 1
+            return hasDirectorySection ? 2 : 1
         }
-        if item is SidebarAllResultsItem {
-            return currentTree?.rootNodes.count ?? 0
+        if let header = item as? SidebarSectionHeaderItem {
+            switch header.kind {
+            case .locations:
+                return locationsSnapshot.items.count
+            case .directories:
+                guard let tree = currentTree, !tree.rootNodes.isEmpty else { return 0 }
+                return 1 + tree.rootNodes.count
+            }
+        }
+        if let locItem = item as? SidebarLocationItem {
+            return locItem.children.count
         }
         if let node = item as? DirectoryTreeNode {
             return node.children.count
@@ -340,8 +746,11 @@ extension SidebarTreeViewController: NSOutlineViewDataSource {
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-        if item is SidebarAllResultsItem {
-            return !(currentTree?.rootNodes.isEmpty ?? true)
+        if item is SidebarSectionHeaderItem {
+            return true
+        }
+        if let locItem = item as? SidebarLocationItem {
+            return !locItem.children.isEmpty
         }
         if let node = item as? DirectoryTreeNode {
             return !node.children.isEmpty
@@ -351,13 +760,24 @@ extension SidebarTreeViewController: NSOutlineViewDataSource {
 
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
         if item == nil {
-            return allResultsItem
+            return index == 0 ? locationsSectionItem : directoriesSectionItem
         }
-        if item is SidebarAllResultsItem {
-            guard let tree = currentTree, tree.rootNodes.indices.contains(index) else {
-                return DirectoryTreeNode(component: "", fullPath: "")
+        if let header = item as? SidebarSectionHeaderItem {
+            switch header.kind {
+            case .locations:
+                return locationsSnapshot.items[index]
+            case .directories:
+                if index == 0 {
+                    return allResultsItem
+                }
+                guard let tree = currentTree, tree.rootNodes.indices.contains(index - 1) else {
+                    return DirectoryTreeNode(component: "", fullPath: "")
+                }
+                return tree.rootNodes[index - 1]
             }
-            return tree.rootNodes[index]
+        }
+        if let locItem = item as? SidebarLocationItem {
+            return locItem.children[index]
         }
         if let node = item as? DirectoryTreeNode {
             guard node.children.indices.contains(index) else {
@@ -365,32 +785,86 @@ extension SidebarTreeViewController: NSOutlineViewDataSource {
             }
             return node.children[index]
         }
-        fatalError("未知节点类型")
+        fatalError("未知侧边栏节点类型")
     }
 }
 
 // MARK: - NSOutlineViewDelegate
 
 extension SidebarTreeViewController: NSOutlineViewDelegate {
+    func outlineView(_ outlineView: NSOutlineView, isGroupItem item: Any) -> Bool {
+        item is SidebarSectionHeaderItem
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
+        if item is SidebarSectionHeaderItem {
+            return false
+        }
+        if let locItem = item as? SidebarLocationItem, locItem.needsConfirmationWithoutCache {
+            return false
+        }
+        return true
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, shouldShowOutlineCellForItem item: Any) -> Bool {
+        !(item is SidebarSectionHeaderItem)
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        item is SidebarSectionHeaderItem ? 22 : 24
+    }
+
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
-        let cell = outlineView.makeView(withIdentifier: .sidebarCell, owner: nil) as? SidebarTreeCellView ?? SidebarTreeCellView()
+        if let header = item as? SidebarSectionHeaderItem {
+            let cell = outlineView.makeView(withIdentifier: .sidebarSectionHeaderCell, owner: nil)
+                as? SidebarSectionHeaderCellView ?? SidebarSectionHeaderCellView()
+            cell.identifier = .sidebarSectionHeaderCell
+            cell.configure(title: header.title)
+            return cell
+        }
+
+        let cell = outlineView.makeView(withIdentifier: .sidebarCell, owner: nil)
+            as? SidebarTreeCellView ?? SidebarTreeCellView()
         cell.identifier = .sidebarCell
 
+        if let locItem = item as? SidebarLocationItem {
+            let countText: String
+            if showLocationCounts, let count = locItem.count {
+                countText = formatFileCount(count)
+            } else {
+                countText = ""
+            }
+            cell.configure(
+                title: locItem.title,
+                countText: countText,
+                icon: Self.cachedSymbol(named: locItem.iconName, description: locItem.title),
+                badgeText: locItem.badgeText,
+                isOffline: locItem.isOffline,
+                isSyncing: locItem.isSyncing,
+                isActiveAnchor: isActiveLocationAnchor(for: locItem)
+            )
+            cell.toolTip = locItem.targetPath
+            cell.textField?.toolTip = locItem.targetPath
+            return cell
+        }
+
         if let allResults = item as? SidebarAllResultsItem {
+            let formatted = formatFileCount(UInt64(max(0, allResults.count)))
+            let countText = allResults.hasMore ? "\(formatted)+" : formatted
             cell.configure(
                 title: allResultsTitle,
-                count: allResults.count,
+                countText: countText,
                 icon: Self.allResultsIcon
             )
-            cell.toolTip = nil
-            cell.textField?.toolTip = nil
+            cell.toolTip = currentFocusedRoot
+            cell.textField?.toolTip = currentFocusedRoot
             return cell
         }
 
         if let node = item as? DirectoryTreeNode {
             cell.configure(
                 title: node.component,
-                count: node.recursiveMatchCount,
+                countText: formatFileCount(UInt64(max(0, node.recursiveMatchCount))),
                 icon: Self.folderIcon
             )
             cell.toolTip = node.fullPath
@@ -410,19 +884,31 @@ extension SidebarTreeViewController: NSOutlineViewDelegate {
         guard !isUpdatingTree else { return }
         if let node = notification.userInfo?["NSObject"] as? DirectoryTreeNode {
             expandedPathSet.insert(node.fullPath)
+            return
+        }
+        if let locItem = notification.userInfo?["NSObject"] as? SidebarLocationItem {
+            expandedLocationIds.insert(locItem.id)
+            collapsedLocationIds.remove(locItem.id)
+            syncAnchorAppearance()
         }
     }
 
     func outlineViewItemDidCollapse(_ notification: Notification) {
         guard !isUpdatingTree else { return }
+        if let locItem = notification.userInfo?["NSObject"] as? SidebarLocationItem {
+            expandedLocationIds.remove(locItem.id)
+            collapsedLocationIds.insert(locItem.id)
+            syncAnchorAppearance()
+            return
+        }
         if let node = notification.userInfo?["NSObject"] as? DirectoryTreeNode {
             expandedPathSet.remove(node.fullPath)
-            // 若当前选中的节点随着折叠变为不可见，将选区收拢至被折叠的父目录
+            // 若当前选中项随着父目录折叠变为不可见，将选区收拢至被折叠的父目录或顶节点（避免落在分组标题行）
             if outlineView.selectedRow < 0 {
                 if let parentRow = row(forPath: node.fullPath) {
                     outlineView.selectRowIndexes(IndexSet(integer: parentRow), byExtendingSelection: false)
-                } else {
-                    outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                } else if let fallbackRow = preferredSelectionRow(matchingDirectoryPath: nil) {
+                    outlineView.selectRowIndexes(IndexSet(integer: fallbackRow), byExtendingSelection: false)
                 }
             }
         }
@@ -434,7 +920,7 @@ extension SidebarTreeViewController: NSOutlineViewDelegate {
 /// 原生 AppKit 侧边栏树视图，支持前台即时单次点击响应
 final class SidebarOutlineView: NSOutlineView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        return true
+        true
     }
 
     override func keyDown(with event: NSEvent) {
@@ -446,12 +932,57 @@ final class SidebarOutlineView: NSOutlineView {
     }
 }
 
+// MARK: - SidebarSectionHeaderCellView
+
+/// 侧边栏分组标题行单元格（位置 / 目录分布）
+final class SidebarSectionHeaderCellView: NSTableCellView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupViews()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupViews()
+    }
+
+    private func setupViews() {
+        let label = NSTextField(labelWithString: "")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = .systemFont(ofSize: 11, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.isEditable = false
+        label.isBezeled = false
+        label.drawsBackground = false
+        addSubview(label)
+        self.textField = label
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 1),
+        ])
+    }
+
+    func configure(title: String) {
+        textField?.stringValue = title
+    }
+}
+
 // MARK: - SidebarTreeCellView
 
-/// 侧边栏聚合目录单元格视图，支持系统图标、目录名称截短与命中数量徽标
+/// 侧边栏通用行单元格，支持图标着色、状态胶囊（离线 / 同步中）、千分位/截断计数与锚点强调态
 final class SidebarTreeCellView: NSTableCellView {
     let iconImageView = NSImageView()
     let countBadgeLabel = NSTextField(labelWithString: "")
+    let badgePillView = NSView()
+    let badgePillLabel = NSTextField(labelWithString: "")
+
+    private let trailingStack = NSStackView()
+    private(set) var isOffline = false
+    private(set) var isSyncing = false
+    private(set) var isActiveAnchor = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -482,13 +1013,43 @@ final class SidebarTreeCellView: NSTableCellView {
         addSubview(label)
         self.textField = label
 
+        badgePillView.translatesAutoresizingMaskIntoConstraints = false
+        badgePillView.wantsLayer = true
+        badgePillView.layer?.cornerRadius = 7
+        badgePillView.setContentHuggingPriority(.required, for: .horizontal)
+        badgePillView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        badgePillLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgePillLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        badgePillLabel.alignment = .center
+        badgePillLabel.lineBreakMode = .byClipping
+        badgePillLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgePillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        badgePillView.addSubview(badgePillLabel)
+
+        NSLayoutConstraint.activate([
+            badgePillLabel.leadingAnchor.constraint(equalTo: badgePillView.leadingAnchor, constant: 5),
+            badgePillLabel.trailingAnchor.constraint(equalTo: badgePillView.trailingAnchor, constant: -5),
+            badgePillLabel.topAnchor.constraint(equalTo: badgePillView.topAnchor, constant: 1),
+            badgePillLabel.bottomAnchor.constraint(equalTo: badgePillView.bottomAnchor, constant: -1),
+        ])
+
         countBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
         countBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         countBadgeLabel.alignment = .right
         countBadgeLabel.textColor = .secondaryLabelColor
         countBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         countBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        addSubview(countBadgeLabel)
+
+        trailingStack.translatesAutoresizingMaskIntoConstraints = false
+        trailingStack.orientation = .horizontal
+        trailingStack.alignment = .centerY
+        trailingStack.spacing = 5
+        trailingStack.addArrangedSubview(badgePillView)
+        trailingStack.addArrangedSubview(countBadgeLabel)
+        trailingStack.setContentHuggingPriority(.required, for: .horizontal)
+        trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(trailingStack)
 
         NSLayoutConstraint.activate([
             iconImageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
@@ -498,36 +1059,86 @@ final class SidebarTreeCellView: NSTableCellView {
 
             label.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: 6),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: countBadgeLabel.leadingAnchor, constant: -6),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -6),
 
-            countBadgeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            countBadgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            trailingStack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
-    func configure(title: String, count: Int, icon: NSImage?) {
+    func configure(
+        title: String,
+        countText: String,
+        icon: NSImage?,
+        badgeText: String? = nil,
+        isOffline: Bool = false,
+        isSyncing: Bool = false,
+        isActiveAnchor: Bool = false
+    ) {
+        self.isOffline = isOffline
+        self.isSyncing = isSyncing
+        self.isActiveAnchor = isActiveAnchor
+
         textField?.stringValue = title
-        countBadgeLabel.stringValue = "\(count)"
+        countBadgeLabel.stringValue = countText
+        countBadgeLabel.isHidden = countText.isEmpty
         imageView?.image = icon
-        updateColors()
+
+        if let badgeText = badgeText, !badgeText.isEmpty {
+            badgePillLabel.stringValue = badgeText
+            badgePillView.isHidden = false
+        } else {
+            badgePillLabel.stringValue = ""
+            badgePillView.isHidden = true
+        }
+
+        updateAppearance()
+    }
+
+    func setActiveAnchor(_ active: Bool) {
+        guard isActiveAnchor != active else { return }
+        isActiveAnchor = active
+        updateAppearance()
     }
 
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
             guard oldValue != backgroundStyle else { return }
-            updateColors()
+            updateAppearance()
         }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateColors()
+        updateAppearance()
     }
 
-    private func updateColors() {
+    private func updateAppearance() {
         let isSelected = backgroundStyle == .emphasized
-        textField?.textColor = isSelected ? .white : .labelColor
-        countBadgeLabel.textColor = isSelected ? NSColor.white.withAlphaComponent(0.8) : .secondaryLabelColor
+        let useAnchorStyle = !isSelected && isActiveAnchor
+
+        textField?.font = .systemFont(ofSize: 13, weight: useAnchorStyle ? .semibold : .regular)
+
+        if isSelected {
+            textField?.textColor = .white
+            iconImageView.contentTintColor = .white
+            countBadgeLabel.textColor = NSColor.white.withAlphaComponent(0.82)
+            badgePillLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+            badgePillView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        } else {
+            textField?.textColor = isOffline ? .secondaryLabelColor : .labelColor
+            iconImageView.contentTintColor = useAnchorStyle
+                ? .controlAccentColor
+                : (isOffline ? .tertiaryLabelColor : .secondaryLabelColor)
+            countBadgeLabel.textColor = .secondaryLabelColor
+            if isSyncing {
+                badgePillLabel.textColor = .controlAccentColor
+                badgePillView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            } else {
+                badgePillLabel.textColor = .secondaryLabelColor
+                badgePillView.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.14).cgColor
+            }
+        }
     }
 }
 
@@ -535,5 +1146,6 @@ final class SidebarTreeCellView: NSTableCellView {
 
 extension NSUserInterfaceItemIdentifier {
     static let sidebarCell = NSUserInterfaceItemIdentifier("SidebarTreeCell")
+    static let sidebarSectionHeaderCell = NSUserInterfaceItemIdentifier("SidebarSectionHeaderCell")
     static let sidebarColumn = NSUserInterfaceItemIdentifier("SidebarColumn")
 }

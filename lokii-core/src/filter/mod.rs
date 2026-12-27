@@ -640,6 +640,22 @@ pub fn empty_results_hint(result_count: usize, query: &str, config: &AppConfig) 
     }
 }
 
+fn match_excluded_path(raw_path: &str, filter: &CompiledFilter) -> Option<String> {
+    let path = crate::search::path_query::expand_tilde(raw_path);
+    let in_depth = deepest_matching_depth(&filter.include_roots, &path).unwrap_or(0);
+    filter.exclusion_reason(&path, in_depth).map(Cow::into_owned)
+}
+
+/// 检查完整作用域目录路径是否命中排除规则，保留路径中的空格而不再按空白分词。
+pub fn exclusion_hint_for_path(path: &str, config: &AppConfig) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.contains('/') {
+        return None;
+    }
+    let filter = CompiledFilter::from_config_lexical(config);
+    match_excluded_path(trimmed, &filter)
+}
+
 pub fn exclusion_hint(query: &str, config: &AppConfig) -> Option<String> {
     let mut path_words = query
         .split_whitespace()
@@ -650,11 +666,9 @@ pub fn exclusion_hint(query: &str, config: &AppConfig) -> Option<String> {
 
     // 采用纯词法路径展开，确保搜索热路径 100% 零磁盘系统调用
     let filter = CompiledFilter::from_config_lexical(config);
-    std::iter::once(first).chain(path_words).find_map(|word| {
-        let path = crate::search::path_query::expand_tilde(word);
-        let in_depth = deepest_matching_depth(&filter.include_roots, &path).unwrap_or(0);
-        filter.exclusion_reason(&path, in_depth).map(Cow::into_owned)
-    })
+    std::iter::once(first)
+        .chain(path_words)
+        .find_map(|word| match_excluded_path(word, &filter))
 }
 
 /// 路径索引诊断结论，用于设置页「为什么搜不到？」排查面板精确归因。
@@ -1447,6 +1461,22 @@ mod tests {
             exclusion_hint(&format!("{root}/out/other.txt"), &pierced_config).as_deref(),
             Some(format!("{root}/out").as_str())
         );
+    }
+
+    #[test]
+    fn test_exclusion_hint_for_path_preserves_spaces() {
+        let mut config = AppConfig::default();
+        config.index.exclude_paths = vec!["/Volumes/My Disk/private".to_string()];
+        assert_eq!(
+            exclusion_hint_for_path("  /Volumes/My Disk/private  ", &config).as_deref(),
+            Some("/Volumes/My Disk/private")
+        );
+        assert_eq!(
+            exclusion_hint_for_path("/Volumes/My Disk/public", &config),
+            None
+        );
+        assert_eq!(exclusion_hint_for_path("private", &config), None);
+        assert_eq!(exclusion_hint_for_path("   ", &config), None);
     }
 
     #[test]

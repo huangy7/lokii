@@ -14,19 +14,28 @@ final class SearchSession {
         let caseSensitivity: FfiCaseSensitivity
         let sort: FfiSearchSort
         let matchPath: Bool
+        let location: FfiSearchLocation
+        let scopeDir: String?
+        let limitOverride: UInt64?
 
         init(
             query: String,
             mode: FfiSearchMode,
             caseSensitivity: FfiCaseSensitivity,
             sort: FfiSearchSort,
-            matchPath: Bool = false
+            matchPath: Bool = false,
+            location: FfiSearchLocation = .all,
+            scopeDir: String? = nil,
+            limitOverride: UInt64? = nil
         ) {
             self.query = query
             self.mode = mode
             self.caseSensitivity = caseSensitivity
             self.sort = sort
             self.matchPath = matchPath
+            self.location = location
+            self.scopeDir = scopeDir
+            self.limitOverride = limitOverride
         }
     }
 
@@ -61,9 +70,25 @@ final class SearchSession {
     private(set) var caseSensitivity: FfiCaseSensitivity = .auto
     private(set) var matchPath: Bool
     private(set) var defaultSort: FfiSearchSort
-    var sort: FfiSearchSort
+    var sort: FfiSearchSort {
+        didSet {
+            if oldValue != sort {
+                resetPagination()
+            }
+        }
+    }
+    private(set) var scope: SearchScope = .all
+    private(set) var resultLimitOverride: UInt64?
+    private(set) var loadMoreClickCount: Int = 0
+    private(set) var baseLimitProvider: () -> UInt64
     private(set) var lastQuery: String = ""
     private(set) var pendingSelectionPath: String?
+
+    /// 当前配置的基准单次结果上限（配置不可用或为非正数时保底为 500）
+    var configuredBaseLimit: UInt64 {
+        let raw = baseLimitProvider()
+        return raw > 0 ? raw : 500
+    }
 
     let history: RecentSearchHistory
 
@@ -83,7 +108,8 @@ final class SearchSession {
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
         defaultSort: FfiSearchSort = .relevance,
-        isIndexReady: @escaping () -> Bool = { true }
+        isIndexReady: @escaping () -> Bool = { true },
+        baseLimitProvider: @escaping () -> UInt64 = { 500 }
     ) {
         self.search = search
         self.history = history
@@ -91,6 +117,7 @@ final class SearchSession {
         self.defaults = defaults
         self.notificationCenter = notificationCenter
         self.isIndexReady = isIndexReady
+        self.baseLimitProvider = baseLimitProvider
         self.matchPath = defaults.bool(forKey: Self.matchPathDefaultsKey)
         self.defaultSort = defaultSort
         self.sort = defaultSort
@@ -101,39 +128,56 @@ final class SearchSession {
         self.init(
             search: { [weak engine] request in
                 guard let engine else {
-                    return FfiSearchResponse(results: [], error: nil, isCaseSensitive: false, effectiveMode: request.mode, hint: nil)
+                    return FfiSearchResponse(
+                        results: [],
+                        error: nil,
+                        isCaseSensitive: false,
+                        effectiveMode: request.mode,
+                        hint: nil,
+                        hasMore: false
+                    )
                 }
                 return engine.search(
                     query: request.query,
                     mode: request.mode,
                     caseSensitivity: request.caseSensitivity,
                     sort: request.sort,
-                    matchPath: request.matchPath
+                    matchPath: request.matchPath,
+                    location: request.location,
+                    scopeDir: request.scopeDir,
+                    limitOverride: request.limitOverride
                 )
             },
             defaultSort: initialDefaultSort,
-            isIndexReady: { [weak engine] in engine?.stats.isReady ?? false }
+            isIndexReady: { [weak engine] in engine?.stats.isReady ?? false },
+            baseLimitProvider: { [weak engine] in
+                guard let raw = engine?.getConfig()?.index.maxResults, raw > 0 else { return 500 }
+                return UInt64(raw)
+            }
         )
     }
 
     // MARK: - Query Intent
 
     /// 记录输入框文本；返回 false 表示文本未变化，调用方无需重检索。
-    /// 文本变化时排序回落为默认排序，并清掉尚未消费的外部预选路径。
+    /// 文本变化时排序回落为默认排序、复位临时分页上限并清掉尚未消费的外部预选路径；
+    /// 当前作用域（位置、聚焦根与子目录精筛）保持粘性生效。
     @discardableResult
     func noteQuery(_ query: String) -> Bool {
         guard query != lastQuery else { return false }
         lastQuery = query
         sort = defaultSort
+        resetPagination()
         pendingSelectionPath = nil
         return true
     }
 
     /// 程序化写入查询（历史回填、移交）时同步基准文本，防止随后的文本变更回调重复触发检索，
-    /// 同时作废旧的外部预选路径，避免历史回填沿用先前的定位目标。
+    /// 同时复位临时分页上限并作废旧的外部预选路径。
     func adoptQuery(_ query: String) {
         lastQuery = query
         sort = defaultSort
+        resetPagination()
         pendingSelectionPath = nil
     }
 
@@ -158,11 +202,13 @@ final class SearchSession {
         case .sensitive: caseSensitivity = .insensitive
         case .insensitive: caseSensitivity = .auto
         }
+        resetPagination()
     }
 
     /// 模糊 / 正则为互斥锁定模式，再次点击同一模式回到自动识别
     func toggleMode(_ target: FfiSearchMode) {
         mode = (mode == target) ? .auto : target
+        resetPagination()
     }
 
     /// 切换「匹配完整路径」开关，持久化并广播至同进程其他视窗与菜单；
@@ -171,15 +217,18 @@ final class SearchSession {
         if mode == .fuzzy {
             mode = .auto
             setMatchPath(true)
+            resetPagination()
             return
         }
         setMatchPath(!matchPath)
+        resetPagination()
     }
 
     /// 从无结果空态行动引导开启完整路径匹配：若当前处于模糊模式则切回自动模式并开启路径匹配
     func enableMatchPathForSearch() {
         if mode == .fuzzy {
             mode = .auto
+            resetPagination()
         }
         setMatchPath(true)
     }
@@ -190,6 +239,7 @@ final class SearchSession {
         matchPath = enabled
         defaults.set(enabled, forKey: Self.matchPathDefaultsKey)
         if changed {
+            resetPagination()
             notificationCenter.post(name: Self.matchPathDidChangeNotification, object: self)
         }
     }
@@ -203,16 +253,192 @@ final class SearchSession {
         if stored && mode == .fuzzy {
             mode = .auto
         }
+        resetPagination()
         return true
     }
 
-    func request(for query: String) -> Request {
+    // MARK: - Scope & Pagination
+
+    /// 切换侧边栏「位置」层选区：总是清空子目录与聚焦根、复位分页与排序；重复选中保持幂等。
+    @discardableResult
+    func setLocation(_ location: FfiSearchLocation, displayName: String? = nil) -> Bool {
+        let canonicalDisplayName: String?
+        switch location {
+        case .all, .localOnly:
+            canonicalDisplayName = nil
+        case .volume(let volumeId):
+            let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmed.isEmpty,
+               scope.location == .volume(volumeId: volumeId),
+               scope.directoryPath == nil,
+               scope.focusedDirectoryRoot == nil {
+                return false
+            }
+            canonicalDisplayName = trimmed.isEmpty ? nil : trimmed
+        }
+
+        let next = SearchScope(
+            location: location,
+            directoryPath: nil,
+            locationDisplayName: canonicalDisplayName,
+            focusedDirectoryRoot: nil
+        )
+        guard next != scope else { return false }
+        scope = next
+        resetPagination()
+        sort = defaultSort
+        return true
+    }
+
+    /// 选中多根「本机」下的某个本地根目录，等效锁定 `.localOnly` 并聚焦该目录。
+    @discardableResult
+    func setLocalRootScope(_ path: String) -> Bool {
+        let normalized = SearchScope.normalizePath(path)
+        guard !normalized.isEmpty else { return false }
+        let next = SearchScope(
+            location: .localOnly,
+            directoryPath: normalized,
+            locationDisplayName: nil,
+            focusedDirectoryRoot: normalized
+        )
+        guard next != scope else { return false }
+        scope = next
+        resetPagination()
+        sort = defaultSort
+        return true
+    }
+
+    /// 设置当前位置内的子目录精筛；传入 `nil` 且存在聚焦根时回到聚焦根。
+    @discardableResult
+    func setDirectoryScope(_ path: String?) -> Bool {
+        let normalized = path.map(SearchScope.normalizePath).flatMap { $0.isEmpty ? nil : $0 }
+        let nextDirectory = normalized ?? scope.focusedDirectoryRoot
+        guard nextDirectory != scope.directoryPath else { return false }
+        scope.directoryPath = nextDirectory
+        resetPagination()
+        return true
+    }
+
+    /// 显式聚焦更深子树，保持当前 `location` 并将聚焦根与精筛目录同时指向目标路径。
+    @discardableResult
+    func focusDirectory(_ path: String) -> Bool {
+        let normalized = SearchScope.normalizePath(path)
+        guard !normalized.isEmpty else { return false }
+        guard scope.focusedDirectoryRoot != normalized || scope.directoryPath != normalized else {
+            return false
+        }
+        scope.focusedDirectoryRoot = normalized
+        scope.directoryPath = normalized
+        resetPagination()
+        return true
+    }
+
+    /// 退出目录聚焦并清空子目录精筛，退回当前 `location` 根视图。
+    @discardableResult
+    func exitDirectoryFocus() -> Bool {
+        guard scope.focusedDirectoryRoot != nil || scope.directoryPath != nil else { return false }
+        scope.focusedDirectoryRoot = nil
+        scope.directoryPath = nil
+        resetPagination()
+        return true
+    }
+
+    /// 按「子目录精筛 -> 聚焦目录根 -> 位置」三级栈逐级回退作用域。
+    @discardableResult
+    func stepOutScope() -> Bool {
+        if scope.hasUnfocusedSubdirectory {
+            scope.directoryPath = scope.normalizedFocusedRoot
+            resetPagination()
+            return true
+        }
+        if scope.focusedDirectoryRoot != nil {
+            scope.focusedDirectoryRoot = nil
+            scope.directoryPath = nil
+            resetPagination()
+            return true
+        }
+        if scope.location != .all {
+            scope = .all
+            resetPagination()
+            return true
+        }
+        return false
+    }
+
+    /// 直接清空作用域并回归 `.all`。
+    @discardableResult
+    func clearScope() -> Bool {
+        guard scope != .all else { return false }
+        scope = .all
+        resetPagination()
+        return true
+    }
+
+    /// 将渐进式「加载更多」上限与步进计数复位至配置基准。
+    func resetPagination() {
+        resultLimitOverride = nil
+        loadMoreClickCount = 0
+    }
+
+    /// 推进一档「加载更多」上限；已达上限时返回 `nil` 且不改变计数。
+    @discardableResult
+    func advancePagination() -> UInt64? {
+        let baseLimit = configuredBaseLimit
+        let currentLimit = resultLimitOverride ?? baseLimit
+        guard let next = SearchPaginationPolicy.nextLoadMore(
+            baseLimit: baseLimit,
+            currentCount: Int(clamping: currentLimit),
+            hasMore: true,
+            clickCount: loadMoreClickCount
+        ) else {
+            return nil
+        }
+        resultLimitOverride = next.newLimit
+        loadMoreClickCount += 1
+        return next.newLimit
+    }
+
+    func nextLoadMoreOffer(currentCount: Int, hasMore: Bool) -> (newLimit: UInt64, delta: UInt64, cap: UInt64)? {
+        SearchPaginationPolicy.nextLoadMore(
+            baseLimit: configuredBaseLimit,
+            currentCount: currentCount,
+            hasMore: hasMore,
+            clickCount: loadMoreClickCount
+        )
+    }
+
+    func isAtPaginationCap(currentCount: Int, hasMore: Bool) -> Bool {
+        SearchPaginationPolicy.isAtCap(
+            currentCount: currentCount,
+            hasMore: hasMore,
+            baseLimit: configuredBaseLimit
+        )
+    }
+
+    func request(for query: String, scopeDirOverride: String? = nil, limitOverride: UInt64? = nil) -> Request {
         Request(
             query: query,
             mode: mode,
             caseSensitivity: caseSensitivity,
             sort: sort,
-            matchPath: matchPath
+            matchPath: matchPath,
+            location: scope.location,
+            scopeDir: scopeDirOverride ?? scope.directoryPath,
+            limitOverride: limitOverride ?? resultLimitOverride
+        )
+    }
+
+    /// 构造默认空检索态的 `*` 通配请求，自动携带当前位置作用域与分页上限。
+    func defaultResultsRequest(limitOverride: UInt64? = nil) -> Request {
+        Request(
+            query: "*",
+            mode: .wildcard,
+            caseSensitivity: .auto,
+            sort: sort,
+            matchPath: false,
+            location: scope.location,
+            scopeDir: scope.directoryPath,
+            limitOverride: limitOverride ?? resultLimitOverride
         )
     }
 
@@ -223,7 +449,8 @@ final class SearchSession {
             query: query,
             mode: mode,
             caseSensitivity: caseSensitivity,
-            matchPath: matchPath
+            matchPath: matchPath,
+            scope: scope
         )
     }
 
@@ -231,6 +458,7 @@ final class SearchSession {
         mode = state.mode
         caseSensitivity = state.caseSensitivity
         matchPath = state.matchPath
+        scope = state.scope
         defaults.set(state.matchPath, forKey: Self.matchPathDefaultsKey)
         adoptQuery(state.query)
     }
@@ -238,8 +466,9 @@ final class SearchSession {
     /// 应用外部深链接检索参数并产出渲染意图。
     ///
     /// 当外部链接携带新查询或定位路径时，未显式指定的模式与大小写锁定状态复位为自动，
+    /// 强制将 `scope` 复位为 `.all` 避免先前残留的侧边栏范围静默拦截目标路径，
     /// `matchPath` 仅在外部显式传入时更新（未传则保留持久化偏好），并托管外部预选路径；
-    /// 当外部链接仅用于唤醒时，仅覆盖显式参数，并告知视窗是否需按新选项重查当前输入。
+    /// 当外部链接仅用于唤醒时，保留现有 `scope` 并仅覆盖显式参数，告知视窗是否需按新选项重查当前输入。
     func applyExternalSearch(_ request: ExternalSearchRequest, currentQuery: String) -> ExternalSearchEffect {
         if request.query != nil || request.selectPath != nil {
             let targetQuery = request.query ?? ""
@@ -249,6 +478,7 @@ final class SearchSession {
 
             mode = nextMode
             caseSensitivity = nextCase
+            scope = .all
             if let explicitMatchPath = request.matchPath, matchPath != explicitMatchPath {
                 setMatchPath(explicitMatchPath)
             }
@@ -283,8 +513,11 @@ final class SearchSession {
             sort = explicitSort
             optionsChanged = true
         }
-        if optionsChanged && !currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .refreshCurrentQuery
+        if optionsChanged {
+            resetPagination()
+            if !currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .refreshCurrentQuery
+            }
         }
         return .activateOnly
     }

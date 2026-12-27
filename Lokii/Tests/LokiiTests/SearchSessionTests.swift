@@ -52,7 +52,8 @@ final class SearchSessionTests: XCTestCase {
             error: nil,
             isCaseSensitive: caseSensitive,
             effectiveMode: mode,
-            hint: nil
+            hint: nil,
+            hasMore: false
         )
     }
 
@@ -475,5 +476,455 @@ final class SearchSessionTests: XCTestCase {
         )
         session.invalidate()
         XCTAssertNil(session.pendingSelectionPath)
+    }
+
+    func testScopeTransitionsStickyAcrossQueryChangesAndThreeLevelStepOut() {
+        let session = makeSession(clock: ManualClock(), defaultSort: .modifiedDesc) { [unowned self] _ in
+            self.response([])
+        }
+        XCTAssertEqual(session.scope, .all)
+        XCTAssertTrue(session.scope.isUnconstrained)
+        XCTAssertNil(session.scope.activePathForInsertIn)
+
+        // 切换位置清空子目录与聚焦根，并把排序恢复为默认排序；重复设置同一位置保持幂等
+        session.sort = .sizeAsc
+        XCTAssertTrue(session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2"))
+        XCTAssertEqual(session.scope.location, .volume(volumeId: "vol-1"))
+        XCTAssertEqual(session.scope.locationDisplayName, "Home2")
+        XCTAssertNil(session.scope.directoryPath)
+        XCTAssertNil(session.scope.focusedDirectoryRoot)
+        XCTAssertEqual(session.sort, .modifiedDesc)
+        XCTAssertFalse(session.scope.isUnconstrained)
+        XCTAssertFalse(session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2"))
+
+        // 设置目录作用域与聚焦目录：保留 location，request 与 defaultResultsRequest 自动携带作用域
+        XCTAssertTrue(session.focusDirectory("/Volumes/Home2/video/"))
+        XCTAssertEqual(session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(session.scope.directoryPath, "/Volumes/Home2/video")
+        XCTAssertEqual(session.scope.activePathForInsertIn, "/Volumes/Home2/video")
+        XCTAssertFalse(session.focusDirectory("/Volumes/Home2/video"))
+
+        XCTAssertTrue(session.setDirectoryScope("/Volumes/Home2/video/archive/"))
+        XCTAssertEqual(session.scope.directoryPath, "/Volumes/Home2/video/archive")
+        XCTAssertEqual(session.scope.activePathForInsertIn, "/Volumes/Home2/video/archive")
+        XCTAssertEqual(
+            session.request(for: "*.pdf"),
+            SearchSession.Request(
+                query: "*.pdf",
+                mode: .auto,
+                caseSensitivity: .auto,
+                sort: .modifiedDesc,
+                matchPath: false,
+                location: .volume(volumeId: "vol-1"),
+                scopeDir: "/Volumes/Home2/video/archive",
+                limitOverride: nil
+            )
+        )
+        XCTAssertEqual(
+            session.request(for: "*.pdf", scopeDirOverride: "/Volumes/Home2/books", limitOverride: 1500),
+            SearchSession.Request(
+                query: "*.pdf",
+                mode: .auto,
+                caseSensitivity: .auto,
+                sort: .modifiedDesc,
+                matchPath: false,
+                location: .volume(volumeId: "vol-1"),
+                scopeDir: "/Volumes/Home2/books",
+                limitOverride: 1500
+            )
+        )
+        XCTAssertEqual(
+            session.defaultResultsRequest(),
+            SearchSession.Request(
+                query: "*",
+                mode: .wildcard,
+                caseSensitivity: .auto,
+                sort: .modifiedDesc,
+                matchPath: false,
+                location: .volume(volumeId: "vol-1"),
+                scopeDir: "/Volumes/Home2/video/archive",
+                limitOverride: nil
+            )
+        )
+
+        // 修改或清空搜索词保持作用域粘性，仅复位分页状态
+        XCTAssertNotNil(session.advancePagination())
+        XCTAssertTrue(session.noteQuery("architecture"))
+        XCTAssertEqual(session.scope.location, .volume(volumeId: "vol-1"))
+        XCTAssertEqual(session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(session.scope.directoryPath, "/Volumes/Home2/video/archive")
+        XCTAssertNil(session.resultLimitOverride)
+        XCTAssertEqual(session.loadMoreClickCount, 0)
+        XCTAssertTrue(session.noteQuery(""))
+        XCTAssertEqual(session.scope.location, .volume(volumeId: "vol-1"))
+        XCTAssertEqual(session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(session.scope.directoryPath, "/Volumes/Home2/video/archive")
+
+        // setDirectoryScope(nil) 在存在聚焦根时回到聚焦根
+        XCTAssertTrue(session.setDirectoryScope(nil))
+        XCTAssertEqual(session.scope.directoryPath, "/Volumes/Home2/video")
+        XCTAssertFalse(session.setDirectoryScope(nil))
+
+        // exitDirectoryFocus 保留 location 并清除聚焦根与子目录
+        XCTAssertTrue(session.setDirectoryScope("/Volumes/Home2/video/archive"))
+        XCTAssertTrue(session.exitDirectoryFocus())
+        XCTAssertEqual(session.scope.location, .volume(volumeId: "vol-1"))
+        XCTAssertNil(session.scope.focusedDirectoryRoot)
+        XCTAssertNil(session.scope.directoryPath)
+        XCTAssertFalse(session.exitDirectoryFocus())
+
+        // 三级逐级回退：directoryPath -> focusedDirectoryRoot -> location -> false
+        XCTAssertTrue(session.focusDirectory("/Volumes/Home2/video"))
+        XCTAssertTrue(session.setDirectoryScope("/Volumes/Home2/video/sub"))
+        XCTAssertTrue(session.stepOutScope())
+        XCTAssertEqual(session.scope.directoryPath, "/Volumes/Home2/video")
+        XCTAssertEqual(session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(session.scope.location, .volume(volumeId: "vol-1"))
+
+        XCTAssertTrue(session.stepOutScope())
+        XCTAssertNil(session.scope.directoryPath)
+        XCTAssertNil(session.scope.focusedDirectoryRoot)
+        XCTAssertEqual(session.scope.location, .volume(volumeId: "vol-1"))
+
+        XCTAssertTrue(session.stepOutScope())
+        XCTAssertEqual(session.scope, .all)
+        XCTAssertFalse(session.stepOutScope())
+
+        // setLocalRootScope 与 clearScope
+        XCTAssertTrue(session.setLocalRootScope("/Users/me/Codes/"))
+        XCTAssertEqual(session.scope.location, .localOnly)
+        XCTAssertNil(session.scope.locationDisplayName)
+        XCTAssertEqual(session.scope.focusedDirectoryRoot, "/Users/me/Codes")
+        XCTAssertEqual(session.scope.directoryPath, "/Users/me/Codes")
+        XCTAssertFalse(session.setLocalRootScope("/Users/me/Codes"))
+        XCTAssertTrue(session.clearScope())
+        XCTAssertEqual(session.scope, .all)
+        XCTAssertFalse(session.clearScope())
+
+        // 卷位置省略 displayName 时重复设置保持幂等，不触发无效分页/排序重置
+        XCTAssertTrue(session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2"))
+        XCTAssertNotNil(session.advancePagination())
+        XCTAssertFalse(session.setLocation(.volume(volumeId: "vol-1"), displayName: nil))
+        XCTAssertNotNil(session.resultLimitOverride)
+        XCTAssertTrue(session.clearScope())
+
+        // 外部深链接：纯唤醒保留作用域，携带 query 或 selectPath 时强制复位为 .all
+        XCTAssertTrue(session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2"))
+        XCTAssertEqual(
+            session.applyExternalSearch(ExternalSearchRequest(matchPath: true), currentQuery: ""),
+            .activateOnly
+        )
+        XCTAssertEqual(session.scope.location, .volume(volumeId: "vol-1"))
+
+        XCTAssertEqual(
+            session.applyExternalSearch(ExternalSearchRequest(query: "report"), currentQuery: ""),
+            .applyQuery("report")
+        )
+        XCTAssertEqual(session.scope, .all)
+
+        XCTAssertTrue(session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2"))
+        XCTAssertEqual(
+            session.applyExternalSearch(ExternalSearchRequest(selectPath: "/tmp/file.txt"), currentQuery: ""),
+            .applyQuery("")
+        )
+        XCTAssertEqual(session.scope, .all)
+
+        // effectiveTreeRootPrefix 规则校验
+        let volStatus = TestFixture.volumeStatus(
+            volumeId: "vol-1",
+            configuredPath: "/Volumes/Home2",
+            activePath: "/Volumes/Home2-1/",
+            displayName: "Home2",
+            kind: "external",
+            state: .online,
+            entryCount: 100,
+            isRemounted: true,
+            hasCache: true
+        )
+        let volConfiguredOnly = TestFixture.volumeStatus(
+            volumeId: "vol-2",
+            configuredPath: "/Volumes/Archive/",
+            activePath: nil,
+            displayName: "Archive",
+            kind: "network",
+            state: .offline,
+            entryCount: 42,
+            hasCache: true
+        )
+        XCTAssertNil(SearchScope.all.effectiveTreeRootPrefix(volumeStatuses: [volStatus], localRoots: ["/Users/me"]))
+        XCTAssertEqual(
+            SearchScope(location: .volume(volumeId: "vol-1"), directoryPath: nil, locationDisplayName: "Home2", focusedDirectoryRoot: nil)
+                .effectiveTreeRootPrefix(volumeStatuses: [volStatus], localRoots: ["/Users/me"]),
+            "/Volumes/Home2-1"
+        )
+        XCTAssertEqual(
+            SearchScope(location: .volume(volumeId: "vol-2"), directoryPath: nil, locationDisplayName: "Archive", focusedDirectoryRoot: nil)
+                .effectiveTreeRootPrefix(volumeStatuses: [volStatus, volConfiguredOnly], localRoots: ["/Users/me"]),
+            "/Volumes/Archive"
+        )
+        XCTAssertEqual(
+            SearchScope(location: .volume(volumeId: "vol-1"), directoryPath: nil, locationDisplayName: "Home2", focusedDirectoryRoot: "/Volumes/Home2-1/video/")
+                .effectiveTreeRootPrefix(volumeStatuses: [volStatus], localRoots: ["/Users/me"]),
+            "/Volumes/Home2-1/video"
+        )
+        XCTAssertEqual(
+            SearchScope(location: .localOnly, directoryPath: nil, locationDisplayName: "本机", focusedDirectoryRoot: nil)
+                .effectiveTreeRootPrefix(volumeStatuses: [volStatus], localRoots: ["/Users/me/", "/Users/me", "/Volumes/Home2/sub"]),
+            "/Users/me"
+        )
+        XCTAssertNil(
+            SearchScope(location: .localOnly, directoryPath: nil, locationDisplayName: "本机", focusedDirectoryRoot: nil)
+                .effectiveTreeRootPrefix(volumeStatuses: [volStatus], localRoots: ["/Users/me", "/Users/shared"])
+        )
+    }
+
+    func testHandoffRoundTripPreservesSearchScope() {
+        let source = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        XCTAssertTrue(source.setLocation(.volume(volumeId: "vol-home2"), displayName: "Home2"))
+        XCTAssertTrue(source.focusDirectory("/Volumes/Home2/video"))
+        XCTAssertTrue(source.setDirectoryScope("/Volumes/Home2/video/swift"))
+        XCTAssertEqual(source.advancePagination(), 1500)
+
+        let state = source.handoffState(query: "report")
+        XCTAssertEqual(state.scope.location, .volume(volumeId: "vol-home2"))
+        XCTAssertEqual(state.scope.locationDisplayName, "Home2")
+        XCTAssertEqual(state.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(state.scope.directoryPath, "/Volumes/Home2/video/swift")
+
+        let target = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        XCTAssertEqual(target.advancePagination(), 1500)
+        target.apply(state)
+
+        XCTAssertEqual(target.scope, source.scope)
+        XCTAssertNil(target.resultLimitOverride, "跨形态移交后临时分页上限应复位为配置基准")
+        XCTAssertEqual(target.loadMoreClickCount, 0)
+        XCTAssertEqual(target.request(for: "report").location, .volume(volumeId: "vol-home2"))
+        XCTAssertEqual(target.request(for: "report").scopeDir, "/Volumes/Home2/video/swift")
+        XCTAssertNil(target.request(for: "report").limitOverride)
+    }
+
+    func testPaginationDoublingCapAndResetOnStateChange() {
+        var configuredLimit: UInt64 = 500
+        let session = SearchSession(
+            search: { [unowned self] _ in self.response([]) },
+            history: RecentSearchHistory(defaults: defaults),
+            scheduler: ManualClock().scheduler,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            baseLimitProvider: { configuredLimit }
+        )
+
+        // 默认 baseLimit = 500：1500 (+1000) -> 3500 (+2000) -> 7500 (+4000) -> 10000 (+2500) -> nil
+        let expectedDefaultSteps: [(UInt64, UInt64)] = [
+            (1500, 1000),
+            (3500, 2000),
+            (7500, 4000),
+            (10_000, 2500),
+        ]
+        var simulatedCount = 500
+        for (expectedNew, expectedDelta) in expectedDefaultSteps {
+            let offer = session.nextLoadMoreOffer(currentCount: simulatedCount, hasMore: true)
+            XCTAssertEqual(offer?.newLimit, expectedNew)
+            XCTAssertEqual(offer?.delta, expectedDelta)
+            XCTAssertEqual(offer?.cap, 10_000)
+            XCTAssertFalse(session.isAtPaginationCap(currentCount: simulatedCount, hasMore: true))
+
+            XCTAssertEqual(session.advancePagination(), expectedNew)
+            XCTAssertEqual(session.resultLimitOverride, expectedNew)
+            XCTAssertEqual(session.request(for: "*.pdf").limitOverride, expectedNew)
+            XCTAssertEqual(session.defaultResultsRequest().limitOverride, expectedNew)
+            simulatedCount = Int(expectedNew)
+        }
+        XCTAssertNil(session.nextLoadMoreOffer(currentCount: 10_000, hasMore: true))
+        XCTAssertNil(session.advancePagination())
+        XCTAssertTrue(session.isAtPaginationCap(currentCount: 10_000, hasMore: true))
+        XCTAssertFalse(session.isAtPaginationCap(currentCount: 10_000, hasMore: false))
+
+        // 小基准 baseLimit = 200：按 +1000 / +2000 / +4000 扩到 10000
+        let small1 = SearchPaginationPolicy.nextLoadMore(baseLimit: 200, currentCount: 200, hasMore: true, clickCount: 0)
+        let small2 = SearchPaginationPolicy.nextLoadMore(baseLimit: 200, currentCount: 1200, hasMore: true, clickCount: 1)
+        let small3 = SearchPaginationPolicy.nextLoadMore(baseLimit: 200, currentCount: 3200, hasMore: true, clickCount: 2)
+        let small4 = SearchPaginationPolicy.nextLoadMore(baseLimit: 200, currentCount: 7200, hasMore: true, clickCount: 3)
+        XCTAssertEqual(small1?.newLimit, 1200)
+        XCTAssertEqual(small1?.delta, 1000)
+        XCTAssertEqual(small2?.newLimit, 3200)
+        XCTAssertEqual(small2?.delta, 2000)
+        XCTAssertEqual(small3?.newLimit, 7200)
+        XCTAssertEqual(small3?.delta, 4000)
+        XCTAssertEqual(small4?.newLimit, 10_000)
+        XCTAssertEqual(small4?.delta, 2800)
+
+        // 大基准 baseLimit = 2000：4000 -> 8000 -> 10000 -> nil
+        configuredLimit = 2000
+        session.resetPagination()
+        let offer1 = SearchPaginationPolicy.nextLoadMore(baseLimit: 2000, currentCount: 2000, hasMore: true, clickCount: 0)
+        let offer2 = SearchPaginationPolicy.nextLoadMore(baseLimit: 2000, currentCount: 4000, hasMore: true, clickCount: 1)
+        let offer3 = SearchPaginationPolicy.nextLoadMore(baseLimit: 2000, currentCount: 8000, hasMore: true, clickCount: 2)
+        let offer4 = SearchPaginationPolicy.nextLoadMore(baseLimit: 2000, currentCount: 10_000, hasMore: true, clickCount: 3)
+        XCTAssertEqual(offer1?.newLimit, 4000)
+        XCTAssertEqual(offer1?.delta, 2000)
+        XCTAssertEqual(offer2?.newLimit, 8000)
+        XCTAssertEqual(offer2?.delta, 4000)
+        XCTAssertEqual(offer3?.newLimit, 10_000)
+        XCTAssertEqual(offer3?.delta, 2000)
+        XCTAssertNil(offer4)
+
+        // 溢出保护：超大 clickCount 不崩溃且返回 nil
+        XCTAssertNil(SearchPaginationPolicy.nextLoadMore(baseLimit: 500, currentCount: 500, hasMore: true, clickCount: 100))
+        XCTAssertNil(SearchPaginationPolicy.nextLoadMore(baseLimit: 500, currentCount: 500, hasMore: true, clickCount: Int.max))
+
+        // 状态变更均复位 resultLimitOverride 与 loadMoreClickCount
+        configuredLimit = 500
+        let resetActions: [(String, () -> Void)] = [
+            ("noteQuery", { _ = session.noteQuery("q-\(UUID().uuidString)") }),
+            ("setLocation", { _ = session.setLocation(.volume(volumeId: "v-\(UUID().uuidString)"), displayName: "D") }),
+            ("setDirectoryScope", { _ = session.setDirectoryScope("/tmp/dir-\(UUID().uuidString)") }),
+            ("focusDirectory", { _ = session.focusDirectory("/tmp/focus-\(UUID().uuidString)") }),
+            ("stepOutScope", { _ = session.stepOutScope() }),
+            ("cycleCaseSensitivity", { session.cycleCaseSensitivity() }),
+            ("toggleMode", { session.toggleMode(.fuzzy) }),
+            ("toggleMatchPath", { session.toggleMatchPath() }),
+        ]
+        for (label, mutate) in resetActions {
+            XCTAssertNotNil(session.advancePagination(), "\(label) 前应可推进分页")
+            mutate()
+            XCTAssertNil(session.resultLimitOverride, "\(label) 应复位 resultLimitOverride")
+            XCTAssertEqual(session.loadMoreClickCount, 0, "\(label) 应复位 loadMoreClickCount")
+        }
+    }
+
+    func testInsertInScopeFormatterWithSpacesAndDisjunction() {
+        XCTAssertEqual(SearchScopeQueryFormatter.formatInToken(path: "/Volumes/Home2/"), "in:/Volumes/Home2")
+        XCTAssertEqual(SearchScopeQueryFormatter.formatInToken(path: "/"), "in:/")
+        XCTAssertEqual(SearchScopeQueryFormatter.formatInToken(path: "/Volumes/My Disk"), "in:\"/Volumes/My Disk\"")
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.formatInToken(path: "/Volumes/A\"B"),
+            "in:\"/Volumes/A\\\"B\""
+        )
+
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/My Disk", into: ""),
+            "in:\"/Volumes/My Disk\""
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "in:/old report"),
+            "report in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "in:\"/Old Disk\" report"),
+            "report in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "foo | in:/old bar"),
+            "foo in:/Volumes/Home2 | bar in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "\"foo|bar\""),
+            "\"foo|bar\" in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "\"in:/keep\" foo"),
+            "\"in:/keep\" foo in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "regex:a\\|b"),
+            "regex:a\\|b in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "regex:a|b"),
+            "regex:a|b in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "regex:\"foo in:/bar\" baz"),
+            "regex:\"foo in:/bar\" baz in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "/a|b/i"),
+            "/a|b/i in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "foo|bar", mode: .regex),
+            "foo|bar in:/Volumes/Home2"
+        )
+        XCTAssertEqual(
+            SearchScopeQueryFormatter.insertInScope(path: "/Volumes/Home2", into: "!in:/Trash report"),
+            "!in:/Trash report in:/Volumes/Home2"
+        )
+    }
+
+    func testSearchScopeDomainHelpersAndVolumeStatusPredicates() {
+        let stats = FfiIndexStats(totalCount: 500, primaryCount: 180, isReady: true)
+        let volOnline = TestFixture.volumeStatus(
+            volumeId: "vol-1",
+            configuredPath: "/Volumes/Home2",
+            activePath: " /Volumes/Home2-1/ ",
+            displayName: "Home2",
+            kind: "network",
+            state: .online,
+            entryCount: 120,
+            isRemounted: true,
+            hasCache: true
+        )
+        let volOffline = TestFixture.volumeStatus(
+            volumeId: "vol-off",
+            configuredPath: "/Volumes/Cold",
+            displayName: "",
+            kind: "external",
+            state: .offline,
+            entryCount: 45,
+            hasCache: true
+        )
+        let volMissingEmpty = TestFixture.volumeStatus(
+            volumeId: "vol-miss",
+            configuredPath: "/Volumes/Ghost",
+            displayName: "Ghost",
+            kind: "external",
+            state: .missing,
+            entryCount: 0,
+            hasCache: false
+        )
+
+        XCTAssertFalse(volOnline.isOfflineOrMissing)
+        XCTAssertTrue(volOffline.isOfflineOrMissing)
+        XCTAssertTrue(volOffline.hasBrowsableCache)
+        XCTAssertFalse(volMissingEmpty.isVisibleInScopeList)
+        XCTAssertEqual(volOnline.effectiveRootPath, "/Volumes/Home2-1")
+        XCTAssertEqual(volOffline.resolvedDisplayName, "Cold")
+
+        // 本地根过滤统一排除卷子树并保留独立本地目录，且统一使用白名单边界避免前缀误伤
+        let filteredRoots = SearchScope.filterLocalRoots(
+            ["/Users/me/Docs/", "/Volumes/Home2/sub", "/Volumes/Home2-1/clip", "/Volumes/Home2-extra"],
+            excludingVolumes: [volOnline]
+        )
+        XCTAssertEqual(Set(filteredRoots), Set(["/Users/me/Docs", "/Volumes/Home2-extra"]))
+
+        // DisplayInfo & noMatchScopeName
+        let volMissingDisplayScope = SearchScope(
+            location: .volume(volumeId: "vol-off"),
+            directoryPath: "/Volumes/Cold/archives/",
+            locationDisplayName: nil,
+            focusedDirectoryRoot: nil
+        )
+        let info = volMissingDisplayScope.displayInfo(volumeStatuses: [volOffline], stats: stats)
+        XCTAssertEqual(info.name, "Cold")
+        XCTAssertEqual(info.entryCount, 45)
+        XCTAssertTrue(info.isOffline)
+        XCTAssertEqual(info.resolvedScope.locationDisplayName, "Cold")
+        XCTAssertTrue(volMissingDisplayScope.hasUnfocusedSubdirectory)
+        XCTAssertEqual(
+            volMissingDisplayScope.noMatchScopeName(volumeStatuses: [volOffline], stats: stats),
+            "Cold / archives"
+        )
+
+        // 聚焦根目录存在且无更深子目录时，hasUnfocusedSubdirectory 必须为 false（忽略尾斜杠差异）
+        let focusedSameDir = SearchScope(
+            location: .localOnly,
+            directoryPath: "/Users/me/Codes/",
+            locationDisplayName: "STALE",
+            focusedDirectoryRoot: "/Users/me/Codes"
+        )
+        XCTAssertFalse(focusedSameDir.hasUnfocusedSubdirectory)
+        XCTAssertEqual(focusedSameDir.resolvedLocationTitle, L("search.sidebar.location.local"))
+        XCTAssertEqual(focusedSameDir.noMatchScopeName(volumeStatuses: [], stats: stats), "Codes")
     }
 }

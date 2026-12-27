@@ -296,6 +296,20 @@ extension SearchResultsViewController {
         delegate?.searchResultsDidRequestScopeFilter(path: targetDir)
     }
 
+    @objc func focusDirectorySelected(_ sender: Any? = nil) {
+        guard selectedResults.count == 1,
+              let item = selectedResults.first,
+              let targetDir = scopeFilterDirectory(for: item) else {
+            return
+        }
+        delegate?.searchResultsDidConsumeResult()
+        if let onFocusDirectory {
+            onFocusDirectory(targetDir)
+        } else {
+            delegate?.searchResultsDidRequestFocusDirectory(path: targetDir)
+        }
+    }
+
     func scopeFilterDirectory(for result: FfiSearchResult) -> String? {
         var path = result.path
         while path.count > 1 && path.hasSuffix("/") {

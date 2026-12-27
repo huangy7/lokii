@@ -252,4 +252,71 @@ final class KeyboardNavigationTests: XCTestCase {
         handleEscape()
         XCTAssertTrue(mockWindowHidden)
     }
+
+    func testEmptyBackspaceAndLayeredEscWithScopeAndIMEGuard() throws {
+        _ = NSApplication.shared
+        let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { true }
+        let window = try XCTUnwrap(searchWindow.window)
+        defer { window.orderOut(nil) }
+
+        searchWindow.showWindow(nil)
+        XCTAssertTrue(window.isVisible)
+        searchWindow.focusSearchField()
+        let editor = try XCTUnwrap(searchWindow.searchField.currentEditor() as? NSTextView)
+
+        searchWindow.session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2")
+        searchWindow.session.focusDirectory("/Volumes/Home2/video")
+        searchWindow.session.setDirectoryScope("/Volumes/Home2/video/clips")
+
+        // 输入法组字期间按下 Backspace 不得触发作用域退栈
+        editor.setMarkedText(
+            "shi",
+            selectedRange: NSRange(location: 3, length: 0),
+            replacementRange: NSRange(location: 0, length: 0)
+        )
+        XCTAssertTrue(editor.hasMarkedText())
+        XCTAssertFalse(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertEqual(searchWindow.session.scope.directoryPath, "/Volumes/Home2/video/clips")
+        XCTAssertEqual(searchWindow.session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
+
+        // 非组字空输入下连续 Backspace：子目录 -> 聚焦根 -> 位置 -> 全部位置
+        editor.unmarkText()
+        editor.string = ""
+        searchWindow.searchField.stringValue = ""
+        XCTAssertFalse(editor.hasMarkedText())
+
+        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertEqual(searchWindow.session.scope.directoryPath, "/Volumes/Home2/video")
+        XCTAssertEqual(searchWindow.session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
+
+        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertNil(searchWindow.session.scope.directoryPath)
+        XCTAssertNil(searchWindow.session.scope.focusedDirectoryRoot)
+        XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
+
+        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertEqual(searchWindow.session.scope, .all)
+
+        XCTAssertFalse(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+
+        // 分层 Esc：有词时清空词保留卷；无词有范围时清除范围且保持窗口开启；再次 Esc 收起窗口
+        searchWindow.session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2")
+        searchWindow.searchField.stringValue = "report"
+        editor.string = "report"
+        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertEqual(searchWindow.searchField.stringValue, "")
+        XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
+        XCTAssertTrue(window.isVisible)
+
+        editor.string = ""
+        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertEqual(searchWindow.session.scope, .all)
+        XCTAssertTrue(window.isVisible)
+
+        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertFalse(window.isVisible)
+    }
 }

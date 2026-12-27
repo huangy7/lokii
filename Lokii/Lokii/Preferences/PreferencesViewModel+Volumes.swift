@@ -230,7 +230,7 @@ extension PreferencesViewModel {
             SettingsPathStatusResolver.normalizePath($0.configuredPath).lowercased() == targetKey
         } ?? volume.status
         guard let status = liveStatus,
-              status.state == .offline || status.state == .missing,
+              status.isOfflineOrMissing,
               status.kind == "network",
               let rawURL = status.mountUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               VolumeReconnectService.parseMountURL(rawURL) != nil,

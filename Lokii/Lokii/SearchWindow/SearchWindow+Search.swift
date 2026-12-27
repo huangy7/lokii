@@ -5,6 +5,255 @@ import Quartz
 import SwiftUI
 
 extension SearchWindow {
+    // MARK: - Sidebar Locations & Scope Helpers
+
+    func currentTreeRootPrefix(for scope: SearchScope, statuses: [FfiVolumeStatus]? = nil) -> String? {
+        let currentStatuses = statuses ?? engine.volumeStatuses
+        let localPaths = engine.getConfig()?.index.indexPaths ?? []
+        return scope.effectiveTreeRootPrefix(volumeStatuses: currentStatuses, localRoots: localPaths)
+    }
+
+    func scopeDisplayInfo(
+        for scope: SearchScope,
+        statuses: [FfiVolumeStatus]
+    ) -> SearchScope.DisplayInfo {
+        scope.displayInfo(volumeStatuses: statuses, stats: engine.stats)
+    }
+
+    func refreshSidebarLocations(statuses: [FfiVolumeStatus]? = nil) {
+        let currentStatuses = statuses ?? engine.volumeStatuses
+        let localPaths = engine.getConfig()?.index.indexPaths ?? []
+        let snapshot = SidebarLocationsSnapshot.build(
+            stats: engine.stats,
+            localIndexPaths: localPaths,
+            volumeStatuses: currentStatuses
+        )
+        let showCounts = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isBrowsingScopedRecent
+        splitViewController.updateLocations(snapshot, activeScope: session.scope, showCounts: showCounts)
+    }
+
+    func syncScopeAndLoadMoreUI(hasMore: Bool, statuses: [FfiVolumeStatus]? = nil) {
+        let currentStatuses = statuses ?? engine.volumeStatuses
+        let scope = session.scope
+        let info = scopeDisplayInfo(for: scope, statuses: currentStatuses)
+        let canExpandSubtree = hasMore
+            && scope.hasUnfocusedSubdirectory
+            && !searchResultsViewController.results.isEmpty
+
+        searchResultsViewController.updateScopeBar(
+            scope: info.resolvedScope,
+            isOffline: info.isOffline,
+            canExpandSubtree: canExpandSubtree
+        )
+
+        let resultCount = searchResultsViewController.results.count
+        let offer = session.nextLoadMoreOffer(currentCount: resultCount, hasMore: hasMore)
+        let cap = offer?.cap ?? SearchPaginationPolicy.effectiveCap(baseLimit: session.configuredBaseLimit)
+        searchResultsViewController.updateLoadMoreState(
+            hasMore: hasMore,
+            nextStepDelta: offer?.delta,
+            cap: cap,
+            isLoading: isLoadingMore
+        )
+
+        let noMatchScopeName = scope.noMatchScopeName(volumeStatuses: currentStatuses, stats: engine.stats)
+        searchResultsViewController.updateEmptyScopeContext(
+            scopeName: noMatchScopeName,
+            hasInlineScope: lastHasInlineScope
+        )
+    }
+
+    @discardableResult
+    func validateActiveVolumeScope(against statuses: [FfiVolumeStatus]) -> Bool {
+        let reconciled = session.scope.reconciled(againstVolumeStatuses: statuses)
+        guard reconciled != session.scope else { return false }
+        session.clearScope()
+        applyScopeTransition(
+            browsingScopedRecent: false,
+            clearDirectoryFilter: true,
+            clearInlineScope: true,
+            syncUI: false,
+            refreshResults: false
+        )
+        return true
+    }
+
+    func applyScopeTransition(
+        browsingScopedRecent: Bool? = nil,
+        clearDirectoryFilter: Bool = false,
+        clearInlineScope: Bool = false,
+        syncUI: Bool = true,
+        refreshResults: Bool = true
+    ) {
+        if let browsingScopedRecent {
+            isBrowsingScopedRecent = browsingScopedRecent
+        }
+        isLoadingMore = false
+        if clearInlineScope {
+            lastHasInlineScope = false
+        }
+        if clearDirectoryFilter {
+            splitViewController.clearDirectoryFilter()
+        }
+        if syncUI {
+            refreshSidebarLocations()
+            syncScopeAndLoadMoreUI(hasMore: false)
+        }
+        if refreshResults {
+            refreshCurrentResults()
+        }
+    }
+
+    func selectSidebarLocation(
+        _ location: FfiSearchLocation,
+        displayName: String?,
+        preferredDirectoryPath: String? = nil
+    ) {
+        let canonicalDisplayName: String?
+        switch location {
+        case .all, .localOnly:
+            canonicalDisplayName = nil
+        case .volume(let volumeId):
+            if let provided = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !provided.isEmpty {
+                canonicalDisplayName = provided
+            } else if let status = engine.volumeStatuses.first(where: { $0.volumeId == volumeId }) {
+                canonicalDisplayName = status.resolvedDisplayName
+            } else {
+                canonicalDisplayName = volumeId
+            }
+        }
+
+        let changed: Bool
+        if location == .localOnly, let localRoot = preferredDirectoryPath {
+            changed = session.setLocalRootScope(localRoot)
+        } else {
+            changed = session.setLocation(location, displayName: canonicalDisplayName)
+        }
+        guard changed else { return }
+
+        applyScopeTransition(
+            browsingScopedRecent: false,
+            clearDirectoryFilter: true,
+            clearInlineScope: true
+        )
+    }
+
+    func focusDirectoryAndRefresh(_ path: String) {
+        if splitViewController.isSidebarCollapsed {
+            splitViewController.isSidebarCollapsed = false
+        }
+        guard session.focusDirectory(path) else { return }
+        // 显式聚焦子树后即使输入框为空也立即展开目录内容，避免停留在空白准备态
+        applyScopeTransition(
+            browsingScopedRecent: true,
+            clearDirectoryFilter: true
+        )
+    }
+
+    func exitDirectoryFocusAndRefresh() {
+        guard session.exitDirectoryFocus() else { return }
+        applyScopeTransition(
+            browsingScopedRecent: false,
+            clearDirectoryFilter: true
+        )
+    }
+
+    func returnToFocusedRootAndRefresh() {
+        let hadSubdirOnly = session.scope.hasUnfocusedSubdirectory
+        guard session.setDirectoryScope(nil) else { return }
+        isLoadingMore = false
+        refreshSidebarLocations()
+        if hadSubdirOnly && splitViewController.canRestoreBaseSilently {
+            splitViewController.exitSubdirectoryToBaseSilently()
+            syncScopeAndLoadMoreUI(hasMore: splitViewController.currentHasMore)
+            return
+        }
+        applyScopeTransition(refreshResults: true)
+    }
+
+    func clearScopeAndRefresh() {
+        let changed = session.clearScope()
+        guard changed || isBrowsingScopedRecent else { return }
+        applyScopeTransition(
+            browsingScopedRecent: false,
+            clearDirectoryFilter: true,
+            clearInlineScope: true
+        )
+    }
+
+    @discardableResult
+    func stepOutScopeAndRefresh() -> Bool {
+        let hadSubdirOnly = session.scope.hasUnfocusedSubdirectory
+        guard session.stepOutScope() else { return false }
+        if session.scope.focusedDirectoryRoot == nil {
+            isBrowsingScopedRecent = false
+        }
+        isLoadingMore = false
+        refreshSidebarLocations()
+        if hadSubdirOnly && splitViewController.canRestoreBaseSilently {
+            splitViewController.exitSubdirectoryToBaseSilently()
+            syncScopeAndLoadMoreUI(hasMore: splitViewController.currentHasMore)
+            return true
+        }
+        syncScopeAndLoadMoreUI(hasMore: false)
+        refreshCurrentResults()
+        return true
+    }
+
+    func resolvedPathForInsertIn() -> String? {
+        if let active = session.scope.activePathForInsertIn {
+            return active
+        }
+        return currentTreeRootPrefix(for: session.scope)
+    }
+
+    func insertScopeInQuery(_ path: String) {
+        let rewritten = SearchScopeQueryFormatter.insertInScope(
+            path: path,
+            into: searchField.stringValue,
+            mode: session.mode
+        )
+        session.clearScope()
+        applyScopeTransition(
+            browsingScopedRecent: false,
+            clearDirectoryFilter: true,
+            clearInlineScope: true,
+            syncUI: false,
+            refreshResults: false
+        )
+        searchField.stringValue = rewritten
+        applyQuerySyntaxHighlighting()
+        updateFilterButtonState(forQuery: rewritten)
+        updateCaseSensitivityButtonState()
+        updateRegexModeButtonState()
+        updateMatchPathButtonState()
+        refreshSidebarLocations()
+        syncScopeAndLoadMoreUI(hasMore: false)
+        focusSearchField()
+        session.adoptQuery(rewritten)
+        performSearch(query: rewritten)
+    }
+
+    func browseScopedRecent() {
+        isBrowsingScopedRecent = true
+        isLoadingMore = false
+        refreshSidebarLocations()
+        loadDefaultResults()
+    }
+
+    func performLoadMore() {
+        guard indexingState != .failed, !isLoadingMore, splitViewController.currentHasMore else { return }
+        guard session.advancePagination() != nil else { return }
+        isLoadingMore = true
+        syncScopeAndLoadMoreUI(hasMore: splitViewController.currentHasMore)
+        refreshCurrentResults(
+            isSubdirectoryFill: splitViewController.isTreeFrozen,
+            preserveScrollOrigin: true,
+            autoSelectFirstRow: false
+        )
+    }
+
     // MARK: - Search
 
     @objc func searchChanged() {
@@ -16,16 +265,24 @@ extension SearchWindow {
         }
 
         let query = searchField.stringValue
+        let wasEmpty = session.lastQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isNowEmpty = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         updateFilterButtonState(forQuery: query)
         if filterPopoverController.isShown {
             filterPopoverController.syncStateFromQuery(query)
         }
         guard session.noteQuery(query) else { return }
+        isLoadingMore = false
 
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if wasEmpty != isNowEmpty {
+            refreshSidebarLocations()
+        }
+
+        if isNowEmpty {
             needsSearchRefreshOnShow = false
             filterPopoverController.syncStateFromQuery("")
             lastExclusionHint = nil
+            lastHasInlineScope = false
             searchResultsViewController.updateBottomPath(for: nil)
             updateCaseSensitivityButtonState()
             updateRegexModeButtonState()
@@ -38,11 +295,14 @@ extension SearchWindow {
     }
 
 
-    func updateMatchCountText(_ count: Int) {
-        if count == 1 {
+    func updateMatchCountText(_ count: Int, hasMore: Bool = false) {
+        let formatted = formatFileCount(UInt64(max(0, count)))
+        if hasMore {
+            searchMatchText = .formatted("search.matchedCountPlus", formatted)
+        } else if count == 1 {
             searchMatchText = .key("search.matchedCount.one")
         } else {
-            searchMatchText = .formatted("search.matchedCount", formatFileCount(UInt64(count)))
+            searchMatchText = .formatted("search.matchedCount", formatted)
         }
     }
 
@@ -61,36 +321,75 @@ extension SearchWindow {
         searchChanged()
     }
 
-    /// 搜索框为空时自动呈现全量索引文件与目录树（按修改时间倒序，时间相同时按文件名自然字母顺序排列）；
-    /// 当用户开启「未输入时隐藏结果列表」且无过滤约束时，跳过通配查询并展示轻量语法速查空态。
-    func loadDefaultResults() {
+    /// 搜索框为空时自动呈现当前作用域下的索引文件与目录树（按修改时间倒序，时间相同时按文件名自然字母顺序排列）；
+    /// 当用户开启「未输入时隐藏结果列表」且无过滤约束时，跳过通配查询并展示轻量欢迎态或位置准备态。
+    func loadDefaultResults(isSubdirectoryFill: Bool = false, preserveScrollOrigin: Bool = false) {
         guard indexingState != .failed else { return }
-        if shouldShowIdleEmptyState {
+        if !preserveScrollOrigin {
+            isLoadingMore = false
+        }
+        if !isSubdirectoryFill && shouldShowIdleEmptyState {
             guard !isApplyingIdleEmptyState else { return }
             isApplyingIdleEmptyState = true
             defer { isApplyingIdleEmptyState = false }
             session.invalidate()
             lastExclusionHint = nil
             lastSearchError = nil
+            lastHasInlineScope = false
+            isLoadingMore = false
             searchMatchText = nil
             // 必须在派发空结果前先将空态置为 .idleEmpty，防止同步回调期间因状态未切换而重入
             searchResultsViewController.emptyState = .idleEmpty
-            splitViewController.updateSearchResults(
-                rawResults: [],
-                tree: nil,
-                deferTreeBuild: false,
-                autoSelectFirstRow: false,
-                activeServerSort: session.sort
+            splitViewController.applyResults(
+                [],
+                kind: .clear(scope: session.scope, activeServerSort: session.sort)
             )
             searchResultsViewController.updateBottomPath(for: nil)
+            syncScopeAndLoadMoreUI(hasMore: false)
+            refreshSidebarLocations()
             return
         }
-        let shouldBuildTree = splitViewController.needsDirectoryTree
-        let sort = session.sort
-        let request = SearchSession.Request(query: "*", mode: .wildcard, caseSensitivity: .auto, sort: sort)
-        let engine = self.engine
+        if !isSubdirectoryFill && shouldShowScopedReadyState {
+            guard !isApplyingIdleEmptyState else { return }
+            isApplyingIdleEmptyState = true
+            defer { isApplyingIdleEmptyState = false }
+            session.invalidate()
+            lastExclusionHint = nil
+            lastSearchError = nil
+            lastHasInlineScope = false
+            isLoadingMore = false
+            searchMatchText = nil
+            let statuses = engine.volumeStatuses
+            let info = scopeDisplayInfo(for: session.scope, statuses: statuses)
+            searchResultsViewController.emptyState = .scopedReady(
+                scopeName: info.name,
+                entryCount: info.entryCount,
+                isOffline: info.isOffline
+            )
+            splitViewController.applyResults(
+                [],
+                kind: .clear(
+                    scope: session.scope,
+                    treeRootPrefix: currentTreeRootPrefix(for: session.scope, statuses: statuses),
+                    activeServerSort: session.sort
+                )
+            )
+            searchResultsViewController.updateBottomPath(for: nil)
+            syncScopeAndLoadMoreUI(hasMore: false, statuses: statuses)
+            refreshSidebarLocations(statuses: statuses)
+            return
+        }
 
-        session.run(request, prepare: { response, isCurrent -> (items: [FfiSearchResult], tree: ResultDirectoryTree?)? in
+        let scopeSnapshot = session.scope
+        let treeRootPrefix = isSubdirectoryFill
+            ? splitViewController.currentTreeRootPrefix
+            : currentTreeRootPrefix(for: scopeSnapshot)
+        let shouldBuildTree = !isSubdirectoryFill && splitViewController.needsDirectoryTree
+        let sort = session.sort
+        let request = session.defaultResultsRequest()
+        let volumeStatusesSnapshot = engine.volumeStatuses
+
+        session.run(request, prepare: { response, isCurrent -> (items: [FfiSearchResult], tree: ResultDirectoryTree?, hasMore: Bool)? in
             let sorted: [FfiSearchResult]
             if sort == .relevance {
                 // 默认未检索状态下按修改时间倒序排列（最近活跃优先），时间相同时按文件名自然字母顺序排列
@@ -105,8 +404,9 @@ extension SearchWindow {
             }
             guard isCurrent() else { return nil }
 
-            // 循环外一次性预归一化卷状态快照；无外部卷且后端已返回空高亮区间时零拷贝直通
-            let volumeStatuses = engine.getVolumeStatuses()
+            // 循环外一次性预归一化主线程捕获的卷状态快照，避免在后台线程跨线程读取 @Published
+            // 或在冷启动未就绪核心上触发额外刷新通知；无外部卷且后端已返回空高亮区间时零拷贝直通。
+            let volumeStatuses = volumeStatusesSnapshot
             let items: [FfiSearchResult]
             if volumeStatuses.isEmpty && sorted.allSatisfy({
                 $0.matchPositions.isEmpty
@@ -118,7 +418,7 @@ extension SearchWindow {
                 let matcher = SettingsPathStatusResolver.VolumeStatusMatcher(volumeStatuses: volumeStatuses)
                 items = sorted.map { item in
                     let matchedStatus = matcher.isEmpty ? nil : matcher.match(path: item.path)
-                    let offline = item.isOffline || (matchedStatus.map { $0.state == .offline || $0.state == .missing } ?? false)
+                    let offline = item.isOffline || (matchedStatus?.isOfflineOrMissing ?? false)
                     let resolvedVolumeName = item.volumeName ?? matchedStatus?.displayName
                     return FfiSearchResult(
                         name: item.name,
@@ -142,58 +442,129 @@ extension SearchWindow {
             guard isCurrent() else { return nil }
 
             let tree: ResultDirectoryTree? = (shouldBuildTree && !items.isEmpty)
-                ? ResultDirectoryTree.build(from: items)
+                ? ResultDirectoryTree.build(from: items, rootPrefix: treeRootPrefix)
                 : nil
-            return (items, tree)
+            return (items, tree, response.hasMore)
         }, deliver: { [weak self] payload in
             guard let self, self.indexingState != .failed else { return }
+            self.isLoadingMore = false
             self.updateFilterButtonState(forQuery: self.searchField.stringValue)
             self.lastExclusionHint = nil
             self.lastSearchError = nil
+            self.lastHasInlineScope = false
             self.updateEmptyState()
-            self.splitViewController.updateSearchResults(
-                rawResults: payload.items,
-                tree: payload.tree,
-                deferTreeBuild: !shouldBuildTree,
-                autoSelectFirstRow: false,
-                preserveSortDescriptors: sort != .relevance,
-                skipLocalSort: sort != .relevance,
-                activeServerSort: sort
+            let updateKind: SearchMainSplitViewController.ResultUpdateKind
+            if preserveScrollOrigin {
+                updateKind = isSubdirectoryFill
+                    ? .subdirectoryPagination(scope: scopeSnapshot)
+                    : .basePagination(
+                        scope: scopeSnapshot,
+                        tree: payload.tree,
+                        treeRootPrefix: treeRootPrefix,
+                        deferTreeBuild: !shouldBuildTree,
+                        resultsAlreadyScoped: scopeSnapshot.directoryPath != nil
+                    )
+            } else if isSubdirectoryFill {
+                updateKind = .subdirectoryFill(
+                    scope: scopeSnapshot,
+                    autoSelectFirstRow: false,
+                    activeServerSort: sort
+                )
+            } else {
+                updateKind = .base(
+                    scope: scopeSnapshot,
+                    tree: payload.tree,
+                    treeRootPrefix: treeRootPrefix,
+                    deferTreeBuild: !shouldBuildTree,
+                    resultsAlreadyScoped: scopeSnapshot.directoryPath != nil,
+                    autoSelectFirstRow: false,
+                    activeServerSort: sort
+                )
+            }
+            self.splitViewController.applyResults(
+                payload.items,
+                hasMore: payload.hasMore,
+                kind: updateKind
             )
-            if self.sidebarTreeViewController.selectedPath == nil {
+            let hasActiveDir = scopeSnapshot.directoryPath != nil || self.sidebarTreeViewController.selectedPath != nil
+            if hasActiveDir || payload.hasMore {
+                self.updateMatchCountText(self.searchResultsViewController.results.count, hasMore: payload.hasMore)
+            } else {
                 self.searchMatchText = nil
             }
+            self.syncScopeAndLoadMoreUI(hasMore: payload.hasMore)
             self.updateStatusLabel()
         })
     }
 
-    func performSearch(query: String, autoSelectFirstRow: Bool = true, debounce: Bool = false) {
+    func performSearch(
+        query: String,
+        autoSelectFirstRow: Bool = true,
+        debounce: Bool = false,
+        isSubdirectoryFill: Bool = false,
+        preserveScrollOrigin: Bool = false
+    ) {
         guard indexingState != .failed else { return }
+        if !preserveScrollOrigin {
+            isLoadingMore = false
+        }
         needsSearchRefreshOnShow = false
         let request = session.request(for: query)
-        let shouldBuildTree = splitViewController.needsDirectoryTree
+        let scopeSnapshot = session.scope
+        let treeRootPrefix = isSubdirectoryFill
+            ? splitViewController.currentTreeRootPrefix
+            : currentTreeRootPrefix(for: scopeSnapshot)
+        let shouldBuildTree = !isSubdirectoryFill && splitViewController.needsDirectoryTree
 
-        session.run(request, debounce: debounce, prepare: { response, _ -> (response: FfiSearchResponse, tree: ResultDirectoryTree?)? in
+        session.run(request, debounce: debounce, prepare: { response, _ -> (response: FfiSearchResponse, tree: ResultDirectoryTree?, hasInlineScope: Bool)? in
+            let hasInlineScope = analyzeQuery(query: query, mode: request.mode).hasInlineScope
             let tree: ResultDirectoryTree? = (shouldBuildTree && !response.results.isEmpty)
-                ? ResultDirectoryTree.build(from: response.results)
+                ? ResultDirectoryTree.build(from: response.results, rootPrefix: treeRootPrefix)
                 : nil
-            return (response, tree)
+            return (response, tree, hasInlineScope)
         }, deliver: { [weak self] payload in
             guard let self, self.indexingState != .failed else { return }
+            self.isLoadingMore = false
             let response = payload.response
-            let preferredSelectionPath = self.session.consumePendingSelectionPath()
+            let preferredSelectionPath = preserveScrollOrigin ? nil : self.session.consumePendingSelectionPath()
             self.lastExclusionHint = response.hint
             self.lastSearchError = response.error
+            self.lastHasInlineScope = payload.hasInlineScope
             self.updateEmptyState()
-            self.splitViewController.updateSearchResults(
-                rawResults: response.results,
-                tree: payload.tree,
-                deferTreeBuild: !shouldBuildTree,
-                autoSelectFirstRow: autoSelectFirstRow,
-                preserveSortDescriptors: request.sort != .relevance,
-                skipLocalSort: request.sort != .relevance,
-                activeServerSort: request.sort,
-                preferredSelectionPath: preferredSelectionPath
+            let updateKind: SearchMainSplitViewController.ResultUpdateKind
+            if preserveScrollOrigin {
+                updateKind = isSubdirectoryFill
+                    ? .subdirectoryPagination(scope: scopeSnapshot)
+                    : .basePagination(
+                        scope: scopeSnapshot,
+                        tree: payload.tree,
+                        treeRootPrefix: treeRootPrefix,
+                        deferTreeBuild: !shouldBuildTree,
+                        resultsAlreadyScoped: scopeSnapshot.directoryPath != nil
+                    )
+            } else if isSubdirectoryFill {
+                updateKind = .subdirectoryFill(
+                    scope: scopeSnapshot,
+                    autoSelectFirstRow: autoSelectFirstRow,
+                    activeServerSort: request.sort,
+                    preferredSelectionPath: preferredSelectionPath
+                )
+            } else {
+                updateKind = .base(
+                    scope: scopeSnapshot,
+                    tree: payload.tree,
+                    treeRootPrefix: treeRootPrefix,
+                    deferTreeBuild: !shouldBuildTree,
+                    resultsAlreadyScoped: scopeSnapshot.directoryPath != nil,
+                    autoSelectFirstRow: autoSelectFirstRow,
+                    activeServerSort: request.sort,
+                    preferredSelectionPath: preferredSelectionPath
+                )
+            }
+            self.splitViewController.applyResults(
+                response.results,
+                hasMore: response.hasMore,
+                kind: updateKind
             )
             self.updateFilterButtonState(forQuery: self.searchField.stringValue)
             self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
@@ -203,8 +574,9 @@ extension SearchWindow {
             if let error = response.error {
                 self.searchMatchText = .verbatim(error)
             } else {
-                self.updateMatchCountText(self.searchResultsViewController.results.count)
+                self.updateMatchCountText(self.searchResultsViewController.results.count, hasMore: response.hasMore)
             }
+            self.syncScopeAndLoadMoreUI(hasMore: response.hasMore)
         })
     }
 
@@ -306,15 +678,19 @@ extension SearchWindow {
         }
     }
 
-    @objc func onVolumeStatusesChanged() {
+    func handleVolumeStatusUpdate(_ update: SearchEngine.VolumeStatusUpdate) {
+        let didResetScope = refreshVolumeBanner(with: update.statuses)
+        guard update.lifecycleChanged || didResetScope else { return }
         searchResultsViewController.refreshOfflineStates()
-        guard indexingState != .failed, engine.stats.isReady else { return }
-        let currentText = searchField.stringValue
-        if currentText.isEmpty {
-            loadDefaultResults()
-        } else {
-            performSearch(query: currentText)
-        }
+        guard indexingState != .failed, isIndexReady() else { return }
+        let isSubdirFill = splitViewController.isTreeFrozen || session.scope.hasUnfocusedSubdirectory
+        refreshCurrentResults(isSubdirectoryFill: isSubdirFill)
+    }
+
+    @objc func onVolumeStatusesChanged() {
+        handleVolumeStatusUpdate(
+            SearchEngine.VolumeStatusUpdate(statuses: engine.volumeStatuses, lifecycleChanged: true)
+        )
     }
 
     // MARK: - Case Sensitivity Actions & State
@@ -508,6 +884,13 @@ extension SearchWindow {
                 searchResultsViewController.emptyState = .excluded(rule: hint)
             } else if shouldShowIdleEmptyState {
                 searchResultsViewController.emptyState = .idleEmpty
+            } else if shouldShowScopedReadyState {
+                let info = scopeDisplayInfo(for: session.scope, statuses: engine.volumeStatuses)
+                searchResultsViewController.emptyState = .scopedReady(
+                    scopeName: info.name,
+                    entryCount: info.entryCount,
+                    isOffline: info.isOffline
+                )
             } else {
                 searchResultsViewController.emptyState = .noMatches
             }
@@ -552,6 +935,10 @@ extension SearchWindow {
             updateMatchPathButtonState()
             searchChanged()
             focusSearchField()
+            return
+        }
+        if !session.scope.isUnconstrained {
+            clearScopeAndRefresh()
             return
         }
         hideWindowWithAnimation()

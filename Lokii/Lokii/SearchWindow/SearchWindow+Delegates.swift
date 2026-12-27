@@ -29,10 +29,13 @@ extension SearchWindow: SearchMainSplitViewControllerDelegate {
     }
 
     func searchMainSplitViewDidTrashItems(paths: Set<String>, remainingCount: Int) {
-        updateMatchCountText(searchResultsViewController.results.count)
+        updateMatchCountText(searchResultsViewController.results.count, hasMore: splitViewController.currentHasMore)
     }
 
     func searchMainSplitViewDidFilterResults(filteredCount: Int, totalCount: Int, activeDirectory: String?) {
+        if !splitViewController.isUpdatingSearchResults {
+            session.setDirectoryScope(activeDirectory)
+        }
         guard lastSearchError == nil else { return }
         if !isApplyingIdleEmptyState
             && !splitViewController.isUpdatingSearchResults
@@ -42,26 +45,70 @@ extension SearchWindow: SearchMainSplitViewControllerDelegate {
             loadDefaultResults()
             return
         }
-        if !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || activeDirectory != nil {
-            updateMatchCountText(filteredCount)
+        let hasActiveDir = activeDirectory != nil
+        if !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || hasActiveDir
+            || splitViewController.currentHasMore {
+            updateMatchCountText(filteredCount, hasMore: splitViewController.currentHasMore)
         } else {
             searchMatchText = nil
+        }
+        if !splitViewController.isUpdatingSearchResults {
+            syncScopeAndLoadMoreUI(hasMore: splitViewController.currentHasMore)
         }
     }
 
     func searchMainSplitViewDidChangeServerSort(_ sort: FfiSearchSort) {
         guard indexingState != .failed else { return }
         session.sort = sort
-        let query = searchField.stringValue
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            loadDefaultResults()
-        } else {
-            performSearch(query: query, autoSelectFirstRow: false)
-        }
+        isLoadingMore = false
+        let isSubdirFill = splitViewController.isTreeFrozen || session.scope.hasUnfocusedSubdirectory
+        refreshCurrentResults(isSubdirectoryFill: isSubdirFill, autoSelectFirstRow: false)
     }
 
     func searchMainSplitViewDidSwitchToClientSort() {
         session.resetSortToDefault()
+    }
+
+    func searchMainSplitViewDidSelectLocation(_ location: FfiSearchLocation, displayName: String?, preferredDirectoryPath: String?) {
+        selectSidebarLocation(location, displayName: displayName, preferredDirectoryPath: preferredDirectoryPath)
+    }
+
+    func searchMainSplitViewDidRequestScopedDirectoryQuery(directory: String) {
+        guard indexingState != .failed else { return }
+        session.setDirectoryScope(directory)
+        isLoadingMore = false
+        refreshSidebarLocations()
+        syncScopeAndLoadMoreUI(hasMore: splitViewController.currentHasMore)
+        refreshCurrentResults(isSubdirectoryFill: true, autoSelectFirstRow: true)
+    }
+
+    func searchMainSplitViewDidRequestExitSubdirectoryToBase() {
+        guard indexingState != .failed else { return }
+        session.setDirectoryScope(nil)
+        isLoadingMore = false
+        refreshSidebarLocations()
+        refreshCurrentResults()
+    }
+
+    func searchMainSplitViewDidRequestFocusDirectory(path: String) {
+        focusDirectoryAndRefresh(path)
+    }
+
+    func searchMainSplitViewDidRequestInsertInScope(path: String) {
+        insertScopeInQuery(path)
+    }
+
+    func searchMainSplitViewDidRequestRevealInFinder(path: String) {
+        guard !engine.isPathOffline(path) else {
+            searchResultsViewController.showBlockedActionFeedback()
+            return
+        }
+        searchResultsViewController.revealFilesHandler([URL(fileURLWithPath: path)])
+    }
+
+    func searchMainSplitViewDidRequestManageIndexRules() {
+        (NSApp.delegate as? AppDelegate)?.openIndexPreferences()
     }
 }
 
@@ -149,13 +196,21 @@ extension SearchWindow: NSSearchFieldDelegate {
 
         // 取消命令 (Escape)：
         // 1. 若处于输入法组字/候选态（markedText），放行交由输入法取消候选；
-        // 2. 其余场景统一由 handleEscape 分层响应（关闭浮层/清空输入/退出窗口）。
+        // 2. 其余场景统一由 handleEscape 分层响应（关闭浮层/清空输入保留范围/清除范围/退出窗口）。
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             if textView.hasMarkedText() {
                 return false
             }
             handleEscape()
             return true
+        }
+
+        // 空输入退格命令：非输入法组字且作用域受限时，按「子目录 -> 聚焦根 -> 位置 -> 全部位置」逐级退栈
+        if commandSelector == #selector(NSResponder.deleteBackward(_:)) {
+            if !textView.hasMarkedText() && textView.string.isEmpty && !session.scope.isUnconstrained {
+                _ = stepOutScopeAndRefresh()
+                return true
+            }
         }
 
         // 方向上键语义命令：当输入为空时，按向上键回填上一次搜索词

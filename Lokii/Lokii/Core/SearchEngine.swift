@@ -6,6 +6,11 @@ import Foundation
 
 /// Wraps LokiiCore (Rust via UniFFI) with a Swift-friendly async interface.
 final class SearchEngine: ObservableObject, @unchecked Sendable {
+    struct VolumeStatusUpdate: Equatable {
+        let statuses: [FfiVolumeStatus]
+        let lifecycleChanged: Bool
+    }
+
     private let core: LokiiCore
     private let queue = DispatchQueue(label: "com.lokii.engine", qos: .userInitiated)
     private let volumeEventQueue = DispatchQueue(label: "com.lokii.volumeEvents", qos: .userInitiated)
@@ -21,6 +26,7 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
     private var statusSequence: UInt64 = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var pendingWakeWorkItem: DispatchWorkItem?
+    private let volumeStatusUpdateSubject = PassthroughSubject<VolumeStatusUpdate, Never>()
 
     private static let includeOfflineDefaultsKey = "lokii.includeOfflineResults"
 
@@ -34,6 +40,19 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
     /// Latest volume statuses snapshot published on the main queue for SwiftUI views.
     @Published private(set) var volumeStatuses: [FfiVolumeStatus] = []
 
+    /// 主线程卷状态增量事件流：仅在首次非空加载或状态真实变化后发出，跳过冷启动初始空快照重放，
+    /// 并显式携带 `lifecycleChanged` 标志以便视窗订阅方避免双通道重复检索与 150ms 进度空刷。
+    var volumeStatusUpdates: AnyPublisher<VolumeStatusUpdate, Never> {
+        volumeStatusUpdateSubject.eraseToAnyPublisher()
+    }
+
+    /// 核心是否已完成至少一次卷状态快照拉取。
+    var hasLoadedVolumeStatuses: Bool {
+        statusLock.lock()
+        defer { statusLock.unlock() }
+        return statusSequence > 0
+    }
+
     /// Whether searches should include indexed entries from disconnected volumes.
     @Published var includeOfflineResults: Bool {
         didSet {
@@ -42,13 +61,18 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
             cachedIncludeOfflineResults = includeOfflineResults
             statusLock.unlock()
             UserDefaults.standard.set(includeOfflineResults, forKey: Self.includeOfflineDefaultsKey)
-            // 通知主搜索窗口立即按新偏好重刷结果列表
-            if Thread.isMainThread {
+            // 通知主搜索窗口与悬浮搜索条按新偏好重刷结果列表
+            let publish = { [weak self] in
+                guard let self else { return }
+                self.volumeStatusUpdateSubject.send(
+                    VolumeStatusUpdate(statuses: self.volumeStatuses, lifecycleChanged: true)
+                )
                 NotificationCenter.default.post(name: Self.volumeStatusesChangedNotification, object: nil)
+            }
+            if Thread.isMainThread {
+                publish()
             } else {
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: Self.volumeStatusesChangedNotification, object: nil)
-                }
+                DispatchQueue.main.async(execute: publish)
             }
         }
     }
@@ -210,20 +234,28 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
     private func refreshVolumeStatusesOnSerialQueue() {
         let latest = core.getVolumeStatuses()
         statusLock.lock()
+        if statusSequence == 0 && latest.isEmpty {
+            // 冷启动首次拉取若确认无已配置卷，静默推进序列号而不向外发空变更，
+            // 避免视窗在移交期间误将「尚未出现卷」解读为「目标卷被移除」。
+            statusSequence = 1
+            cachedVolumeStatuses = []
+            cachedHasOfflineStatus = false
+            statusLock.unlock()
+            return
+        }
         guard statusSequence == 0 || latest != cachedVolumeStatuses else {
             statusLock.unlock()
             return
         }
-        let stepLifecycleChanged = statusSequence == 0 || !cachedVolumeStatuses.elementsEqual(latest) {
-            $0.hasSameLifecycle(as: $1)
-        }
+        let stepLifecycleChanged = (statusSequence == 0 && !latest.isEmpty)
+            || !cachedVolumeStatuses.elementsEqual(latest) { $0.hasSameLifecycle(as: $1) }
         if stepLifecycleChanged {
             pendingLifecycleNotification = true
         }
         statusSequence &+= 1
         let seq = statusSequence
         cachedVolumeStatuses = latest
-        cachedHasOfflineStatus = latest.contains { $0.state == .offline || $0.state == .missing }
+        cachedHasOfflineStatus = latest.contains(where: \.isOfflineOrMissing)
         statusLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
@@ -239,6 +271,11 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
             let changed = latest != self.volumeStatuses
             if changed {
                 self.volumeStatuses = latest
+            }
+            if changed || shouldPostNotification {
+                self.volumeStatusUpdateSubject.send(
+                    VolumeStatusUpdate(statuses: latest, lifecycleChanged: shouldPostNotification)
+                )
             }
             if shouldPostNotification {
                 NotificationCenter.default.post(
@@ -285,7 +322,7 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
               let status = Self.matchVolumeStatus(forPath: path, in: statuses) else {
             return false
         }
-        return status.state == .offline || status.state == .missing
+        return status.isOfflineOrMissing
     }
 
     /// Trigger an asynchronous rescan for a volume identified by configured path or volumeId.
@@ -419,7 +456,10 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
         caseSensitivity: FfiCaseSensitivity = .auto,
         includeOffline: Bool? = nil,
         sort: FfiSearchSort = .relevance,
-        matchPath: Bool = false
+        matchPath: Bool = false,
+        location: FfiSearchLocation = .all,
+        scopeDir: String? = nil,
+        limitOverride: UInt64? = nil
     ) -> FfiSearchResponse {
         let shouldIncludeOffline: Bool
         if let includeOffline {
@@ -436,7 +476,10 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
                 caseSensitivity: caseSensitivity,
                 includeOffline: shouldIncludeOffline,
                 sort: sort,
-                matchPath: matchPath
+                matchPath: matchPath,
+                location: location,
+                scopeDir: scopeDir,
+                limitOverride: limitOverride
             )
         )
     }
@@ -548,13 +591,24 @@ final class SearchEngine: ObservableObject, @unchecked Sendable {
     }
 
     /// 仅用于单元测试注入卷状态快照
-    func setVolumeStatusesForTesting(_ statuses: [FfiVolumeStatus]) {
+    func setVolumeStatusesForTesting(_ statuses: [FfiVolumeStatus], lifecycleChanged: Bool = true) {
         statusLock.lock()
         statusSequence &+= 1
         cachedVolumeStatuses = statuses
-        cachedHasOfflineStatus = statuses.contains { $0.state == .offline || $0.state == .missing }
+        cachedHasOfflineStatus = statuses.contains(where: \.isOfflineOrMissing)
         statusLock.unlock()
-        volumeStatuses = statuses
+        let applyOnMain = { [weak self] in
+            guard let self else { return }
+            self.volumeStatuses = statuses
+            self.volumeStatusUpdateSubject.send(
+                VolumeStatusUpdate(statuses: statuses, lifecycleChanged: lifecycleChanged)
+            )
+        }
+        if Thread.isMainThread {
+            applyOnMain()
+        } else {
+            DispatchQueue.main.async(execute: applyOnMain)
+        }
     }
 
     /// Notify the Rust volume coordinator that a network volume was just mounted manually/via reconnect.

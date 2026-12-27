@@ -138,7 +138,20 @@ pub fn analyze_query(query: String, mode: FfiSearchMode) -> FfiQueryAnalysis {
             })
             .collect(),
         diagnostic_path_candidate: analysis.diagnostic_path_candidate,
+        has_inline_scope: analysis.has_inline_scope,
     }
+}
+
+/// 将作用域目录路径编码为安全的 `in:` 词元，避免前后端对引号与转义规则各自维护一套实现。
+#[uniffi::export]
+pub fn format_in_scope_token(path: String) -> String {
+    search::filter::format_in_scope_token(&path)
+}
+
+/// 将指定目录路径以 `in:` 作用域条件改写进查询字符串（按核心词法区分顶层并集 `|` 与正则）。
+#[uniffi::export]
+pub fn rewrite_query_in_scope(query: String, path: String, mode: FfiSearchMode) -> String {
+    search::filter::rewrite_query_in_scope(&query, &path, SearchMode::from(&mode))
 }
 
 /// 清洗设置页路径诊断输入（引号、file:// URI、百分号编码与 shell 空格转义）。

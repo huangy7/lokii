@@ -185,11 +185,19 @@
 "search.indexedCount" = "%@ files indexed";
 "search.matchedCount" = "%@ matches";
 "search.matchedCount.one" = "1 match";
+"search.matchedCountPlus" = "%@+ matches";
+"search.loadMore.title" = "Load More";
+"search.loadMore.tooltip" = "Load %1$@ more results, up to %2$@ total";
+"search.loadMore.capReached" = "Limit Reached";
+"search.loadMore.capReached.tooltip" = "Reached the %@ result limit. Narrow your folder scope or run lokii search --all to list all matches.";
 "search.statusWithMatches" = "%1$@ | %2$@";
 "search.indexReady" = "Index ready";
 "search.empty.title" = "No Matching Files";
 "search.empty.subtitle" = "Check spelling, try fuzzy matching, or press ⌥F to adjust filters";
 "search.empty.subtitleWithQuery" = "No files matching “%@”";
+"search.empty.subtitleWithScope" = "No files matching “%1$@” in “%2$@”";
+"search.empty.subtitleWithScopeAndInlineIn" = "No files matching “%1$@” inside “%2$@” with your inline in: filter";
+"search.empty.searchAllLocations" = "Search All Locations";
 "search.empty.action.checkKeyword.title" = "Check keywords";
 "search.empty.action.checkKeyword.subtitle" = "Verify spelling or edit query";
 "search.empty.action.tryFuzzy.title" = "Try fuzzy match";
@@ -236,6 +244,16 @@
 "search.empty.idle.tip.size" = "Filter by size";
 "search.empty.idle.tip.exclude" = "Exclude a folder";
 "search.empty.idle.tip.scope" = "Limit search scope";
+"search.empty.scopedReady.title" = "Search in “%@”";
+"search.empty.scopedReady.subtitle" = "%@ items indexed — type to search inside this scope";
+"search.empty.scopedReady.subtitleOffline" = "Offline — searches %@ cached items";
+"search.empty.scopedReady.browseRecent" = "Browse Recent Files";
+"search.empty.scopedReady.allLocations" = "All Locations";
+"search.scopeBar.prefix" = "Scope";
+"search.scopeBar.offlineCache" = "Offline Cache";
+"search.scopeBar.expandSubtree" = "Expand Subfolders";
+"search.scopeBar.convertToQuery" = "Move to Query as in:";
+"search.scopeBar.clear" = "Clear Scope";
 "search.toolbar.pin" = "Pin Window";
 "search.caseSensitivity.auto" = "Match Case: Auto";
 "search.caseSensitivity.autoActive" = "Match Case: Auto (Uppercase Detected)";
@@ -275,6 +293,7 @@
 "search.ctx.deleteImmediately" = "Delete Immediately…";
 "search.ctx.openInTerminal" = "Open in Terminal";
 "search.ctx.filterByDirectory" = "Filter by This Directory";
+"search.ctx.focusDirectory" = "Focus This Folder";
 "search.ctx.services" = "Services";
 "menu.services" = "Services";
 "search.trash.confirmTitle" = "Move %d items to Trash?";
@@ -307,6 +326,16 @@
 /* SearchWindow - sidebar */
 "search.sidebar.emptyHint" = "Directory distribution will appear here";
 "search.sidebar.allResults" = "All Results";
+"search.sidebar.section.locations" = "Locations";
+"search.sidebar.section.directories" = "Folders";
+"search.sidebar.location.all" = "All Locations";
+"search.sidebar.location.local" = "On This Mac";
+"search.sidebar.location.offlineBadge" = "Offline";
+"search.sidebar.location.syncing" = "Syncing";
+"search.sidebar.allDirectories" = "All Folders";
+"search.sidebar.directoryMenu.focusDirectory" = "Focus This Folder";
+"search.sidebar.directoryMenu.insertIn" = "Insert as in: Filter";
+"search.sidebar.locationMenu.revealInFinder" = "Reveal in Finder";
 
 /* SearchWindow - table columns */
 "search.col.name" = "Name";

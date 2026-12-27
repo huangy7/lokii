@@ -635,7 +635,8 @@ final class FloatingSearchBarTests: XCTestCase {
             error: nil,
             isCaseSensitive: false,
             effectiveMode: .auto,
-            hint: nil
+            hint: nil,
+            hasMore: false
         )
 
         // 1. 多词非斜杠查询：主动作优先推荐「开启路径匹配」，次动作「尝试模糊搜索」，点击主动作应激活 Match Path
@@ -915,5 +916,314 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertTrue(secondaryHitFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
         XCTAssertEqual(secondaryTailFont?.pointSize, 12.5)
         XCTAssertFalse(secondaryTailFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? true)
+    }
+
+    private final class StubIMETextView: NSTextView {
+        var stubHasMarkedText = false
+        override func hasMarkedText() -> Bool {
+            stubHasMarkedText
+        }
+    }
+
+    func testFloatingScopePillVisibilityHandoffAndVolumeRemovalFallback() throws {
+        _ = NSApplication.shared
+        let engine = SearchEngine()
+        let controller = FloatingSearchWindowController(engine: engine)
+        controller.shouldReduceMotion = { true }
+        let panel = try XCTUnwrap(controller.window)
+        defer { panel.orderOut(nil) }
+
+        controller.contentContainer.layoutSubtreeIfNeeded()
+        XCTAssertTrue(controller.scopePillView.isHidden)
+        XCTAssertEqual(controller.scopePillView.frame.width, 0, accuracy: 0.5)
+
+        // 1. 移交卷作用域与子目录作用域时正确显示胶囊、截断标题与完整路径提示
+        let onlineVolume = TestFixture.volumeStatus(
+            volumeId: "vol-home2",
+            configuredPath: "/Volumes/Home2",
+            activePath: "/Volumes/Home2",
+            displayName: "Home2",
+            kind: "network",
+            state: .online,
+            entryCount: 120
+        )
+        engine.setVolumeStatusesForTesting([onlineVolume])
+        waitForCondition { engine.getVolumeStatuses().count == 1 }
+
+        let dirScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: "/Volumes/Home2/video/系统架构",
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: nil
+        )
+        controller.applyHandoffState(
+            SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto, scope: dirScope)
+        )
+        controller.inputBarContainer.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(controller.scopePillView.isHidden)
+        XCTAssertGreaterThan(controller.scopePillView.frame.width, 0)
+        XCTAssertLessThanOrEqual(controller.scopePillView.frame.width, FloatingScopePillView.maxWidth + 0.5)
+        XCTAssertEqual(controller.scopePillView.titleLabel.stringValue, "Home2/系统架构")
+        XCTAssertTrue(controller.scopePillView.toolTip?.contains("/Volumes/Home2/video/系统架构") ?? false)
+        XCTAssertFalse(controller.scopePillView.isOffline)
+        XCTAssertEqual(controller.currentHandoffState().scope, dirScope)
+
+        // 2. 卷切换为离线时胶囊呈现弱化离线样式且保留缓存提示
+        let offlineVolume = TestFixture.volumeStatus(
+            volumeId: "vol-home2",
+            configuredPath: "/Volumes/Home2",
+            activePath: nil,
+            displayName: "Home2",
+            kind: "network",
+            state: .offline,
+            entryCount: 120,
+            hasCache: true
+        )
+        engine.setVolumeStatusesForTesting([offlineVolume])
+        waitForCondition { controller.scopePillView.isOffline }
+        XCTAssertTrue(controller.scopePillView.toolTip?.contains(L("search.scopeBar.offlineCache")) ?? false)
+        XCTAssertEqual(controller.session.scope, dirScope)
+
+        // 3. 点击胶囊清除按钮后归零作用域并保持搜索框聚焦
+        controller.showWindow(anchorRect: nil)
+        controller.focusSearchField()
+        controller.scopePillView.clearButton.performClick(nil)
+        controller.inputBarContainer.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
+        XCTAssertEqual(controller.scopePillView.frame.width, 0, accuracy: 0.5)
+        let responderAfterClear = panel.firstResponder
+        XCTAssertTrue(
+            responderAfterClear === controller.searchField || responderAfterClear === controller.searchField.currentEditor()
+        )
+
+        // 4. 外部深链接携带新查询时重置作用域
+        controller.applyHandoffState(
+            SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto, scope: dirScope)
+        )
+        XCTAssertFalse(controller.scopePillView.isHidden)
+        controller.applyExternalSearchRequest(ExternalSearchRequest(query: "readme"))
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
+
+        // 5. 已选卷从 engine.volumeStatuses 中彻底移除时自动回落至 .all
+        controller.applyHandoffState(
+            SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto, scope: dirScope)
+        )
+        XCTAssertEqual(controller.session.scope, dirScope)
+        engine.setVolumeStatusesForTesting([])
+        waitForCondition { controller.session.scope == .all }
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
+
+        // 6. .localOnly 标题动态读取当前语言，不沿用旧的 locationDisplayName
+        let staleLocalScope = SearchScope(
+            location: .localOnly,
+            directoryPath: nil,
+            locationDisplayName: "STALE_LOCAL_NAME",
+            focusedDirectoryRoot: nil
+        )
+        controller.scopePillView.update(scope: staleLocalScope, isOffline: false)
+        XCTAssertEqual(controller.scopePillView.titleLabel.stringValue, L("search.sidebar.location.local"))
+    }
+
+    func testFloatingBarBackspaceEscAndIMEGuardWithScope() throws {
+        _ = NSApplication.shared
+        let controller = FloatingSearchWindowController(engine: SearchEngine())
+        controller.shouldReduceMotion = { true }
+        let panel = try XCTUnwrap(controller.window)
+        defer { panel.orderOut(nil) }
+
+        let deepScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: "/Volumes/Home2/video/系统架构",
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: "/Volumes/Home2/video"
+        )
+        controller.applyHandoffState(
+            SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto, scope: deepScope)
+        )
+        controller.showWindow(anchorRect: nil)
+
+        let textView = StubIMETextView(frame: .zero)
+        textView.string = ""
+
+        // 1. IME 组字态下空框 Backspace 不得退栈作用域
+        textView.stubHasMarkedText = true
+        let consumedByIME = controller.control(
+            controller.searchField,
+            textView: textView,
+            doCommandBy: #selector(NSResponder.deleteBackward(_:))
+        )
+        XCTAssertFalse(consumedByIME)
+        XCTAssertEqual(controller.session.scope, deepScope)
+
+        // 2. 非 IME 空框 Backspace 按「子目录 -> 聚焦根 -> 位置 -> 全部位置」逐级退栈
+        textView.stubHasMarkedText = false
+        XCTAssertTrue(
+            controller.control(
+                controller.searchField,
+                textView: textView,
+                doCommandBy: #selector(NSResponder.deleteBackward(_:))
+            )
+        )
+        XCTAssertEqual(controller.session.scope.directoryPath, "/Volumes/Home2/video")
+        XCTAssertEqual(controller.session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
+        XCTAssertEqual(controller.session.scope.location, .volume(volumeId: "vol-home2"))
+
+        XCTAssertTrue(
+            controller.control(
+                controller.searchField,
+                textView: textView,
+                doCommandBy: #selector(NSResponder.deleteBackward(_:))
+            )
+        )
+        XCTAssertNil(controller.session.scope.directoryPath)
+        XCTAssertNil(controller.session.scope.focusedDirectoryRoot)
+        XCTAssertEqual(controller.session.scope.location, .volume(volumeId: "vol-home2"))
+
+        XCTAssertTrue(
+            controller.control(
+                controller.searchField,
+                textView: textView,
+                doCommandBy: #selector(NSResponder.deleteBackward(_:))
+            )
+        )
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
+
+        // 3. 分层 Esc：有词时先清空词并保留作用域，空词有作用域时先清作用域，最后才关闭窗口
+        let volumeScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: nil,
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: nil
+        )
+        controller.applyHandoffState(
+            SearchHandoffState(query: "architecture", mode: .auto, caseSensitivity: .auto, scope: volumeScope)
+        )
+        controller.handleEscape()
+        XCTAssertEqual(controller.searchField.stringValue, "")
+        XCTAssertEqual(controller.session.scope, volumeScope)
+        XCTAssertFalse(controller.scopePillView.isHidden)
+        XCTAssertTrue(panel.isVisible)
+
+        controller.handleEscape()
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
+        XCTAssertTrue(panel.isVisible)
+
+        controller.handleEscape()
+        XCTAssertFalse(panel.isVisible)
+
+        // 4. dismissAfterAction 彻底复位回折叠 .all 状态
+        controller.showWindow(anchorRect: nil)
+        controller.applyHandoffState(
+            SearchHandoffState(query: "notes", mode: .auto, caseSensitivity: .auto, scope: volumeScope)
+        )
+        controller.dismissAfterAction()
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(controller.searchField.stringValue, "")
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
+        XCTAssertEqual(controller.expansionState, .collapsed)
+    }
+
+    func testFloatingBarScopedZeroMatchRecovery() throws {
+        _ = NSApplication.shared
+        let controller = FloatingSearchWindowController(engine: SearchEngine())
+        controller.shouldReduceMotion = { true }
+        let panel = try XCTUnwrap(controller.window)
+        defer { panel.orderOut(nil) }
+
+        let volumeScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: nil,
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: nil
+        )
+        controller.applyHandoffState(
+            SearchHandoffState(query: "nonexistent", mode: .auto, caseSensitivity: .auto, scope: volumeScope)
+        )
+        controller.showWindow(anchorRect: nil)
+
+        let emptyResponse = FfiSearchResponse(
+            results: [],
+            error: nil,
+            isCaseSensitive: false,
+            effectiveMode: .auto,
+            hint: nil,
+            hasMore: false
+        )
+        controller.configureMessageView(for: emptyResponse)
+        XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("search.empty.searchAllLocations"))
+        XCTAssertEqual(
+            controller.emptyStateViewForTesting.subtitleLabel.stringValue,
+            String(format: L("search.empty.subtitleWithScope"), "nonexistent", "Home2")
+        )
+
+        // 叠加行内 in: 条件时给出冲突提示
+        controller.searchField.stringValue = "in:/tmp nonexistent"
+        controller.configureMessageView(for: emptyResponse)
+        XCTAssertEqual(
+            controller.emptyStateViewForTesting.subtitleLabel.stringValue,
+            String(format: L("search.empty.subtitleWithScopeAndInlineIn"), "in:/tmp nonexistent", "Home2")
+        )
+
+        // syntax error 与 exclusion hint 优先级高于作用域零命中按钮
+        let hintResponse = FfiSearchResponse(
+            results: [],
+            error: nil,
+            isCaseSensitive: false,
+            effectiveMode: .auto,
+            hint: "node_modules",
+            hasMore: false
+        )
+        controller.configureMessageView(for: hintResponse)
+        XCTAssertEqual(controller.emptyStateViewForTesting.actionButton.title, L("search.empty.manageRules"))
+
+        // 恢复正常零命中并点击「在全部位置中搜索」：清除作用域且保留焦点
+        controller.searchField.stringValue = "nonexistent"
+        controller.configureMessageView(for: emptyResponse)
+        controller.emptyStateViewForTesting.triggerActionForTesting()
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
+        let responder = panel.firstResponder
+        XCTAssertTrue(responder === controller.searchField || responder === controller.searchField.currentEditor())
+    }
+
+    func testFloatingBarInitialVolumeStatusesReplayDoesNotClearHandedOffVolumeScope() throws {
+        _ = NSApplication.shared
+        let engine = SearchEngine()
+        XCTAssertTrue(engine.volumeStatuses.isEmpty)
+
+        let controller = FloatingSearchWindowController(engine: engine)
+        controller.shouldReduceMotion = { true }
+        let panel = try XCTUnwrap(controller.window)
+        defer { panel.orderOut(nil) }
+
+        let volumeScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: "/Volumes/Home2/video",
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: nil
+        )
+        controller.applyHandoffState(
+            SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto, scope: volumeScope)
+        )
+
+        // 推进主 RunLoop，确保初始化订阅时排队的异步初始快照重放已执行完毕
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(controller.session.scope, volumeScope)
+        XCTAssertFalse(controller.scopePillView.isHidden)
+
+        // 后续真实发布的卷状态移除事件仍应正常触发回落
+        engine.setVolumeStatusesForTesting([])
+        waitForCondition { controller.session.scope == .all }
+        XCTAssertEqual(controller.session.scope, .all)
+        XCTAssertTrue(controller.scopePillView.isHidden)
     }
 }

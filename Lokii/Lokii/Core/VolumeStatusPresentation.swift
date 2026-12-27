@@ -15,6 +15,45 @@ extension FfiVolumeStatus {
         guard state == .online, case let .manual(_, explicit) = updateMode else { return false }
         return !explicit
     }
+
+    /// 卷是否处于离线或缺失状态（共享判据，避免双端窗口与大文件工具重复拼接枚举条件）。
+    var isOfflineOrMissing: Bool {
+        state == .offline || state == .missing
+    }
+
+    /// 该卷槽位是否存在可供用户点击浏览的历史缓存（排除既无挂载又无缓存的缺失/待确认占位）。
+    var hasBrowsableCache: Bool {
+        !(state == .missing && entryCount == 0)
+            && !(state == .needsConfirmation && entryCount == 0)
+    }
+
+    /// 是否应在侧边栏「位置」列表及首页外置卷胶囊中展示（跳过无缓存的缺失占位卷）。
+    var isVisibleInScopeList: Bool {
+        !(state == .missing && entryCount == 0)
+    }
+
+    /// 归一化有效根路径：优先使用当前激活挂载点，否则回落配置根路径。
+    var effectiveRootPath: String {
+        if let active = activePath, !active.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return SearchScope.normalizePath(active)
+        }
+        return SearchScope.normalizePath(configuredPath)
+    }
+
+    /// 解析后的面向用户展示名称：优先 `displayName`，空时退回有效根路径末段或 `volumeId`。
+    var resolvedDisplayName: String {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        let pathName = SearchScope.displayName(forPath: effectiveRootPath)
+        return pathName.isEmpty ? volumeId : pathName
+    }
+
+    /// 展示在范围胶囊与准备态卡片上的条目标数（同步中取已扫描计数，其余取已建库计数）。
+    var displayEntryCount: UInt64 {
+        state == .syncing ? scannedCount : entryCount
+    }
 }
 
 /// 主窗口顶部内嵌提示条的展示状态。只承载需要用户做决定的事；扫描进度属于后台状态，显示在底栏。

@@ -918,6 +918,24 @@ struct IdleVolumeChipItem: Equatable {
     let targetPath: String
     let kind: String
     let status: IdleVolumeChipStatus
+    /// 关联的稳定卷分片标识；未索引卷为 `nil`，点击时据此走结构化位置路由而非拼接查询文本
+    let volumeId: String?
+
+    init(
+        id: String,
+        displayName: String,
+        targetPath: String,
+        kind: String,
+        status: IdleVolumeChipStatus,
+        volumeId: String? = nil
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.targetPath = targetPath
+        self.kind = kind
+        self.status = status
+        self.volumeId = volumeId
+    }
 }
 
 /// 首页（空搜索态）外置卷轻量状态胶囊：沿用「最近搜索」胶囊视觉语言，展示在线/同步/离线/待确认/未索引态

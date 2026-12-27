@@ -80,7 +80,10 @@ final class FloatingSearchWindowController: NSWindowController {
     let inputBarContainer = NSView()
     let searchIconButton = NSButton()
     let indexingSpinner = NSProgressIndicator()
+    let scopePillView = FloatingScopePillView()
     var searchField: NSSearchField!
+    var searchFieldLeadingCollapsedConstraint: NSLayoutConstraint!
+    var searchFieldLeadingWithPillConstraint: NSLayoutConstraint!
     let selectedPreviewIconButton = NSButton()
     var selectedPreviewPath: String?
     let clearButton = NSButton()
@@ -117,9 +120,9 @@ final class FloatingSearchWindowController: NSWindowController {
 
     var volumeStatusCancellable: AnyCancellable?
 
-    init(engine: SearchEngine) {
+    init(engine: SearchEngine, session: SearchSession? = nil) {
         self.engine = engine
-        self.session = SearchSession(engine: engine)
+        self.session = session ?? SearchSession(engine: engine)
 
         let screen = NSScreen.main ?? NSScreen.screens.first
         let initialRect = screen.map {
@@ -151,10 +154,10 @@ final class FloatingSearchWindowController: NSWindowController {
         updateIndexingSpinner()
         applyExpansionState(.collapsed, animate: false)
 
-        volumeStatusCancellable = engine.$volumeStatuses
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshVisibleRowsAfterVolumeChange()
+        // 订阅核心卷状态增量流（已消除冷启动空快照重放及重复广播），在生命周期变更或作用域被复位时刷新列表。
+        volumeStatusCancellable = engine.volumeStatusUpdates
+            .sink { [weak self] update in
+                self?.handleVolumeStatusUpdate(update)
             }
     }
 
@@ -360,14 +363,17 @@ final class FloatingSearchWindowController: NSWindowController {
         window?.orderOut(nil)
         window?.alphaValue = 1.0
         contentContainer.layer?.transform = CATransform3DIdentity
-        resetToCollapsedIdleState(animate: false)
+        resetToCollapsedIdleState(animate: false, clearScope: true)
     }
 
-    func resetToCollapsedIdleState(animate: Bool) {
+    func resetToCollapsedIdleState(animate: Bool, clearScope: Bool = false) {
         needsSearchRefreshOnShow = false
         session.invalidate()
         scrollSnapWorkItem?.cancel()
         session.adoptQuery("")
+        if clearScope {
+            session.clearScope()
+        }
         hasAppliedFilterSyntaxHighlighting = false
         isFilterBarExpanded = false
         results = []
@@ -379,6 +385,7 @@ final class FloatingSearchWindowController: NSWindowController {
         updateCaseSensitivityButtonState()
         updateRegexModeButtonState()
         updateMatchPathButtonState()
+        updateScopePill()
         tableView.reloadData()
         applyExpansionState(.collapsed, animate: animate)
     }
@@ -389,20 +396,20 @@ final class FloatingSearchWindowController: NSWindowController {
         session.handoffState(query: searchField?.stringValue ?? "")
     }
 
-    func applyHandoffState(_ state: SearchHandoffState) {
+    private func applyQueryAndFilterStateToUI(_ targetQuery: String) {
         needsSearchRefreshOnShow = false
-        session.apply(state)
-        searchField.stringValue = state.query
-        clearButton.isHidden = state.query.isEmpty
+        updateScopePill()
+        searchField.stringValue = targetQuery
+        clearButton.isHidden = targetQuery.isEmpty
         updateCaseSensitivityButtonState()
         updateFuzzyModeButtonState()
         updateRegexModeButtonState()
         updateMatchPathButtonState()
-        updateFilterButtonState(forQuery: state.query)
+        updateFilterButtonState(forQuery: targetQuery)
         applyQuerySyntaxHighlighting()
 
-        let trimmed = state.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filterState = FilterQuerySyncCoordinator.deserialize(query: state.query).state
+        let trimmed = targetQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterState = FilterQuerySyncCoordinator.deserialize(query: targetQuery).state
         inlineFilterBar.update(state: filterState)
         if trimmed.isEmpty && filterState.isUnconstrained {
             results = []
@@ -410,8 +417,13 @@ final class FloatingSearchWindowController: NSWindowController {
             tableView.reloadData()
             applyExpansionState(.collapsed, animate: false)
         } else {
-            performSearch(query: state.query)
+            performSearch(query: targetQuery)
         }
+    }
+
+    func applyHandoffState(_ state: SearchHandoffState) {
+        session.apply(state)
+        applyQueryAndFilterStateToUI(state.query)
     }
 
     /// 接收外部深链接参数，按会话裁决的渲染意图填充或刷新悬浮搜索条状态。
@@ -422,28 +434,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
         switch session.applyExternalSearch(request, currentQuery: searchField.stringValue) {
         case let .applyQuery(targetQuery):
-            needsSearchRefreshOnShow = false
-            searchField.stringValue = targetQuery
-            clearButton.isHidden = targetQuery.isEmpty
-            updateCaseSensitivityButtonState()
-            updateFuzzyModeButtonState()
-            updateRegexModeButtonState()
-            updateMatchPathButtonState()
-            updateFilterButtonState(forQuery: targetQuery)
-            applyQuerySyntaxHighlighting()
-
-            let trimmed = targetQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            let filterState = FilterQuerySyncCoordinator.deserialize(query: targetQuery).state
-            inlineFilterBar.update(state: filterState)
-
-            if trimmed.isEmpty && filterState.isUnconstrained {
-                results = []
-                updateSelectedPreviewBadge(for: nil)
-                tableView.reloadData()
-                applyExpansionState(.collapsed, animate: false)
-            } else {
-                performSearch(query: targetQuery)
-            }
+            applyQueryAndFilterStateToUI(targetQuery)
         case .refreshCurrentQuery:
             needsSearchRefreshOnShow = false
             updateCaseSensitivityButtonState()
@@ -567,6 +558,11 @@ final class FloatingSearchWindowController: NSWindowController {
         indexingSpinner.controlSize = .small
         indexingSpinner.isHidden = true
 
+        scopePillView.translatesAutoresizingMaskIntoConstraints = false
+        scopePillView.onClearScope = { [weak self] in
+            self?.clearScopeFromPill()
+        }
+
         searchField = NSSearchField()
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.isBordered = false
@@ -663,8 +659,18 @@ final class FloatingSearchWindowController: NSWindowController {
 
         inputBarContainer.addSubview(searchIconButton)
         inputBarContainer.addSubview(indexingSpinner)
+        inputBarContainer.addSubview(scopePillView)
         inputBarContainer.addSubview(searchField)
         inputBarContainer.addSubview(controlsStack)
+
+        searchFieldLeadingCollapsedConstraint = searchField.leadingAnchor.constraint(
+            equalTo: searchIconButton.trailingAnchor,
+            constant: 10
+        )
+        searchFieldLeadingWithPillConstraint = searchField.leadingAnchor.constraint(
+            equalTo: scopePillView.trailingAnchor,
+            constant: 8
+        )
 
         NSLayoutConstraint.activate([
             inputBarContainer.topAnchor.constraint(equalTo: contentContainer.topAnchor),
@@ -682,7 +688,10 @@ final class FloatingSearchWindowController: NSWindowController {
             indexingSpinner.widthAnchor.constraint(equalToConstant: 16),
             indexingSpinner.heightAnchor.constraint(equalToConstant: 16),
 
-            searchField.leadingAnchor.constraint(equalTo: searchIconButton.trailingAnchor, constant: 10),
+            scopePillView.leadingAnchor.constraint(equalTo: searchIconButton.trailingAnchor, constant: 8),
+            scopePillView.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
+
+            searchFieldLeadingCollapsedConstraint,
             searchField.trailingAnchor.constraint(equalTo: controlsStack.leadingAnchor, constant: -8),
             searchField.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
             searchField.heightAnchor.constraint(equalToConstant: 30),
@@ -722,6 +731,7 @@ final class FloatingSearchWindowController: NSWindowController {
             }
         }
         updateFilterButtonState(forQuery: "")
+        updateScopePill()
 
         recentSearchDropdownController.onSelect = { [weak self] query in
             self?.selectRecentSearch(query)
@@ -1035,7 +1045,6 @@ final class FloatingSearchWindowController: NSWindowController {
         nc.addObserver(self, selector: #selector(refreshLocalization), name: L10n.languageChangedNotification, object: nil)
         indexStatusCancellable = engine.indexStatus.effects
             .sink { [weak self] effect in self?.render(effect) }
-        nc.addObserver(self, selector: #selector(onVolumeStatusesChanged), name: SearchEngine.volumeStatusesChangedNotification, object: nil)
         nc.addObserver(self, selector: #selector(onConfigReloaded), name: SearchEngine.configReloadedNotification, object: nil)
         nc.addObserver(self, selector: #selector(resetSavedPosition), name: .lokiiResetWindowSize, object: nil)
         nc.addObserver(self, selector: #selector(onMatchPathDidChange(_:)), name: SearchSession.matchPathDidChangeNotification, object: nil)
@@ -1088,6 +1097,7 @@ final class FloatingSearchWindowController: NSWindowController {
         regexModeButton.updateTooltipAndAccessibility()
         matchPathButton.updateTooltipAndAccessibility()
         updateFilterButtonState(forQuery: searchField.stringValue)
+        updateScopePill()
         inlineFilterBar.refreshLocalization()
         recentSearchDropdownController.reloadLocalization()
         updateControlVisualOpacity()
@@ -1123,16 +1133,29 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     @objc func onVolumeStatusesChanged() {
-        refreshVisibleRowsAfterVolumeChange()
+        handleVolumeStatusUpdate(
+            SearchEngine.VolumeStatusUpdate(statuses: engine.volumeStatuses, lifecycleChanged: true)
+        )
     }
 
-    func refreshVisibleRowsAfterVolumeChange() {
+    func handleVolumeStatusUpdate(_ update: SearchEngine.VolumeStatusUpdate) {
+        let didResetScope = reconcileActiveVolumeScope(against: update.statuses)
+        guard update.lifecycleChanged || didResetScope else { return }
         let query = searchField.stringValue
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             performSearch(query: query)
         } else {
             tableView.reloadData()
         }
+    }
+
+    func refreshVisibleRowsAfterVolumeChange(statuses: [FfiVolumeStatus]? = nil) {
+        handleVolumeStatusUpdate(
+            SearchEngine.VolumeStatusUpdate(
+                statuses: statuses ?? engine.volumeStatuses,
+                lifecycleChanged: true
+            )
+        )
     }
 
     func updateIndexingSpinner() {

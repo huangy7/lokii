@@ -27,6 +27,8 @@ protocol SearchResultsViewControllerDelegate: AnyObject {
     func searchResultsDidTrashItems(paths: Set<String>)
     /// 请求设置作用域目录过滤回调
     func searchResultsDidRequestScopeFilter(path: String)
+    /// 请求聚焦指定目录作为下区目录树新根回调
+    func searchResultsDidRequestFocusDirectory(path: String)
     /// 检索结果条目被用户有效消费回调（如访达定位、终端唤起、复制、预览、拖拽等），用于归档有效搜索历史
     func searchResultsDidConsumeResult()
     /// 用户切换或清除需全量索引重排的列排序方式时回调（大小/修改日期/创建日期）
@@ -40,6 +42,7 @@ extension SearchResultsViewControllerDelegate {
     func searchResultsDidRequestFocusSearchField() {}
     func searchResultsDidTrashItems(paths: Set<String>) {}
     func searchResultsDidRequestScopeFilter(path: String) {}
+    func searchResultsDidRequestFocusDirectory(path: String) {}
     func searchResultsDidConsumeResult() {}
     func searchResultsDidChangeServerSort(_ sort: FfiSearchSort) {}
     func searchResultsDidSwitchToClientSort() {}
@@ -64,6 +67,14 @@ final class SearchResultsViewController: NSViewController {
     let pathBar = BreadcrumbPathControl()
     let multiSelectionSummaryLabel = NSTextField(labelWithString: "")
     let statusLabel = NSTextField(labelWithString: "")
+    let loadMoreButton: NSButton = LoadMorePillButton()
+    var loadMoreLeadingConstraint: NSLayoutConstraint?
+    var loadMoreTrailingConstraint: NSLayoutConstraint?
+    var loadMoreWidthConstraint: NSLayoutConstraint?
+    var loadMoreHasMore: Bool = false
+    var loadMoreNextStepDelta: UInt64? = nil
+    var loadMoreCap: UInt64 = SearchPaginationPolicy.maxResultsCap
+    var loadMoreIsLoading: Bool = false
     let inlineProgressIndicator: NSProgressIndicator = {
         let pi = NSProgressIndicator()
         pi.translatesAutoresizingMaskIntoConstraints = false
@@ -286,6 +297,11 @@ final class SearchResultsViewController: NSViewController {
     var volumeBannerHeightConstraint: NSLayoutConstraint?
     var currentVolumeBannerState: VolumeBannerState = .hidden
 
+    // MARK: - Inline Scope Bar
+    let scopeBarView = SearchScopeBarView()
+    /// 范围条高度：未受限时为 0，展开时为 `SearchScopeBarView.barHeight`
+    var scopeBarHeightConstraint: NSLayoutConstraint?
+
     var onVolumeBannerConfirmAll: (() -> Void)?
     /// 前往索引设置为卷选择更新方式
     var onVolumeBannerConfigure: (() -> Void)?
@@ -330,7 +346,11 @@ final class SearchResultsViewController: NSViewController {
     var onSelectRecentSearch: ((String) -> Void)?
     var onRemoveRecentSearch: ((String) -> Void)?
     var onClearRecentSearches: (() -> Void)?
-    var onSelectVolumeScope: ((String) -> Void)?
+    var onSelectVolumeScope: ((IdleVolumeChipItem) -> Void)?
+    var onRequestLoadMore: (() -> Void)?
+    var onBrowseScopedRecent: (() -> Void)?
+    var onSwitchToAllLocations: (() -> Void)?
+    var onFocusDirectory: ((String) -> Void)?
     var onFocusSearchField: (() -> Void)?
     var onEnableMatchPath: (() -> Void)?
     var onEnableFuzzyMode: (() -> Void)?
@@ -373,6 +393,13 @@ final class SearchResultsViewController: NSViewController {
 
     let emptyNoMatchActionsGrid = NSStackView()
     var noMatchActionCards: [EmptyActionCardView] = []
+    let emptyScopedButtonsRow = NSStackView()
+    let emptyScopedBrowseRecentButton = NSButton()
+    let emptyScopedAllLocationsButton = NSButton()
+    let emptyNoMatchScopeRow = NSStackView()
+    let emptyNoMatchAllLocationsButton = NSButton()
+    var emptyScopeName: String? = nil
+    var emptyHasInlineScope: Bool = false
     var unindexedExternalVolumes: [MountedVolumeEntry] = []
     var emptyContextQuery: String = ""
     var isFuzzyModeActive: Bool = false
@@ -459,14 +486,25 @@ final class SearchResultsViewController: NSViewController {
         let bannerHeight = volumeBannerContainer.heightAnchor.constraint(equalToConstant: 0)
         volumeBannerHeightConstraint = bannerHeight
 
+        scopeBarView.translatesAutoresizingMaskIntoConstraints = false
+        scopeBarView.isHidden = true
+        containerView.addSubview(scopeBarView)
+        let scopeHeight = scopeBarView.heightAnchor.constraint(equalToConstant: 0)
+        scopeBarHeightConstraint = scopeHeight
+
         NSLayoutConstraint.activate([
-            // 提示条嵌在安全区顶缘与结果列表之间，展开时把列表整体下推，不遮挡任何结果
+            // 提示条与范围条依次嵌在安全区顶缘与结果列表之间，展开时把列表整体下推，不遮挡任何结果
             volumeBannerContainer.topAnchor.constraint(equalTo: containerView.safeAreaLayoutGuide.topAnchor),
             volumeBannerContainer.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             volumeBannerContainer.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
             bannerHeight,
 
-            tableScrollView.topAnchor.constraint(equalTo: volumeBannerContainer.bottomAnchor),
+            scopeBarView.topAnchor.constraint(equalTo: volumeBannerContainer.bottomAnchor),
+            scopeBarView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+            scopeBarView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+            scopeHeight,
+
+            tableScrollView.topAnchor.constraint(equalTo: scopeBarView.bottomAnchor),
             tableScrollView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             tableScrollView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
             tableScrollView.bottomAnchor.constraint(equalTo: separator.topAnchor),
@@ -632,8 +670,11 @@ final class SearchResultsViewController: NSViewController {
         preserveSortDescriptors: Bool = false,
         skipLocalSort: Bool = false,
         activeServerSort: FfiSearchSort? = nil,
-        preferredSelectionPath: String? = nil
+        preferredSelectionPath: String? = nil,
+        preserveScrollOrigin: Bool = false
     ) {
+        let shouldKeepScroll = preserveSelection && preserveScrollOrigin
+        let savedOrigin = shouldKeepScroll ? tableScrollView.contentView.bounds.origin : .zero
         let previousPath = preserveSelection ? selectedResult?.path : nil
         self.results = results
         hasAppliedResults = true
@@ -663,7 +704,9 @@ final class SearchResultsViewController: NSViewController {
         } else if let previousPath,
                   let matchIndex = self.results.firstIndex(where: { $0.path == previousPath }) {
             tableView.selectRowIndexes(IndexSet(integer: matchIndex), byExtendingSelection: false)
-            tableView.scrollRowToVisible(matchIndex)
+            if !shouldKeepScroll {
+                tableView.scrollRowToVisible(matchIndex)
+            }
         } else if !preserveSelection && autoSelectFirstRow && !self.results.isEmpty {
             // 活跃检索自动预选首行，便于用户直接按 Return 打开最佳匹配项并实时预览底栏路径，不抢占搜索框焦点
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -671,6 +714,20 @@ final class SearchResultsViewController: NSViewController {
         } else {
             tableView.deselectAll(nil)
         }
+
+        if shouldKeepScroll {
+            // 渐进式加载更多时按新结果总高度钳制原纵向偏移量，避免表格跳回首行打断浏览
+            tableView.tile()
+            tableView.layoutSubtreeIfNeeded()
+            let clipView = tableScrollView.contentView
+            let viewportHeight = clipView.bounds.height
+            let contentHeight = tableView.bounds.height
+            let maxScrollY = max(0, contentHeight - viewportHeight)
+            let clampedY = max(0, min(savedOrigin.y, maxScrollY))
+            clipView.setBoundsOrigin(NSPoint(x: 0, y: clampedY))
+            tableScrollView.reflectScrolledClipView(clipView)
+        }
+
         renderEmptyState()
         notifySelectionChanged()
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
@@ -759,6 +816,8 @@ final class SearchResultsViewController: NSViewController {
             break
         }
         rebuildIdleVolumeChips(force: true)
+        scopeBarView.refreshLocalization()
+        applyLoadMorePresentation()
         renderEmptyState()
         renderVolumeBanner(animated: false)
         updateFDAButtonContent()

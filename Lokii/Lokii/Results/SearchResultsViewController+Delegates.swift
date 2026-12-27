@@ -418,7 +418,8 @@ extension SearchResultsViewController: NSMenuItemValidation {
              #selector(copyName),
              #selector(excludeDirectorySelected(_:)):
             return !contextualURLs.isEmpty
-        case #selector(filterByDirectorySelected):
+        case #selector(filterByDirectorySelected),
+             #selector(focusDirectorySelected):
             guard selectedResults.count == 1, let item = selectedResults.first else { return false }
             return scopeFilterDirectory(for: item) != nil
         case #selector(findLargeFilesInDirectorySelected):
@@ -438,7 +439,8 @@ extension SearchResultsViewController: NSMenuItemValidation {
                 return true
             }
             return FileManager.default.fileExists(atPath: url.path)
-        case #selector(breadcrumbFilterByDirectory(_:)):
+        case #selector(breadcrumbFilterByDirectory(_:)),
+             #selector(breadcrumbFocusDirectory(_:)):
             guard let url = menuItem.representedObject as? URL else { return false }
             if pathBar.isOfflinePathMode || isPathOffline(url.path) || Self.isUnderVolumesNamespace(url.path) {
                 return selectedResult?.path != url.path || selectedResult?.isDir == true
@@ -610,6 +612,7 @@ extension SearchResultsViewController: BreadcrumbPathControlDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addLocalizedItem("search.ctx.openInTerminal", action: #selector(breadcrumbOpenInTerminal(_:)), keyEquivalent: "")
         menu.addLocalizedItem("search.ctx.filterByDirectory", action: #selector(breadcrumbFilterByDirectory(_:)), keyEquivalent: "")
+        menu.addLocalizedItem("search.ctx.focusDirectory", action: #selector(breadcrumbFocusDirectory(_:)), keyEquivalent: "")
         menu.addLocalizedItem("search.ctx.getInfo", action: #selector(breadcrumbShowInfo(_:)), keyEquivalent: "")
 
         for item in menu.items where !item.isSeparatorItem {
@@ -667,6 +670,16 @@ extension SearchResultsViewController: BreadcrumbPathControlDelegate {
         guard let url = sender.representedObject as? URL else { return }
         delegate?.searchResultsDidConsumeResult()
         delegate?.searchResultsDidRequestScopeFilter(path: url.path)
+    }
+
+    @objc private func breadcrumbFocusDirectory(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        delegate?.searchResultsDidConsumeResult()
+        if let onFocusDirectory {
+            onFocusDirectory(url.path)
+        } else {
+            delegate?.searchResultsDidRequestFocusDirectory(path: url.path)
+        }
     }
 
     @objc private func breadcrumbShowInfo(_ sender: NSMenuItem) {

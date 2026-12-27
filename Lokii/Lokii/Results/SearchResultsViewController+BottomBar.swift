@@ -49,6 +49,42 @@ extension SearchResultsViewController {
         })
     }
 
+    /// 更新结果列表上方内联范围条状态；未受限时高度收起为 0，零侵入默认浏览视口。
+    func updateScopeBar(
+        scope: SearchScope,
+        isOffline: Bool,
+        canExpandSubtree: Bool,
+        animated: Bool = false
+    ) {
+        let wasVisible = scopeBarView.isScopeVisible
+        scopeBarView.update(scope: scope, isOffline: isOffline, canExpandSubtree: canExpandSubtree)
+        let isVisible = scopeBarView.isScopeVisible
+        if isVisible {
+            scopeBarView.isHidden = false
+        }
+        let targetHeight = isVisible ? SearchScopeBarView.barHeight : 0
+        let shouldAnimate = animated
+            && wasVisible != isVisible
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && view.window != nil
+
+        guard shouldAnimate else {
+            scopeBarHeightConstraint?.constant = targetHeight
+            scopeBarView.isHidden = !isVisible
+            view.needsLayout = true
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.16
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            self.scopeBarHeightConstraint?.animator().constant = targetHeight
+            self.view.layoutSubtreeIfNeeded()
+        }, completionHandler: { [weak self] in
+            guard let self, !self.scopeBarView.isScopeVisible else { return }
+            self.scopeBarView.isHidden = true
+        })
+    }
+
     func volumeBannerPrimaryClicked() {
         switch currentVolumeBannerState {
         case .needsConfirmation:
@@ -138,6 +174,14 @@ extension SearchResultsViewController {
         // 有卷在扫描时点按底栏状态文字弹出逐卷进度与取消入口
         statusLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(statusLabelClicked)))
 
+        loadMoreButton.translatesAutoresizingMaskIntoConstraints = false
+        loadMoreButton.target = self
+        loadMoreButton.action = #selector(loadMoreButtonClicked)
+        loadMoreButton.setContentHuggingPriority(.required, for: .horizontal)
+        loadMoreButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        loadMoreButton.isHidden = true
+        bottomBar.addSubview(loadMoreButton)
+
         rebuildContainer.translatesAutoresizingMaskIntoConstraints = false
         bottomBar.addSubview(rebuildContainer)
 
@@ -163,6 +207,13 @@ extension SearchResultsViewController {
         }
         bottomBar.addSubview(statusFeedbackCapsule)
 
+        let loadMoreLeading = loadMoreButton.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 0)
+        let loadMoreTrailing = rebuildContainer.leadingAnchor.constraint(equalTo: loadMoreButton.trailingAnchor, constant: 4)
+        let loadMoreWidth = loadMoreButton.widthAnchor.constraint(equalToConstant: 0)
+        loadMoreLeadingConstraint = loadMoreLeading
+        loadMoreTrailingConstraint = loadMoreTrailing
+        loadMoreWidthConstraint = loadMoreWidth
+
         NSLayoutConstraint.activate([
             pathBar.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 14),
             pathBar.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
@@ -181,8 +232,13 @@ extension SearchResultsViewController {
             inlineProgressIndicator.widthAnchor.constraint(equalToConstant: 16),
             inlineProgressIndicator.heightAnchor.constraint(equalToConstant: 16),
 
-            statusLabel.trailingAnchor.constraint(equalTo: rebuildContainer.leadingAnchor, constant: -4),
             statusLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+
+            loadMoreLeading,
+            loadMoreWidth,
+            loadMoreButton.heightAnchor.constraint(equalToConstant: 19),
+            loadMoreButton.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+            loadMoreTrailing,
 
             rebuildContainer.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -14),
             rebuildContainer.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
@@ -193,6 +249,7 @@ extension SearchResultsViewController {
             statusFeedbackCapsule.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
         ])
 
+        applyLoadMorePresentation()
         updateBottomBarVisibility()
     }
 
@@ -397,6 +454,76 @@ extension SearchResultsViewController {
         }
     }
 
+    /// 更新底栏内联渐进「加载更多」胶囊状态；隐藏时折叠至 0 宽与 0 额外间距，保持状态文本与重建按钮原有贴合对齐。
+    func updateLoadMoreState(
+        hasMore: Bool,
+        nextStepDelta: UInt64?,
+        cap: UInt64,
+        isLoading: Bool
+    ) {
+        loadMoreHasMore = hasMore
+        loadMoreNextStepDelta = nextStepDelta
+        loadMoreCap = cap
+        loadMoreIsLoading = isLoading
+        applyLoadMorePresentation()
+    }
+
+    func applyLoadMorePresentation() {
+        guard loadMoreHasMore, !isShowingTemporaryStatus else {
+            loadMoreButton.isHidden = true
+            loadMoreButton.isEnabled = false
+            loadMoreButton.alphaValue = isShowingTemporaryStatus ? 0.0 : 1.0
+            loadMoreLeadingConstraint?.constant = 0
+            loadMoreWidthConstraint?.constant = 0
+            loadMoreTrailingConstraint?.constant = 4
+            return
+        }
+
+        let formattedCap = NumberFormatter.localizedString(from: NSNumber(value: loadMoreCap), number: .decimal)
+        let title: String
+        let style: LoadMorePillButton.VisualStyle
+        let tip: String?
+
+        if loadMoreIsLoading {
+            title = L("search.loadMore.title")
+            style = .loading
+            tip = loadMoreNextStepDelta.flatMap { delta -> String? in
+                guard delta > 0 else { return nil }
+                let formattedDelta = NumberFormatter.localizedString(from: NSNumber(value: delta), number: .decimal)
+                return String(format: L("search.loadMore.tooltip"), formattedDelta, formattedCap)
+            }
+        } else if let delta = loadMoreNextStepDelta, delta > 0 {
+            title = L("search.loadMore.title")
+            style = .action
+            let formattedDelta = NumberFormatter.localizedString(from: NSNumber(value: delta), number: .decimal)
+            tip = String(format: L("search.loadMore.tooltip"), formattedDelta, formattedCap)
+        } else {
+            title = L("search.loadMore.capReached")
+            style = .capReached
+            tip = String(format: L("search.loadMore.capReached.tooltip"), formattedCap)
+        }
+
+        if let pill = loadMoreButton as? LoadMorePillButton {
+            pill.applyContent(title: title, style: style, toolTip: tip)
+        } else {
+            loadMoreButton.title = title
+            loadMoreButton.toolTip = tip
+            loadMoreButton.isEnabled = (style == .action)
+            loadMoreButton.alphaValue = style == .loading ? 0.65 : 1.0
+        }
+        loadMoreButton.isHidden = false
+        loadMoreLeadingConstraint?.constant = 6
+        loadMoreWidthConstraint?.constant = ceil(loadMoreButton.fittingSize.width)
+        loadMoreTrailingConstraint?.constant = 6
+    }
+
+    @objc func loadMoreButtonClicked() {
+        guard loadMoreHasMore, !loadMoreIsLoading, let delta = loadMoreNextStepDelta, delta > 0 else {
+            return
+        }
+        onRequestLoadMore?()
+    }
+
     /// 取消临时状态展示并立即恢复最新持久状态
     func cancelTemporaryStatus() {
         temporaryStatusGeneration &+= 1
@@ -411,6 +538,7 @@ extension SearchResultsViewController {
         rebuildContainer.alphaValue = 1.0
         statusLabel.stringValue = persistedStatusText
         statusLabel.textColor = .secondaryLabelColor
+        applyLoadMorePresentation()
     }
 
     /// Display a brief non-blocking notice in the status bar when an offline or disallowed
@@ -427,6 +555,7 @@ extension SearchResultsViewController {
         rebuildContainer.alphaValue = 1.0
         statusLabel.stringValue = displayMessage
         statusLabel.textColor = .systemOrange
+        applyLoadMorePresentation()
 
         temporaryStatusWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
@@ -450,6 +579,7 @@ extension SearchResultsViewController {
         statusLabel.alphaValue = 0.0
         statusLabel.stringValue = message
         rebuildContainer.alphaValue = 0.0
+        applyLoadMorePresentation()
     }
 
     /// 当后台正在增量索引或扫描时，点击刷新按钮触发的状态栏微反馈
@@ -471,12 +601,14 @@ extension SearchResultsViewController {
         statusFeedbackCapsule.isHidden = false
         statusFeedbackCapsule.startSpin()
         statusFeedbackCapsule.pulse()
+        loadMoreButton.isEnabled = false
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.18
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             statusLabel.animator().alphaValue = 0.0
             rebuildContainer.animator().alphaValue = 0.0
+            loadMoreButton.animator().alphaValue = 0.0
             statusFeedbackCapsule.animator().alphaValue = 1.0
         }
 
@@ -486,12 +618,21 @@ extension SearchResultsViewController {
             guard let self, self.temporaryStatusGeneration == gen else { return }
             self.temporaryStatusKind = .none
             self.statusFeedbackCapsule.isInteractive = false
+            self.applyLoadMorePresentation()
+            let shouldRevealLoadMore = !self.loadMoreButton.isHidden
+            let targetLoadMoreAlpha = self.loadMoreButton.alphaValue
+            if shouldRevealLoadMore {
+                self.loadMoreButton.alphaValue = 0.0
+            }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 self.statusFeedbackCapsule.animator().alphaValue = 0.0
                 self.statusLabel.animator().alphaValue = 1.0
                 self.rebuildContainer.animator().alphaValue = 1.0
+                if shouldRevealLoadMore {
+                    self.loadMoreButton.animator().alphaValue = targetLoadMoreAlpha
+                }
             }, completionHandler: { [weak self] in
                 guard let self, self.temporaryStatusGeneration == gen else { return }
                 self.statusFeedbackCapsule.isHidden = true
