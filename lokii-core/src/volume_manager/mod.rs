@@ -57,6 +57,25 @@ use stream::*;
 use transition::*;
 use worker::*;
 
+/// Target shard routing scope for multi-index search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardScope<'a> {
+    All,
+    LocalOnly,
+    VolumeId(&'a str),
+}
+
+fn snapshot_slot(slot: &VolumeSlot) -> ShardSnapshot {
+    ShardSnapshot {
+        store: slot.store.clone(),
+        configured_path: slot.configured_path.clone(),
+        active_configured_path: slot.active_configured_path.clone(),
+        display_name: slot.display_name.clone(),
+        // NeedsConfirmation 保持旧缓存在线可搜（is_offline = false）
+        is_offline: matches!(slot.state, VolumeState::Offline | VolumeState::Missing),
+    }
+}
+
 /// 生产环境已有 NSWorkspace 实时挂载/卸载通知，监控线程仅作兜底与网络卷周期重扫触发；
 /// 单测保持 3 秒周期避免拉长异步等待测试耗时。
 #[cfg(not(test))]
@@ -498,47 +517,87 @@ impl VolumeCoordinator {
         request: &search::SearchRequest<'_>,
         include_offline: bool,
     ) -> search::SearchOutcome<MultiSearchResult> {
-        // Snapshot slot stores under a short read lock, then release coordinator lock before reading
-        // indexes or invoking search::dispatch_multi_with_sort.
-        let snapshots: Vec<ShardSnapshot> = {
-            let inner = self.inner.read();
-            inner
-                .slots
-                .iter()
-                .map(|slot| ShardSnapshot {
-                    store: slot.store.clone(),
-                    configured_path: slot.configured_path.clone(),
-                    active_configured_path: slot.active_configured_path.clone(),
-                    display_name: slot.display_name.clone(),
-                    // NeedsConfirmation 保持旧缓存在线可搜（is_offline = false）
-                    is_offline: matches!(slot.state, VolumeState::Offline | VolumeState::Missing),
-                })
-                .collect()
-        };
+        self.search_scoped(primary, request, include_offline, ShardScope::All)
+    }
 
-        let primary_guard = primary.read();
-        let slot_guards: Vec<_> = snapshots.iter().map(|s| s.store.read()).collect();
-        let mut shards: Vec<SearchShard<'_>> = Vec::with_capacity(slot_guards.len() + 1);
+    /// 按指定分片作用域检索主索引与卷分片：
+    /// - `All`：检索主索引与全部卷分片，遵守 `include_offline`；
+    /// - `LocalOnly`：仅检索主索引，跳过卷锁与外置/网络分片；
+    /// - `VolumeId(id)`：定向检索单个目标分片，显式选中离线卷时仍允许查询其保留缓存；
+    ///   若目标卷不存在则以空切片执行计划构建，以保持一致的正则错误与模式裁决。
+    pub fn search_scoped(
+        &self,
+        primary: &IndexStore,
+        request: &search::SearchRequest<'_>,
+        include_offline: bool,
+        scope: ShardScope<'_>,
+    ) -> search::SearchOutcome<MultiSearchResult> {
+        match scope {
+            ShardScope::LocalOnly => {
+                let primary_guard = primary.read();
+                let single = [SearchShard {
+                    index: &primary_guard,
+                    configured_path: None,
+                    active_path: None,
+                    volume_name: None,
+                    is_offline: false,
+                }];
+                search::search_shards(&single, request, false)
+            }
+            ShardScope::VolumeId(volume_id) => {
+                let snapshot = {
+                    let inner = self.inner.read();
+                    inner
+                        .slots
+                        .iter()
+                        .find(|slot| slot.volume_id == volume_id)
+                        .map(snapshot_slot)
+                };
+                let Some(snap) = snapshot else {
+                    return search::search_shards(&[], request, true);
+                };
+                let guard = snap.store.read();
+                let single = [SearchShard {
+                    index: &guard,
+                    configured_path: Some(snap.configured_path.as_str()),
+                    active_path: Some(snap.active_configured_path.as_str()),
+                    volume_name: Some(snap.display_name.as_str()),
+                    is_offline: snap.is_offline,
+                }];
+                search::search_shards(&single, request, true)
+            }
+            ShardScope::All => {
+                // 在短读锁下复制分片句柄与元数据后立即释放协调器锁，避免检索阻塞挂载事件处理。
+                let snapshots: Vec<ShardSnapshot> = {
+                    let inner = self.inner.read();
+                    inner.slots.iter().map(snapshot_slot).collect()
+                };
 
-        shards.push(SearchShard {
-            index: &primary_guard,
-            configured_path: None,
-            active_path: None,
-            volume_name: None,
-            is_offline: false,
-        });
+                let primary_guard = primary.read();
+                let slot_guards: Vec<_> = snapshots.iter().map(|s| s.store.read()).collect();
+                let mut shards: Vec<SearchShard<'_>> = Vec::with_capacity(slot_guards.len() + 1);
 
-        for (snap, guard) in snapshots.iter().zip(slot_guards.iter()) {
-            shards.push(SearchShard {
-                index: guard,
-                configured_path: Some(snap.configured_path.as_str()),
-                active_path: Some(snap.active_configured_path.as_str()),
-                volume_name: Some(snap.display_name.as_str()),
-                is_offline: snap.is_offline,
-            });
+                shards.push(SearchShard {
+                    index: &primary_guard,
+                    configured_path: None,
+                    active_path: None,
+                    volume_name: None,
+                    is_offline: false,
+                });
+
+                for (snap, guard) in snapshots.iter().zip(slot_guards.iter()) {
+                    shards.push(SearchShard {
+                        index: guard,
+                        configured_path: Some(snap.configured_path.as_str()),
+                        active_path: Some(snap.active_configured_path.as_str()),
+                        volume_name: Some(snap.display_name.as_str()),
+                        is_offline: snap.is_offline,
+                    });
+                }
+
+                search::search_shards(&shards, request, include_offline)
+            }
         }
-
-        search::search_shards(&shards, request, include_offline)
     }
 
     /// 短读锁复制各卷分片的 `IndexStore` 引用与元数据后立即释放锁，不阻塞事件流或检索热路径。

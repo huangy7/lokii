@@ -20,7 +20,8 @@ pub use tokenize::{
 pub(crate) use tokenize::{find_closing_quote, path_matches_excluded_subpath, text_contains_excluded_term};
 use tokenize::normalize_exclude_path_pattern;
 pub use ui_analysis::{
-    analyze_query_for_ui, FilterHighlightSpan, ModifiedTimePreset, QueryAnalysis,
+    analyze_query_for_ui, format_in_scope_token, rewrite_query_in_scope, FilterHighlightSpan,
+    ModifiedTimePreset, QueryAnalysis,
 };
 
 /// 将用户或过滤规则中的扩展名规范化为 NFC 小写形态。

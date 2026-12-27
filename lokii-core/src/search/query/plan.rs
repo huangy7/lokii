@@ -309,7 +309,7 @@ pub(super) fn is_top_level_regex(tokens: &[QueryToken], mode: SearchMode) -> boo
 }
 
 /// 并集检索仅在自动模式、非顶层正则且存在未转义 `|` 时启用。
-pub(super) fn routes_to_disjunction(query: &str, tokens: &[QueryToken], mode: SearchMode) -> bool {
+pub(crate) fn routes_to_disjunction(query: &str, tokens: &[QueryToken], mode: SearchMode) -> bool {
     mode == SearchMode::Auto && !is_top_level_regex(tokens, mode) && has_unescaped_pipe(query)
 }
 

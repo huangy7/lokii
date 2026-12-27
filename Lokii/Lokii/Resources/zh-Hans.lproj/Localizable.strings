@@ -185,11 +185,19 @@
 "search.indexedCount" = "已索引 %@ 个文件";
 "search.matchedCount" = "已匹配 %@ 项";
 "search.matchedCount.one" = "已匹配 1 项";
+"search.matchedCountPlus" = "已匹配 %@+ 项";
+"search.loadMore.title" = "加载更多";
+"search.loadMore.tooltip" = "再加载 %1$@ 条结果，单次上限 %2$@ 条";
+"search.loadMore.capReached" = "已达上限";
+"search.loadMore.capReached.tooltip" = "已达到 %@ 条前端上限，可缩小目录范围或在命令行运行 lokii search --all 查看完整结果";
 "search.statusWithMatches" = "%1$@ | %2$@";
 "search.indexReady" = "索引已就绪";
 "search.empty.title" = "没有找到匹配的文件";
 "search.empty.subtitle" = "请检查拼写、尝试使用模糊匹配模式，或按 ⌥F 调整过滤条件";
 "search.empty.subtitleWithQuery" = "没有找到与“%@”匹配的文件";
+"search.empty.subtitleWithScope" = "在「%2$@」中没有找到与“%1$@”匹配的文件";
+"search.empty.subtitleWithScopeAndInlineIn" = "当前叠加了范围「%2$@」与行内 in: 条件，没有找到与“%1$@”匹配的文件";
+"search.empty.searchAllLocations" = "在全部位置中搜索";
 "search.empty.action.checkKeyword.title" = "检查关键词";
 "search.empty.action.checkKeyword.subtitle" = "确认拼写或重新输入";
 "search.empty.action.tryFuzzy.title" = "尝试模糊匹配";
@@ -236,6 +244,16 @@
 "search.empty.idle.tip.size" = "按文件大小筛选";
 "search.empty.idle.tip.exclude" = "排除指定目录";
 "search.empty.idle.tip.scope" = "限定搜索范围";
+"search.empty.scopedReady.title" = "在「%@」中搜索";
+"search.empty.scopedReady.subtitle" = "已索引 %@ 项，输入关键词立即在此范围内检索";
+"search.empty.scopedReady.subtitleOffline" = "当前处于离线状态，将在保留的 %@ 条缓存中检索";
+"search.empty.scopedReady.browseRecent" = "浏览最近修改文件";
+"search.empty.scopedReady.allLocations" = "切换回全部位置";
+"search.scopeBar.prefix" = "范围";
+"search.scopeBar.offlineCache" = "离线缓存";
+"search.scopeBar.expandSubtree" = "展开子目录";
+"search.scopeBar.convertToQuery" = "写入 in: 条件";
+"search.scopeBar.clear" = "清除范围";
 "search.toolbar.pin" = "置顶视窗";
 "search.caseSensitivity.auto" = "大小写敏感: 自动";
 "search.caseSensitivity.autoActive" = "大小写敏感: 自动 (检测到大写)";
@@ -275,6 +293,7 @@
 "search.ctx.deleteImmediately" = "立即删除…";
 "search.ctx.openInTerminal" = "在终端中打开";
 "search.ctx.filterByDirectory" = "以此目录为过滤范围";
+"search.ctx.focusDirectory" = "聚焦此目录";
 "search.ctx.services" = "服务";
 "menu.services" = "服务";
 "search.trash.confirmTitle" = "将选中的 %d 项移到废纸篓？";
@@ -307,6 +326,16 @@
 /* SearchWindow - sidebar */
 "search.sidebar.emptyHint" = "输入关键词后在此查看目录分布";
 "search.sidebar.allResults" = "全部结果";
+"search.sidebar.section.locations" = "位置";
+"search.sidebar.section.directories" = "目录分布";
+"search.sidebar.location.all" = "全部位置";
+"search.sidebar.location.local" = "本机";
+"search.sidebar.location.offlineBadge" = "离线";
+"search.sidebar.location.syncing" = "同步中";
+"search.sidebar.allDirectories" = "全部目录";
+"search.sidebar.directoryMenu.focusDirectory" = "聚焦此目录";
+"search.sidebar.directoryMenu.insertIn" = "以 in: 插入搜索框";
+"search.sidebar.locationMenu.revealInFinder" = "在访达中显示";
 
 /* SearchWindow - table columns */
 "search.col.name" = "名称";

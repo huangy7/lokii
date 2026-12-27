@@ -1030,7 +1030,7 @@ final class IndexConfigTests: XCTestCase {
         ])
         for requiredWindowSymbol in [
             "isPathOfflineHandler",
-            "volumeStatusesChangedNotification",
+            "volumeStatusUpdates",
             "openResultWithFeedback",
             "refreshOfflineStates",
             "FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue)",

@@ -579,27 +579,75 @@ impl LokiiCore {
             include_offline,
             sort,
             match_path: false,
+            location: FfiSearchLocation::All,
+            scope_dir: None,
+            limit_override: None,
         })
     }
 
-    /// Search across primary and mounted volume shards using a structured request (supports full-path matching).
+    /// Search across primary and mounted volume shards using a structured request
+    /// (supports full-path matching, shard routing, directory scope, and pagination override).
     pub fn search_with_request(&self, request: FfiSearchRequest) -> FfiSearchResponse {
-        let max_results = self.config_store.read().index.max_results;
+        let cfg_max_results = self.config_store.read().index.max_results;
+        let cap = 10_000usize.max(cfg_max_results);
+        let (effective_limit, probe_limit) = match request.limit_override {
+            Some(v) => {
+                let limit = usize::try_from(v).unwrap_or(cap).clamp(1, cap);
+                (limit, limit.saturating_add(1))
+            }
+            None => {
+                let probe = if cfg_max_results == 0 {
+                    0
+                } else {
+                    cfg_max_results.saturating_add(1)
+                };
+                (cfg_max_results, probe)
+            }
+        };
+        let scope_dir = request
+            .scope_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let core_request = search::SearchRequest {
             mode: SearchMode::from(&request.mode),
+            filter: search::QueryFilter {
+                scope_dir,
+                ..Default::default()
+            },
             case_sensitivity: request.case_sensitivity.into(),
             sort: request.sort.into(),
             match_path: request.match_path,
-            ..search::SearchRequest::new(&request.query, max_results)
+            ..search::SearchRequest::new(&request.query, probe_limit)
         };
-        let outcome = self
-            .volumes
-            .search_all(&self.store, &core_request, request.include_offline);
-        let hint = crate::filter::empty_results_hint(
-            outcome.results.len(),
-            &request.query,
-            &self.config_store.read(),
+        let shard_scope = match &request.location {
+            FfiSearchLocation::All => crate::volume_manager::ShardScope::All,
+            FfiSearchLocation::LocalOnly => crate::volume_manager::ShardScope::LocalOnly,
+            FfiSearchLocation::Volume { volume_id } => {
+                crate::volume_manager::ShardScope::VolumeId(volume_id.as_str())
+            }
+        };
+        let mut outcome = self.volumes.search_scoped(
+            &self.store,
+            &core_request,
+            request.include_offline,
+            shard_scope,
         );
+        let has_more = outcome.results.len() > effective_limit;
+        outcome.results.truncate(effective_limit);
+        let hint = if outcome.results.is_empty() {
+            let cfg = self.config_store.read();
+            crate::filter::empty_results_hint(0, &request.query, &cfg).or_else(|| {
+                core_request
+                    .filter
+                    .scope_dir
+                    .as_deref()
+                    .and_then(|s| crate::filter::exclusion_hint_for_path(s, &cfg))
+            })
+        } else {
+            None
+        };
 
         FfiSearchResponse {
             results: convert_multi_results(outcome.results),
@@ -607,14 +655,17 @@ impl LokiiCore {
             is_case_sensitive: outcome.is_case_sensitive,
             effective_mode: outcome.effective_mode.into(),
             hint,
+            has_more,
         }
     }
 
     /// Get current index statistics across primary and volume shards.
     pub fn get_stats(&self) -> FfiIndexStats {
+        let primary_count = self.store.len() as u64;
         let total_count = self.volumes.total_entry_count(&self.store);
         FfiIndexStats {
             total_count,
+            primary_count,
             is_ready: total_count > 0 || self.initialized.load(Ordering::Acquire),
         }
     }

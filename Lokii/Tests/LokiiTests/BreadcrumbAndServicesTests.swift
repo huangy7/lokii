@@ -240,7 +240,14 @@ final class BreadcrumbAndServicesTests: XCTestCase {
             TestFixture.searchResult(name: "Cargo.toml", path: "/workspace/lokii/Cargo.toml", extension: "toml", size: 512, created: 100, modified: 220),
             TestFixture.searchResult(name: "notes.txt", path: "/other/docs/notes.txt", extension: "txt", size: 128, created: 100, modified: 230),
         ]
-        splitVC.updateSearchResults(rawResults: allResults, tree: ResultDirectoryTree.build(from: allResults))
+        splitVC.applyResults(
+            allResults,
+            kind: .base(
+                scope: .all,
+                tree: ResultDirectoryTree.build(from: allResults),
+                treeRootPrefix: nil
+            )
+        )
         XCTAssertEqual(splitVC.searchResultsViewController.results.count, 4)
 
         splitVC.searchResultsDidRequestScopeFilter(path: "/workspace/lokii/src")

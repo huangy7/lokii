@@ -1934,3 +1934,165 @@ fn ffi_query_large_files_returns_ranked_items_category_counts_and_errors() {
     assert!(err_resp.error.as_deref().is_some_and(|m| !m.is_empty()));
     assert!(err_resp.items.is_empty());
 }
+
+#[test]
+fn test_search_with_request_scope_dir_limit_and_has_more() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let volumes_dir = cache_dir.path().join("volumes");
+
+    let ext_entries = vec![
+        make_entry("ext1.pdf", "/Volumes/VolExt/docs/ext1.pdf"),
+        make_entry("ext2.pdf", "/Volumes/VolExt/docs/ext2.pdf"),
+        make_entry("ext3.pdf", "/Volumes/VolExt/archive/ext3.pdf"),
+        make_entry("ext4.pdf", "/Volumes/VolExt/archive/ext4.pdf"),
+    ];
+    let rec = seed_volume_cache(
+        &volumes_dir,
+        "/Volumes/VolExt",
+        "/Volumes/VolExt",
+        Some("/Volumes/VolExt"),
+        "VolExt",
+        VolumeKind::Network,
+        ext_entries,
+    );
+
+    let mut cfg = AppConfig::default();
+    cfg.index.index_paths = vec!["/Users/me".to_string(), "/Volumes/VolExt".to_string()];
+    cfg.index.exclude_paths = vec!["/Volumes/VolExt/private".to_string()];
+    cfg.index.max_results = 500;
+
+    let core = LokiiCore::for_test(cache_dir.path().to_path_buf(), cfg, Arc::new(Vec::new));
+    let handler = Arc::new(RecordingHandler::default());
+    let _ = core.initialize(handler);
+
+    core.store.replace(vec![
+        make_entry("p1.pdf", "/Users/me/dir1/p1.pdf"),
+        make_entry("p2.pdf", "/Users/me/dir1/p2.pdf"),
+        make_entry("p3.pdf", "/Users/me/dir1/p3.pdf"),
+        make_entry("p4.pdf", "/Users/me/dir2/p4.pdf"),
+        make_entry("p5.pdf", "/Users/me/dir2/p5.pdf"),
+        make_entry("p6.pdf", "/Users/me/dir2/p6.pdf"),
+    ]);
+
+    let stats = core.get_stats();
+    assert_eq!(stats.primary_count, 6);
+    assert_eq!(stats.total_count, 10);
+
+    let local_limit_3 = core.search_with_request(FfiSearchRequest {
+        query: "*.pdf".to_string(),
+        mode: FfiSearchMode::Auto,
+        case_sensitivity: FfiCaseSensitivity::Auto,
+        include_offline: true,
+        sort: FfiSearchSort::Relevance,
+        match_path: false,
+        location: FfiSearchLocation::LocalOnly,
+        scope_dir: None,
+        limit_override: Some(3),
+    });
+    assert_eq!(local_limit_3.results.len(), 3);
+    assert!(local_limit_3.has_more);
+
+    let local_limit_6 = core.search_with_request(FfiSearchRequest {
+        query: "*.pdf".to_string(),
+        mode: FfiSearchMode::Auto,
+        case_sensitivity: FfiCaseSensitivity::Auto,
+        include_offline: true,
+        sort: FfiSearchSort::Relevance,
+        match_path: false,
+        location: FfiSearchLocation::LocalOnly,
+        scope_dir: None,
+        limit_override: Some(6),
+    });
+    assert_eq!(local_limit_6.results.len(), 6);
+    assert!(!local_limit_6.has_more);
+
+    let local_limit_0 = core.search_with_request(FfiSearchRequest {
+        query: "*.pdf".to_string(),
+        mode: FfiSearchMode::Auto,
+        case_sensitivity: FfiCaseSensitivity::Auto,
+        include_offline: true,
+        sort: FfiSearchSort::Relevance,
+        match_path: false,
+        location: FfiSearchLocation::LocalOnly,
+        scope_dir: None,
+        limit_override: Some(0),
+    });
+    assert_eq!(local_limit_0.results.len(), 1);
+    assert!(local_limit_0.has_more);
+
+    let local_limit_huge = core.search_with_request(FfiSearchRequest {
+        query: "*.pdf".to_string(),
+        mode: FfiSearchMode::Auto,
+        case_sensitivity: FfiCaseSensitivity::Auto,
+        include_offline: true,
+        sort: FfiSearchSort::Relevance,
+        match_path: false,
+        location: FfiSearchLocation::LocalOnly,
+        scope_dir: None,
+        limit_override: Some(50_000),
+    });
+    assert_eq!(local_limit_huge.results.len(), 6);
+    assert!(!local_limit_huge.has_more);
+
+    let excluded_scope_resp = core.search_with_request(FfiSearchRequest {
+        query: "*.pdf".to_string(),
+        mode: FfiSearchMode::Auto,
+        case_sensitivity: FfiCaseSensitivity::Auto,
+        include_offline: false,
+        sort: FfiSearchSort::Relevance,
+        match_path: false,
+        location: FfiSearchLocation::Volume {
+            volume_id: rec.volume_id,
+        },
+        scope_dir: Some("  /Volumes/VolExt/private  ".to_string()),
+        limit_override: None,
+    });
+    assert!(excluded_scope_resp.results.is_empty());
+    assert!(!excluded_scope_resp.has_more);
+    assert!(excluded_scope_resp.hint.is_some());
+
+    // Spaced scope_dir path must be matched as a whole path without splitting on whitespace.
+    let mut spaced_cfg = core.config_store.read().clone();
+    spaced_cfg
+        .index
+        .exclude_paths
+        .push("/Volumes/My Disk/private".to_string());
+    core.config_store.update(spaced_cfg);
+    let spaced_scope_resp = core.search_with_request(FfiSearchRequest {
+        query: "*.pdf".to_string(),
+        mode: FfiSearchMode::Auto,
+        case_sensitivity: FfiCaseSensitivity::Auto,
+        include_offline: false,
+        sort: FfiSearchSort::Relevance,
+        match_path: false,
+        location: FfiSearchLocation::All,
+        scope_dir: Some("  /Volumes/My Disk/private  ".to_string()),
+        limit_override: None,
+    });
+    assert!(spaced_scope_resp.results.is_empty());
+    assert!(!spaced_scope_resp.has_more);
+    assert_eq!(
+        spaced_scope_resp.hint.as_deref(),
+        Some("/Volumes/My Disk/private")
+    );
+
+    // When config max_results == 0 and limit_override is None, return 0 results with has_more == false.
+    let mut zero_cfg = core.config_store.read().clone();
+    zero_cfg.index.max_results = 0;
+    core.config_store.update(zero_cfg);
+    let zero_cfg_resp = core.search_with_request(FfiSearchRequest {
+        query: "*.pdf".to_string(),
+        mode: FfiSearchMode::Auto,
+        case_sensitivity: FfiCaseSensitivity::Auto,
+        include_offline: true,
+        sort: FfiSearchSort::Relevance,
+        match_path: false,
+        location: FfiSearchLocation::LocalOnly,
+        scope_dir: None,
+        limit_override: None,
+    });
+    assert!(zero_cfg_resp.results.is_empty());
+    assert!(!zero_cfg_resp.has_more);
+
+    assert!(analyze_query("in:Desktop report".to_string(), FfiSearchMode::Auto).has_inline_scope);
+}

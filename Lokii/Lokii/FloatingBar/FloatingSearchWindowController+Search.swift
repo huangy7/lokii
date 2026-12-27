@@ -4,6 +4,56 @@ import Quartz
 import UniformTypeIdentifiers
 
 extension FloatingSearchWindowController {
+    // MARK: - Scope Helpers
+
+    func resolvedDisplayScope(
+        for scope: SearchScope,
+        statuses: [FfiVolumeStatus]
+    ) -> (scope: SearchScope, isOffline: Bool) {
+        let info = scope.displayInfo(volumeStatuses: statuses, stats: engine.stats)
+        return (info.resolvedScope, info.isOffline)
+    }
+
+    func updateScopePill() {
+        // 读取主线程内存快照 engine.volumeStatuses，避免初始化或移交期间触发后台刷新。
+        let info = session.scope.displayInfo(volumeStatuses: engine.volumeStatuses, stats: engine.stats)
+        scopePillView.update(scope: info.resolvedScope, isOffline: info.isOffline)
+        if session.scope.isUnconstrained {
+            searchFieldLeadingWithPillConstraint?.isActive = false
+            searchFieldLeadingCollapsedConstraint?.isActive = true
+        } else {
+            searchFieldLeadingCollapsedConstraint?.isActive = false
+            searchFieldLeadingWithPillConstraint?.isActive = true
+        }
+    }
+
+    @discardableResult
+    func reconcileActiveVolumeScope(against statuses: [FfiVolumeStatus]) -> Bool {
+        let reconciled = session.scope.reconciled(againstVolumeStatuses: statuses)
+        let didReset = (reconciled != session.scope)
+        if didReset {
+            session.clearScope()
+        }
+        updateScopePill()
+        return didReset
+    }
+
+    func clearScopeFromPill() {
+        let hadScope = session.clearScope()
+        updateScopePill()
+        focusSearchField()
+        guard hadScope else { return }
+        evaluateQueryAndSearch(query: searchField.stringValue)
+    }
+
+    @discardableResult
+    func stepOutScopeAndRefresh() -> Bool {
+        guard session.stepOutScope() else { return false }
+        updateScopePill()
+        evaluateQueryAndSearch(query: searchField.stringValue)
+        return true
+    }
+
     // MARK: - Search Execution
 
     @objc func searchChanged() {
@@ -181,7 +231,40 @@ extension FloatingSearchWindowController {
             return
         }
 
-        let currentFilterState = FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue).state
+        let rawQuery = searchField.stringValue
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentFilterState = FilterQuerySyncCoordinator.deserialize(query: rawQuery).state
+
+        if !session.scope.isUnconstrained {
+            let scopeName = session.scope.noMatchScopeName(
+                volumeStatuses: engine.volumeStatuses,
+                stats: engine.stats
+            ) ?? session.scope.resolvedLocationTitle
+            let subtitle: String
+            if trimmed.isEmpty {
+                subtitle = L("floatingBar.noMatches.genericHint")
+            } else if analyzeQuery(query: trimmed, mode: session.mode).hasInlineScope {
+                subtitle = String(format: L("search.empty.subtitleWithScopeAndInlineIn"), trimmed, scopeName)
+            } else {
+                subtitle = String(format: L("search.empty.subtitleWithScope"), trimmed, scopeName)
+            }
+            emptyStateView.apply(.init(
+                symbolName: "magnifyingglass",
+                title: L("floatingBar.noMatches"),
+                subtitle: subtitle,
+                actionTitle: L("search.empty.searchAllLocations"),
+                onAction: { [weak self] in
+                    self?.clearScopeFromPill()
+                },
+                secondaryActionTitle: currentFilterState.isUnconstrained ? nil : L("floatingBar.clearFilters"),
+                onSecondaryAction: currentFilterState.isUnconstrained ? nil : { [weak self] in
+                    self?.inlineFilterBar.clearAllFilters()
+                    self?.focusSearchField()
+                }
+            ))
+            return
+        }
+
         if !currentFilterState.isUnconstrained {
             emptyStateView.apply(.init(
                 symbolName: "magnifyingglass",
@@ -196,8 +279,6 @@ extension FloatingSearchWindowController {
             return
         }
 
-        let rawQuery = searchField.stringValue
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let isMultiWord = trimmed.split(whereSeparator: \.isWhitespace).count >= 2
 
         if session.mode == .fuzzy {
@@ -675,6 +756,10 @@ extension FloatingSearchWindowController {
         if !searchField.stringValue.isEmpty || !filterState.isUnconstrained {
             resetToCollapsedIdleState(animate: true)
             focusSearchField()
+            return
+        }
+        if !session.scope.isUnconstrained {
+            clearScopeFromPill()
             return
         }
         hideWindow(animated: true)

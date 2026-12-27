@@ -1026,7 +1026,8 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func searchWithOptions(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool)  -> FfiSearchResponse
     
     /**
-     * Search across primary and mounted volume shards using a structured request (supports full-path matching).
+     * Search across primary and mounted volume shards using a structured request
+     * (supports full-path matching, shard routing, directory scope, and pagination override).
      */
     func searchWithRequest(request: FfiSearchRequest)  -> FfiSearchResponse
     
@@ -1456,7 +1457,8 @@ open func searchWithOptions(query: String, mode: FfiSearchMode, caseSensitivity:
 }
     
     /**
-     * Search across primary and mounted volume shards using a structured request (supports full-path matching).
+     * Search across primary and mounted volume shards using a structured request
+     * (supports full-path matching, shard routing, directory scope, and pagination override).
      */
 open func searchWithRequest(request: FfiSearchRequest) -> FfiSearchResponse  {
     return try!  FfiConverterTypeFfiSearchResponse_lift(try! rustCall() {
@@ -2176,12 +2178,14 @@ public func FfiConverterTypeFfiIndexConfig_lower(_ value: FfiIndexConfig) -> Rus
  */
 public struct FfiIndexStats {
     public var totalCount: UInt64
+    public var primaryCount: UInt64
     public var isReady: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(totalCount: UInt64, isReady: Bool) {
+    public init(totalCount: UInt64, primaryCount: UInt64, isReady: Bool) {
         self.totalCount = totalCount
+        self.primaryCount = primaryCount
         self.isReady = isReady
     }
 }
@@ -2196,6 +2200,9 @@ extension FfiIndexStats: Equatable, Hashable {
         if lhs.totalCount != rhs.totalCount {
             return false
         }
+        if lhs.primaryCount != rhs.primaryCount {
+            return false
+        }
         if lhs.isReady != rhs.isReady {
             return false
         }
@@ -2204,6 +2211,7 @@ extension FfiIndexStats: Equatable, Hashable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(totalCount)
+        hasher.combine(primaryCount)
         hasher.combine(isReady)
     }
 }
@@ -2218,12 +2226,14 @@ public struct FfiConverterTypeFfiIndexStats: FfiConverterRustBuffer {
         return
             try FfiIndexStats(
                 totalCount: FfiConverterUInt64.read(from: &buf), 
+                primaryCount: FfiConverterUInt64.read(from: &buf), 
                 isReady: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiIndexStats, into buf: inout [UInt8]) {
         FfiConverterUInt64.write(value.totalCount, into: &buf)
+        FfiConverterUInt64.write(value.primaryCount, into: &buf)
         FfiConverterBool.write(value.isReady, into: &buf)
     }
 }
@@ -3060,10 +3070,11 @@ public struct FfiQueryAnalysis {
     public var customModifiedTokens: [String]
     public var highlightSpans: [FfiFilterHighlightSpan]
     public var diagnosticPathCandidate: String?
+    public var hasInlineScope: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(preview: FfiQueryPreview, keyword: String, selectedTypes: [FfiFileType], minSizeBytes: UInt64?, maxSizeBytes: UInt64?, modifiedPreset: FfiModifiedTimePreset?, customModifiedTokens: [String], highlightSpans: [FfiFilterHighlightSpan], diagnosticPathCandidate: String?) {
+    public init(preview: FfiQueryPreview, keyword: String, selectedTypes: [FfiFileType], minSizeBytes: UInt64?, maxSizeBytes: UInt64?, modifiedPreset: FfiModifiedTimePreset?, customModifiedTokens: [String], highlightSpans: [FfiFilterHighlightSpan], diagnosticPathCandidate: String?, hasInlineScope: Bool) {
         self.preview = preview
         self.keyword = keyword
         self.selectedTypes = selectedTypes
@@ -3073,6 +3084,7 @@ public struct FfiQueryAnalysis {
         self.customModifiedTokens = customModifiedTokens
         self.highlightSpans = highlightSpans
         self.diagnosticPathCandidate = diagnosticPathCandidate
+        self.hasInlineScope = hasInlineScope
     }
 }
 
@@ -3110,6 +3122,9 @@ extension FfiQueryAnalysis: Equatable, Hashable {
         if lhs.diagnosticPathCandidate != rhs.diagnosticPathCandidate {
             return false
         }
+        if lhs.hasInlineScope != rhs.hasInlineScope {
+            return false
+        }
         return true
     }
 
@@ -3123,6 +3138,7 @@ extension FfiQueryAnalysis: Equatable, Hashable {
         hasher.combine(customModifiedTokens)
         hasher.combine(highlightSpans)
         hasher.combine(diagnosticPathCandidate)
+        hasher.combine(hasInlineScope)
     }
 }
 
@@ -3143,7 +3159,8 @@ public struct FfiConverterTypeFfiQueryAnalysis: FfiConverterRustBuffer {
                 modifiedPreset: FfiConverterOptionTypeFfiModifiedTimePreset.read(from: &buf), 
                 customModifiedTokens: FfiConverterSequenceString.read(from: &buf), 
                 highlightSpans: FfiConverterSequenceTypeFfiFilterHighlightSpan.read(from: &buf), 
-                diagnosticPathCandidate: FfiConverterOptionString.read(from: &buf)
+                diagnosticPathCandidate: FfiConverterOptionString.read(from: &buf), 
+                hasInlineScope: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -3157,6 +3174,7 @@ public struct FfiConverterTypeFfiQueryAnalysis: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.customModifiedTokens, into: &buf)
         FfiConverterSequenceTypeFfiFilterHighlightSpan.write(value.highlightSpans, into: &buf)
         FfiConverterOptionString.write(value.diagnosticPathCandidate, into: &buf)
+        FfiConverterBool.write(value.hasInlineScope, into: &buf)
     }
 }
 
@@ -3267,16 +3285,22 @@ public struct FfiSearchRequest {
     public var includeOffline: Bool
     public var sort: FfiSearchSort
     public var matchPath: Bool
+    public var location: FfiSearchLocation
+    public var scopeDir: String?
+    public var limitOverride: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool, sort: FfiSearchSort, matchPath: Bool) {
+    public init(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool, sort: FfiSearchSort, matchPath: Bool, location: FfiSearchLocation, scopeDir: String?, limitOverride: UInt64?) {
         self.query = query
         self.mode = mode
         self.caseSensitivity = caseSensitivity
         self.includeOffline = includeOffline
         self.sort = sort
         self.matchPath = matchPath
+        self.location = location
+        self.scopeDir = scopeDir
+        self.limitOverride = limitOverride
     }
 }
 
@@ -3305,6 +3329,15 @@ extension FfiSearchRequest: Equatable, Hashable {
         if lhs.matchPath != rhs.matchPath {
             return false
         }
+        if lhs.location != rhs.location {
+            return false
+        }
+        if lhs.scopeDir != rhs.scopeDir {
+            return false
+        }
+        if lhs.limitOverride != rhs.limitOverride {
+            return false
+        }
         return true
     }
 
@@ -3315,6 +3348,9 @@ extension FfiSearchRequest: Equatable, Hashable {
         hasher.combine(includeOffline)
         hasher.combine(sort)
         hasher.combine(matchPath)
+        hasher.combine(location)
+        hasher.combine(scopeDir)
+        hasher.combine(limitOverride)
     }
 }
 
@@ -3332,7 +3368,10 @@ public struct FfiConverterTypeFfiSearchRequest: FfiConverterRustBuffer {
                 caseSensitivity: FfiConverterTypeFfiCaseSensitivity.read(from: &buf), 
                 includeOffline: FfiConverterBool.read(from: &buf), 
                 sort: FfiConverterTypeFfiSearchSort.read(from: &buf), 
-                matchPath: FfiConverterBool.read(from: &buf)
+                matchPath: FfiConverterBool.read(from: &buf), 
+                location: FfiConverterTypeFfiSearchLocation.read(from: &buf), 
+                scopeDir: FfiConverterOptionString.read(from: &buf), 
+                limitOverride: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -3343,6 +3382,9 @@ public struct FfiConverterTypeFfiSearchRequest: FfiConverterRustBuffer {
         FfiConverterBool.write(value.includeOffline, into: &buf)
         FfiConverterTypeFfiSearchSort.write(value.sort, into: &buf)
         FfiConverterBool.write(value.matchPath, into: &buf)
+        FfiConverterTypeFfiSearchLocation.write(value.location, into: &buf)
+        FfiConverterOptionString.write(value.scopeDir, into: &buf)
+        FfiConverterOptionUInt64.write(value.limitOverride, into: &buf)
     }
 }
 
@@ -3374,18 +3416,26 @@ public struct FfiSearchResponse {
      * 结果为空且查询路径命中排除规则时的命中片段，供界面解释「为什么搜不到」。
      */
     public var hint: String?
+    /**
+     * 基于 K+1 探测判断当前查询在所选作用域内是否存在更多匹配条目。
+     */
+    public var hasMore: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(results: [FfiSearchResult], error: String?, isCaseSensitive: Bool, effectiveMode: FfiSearchMode, 
         /**
          * 结果为空且查询路径命中排除规则时的命中片段，供界面解释「为什么搜不到」。
-         */hint: String?) {
+         */hint: String?, 
+        /**
+         * 基于 K+1 探测判断当前查询在所选作用域内是否存在更多匹配条目。
+         */hasMore: Bool) {
         self.results = results
         self.error = error
         self.isCaseSensitive = isCaseSensitive
         self.effectiveMode = effectiveMode
         self.hint = hint
+        self.hasMore = hasMore
     }
 }
 
@@ -3411,6 +3461,9 @@ extension FfiSearchResponse: Equatable, Hashable {
         if lhs.hint != rhs.hint {
             return false
         }
+        if lhs.hasMore != rhs.hasMore {
+            return false
+        }
         return true
     }
 
@@ -3420,6 +3473,7 @@ extension FfiSearchResponse: Equatable, Hashable {
         hasher.combine(isCaseSensitive)
         hasher.combine(effectiveMode)
         hasher.combine(hint)
+        hasher.combine(hasMore)
     }
 }
 
@@ -3436,7 +3490,8 @@ public struct FfiConverterTypeFfiSearchResponse: FfiConverterRustBuffer {
                 error: FfiConverterOptionString.read(from: &buf), 
                 isCaseSensitive: FfiConverterBool.read(from: &buf), 
                 effectiveMode: FfiConverterTypeFfiSearchMode.read(from: &buf), 
-                hint: FfiConverterOptionString.read(from: &buf)
+                hint: FfiConverterOptionString.read(from: &buf), 
+                hasMore: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -3446,6 +3501,7 @@ public struct FfiConverterTypeFfiSearchResponse: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isCaseSensitive, into: &buf)
         FfiConverterTypeFfiSearchMode.write(value.effectiveMode, into: &buf)
         FfiConverterOptionString.write(value.hint, into: &buf)
+        FfiConverterBool.write(value.hasMore, into: &buf)
     }
 }
 
@@ -4851,6 +4907,89 @@ extension FfiProtectedFolderKind: Equatable, Hashable {}
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Target index shard scope for structured GUI searches.
+ */
+
+public enum FfiSearchLocation {
+    
+    case all
+    case localOnly
+    case volume(volumeId: String
+    )
+}
+
+
+#if compiler(>=6)
+extension FfiSearchLocation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSearchLocation: FfiConverterRustBuffer {
+    typealias SwiftType = FfiSearchLocation
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSearchLocation {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .all
+        
+        case 2: return .localOnly
+        
+        case 3: return .volume(volumeId: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiSearchLocation, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .all:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .localOnly:
+            writeInt(&buf, Int32(2))
+        
+        
+        case let .volume(volumeId):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(volumeId, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSearchLocation_lift(_ buf: RustBuffer) throws -> FfiSearchLocation {
+    return try FfiConverterTypeFfiSearchLocation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSearchLocation_lower(_ value: FfiSearchLocation) -> RustBuffer {
+    return FfiConverterTypeFfiSearchLocation.lower(value)
+}
+
+
+extension FfiSearchLocation: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum FfiSearchMode {
     
@@ -5857,6 +5996,16 @@ public func defaultAppIndexRoots() -> [String]  {
 })
 }
 /**
+ * 将作用域目录路径编码为安全的 `in:` 词元，避免前后端对引号与转义规则各自维护一套实现。
+ */
+public func formatInScopeToken(path: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_format_in_scope_token(
+        FfiConverterString.lower(path),$0
+    )
+})
+}
+/**
  * 判定给定路径在当前权限状态下是否仍被 macOS TCC 保护列表拦截（含 `/System/Volumes/Data` 别名）。
  */
 public func isPathUnderBlockedProtectedFolder(path: String, hasFda: Bool, grantedProtectedDirs: [String], homeOverride: String?) -> Bool  {
@@ -5919,6 +6068,18 @@ public func previewQueryFlags(query: String, mode: FfiSearchMode) -> FfiQueryPre
 })
 }
 /**
+ * 将指定目录路径以 `in:` 作用域条件改写进查询字符串（按核心词法区分顶层并集 `|` 与正则）。
+ */
+public func rewriteQueryInScope(query: String, path: String, mode: FfiSearchMode) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_lokii_core_fn_func_rewrite_query_in_scope(
+        FfiConverterString.lower(query),
+        FfiConverterString.lower(path),
+        FfiConverterTypeFfiSearchMode_lower(mode),$0
+    )
+})
+}
+/**
  * 清洗设置页路径诊断输入（引号、file:// URI、百分号编码与 shell 空格转义）。
  */
 public func sanitizeDiagnosticPath(raw: String) -> String  {
@@ -5953,6 +6114,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_func_default_app_index_roots() != 22103) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_lokii_core_checksum_func_format_in_scope_token() != 13945) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_lokii_core_checksum_func_is_path_under_blocked_protected_folder() != 36821) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5969,6 +6133,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_func_preview_query_flags() != 27255) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_lokii_core_checksum_func_rewrite_query_in_scope() != 22724) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_func_sanitize_diagnostic_path() != 14846) {
@@ -6082,7 +6249,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_method_lokiicore_search_with_options() != 35406) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_lokii_core_checksum_method_lokiicore_search_with_request() != 12680) {
+    if (uniffi_lokii_core_checksum_method_lokiicore_search_with_request() != 6128) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_search_with_sort() != 49413) {

@@ -3,7 +3,7 @@
 //! 在核心一侧统一完成词法切分、过滤状态还原、UTF-16 语法胶囊区间与诊断路径提取，
 //! 消除跨语言侧的重复分词器、单位/时间别名表与转义分叉。
 
-use super::{parse_modified_token, parse_size_bytes, FileType};
+use super::{parse_modified_token, parse_size_bytes, tokenize_query, FileType};
 use crate::search::{preview_query_flags, QueryPreview, SearchMode};
 
 /// 过滤浮层对应的修改时间预设档位。
@@ -56,6 +56,7 @@ pub struct QueryAnalysis {
     pub custom_modified_tokens: Vec<String>,
     pub highlight_spans: Vec<FilterHighlightSpan>,
     pub diagnostic_path_candidate: Option<String>,
+    pub has_inline_scope: bool,
 }
 
 struct ScannedToken<'a> {
@@ -276,10 +277,94 @@ fn extract_diagnostic_path_candidate(query: &str) -> Option<String> {
         .find(|t| t.contains('/'))
 }
 
+fn detect_inline_scope(query: &str) -> bool {
+    crate::search::split_query_pipes(query)
+        .into_iter()
+        .any(|clause| {
+            tokenize_query(&clause).into_iter().any(|tok| {
+                !tok.negated
+                    && !tok.quoted
+                    && tok
+                        .text
+                        .strip_prefix("in:")
+                        .is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+}
+
+fn normalize_scope_path_for_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let expanded = crate::search::path_query::expand_tilde(trimmed);
+    let mut normalized = expanded.trim_end_matches('/').to_string();
+    if normalized.is_empty() && expanded.starts_with('/') {
+        normalized.push('/');
+    }
+    normalized
+}
+
+/// 将目标作用域路径编码为安全且无歧义的 `in:` 查询词元。
+/// 若包含空白、双引号、`|` 或反斜杠则自动按词法转义规范加引号。
+pub fn format_in_scope_token(path: &str) -> String {
+    let normalized = normalize_scope_path_for_token(path);
+    if normalized.is_empty() {
+        return "in:".to_string();
+    }
+    let needs_quotes = normalized
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '|' | '\\'));
+    if !needs_quotes {
+        return format!("in:{normalized}");
+    }
+    let escaped = normalized.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("in:\"{escaped}\"")
+}
+
+/// 将目标目录路径写入查询字符串（覆盖各顶层并集子句中原先的未加引号 `in:` 词元），
+/// 直接复用核心 `routes_to_disjunction`、`split_query_pipes` 与 `scan_ui_tokens` 规则，避免双端词法分叉。
+pub fn rewrite_query_in_scope(query: &str, path: &str, mode: SearchMode) -> String {
+    let normalized = normalize_scope_path_for_token(path);
+    if normalized.is_empty() {
+        return query.to_string();
+    }
+    let token = format_in_scope_token(&normalized);
+    let tokens = tokenize_query(query);
+    let clauses: Vec<String> = if crate::search::routes_to_disjunction(query, &tokens, mode) {
+        crate::search::split_query_pipes(query)
+    } else {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        }
+    };
+    if clauses.is_empty() {
+        return token;
+    }
+
+    clauses
+        .into_iter()
+        .map(|clause| {
+            let mut kept: Vec<&str> = scan_ui_tokens(&clause)
+                .into_iter()
+                .map(|tok| tok.raw)
+                .filter(|raw| raw.starts_with('!') || raw.starts_with('"') || !raw.starts_with("in:"))
+                .collect();
+            kept.push(token.as_str());
+            kept.join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// 分析查询文本并返回预览标志、结构化过滤状态、UTF-16 胶囊高亮区间及诊断路径候选。
 pub fn analyze_query_for_ui(query: &str, mode: SearchMode, now_secs: u64) -> QueryAnalysis {
     let preview = preview_query_flags(query, mode);
     let diagnostic_path_candidate = extract_diagnostic_path_candidate(query);
+    let has_inline_scope = detect_inline_scope(query);
     let tokens = scan_ui_tokens(query);
 
     let mut remaining_terms = Vec::new();
@@ -399,6 +484,7 @@ pub fn analyze_query_for_ui(query: &str, mode: SearchMode, now_secs: u64) -> Que
         custom_modified_tokens,
         highlight_spans,
         diagnostic_path_candidate,
+        has_inline_scope,
     }
 }
 
@@ -462,5 +548,104 @@ mod tests {
             let analysis = analyze_query_for_ui(q, SearchMode::Auto, NOW);
             assert_eq!(analysis.keyword, q);
         }
+    }
+
+    #[test]
+    fn test_analyze_query_has_inline_scope() {
+        assert!(!analyze_query_for_ui("*.pdf", SearchMode::Auto, NOW).has_inline_scope);
+        assert!(analyze_query_for_ui("in:Desktop *.pdf", SearchMode::Auto, NOW).has_inline_scope);
+        assert!(
+            analyze_query_for_ui("in:\"/Volumes/My Disk\" report", SearchMode::Auto, NOW)
+                .has_inline_scope
+        );
+        assert!(
+            analyze_query_for_ui("foo | in:/Volumes/Home2 bar", SearchMode::Auto, NOW)
+                .has_inline_scope
+        );
+        assert!(
+            !analyze_query_for_ui("\"in:Desktop\" !in:Trash report", SearchMode::Auto, NOW)
+                .has_inline_scope
+        );
+        assert!(!analyze_query_for_ui("in: report", SearchMode::Auto, NOW).has_inline_scope);
+    }
+
+    #[test]
+    fn test_format_and_rewrite_query_in_scope() {
+        assert_eq!(format_in_scope_token("/Volumes/Home2/"), "in:/Volumes/Home2");
+        assert_eq!(format_in_scope_token("/"), "in:/");
+        assert_eq!(
+            format_in_scope_token("/Volumes/My Disk"),
+            "in:\"/Volumes/My Disk\""
+        );
+        assert_eq!(
+            format_in_scope_token(r#"/Volumes/A"B"#),
+            r#"in:"/Volumes/A\"B""#
+        );
+        assert_eq!(
+            format_in_scope_token(r"/Volumes/A\B"),
+            r#"in:"/Volumes/A\\B""#
+        );
+        assert_eq!(
+            format_in_scope_token("/Volumes/A|B"),
+            "in:\"/Volumes/A|B\""
+        );
+        assert_eq!(format_in_scope_token("   "), "in:");
+
+        assert_eq!(
+            rewrite_query_in_scope("", "/Volumes/My Disk", SearchMode::Auto),
+            "in:\"/Volumes/My Disk\""
+        );
+        assert_eq!(
+            rewrite_query_in_scope("report", "   ", SearchMode::Auto),
+            "report"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("in:/old report", "/Volumes/Home2", SearchMode::Auto),
+            "report in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("in:\"/Old Disk\" report", "/Volumes/Home2", SearchMode::Auto),
+            "report in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("foo | in:/old bar", "/Volumes/Home2", SearchMode::Auto),
+            "foo in:/Volumes/Home2 | bar in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("\"foo|bar\"", "/Volumes/Home2", SearchMode::Auto),
+            "\"foo|bar\" in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("\"in:/keep\" foo", "/Volumes/Home2", SearchMode::Auto),
+            "\"in:/keep\" foo in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("regex:a\\|b", "/Volumes/Home2", SearchMode::Auto),
+            "regex:a\\|b in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("regex:a|b", "/Volumes/Home2", SearchMode::Auto),
+            "regex:a|b in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope(
+                "regex:\"foo in:/bar\" baz",
+                "/Volumes/Home2",
+                SearchMode::Auto
+            ),
+            "regex:\"foo in:/bar\" baz in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("/a|b/i", "/Volumes/Home2", SearchMode::Auto),
+            "/a|b/i in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("foo|bar", "/Volumes/Home2", SearchMode::Regex),
+            "foo|bar in:/Volumes/Home2"
+        );
+        assert_eq!(
+            rewrite_query_in_scope("!in:/Trash report", "/Volumes/Home2", SearchMode::Auto),
+            "!in:/Trash report in:/Volumes/Home2"
+        );
     }
 }

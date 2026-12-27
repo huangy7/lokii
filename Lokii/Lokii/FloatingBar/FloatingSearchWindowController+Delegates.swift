@@ -84,6 +84,14 @@ extension FloatingSearchWindowController: NSSearchFieldDelegate {
             return true
         }
 
+        // 空输入退格命令：非输入法组字且作用域受限时，按「子目录 -> 聚焦根 -> 位置 -> 全部位置」逐级退栈
+        if commandSelector == #selector(NSResponder.deleteBackward(_:)) {
+            if !textView.hasMarkedText() && textView.string.isEmpty && !session.scope.isUnconstrained {
+                stepOutScopeAndRefresh()
+                return true
+            }
+        }
+
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
             if (textView.string as NSString).length == 0 && results.isEmpty && !session.history.entries.isEmpty {
                 recentSearchDropdownController.show(

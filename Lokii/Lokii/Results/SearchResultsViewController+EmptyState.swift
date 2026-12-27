@@ -11,6 +11,7 @@ extension SearchResultsViewController {
         case loading
         case indexing
         case idleEmpty
+        case scopedReady(scopeName: String, entryCount: UInt64, isOffline: Bool)
     }
 
     /// 统一判定是否应进入空搜索隐藏态：仅当开关开启、输入为空（含纯空格）、过滤气泡无约束、目录树未选中且索引空闲时成立
@@ -25,6 +26,23 @@ extension SearchResultsViewController {
             && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && isFilterUnconstrained
             && !hasActiveDirectory
+            && isIndexingIdle
+    }
+
+    /// 判定在已选中具体「位置」且开启空输入隐藏列表时，是否进入受限范围准备态（未点击浏览最近修改文件前）。
+    static func shouldShowScopedReadyState(
+        hideWhenEmpty: Bool,
+        query: String,
+        isFilterUnconstrained: Bool,
+        hasActiveDirectory: Bool,
+        isBrowsingScopedRecent: Bool,
+        isIndexingIdle: Bool
+    ) -> Bool {
+        hideWhenEmpty
+            && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && isFilterUnconstrained
+            && !hasActiveDirectory
+            && !isBrowsingScopedRecent
             && isIndexingIdle
     }
 
@@ -91,6 +109,16 @@ extension SearchResultsViewController {
         renderEmptyState()
     }
 
+    /// 同步无结果空态的当前受限范围名与是否存在行内 `in:` 路径条件，用于在零命中时提示交集限制并提供全位置重搜入口。
+    func updateEmptyScopeContext(scopeName: String?, hasInlineScope: Bool) {
+        let trimmed = scopeName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        guard normalized != emptyScopeName || hasInlineScope != emptyHasInlineScope else { return }
+        emptyScopeName = normalized
+        emptyHasInlineScope = hasInlineScope
+        renderEmptyState()
+    }
+
     /// 检测到已挂载但未纳入索引的真实外置/网络卷时，动态强化第 4 张无结果建议卡片并同步首页外置卷胶囊。
     func updateUnindexedExternalVolumes(_ volumes: [MountedVolumeEntry]) {
         unindexedExternalVolumes = volumes
@@ -119,7 +147,7 @@ extension SearchResultsViewController {
         for status in trackedStatuses {
             let normalizedConfig = SettingsPathStatusResolver.normalizePath(status.configuredPath)
             guard SettingsPathStatusResolver.isVolumeRootPath(normalizedConfig) else { continue }
-            if status.state == .missing && status.entryCount == 0 {
+            guard status.isVisibleInScopeList else {
                 continue
             }
 
@@ -151,7 +179,8 @@ extension SearchResultsViewController {
                 displayName: displayName,
                 targetPath: targetPath,
                 kind: status.kind,
-                status: chipStatus
+                status: chipStatus,
+                volumeId: status.volumeId
             ))
         }
 
@@ -169,7 +198,8 @@ extension SearchResultsViewController {
                     : mounted.displayName,
                 targetPath: normalized,
                 kind: mounted.kind,
-                status: .unindexed
+                status: .unindexed,
+                volumeId: nil
             ))
         }
 
@@ -201,7 +231,7 @@ extension SearchResultsViewController {
                 guard let self else { return }
                 switch clicked.status {
                 case .online, .syncing, .offline:
-                    self.onSelectVolumeScope?(clicked.targetPath)
+                    self.onSelectVolumeScope?(clicked)
                 case .needsConfirmation, .unindexed:
                     self.onManageIndexRules?()
                 }
@@ -272,7 +302,13 @@ extension SearchResultsViewController {
     }
 
     func renderEmptyState() {
-        let shouldCollapseHeader = results.isEmpty && emptyState == .idleEmpty
+        let isScopedReadyState: Bool
+        if case .scopedReady = emptyState {
+            isScopedReadyState = true
+        } else {
+            isScopedReadyState = false
+        }
+        let shouldCollapseHeader = results.isEmpty && (emptyState == .idleEmpty || isScopedReadyState)
         if shouldCollapseHeader {
             if tableView.headerView != nil {
                 tableView.headerView = nil
@@ -287,6 +323,7 @@ extension SearchResultsViewController {
 
         let isExcluded: Bool
         let isIdleEmpty: Bool
+        let isScopedReady: Bool
         let isNoMatches: Bool
         switch emptyState {
         case .noMatches:
@@ -294,6 +331,15 @@ extension SearchResultsViewController {
             emptyTitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
             if emptyContextQuery.isEmpty {
                 emptySubtitleLabel.stringValue = L("search.empty.subtitle")
+            } else if let scopeName = emptyScopeName {
+                let formatKey = emptyHasInlineScope
+                    ? "search.empty.subtitleWithScopeAndInlineIn"
+                    : "search.empty.subtitleWithScope"
+                emptySubtitleLabel.stringValue = String(
+                    format: L(formatKey),
+                    Self.truncatedEmptyQueryDisplay(emptyContextQuery),
+                    scopeName
+                )
             } else {
                 emptySubtitleLabel.stringValue = String(
                     format: L("search.empty.subtitleWithQuery"),
@@ -314,6 +360,7 @@ extension SearchResultsViewController {
             }
             isExcluded = false
             isIdleEmpty = false
+            isScopedReady = false
             isNoMatches = true
         case .excluded(let rule):
             emptyTitleLabel.stringValue = L("search.empty.excluded.title")
@@ -323,6 +370,7 @@ extension SearchResultsViewController {
             emptyIconImageView.image = Self.excludedSymbolImage
             isExcluded = true
             isIdleEmpty = false
+            isScopedReady = false
             isNoMatches = false
         case .loading:
             emptyTitleLabel.stringValue = L("search.empty.loading.title")
@@ -331,6 +379,7 @@ extension SearchResultsViewController {
             emptyIconImageView.image = Self.indexingSymbolImage
             isExcluded = false
             isIdleEmpty = false
+            isScopedReady = false
             isNoMatches = false
         case .indexing:
             emptyTitleLabel.stringValue = L("search.empty.indexing.title")
@@ -339,6 +388,7 @@ extension SearchResultsViewController {
             emptyIconImageView.image = Self.indexingSymbolImage
             isExcluded = false
             isIdleEmpty = false
+            isScopedReady = false
             isNoMatches = false
         case .idleEmpty:
             emptyTitleLabel.stringValue = L("search.empty.idle.title")
@@ -355,8 +405,35 @@ extension SearchResultsViewController {
             }
             isExcluded = false
             isIdleEmpty = true
+            isScopedReady = false
+            isNoMatches = false
+        case .scopedReady(let scopeName, let entryCount, let isOffline):
+            emptyTitleLabel.stringValue = String(format: L("search.empty.scopedReady.title"), scopeName)
+            emptyTitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+            let formattedCount = NumberFormatter.localizedString(from: NSNumber(value: entryCount), number: .decimal)
+            let subtitleKey = isOffline
+                ? "search.empty.scopedReady.subtitleOffline"
+                : "search.empty.scopedReady.subtitle"
+            emptySubtitleLabel.stringValue = String(format: L(subtitleKey), formattedCount)
+            emptyIconImageView.image = Self.idleSearchSymbolImage
+            emptySyntaxSectionTitle.stringValue = L("search.empty.idle.section.syntax")
+            emptyRecentTitleLabel.stringValue = L("search.empty.idle.section.recent")
+            updateClearRecentButtonTitle()
+            for card in syntaxTipButtons {
+                card.refreshLocalization()
+            }
+            isExcluded = false
+            isIdleEmpty = false
+            isScopedReady = true
             isNoMatches = false
         }
+
+        emptyScopedBrowseRecentButton.title = L("search.empty.scopedReady.browseRecent")
+        emptyScopedBrowseRecentButton.setAccessibilityLabel(L("search.empty.scopedReady.browseRecent"))
+        emptyScopedAllLocationsButton.title = L("search.empty.scopedReady.allLocations")
+        emptyScopedAllLocationsButton.setAccessibilityLabel(L("search.empty.scopedReady.allLocations"))
+        emptyNoMatchAllLocationsButton.title = L("search.empty.searchAllLocations")
+        emptyNoMatchAllLocationsButton.setAccessibilityLabel(L("search.empty.searchAllLocations"))
 
         emptyRuleTagLabel.stringValue = "\(L("search.empty.excluded.tag")): "
         emptyManageRulesButton.title = L("search.empty.manageRules")
@@ -364,8 +441,10 @@ extension SearchResultsViewController {
         emptySubtitleLabel.isHidden = false
         emptyRuleRow.isHidden = !isExcluded
         emptyManageRulesButton.isHidden = !isExcluded
-        emptySyntaxSection.isHidden = !isIdleEmpty
-        emptyRecentSection.isHidden = !(isIdleEmpty && !recentSearchQueries.isEmpty)
+        emptyScopedButtonsRow.isHidden = !isScopedReady
+        emptyNoMatchScopeRow.isHidden = !(isNoMatches && emptyScopeName != nil)
+        emptySyntaxSection.isHidden = !(isIdleEmpty || isScopedReady)
+        emptyRecentSection.isHidden = !((isIdleEmpty || isScopedReady) && !recentSearchQueries.isEmpty)
         emptyVolumesSection.isHidden = !(isIdleEmpty && !idleVolumeChips.isEmpty)
         emptyNoMatchActionsGrid.isHidden = !isNoMatches
         emptyStateScrollView.syncDocumentFrame()
@@ -413,6 +492,44 @@ extension SearchResultsViewController {
         emptyManageRulesButton.contentTintColor = .secondaryLabelColor
         emptyManageRulesButton.target = self
         emptyManageRulesButton.action = #selector(manageIndexRulesClicked)
+
+        // 受限位置准备态操作行与零命中全位置恢复行均包裹在 NSStackView 内，
+        // 保证 emptyManageRulesButton 仍是 emptyStateContainer 下唯一的直接 NSButton 子项。
+        emptyScopedButtonsRow.orientation = .horizontal
+        emptyScopedButtonsRow.alignment = .centerY
+        emptyScopedButtonsRow.spacing = 10
+
+        emptyScopedBrowseRecentButton.bezelStyle = .push
+        emptyScopedBrowseRecentButton.controlSize = .regular
+        emptyScopedBrowseRecentButton.bezelColor = .controlAccentColor
+        emptyScopedBrowseRecentButton.refusesFirstResponder = true
+        emptyScopedBrowseRecentButton.focusRingType = .none
+        emptyScopedBrowseRecentButton.target = self
+        emptyScopedBrowseRecentButton.action = #selector(browseScopedRecentClicked)
+
+        emptyScopedAllLocationsButton.bezelStyle = .push
+        emptyScopedAllLocationsButton.controlSize = .regular
+        emptyScopedAllLocationsButton.refusesFirstResponder = true
+        emptyScopedAllLocationsButton.focusRingType = .none
+        emptyScopedAllLocationsButton.target = self
+        emptyScopedAllLocationsButton.action = #selector(switchToAllLocationsClicked)
+
+        emptyScopedButtonsRow.addArrangedSubview(emptyScopedBrowseRecentButton)
+        emptyScopedButtonsRow.addArrangedSubview(emptyScopedAllLocationsButton)
+
+        emptyNoMatchScopeRow.orientation = .horizontal
+        emptyNoMatchScopeRow.alignment = .centerY
+        emptyNoMatchScopeRow.spacing = 8
+
+        emptyNoMatchAllLocationsButton.bezelStyle = .push
+        emptyNoMatchAllLocationsButton.controlSize = .regular
+        emptyNoMatchAllLocationsButton.bezelColor = .controlAccentColor
+        emptyNoMatchAllLocationsButton.refusesFirstResponder = true
+        emptyNoMatchAllLocationsButton.focusRingType = .none
+        emptyNoMatchAllLocationsButton.target = self
+        emptyNoMatchAllLocationsButton.action = #selector(switchToAllLocationsClicked)
+
+        emptyNoMatchScopeRow.addArrangedSubview(emptyNoMatchAllLocationsButton)
 
         // 1. 「试试这样搜索」语法分区
         emptySyntaxSection.translatesAutoresizingMaskIntoConstraints = false
@@ -612,11 +729,13 @@ extension SearchResultsViewController {
             emptyIconBadge,
             emptyTitleLabel,
             emptySubtitleLabel,
+            emptyScopedButtonsRow,
             emptyRuleRow,
             emptyManageRulesButton,
             emptySyntaxSection,
             emptyRecentSection,
             emptyVolumesSection,
+            emptyNoMatchScopeRow,
             emptyNoMatchActionsGrid,
         ] {
             element.translatesAutoresizingMaskIntoConstraints = false
@@ -625,9 +744,11 @@ extension SearchResultsViewController {
         emptyStateContainer.setCustomSpacing(8, after: emptyIconBadge)
         emptyStateContainer.setCustomSpacing(4, after: emptyTitleLabel)
         emptyStateContainer.setCustomSpacing(14, after: emptySubtitleLabel)
+        emptyStateContainer.setCustomSpacing(14, after: emptyScopedButtonsRow)
         emptyStateContainer.setCustomSpacing(14, after: emptyRuleRow)
         emptyStateContainer.setCustomSpacing(12, after: emptySyntaxSection)
         emptyStateContainer.setCustomSpacing(12, after: emptyRecentSection)
+        emptyStateContainer.setCustomSpacing(12, after: emptyNoMatchScopeRow)
 
         let preferredWidth = emptyStateContainer.widthAnchor.constraint(equalToConstant: 560)
         preferredWidth.priority = .defaultHigh
@@ -709,6 +830,14 @@ extension SearchResultsViewController {
 
     @objc func clearRecentSearchesClicked() {
         onClearRecentSearches?()
+    }
+
+    @objc func browseScopedRecentClicked() {
+        onBrowseScopedRecent?()
+    }
+
+    @objc func switchToAllLocationsClicked() {
+        onSwitchToAllLocations?()
     }
 
 }

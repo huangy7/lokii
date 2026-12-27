@@ -29,10 +29,22 @@ pub struct FfiMatchRange {
     pub end: u32,
 }
 
+/// Target index shard scope for structured GUI searches.
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq, Default)]
+pub enum FfiSearchLocation {
+    #[default]
+    All,
+    LocalOnly,
+    Volume {
+        volume_id: String,
+    },
+}
+
 /// Index statistics exposed to Swift.
 #[derive(uniffi::Record)]
 pub struct FfiIndexStats {
     pub total_count: u64,
+    pub primary_count: u64,
     pub is_ready: bool,
 }
 
@@ -45,6 +57,8 @@ pub struct FfiSearchResponse {
     pub effective_mode: FfiSearchMode,
     /// 结果为空且查询路径命中排除规则时的命中片段，供界面解释「为什么搜不到」。
     pub hint: Option<String>,
+    /// 基于 K+1 探测判断当前查询在所选作用域内是否存在更多匹配条目。
+    pub has_more: bool,
 }
 
 /// Status snapshot for a configured mounted volume slot.
@@ -149,6 +163,9 @@ pub struct FfiSearchRequest {
     pub include_offline: bool,
     pub sort: FfiSearchSort,
     pub match_path: bool,
+    pub location: FfiSearchLocation,
+    pub scope_dir: Option<String>,
+    pub limit_override: Option<u64>,
 }
 
 /// Real-time query semantic preview flags for frontend toolbar badges.
@@ -200,6 +217,7 @@ pub struct FfiQueryAnalysis {
     pub custom_modified_tokens: Vec<String>,
     pub highlight_spans: Vec<FfiFilterHighlightSpan>,
     pub diagnostic_path_candidate: Option<String>,
+    pub has_inline_scope: bool,
 }
 
 /// macOS Dock icon visibility policy exposed via UniFFI.

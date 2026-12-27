@@ -457,4 +457,46 @@ final class PresentationControllerTests: XCTestCase {
         controller.resignActive()
         XCTAssertFalse(floating.isOnScreen)
     }
+
+    func testHandoffBetweenModesPreservesSearchScope() {
+        let controller = makeController()
+        let volumeScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: "/Volumes/Home2/video",
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: "/Volumes/Home2/video"
+        )
+        let standardState = SearchHandoffState(
+            query: "arch",
+            mode: .regex,
+            caseSensitivity: .sensitive,
+            matchPath: true,
+            scope: volumeScope
+        )
+
+        standard.handoff = standardState
+        controller.togglePresentationMode()
+        XCTAssertEqual(store.currentMode, .floatingBar)
+        XCTAssertEqual(floating.applied.last, standardState)
+        XCTAssertEqual(floating.applied.last?.scope, volumeScope)
+
+        let narrowedLocalScope = SearchScope(
+            location: .localOnly,
+            directoryPath: "/Users/me/Documents",
+            locationDisplayName: nil,
+            focusedDirectoryRoot: nil
+        )
+        let floatingState = SearchHandoffState(
+            query: "spec",
+            mode: .auto,
+            caseSensitivity: .auto,
+            matchPath: false,
+            scope: narrowedLocalScope
+        )
+        floating.handoff = floatingState
+        controller.togglePresentationMode()
+        XCTAssertEqual(store.currentMode, .standardWindow)
+        XCTAssertEqual(standard.applied.last, floatingState)
+        XCTAssertEqual(standard.applied.last?.scope, narrowedLocalScope)
+    }
 }

@@ -400,6 +400,7 @@ extension SearchResultsViewController {
         let revealItem = menu.addLocalizedItem("search.ctx.revealInFinder", action: #selector(revealSelected), keyEquivalent: "r")
         revealItem.keyEquivalentModifierMask = [.command]
         menu.addLocalizedItem("search.ctx.filterByDirectory", action: #selector(filterByDirectorySelected), keyEquivalent: "")
+        menu.addLocalizedItem("search.ctx.focusDirectory", action: #selector(focusDirectorySelected), keyEquivalent: "")
         menu.addLocalizedItem("search.ctx.openInTerminal", action: #selector(openInTerminalSelected), keyEquivalent: "")
         menu.addLocalizedItem("search.ctx.getInfo", action: #selector(showInfoSelected), keyEquivalent: "i")
         menu.addItem(NSMenuItem.separator())

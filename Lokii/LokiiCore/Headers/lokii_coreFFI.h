@@ -569,6 +569,11 @@ RustBuffer uniffi_lokii_core_fn_func_default_app_index_roots(RustCallStatus *_No
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_FORMAT_IN_SCOPE_TOKEN
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_FORMAT_IN_SCOPE_TOKEN
+RustBuffer uniffi_lokii_core_fn_func_format_in_scope_token(RustBuffer path, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
 int8_t uniffi_lokii_core_fn_func_is_path_under_blocked_protected_folder(RustBuffer path, int8_t has_fda, RustBuffer granted_protected_dirs, RustBuffer home_override, RustCallStatus *_Nonnull out_status
@@ -597,6 +602,11 @@ RustBuffer uniffi_lokii_core_fn_func_parse_filter_size_bytes(RustBuffer raw, Rus
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_PREVIEW_QUERY_FLAGS
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_PREVIEW_QUERY_FLAGS
 RustBuffer uniffi_lokii_core_fn_func_preview_query_flags(RustBuffer query, RustBuffer mode, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_REWRITE_QUERY_IN_SCOPE
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_REWRITE_QUERY_IN_SCOPE
+RustBuffer uniffi_lokii_core_fn_func_rewrite_query_in_scope(RustBuffer query, RustBuffer path, RustBuffer mode, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_FUNC_SANITIZE_DIAGNOSTIC_PATH
@@ -902,6 +912,12 @@ uint16_t uniffi_lokii_core_checksum_func_default_app_index_roots(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_FORMAT_IN_SCOPE_TOKEN
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_FORMAT_IN_SCOPE_TOKEN
+uint16_t uniffi_lokii_core_checksum_func_format_in_scope_token(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_IS_PATH_UNDER_BLOCKED_PROTECTED_FOLDER
 uint16_t uniffi_lokii_core_checksum_func_is_path_under_blocked_protected_folder(void
@@ -935,6 +951,12 @@ uint16_t uniffi_lokii_core_checksum_func_parse_filter_size_bytes(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_PREVIEW_QUERY_FLAGS
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_PREVIEW_QUERY_FLAGS
 uint16_t uniffi_lokii_core_checksum_func_preview_query_flags(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_REWRITE_QUERY_IN_SCOPE
+#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_FUNC_REWRITE_QUERY_IN_SCOPE
+uint16_t uniffi_lokii_core_checksum_func_rewrite_query_in_scope(void
     
 );
 #endif

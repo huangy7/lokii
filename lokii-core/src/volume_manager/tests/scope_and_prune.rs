@@ -2256,3 +2256,133 @@ fn prune_reverted_mid_flight_after_removing_entries_marks_filter_widened_instead
     );
     assert!(guard.slots[0].in_flight_prune_snapshot.is_none());
 }
+
+#[test]
+fn test_search_scoped_volume_drift_and_offline_override() {
+    let cache_dir = TempDir::new().unwrap();
+    let volumes_dir = cache_dir.path().join("volumes");
+
+    let rec_a = make_network_record(
+        "/Volumes/Home2",
+        "/Volumes/Home2-1",
+        Some("/Volumes/Home2-1"),
+        "",
+        "Home2",
+        "//nas/home2",
+        2,
+        false,
+    );
+    let rec_b = make_network_record(
+        "/Volumes/ColdDisk",
+        "/Volumes/ColdDisk",
+        Some("/Volumes/ColdDisk"),
+        "",
+        "ColdDisk",
+        "//nas/colddisk",
+        1,
+        false,
+    );
+    seed_volume_cache(
+        &volumes_dir,
+        &rec_a,
+        vec![
+            make_entry("target.pdf", "/Volumes/Home2-1/video/target.pdf", false),
+            make_entry("other.pdf", "/Volumes/Home2-1/docs/other.pdf", false),
+        ],
+    );
+    seed_volume_cache(
+        &volumes_dir,
+        &rec_b,
+        vec![make_entry(
+            "cached.pdf",
+            "/Volumes/ColdDisk/Archive/cached.pdf",
+            false,
+        )],
+    );
+    let mut manifest = VolumeManifest::default();
+    manifest.upsert(rec_a.clone());
+    manifest.upsert(rec_b.clone());
+    manifest.save_atomic(&volumes_dir).unwrap();
+
+    let mut config = AppConfig::default();
+    config.index.index_paths = vec![
+        "/Volumes/Home2".to_string(),
+        "/Volumes/ColdDisk".to_string(),
+    ];
+
+    let mut mounts = base_mounts();
+    mounts.push(MountedFsInfo {
+        mount_point: "/Volumes/Home2-1".to_string(),
+        fstype: "smbfs".to_string(),
+        from_name: "//nas/home2".to_string(),
+        is_local: false,
+        uuid: None,
+        total_bytes: 0,
+        volume_name: "Home2-1".to_string(),
+    });
+    let coord = VolumeCoordinator::with_mount_lister(
+        cache_dir.path().to_path_buf(),
+        Arc::new(move || mounts.clone()),
+    );
+    coord.initialize(&config, Arc::new(|| {}));
+
+    let statuses = coord.statuses();
+    let vol_a_status = statuses
+        .iter()
+        .find(|s| s.volume_id == rec_a.volume_id)
+        .unwrap();
+    let vol_b_status = statuses
+        .iter()
+        .find(|s| s.volume_id == rec_b.volume_id)
+        .unwrap();
+    assert_eq!(vol_a_status.state, VolumeState::Online);
+    assert_eq!(vol_a_status.active_path.as_deref(), Some("/Volumes/Home2-1"));
+    assert_eq!(vol_b_status.state, VolumeState::Offline);
+
+    let primary = IndexStore::new();
+    primary.replace(vec![make_entry("local.pdf", "/Users/me/local.pdf", false)]);
+
+    let pdf_req = search::SearchRequest {
+        mode: SearchMode::Auto,
+        case_sensitivity: CaseSensitivity::Auto,
+        ..search::SearchRequest::new("*.pdf", 20)
+    };
+    let local_out = coord.search_scoped(&primary, &pdf_req, true, ShardScope::LocalOnly);
+    assert_eq!(local_out.results.len(), 1);
+    assert_eq!(local_out.results[0].result.entry.name, "local.pdf");
+
+    let mut drift_req = pdf_req.clone();
+    drift_req.filter.scope_dir = Some("/Volumes/Home2/video".to_string());
+    let vol_a_out = coord.search_scoped(
+        &primary,
+        &drift_req,
+        true,
+        ShardScope::VolumeId(&rec_a.volume_id),
+    );
+    assert_eq!(vol_a_out.results.len(), 1);
+    assert_eq!(vol_a_out.results[0].result.entry.name, "target.pdf");
+
+    let vol_b_out = coord.search_scoped(
+        &primary,
+        &pdf_req,
+        false,
+        ShardScope::VolumeId(&rec_b.volume_id),
+    );
+    assert_eq!(vol_b_out.results.len(), 1);
+    assert_eq!(vol_b_out.results[0].result.entry.name, "cached.pdf");
+    assert!(vol_b_out.results[0].is_offline);
+
+    let bad_regex_req = search::SearchRequest {
+        mode: SearchMode::Regex,
+        case_sensitivity: CaseSensitivity::Auto,
+        ..search::SearchRequest::new("regex:[", 20)
+    };
+    let missing_out = coord.search_scoped(
+        &primary,
+        &bad_regex_req,
+        true,
+        ShardScope::VolumeId("nonexistent"),
+    );
+    assert!(missing_out.results.is_empty());
+    assert!(missing_out.error.is_some());
+}

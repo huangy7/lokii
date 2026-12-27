@@ -61,7 +61,7 @@ struct ToolkitVolumeOption: Identifiable, Equatable {
         self.volumeId = status.volumeId
         self.displayName = resolvedName
         self.kind = status.kind
-        self.isOffline = (status.state == .offline || status.state == .missing)
+        self.isOffline = status.isOfflineOrMissing
         self.activeOrConfiguredPath = resolvedPath
     }
 }

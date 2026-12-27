@@ -141,21 +141,29 @@ final class SearchResultsViewControllerTests: XCTestCase {
         controller.emptyState = .noMatches
 
         XCTAssertTrue(controller.view.subviews.contains(controller.volumeBannerContainer))
+        XCTAssertTrue(controller.view.subviews.contains(controller.scopeBarView))
         XCTAssertTrue(controller.view.subviews.contains(controller.tableScrollView))
         XCTAssertTrue(controller.view.subviews.contains(controller.separator))
         XCTAssertTrue(controller.view.subviews.contains(controller.bottomBar))
         XCTAssertFalse(controller.tableScrollView.automaticallyAdjustsContentInsets)
         XCTAssertEqual(controller.tableScrollView.contentInsets.top, 0)
         XCTAssertEqual(controller.tableScrollView.contentInsets.bottom, 0)
-        // 提示条嵌在安全区顶缘与结果列表之间：展开时下推列表，不遮挡结果
+        // 提示条与范围条依次嵌在安全区顶缘与结果列表之间：展开时下推列表，默认均零占位
         let bannerTopConstraint = controller.view.constraints.first {
             $0.firstItem as? NSView === controller.volumeBannerContainer && $0.firstAttribute == .top
         }
         XCTAssertTrue(bannerTopConstraint?.secondItem is NSLayoutGuide)
+        let scopeTop = controller.view.constraints.first {
+            $0.firstItem as? NSView === controller.scopeBarView && $0.firstAttribute == .top
+        }
+        XCTAssertTrue(scopeTop?.secondItem as? NSView === controller.volumeBannerContainer)
+        XCTAssertEqual(scopeTop?.secondAttribute, .bottom)
+        XCTAssertEqual(controller.scopeBarHeightConstraint?.constant, 0)
+        XCTAssertFalse(controller.scopeBarView.isScopeVisible)
         let tableTop = controller.view.constraints.first {
             $0.firstItem as? NSScrollView === controller.tableScrollView && $0.firstAttribute == .top
         }
-        XCTAssertTrue(tableTop?.secondItem as? NSView === controller.volumeBannerContainer)
+        XCTAssertTrue(tableTop?.secondItem as? NSView === controller.scopeBarView)
         XCTAssertEqual(tableTop?.secondAttribute, .bottom)
         XCTAssertEqual(controller.volumeBannerHeightConstraint?.constant, 0)
         XCTAssertTrue(controller.volumeBannerContainer.isHidden)
@@ -295,7 +303,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(NSPasteboard.general.string(forType: .string), "alpha.rs")
 
         let menu = try XCTUnwrap(controller.tableView.menu)
-        XCTAssertEqual(menu.items.count, 17)
+        XCTAssertEqual(menu.items.count, 18)
         XCTAssertEqual(menu.items[0].action, #selector(controller.openSelected))
         XCTAssertTrue(menu.items[1].hasSubmenu)
         XCTAssertNotNil(menu.items[1].submenu?.delegate)
@@ -304,25 +312,26 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertTrue(menu.items[2].keyEquivalentModifierMask.isEmpty)
         XCTAssertEqual(menu.items[3].action, #selector(controller.revealSelected))
         XCTAssertEqual(menu.items[4].action, #selector(controller.filterByDirectorySelected))
-        XCTAssertEqual(menu.items[5].action, #selector(controller.openInTerminalSelected))
-        XCTAssertEqual(menu.items[6].action, #selector(controller.showInfoSelected))
-        XCTAssertEqual(menu.items[6].keyEquivalent, "i")
-        XCTAssertTrue(menu.items[7].isSeparatorItem)
-        XCTAssertEqual(menu.items[8].action, #selector(controller.copyFile))
-        XCTAssertEqual(menu.items[8].keyEquivalent, "c")
-        XCTAssertEqual(menu.items[9].action, #selector(controller.copyPath))
-        XCTAssertEqual(menu.items[10].action, #selector(controller.copyName))
-        XCTAssertTrue(menu.items[11].isSeparatorItem)
-        XCTAssertEqual(menu.items[12].action, #selector(controller.excludeDirectorySelected))
-        XCTAssertEqual(menu.items[13].action, #selector(controller.findLargeFilesInDirectorySelected))
-        XCTAssertTrue(menu.items[14].isSeparatorItem)
-        XCTAssertEqual(menu.items[15].action, #selector(controller.moveToTrashSelected))
-        XCTAssertEqual(menu.items[15].keyEquivalent, String(format: "%c", NSDeleteCharacter))
-        XCTAssertEqual(menu.items[15].keyEquivalentModifierMask, [.command])
-        XCTAssertEqual(menu.items[16].action, #selector(controller.deleteImmediatelySelected))
+        XCTAssertEqual(menu.items[5].action, #selector(controller.focusDirectorySelected))
+        XCTAssertEqual(menu.items[6].action, #selector(controller.openInTerminalSelected))
+        XCTAssertEqual(menu.items[7].action, #selector(controller.showInfoSelected))
+        XCTAssertEqual(menu.items[7].keyEquivalent, "i")
+        XCTAssertTrue(menu.items[8].isSeparatorItem)
+        XCTAssertEqual(menu.items[9].action, #selector(controller.copyFile))
+        XCTAssertEqual(menu.items[9].keyEquivalent, "c")
+        XCTAssertEqual(menu.items[10].action, #selector(controller.copyPath))
+        XCTAssertEqual(menu.items[11].action, #selector(controller.copyName))
+        XCTAssertTrue(menu.items[12].isSeparatorItem)
+        XCTAssertEqual(menu.items[13].action, #selector(controller.excludeDirectorySelected))
+        XCTAssertEqual(menu.items[14].action, #selector(controller.findLargeFilesInDirectorySelected))
+        XCTAssertTrue(menu.items[15].isSeparatorItem)
+        XCTAssertEqual(menu.items[16].action, #selector(controller.moveToTrashSelected))
         XCTAssertEqual(menu.items[16].keyEquivalent, String(format: "%c", NSDeleteCharacter))
-        XCTAssertEqual(menu.items[16].keyEquivalentModifierMask, [.command, .option])
-        XCTAssertFalse(menu.items[16].isAlternate)
+        XCTAssertEqual(menu.items[16].keyEquivalentModifierMask, [.command])
+        XCTAssertEqual(menu.items[17].action, #selector(controller.deleteImmediatelySelected))
+        XCTAssertEqual(menu.items[17].keyEquivalent, String(format: "%c", NSDeleteCharacter))
+        XCTAssertEqual(menu.items[17].keyEquivalentModifierMask, [.command, .option])
+        XCTAssertFalse(menu.items[17].isAlternate)
         XCTAssertTrue(menu.allowsContextMenuPlugIns)
 
         for item in menu.items where !item.isSeparatorItem && !item.hasSubmenu {
@@ -2004,16 +2013,18 @@ final class SearchResultsViewControllerTests: XCTestCase {
             [.online(entryCount: 12), .offline(entryCount: 420), .unindexed]
         )
 
-        // 4. 点击已索引卷触发限定卷搜索，点击未索引卷触发管理索引设置
-        var scopedPaths: [String] = []
+        // 4. 点击已索引卷触发限定卷搜索（携带稳定 volumeId），点击未索引卷触发管理索引设置
+        var scopedItems: [IdleVolumeChipItem] = []
         var manageCalls = 0
-        controller.onSelectVolumeScope = { scopedPaths.append($0) }
+        controller.onSelectVolumeScope = { scopedItems.append($0) }
         controller.onManageIndexRules = { manageCalls += 1 }
 
         controller.idleVolumeChips[0].simulateClick()
         controller.idleVolumeChips[1].simulateClick()
         controller.idleVolumeChips[2].simulateClick()
-        XCTAssertEqual(scopedPaths, ["/Volumes/LokiiMockSSD", "/Volumes/BackupHDD"])
+        XCTAssertEqual(scopedItems.map(\.targetPath), ["/Volumes/LokiiMockSSD", "/Volumes/BackupHDD"])
+        XCTAssertEqual(scopedItems.map(\.volumeId), ["ssd-1", "hdd-1"])
+        XCTAssertNil(controller.idleVolumeChips[2].item.volumeId)
         XCTAssertEqual(manageCalls, 1)
 
         // 5. 切回无结果态时自动隐藏首页「外置卷」分区
@@ -2202,5 +2213,300 @@ final class SearchResultsViewControllerTests: XCTestCase {
         XCTAssertEqual(vc.tableView.selectedRow, 0)
         XCTAssertEqual(vc.selectedResult, first)
         XCTAssertEqual(delegate.selectedResult, first)
+    }
+
+    @MainActor
+    func testSearchScopeBarBreadcrumbExpandSubtreeAndClear() throws {
+        let controller = SearchResultsViewController()
+        _ = controller.view
+        let bar = controller.scopeBarView
+
+        XCTAssertFalse(bar.isScopeVisible)
+        XCTAssertEqual(controller.scopeBarHeightConstraint?.constant, 0)
+        XCTAssertTrue(bar.isHidden)
+
+        // 活跃卷范围 + 离线缓存标记展开 28 pt
+        let volumeScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: nil,
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: nil
+        )
+        controller.updateScopeBar(scope: volumeScope, isOffline: true, canExpandSubtree: false)
+        XCTAssertTrue(bar.isScopeVisible)
+        XCTAssertEqual(controller.scopeBarHeightConstraint?.constant, SearchScopeBarView.barHeight)
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertFalse(bar.offlineBadgeContainer.isHidden)
+        XCTAssertTrue(bar.expandSubtreeButton.isHidden)
+        XCTAssertEqual(bar.segmentButtons.map(\.target), [.locationRoot])
+        XCTAssertEqual(bar.segmentButtons.first?.button.title, "Home2")
+
+        // 聚焦目录 + 更深子目录 + 可展开子目录按钮
+        let nestedScope = SearchScope(
+            location: .volume(volumeId: "vol-home2"),
+            directoryPath: "/Volumes/Home2/video/archive",
+            locationDisplayName: "Home2",
+            focusedDirectoryRoot: "/Volumes/Home2/video"
+        )
+        controller.updateScopeBar(scope: nestedScope, isOffline: false, canExpandSubtree: true)
+        XCTAssertTrue(bar.offlineBadgeContainer.isHidden)
+        XCTAssertFalse(bar.expandSubtreeButton.isHidden)
+        XCTAssertEqual(bar.expandSubtreeButton.title, L("search.scopeBar.expandSubtree"))
+        XCTAssertEqual(bar.segmentButtons.map(\.target), [.locationRoot, .focusedRoot])
+        XCTAssertEqual(bar.segmentButtons.map(\.button.title), ["Home2", "video"])
+        XCTAssertEqual(bar.trailingSegmentLabel?.stringValue, "archive")
+
+        var selectedTargets: [SearchScopeBarView.ClickTarget] = []
+        var expandCount = 0
+        var convertCount = 0
+        var clearCount = 0
+        bar.onSelectSegment = { selectedTargets.append($0) }
+        bar.onExpandSubtree = { expandCount += 1 }
+        bar.onConvertToQuery = { convertCount += 1 }
+        bar.onClearScope = { clearCount += 1 }
+
+        for entry in bar.segmentButtons {
+            entry.button.sendAction(entry.button.action, to: entry.button.target)
+        }
+        XCTAssertEqual(selectedTargets, [.locationRoot, .focusedRoot])
+
+        bar.expandSubtreeButton.sendAction(bar.expandSubtreeButton.action, to: bar.expandSubtreeButton.target)
+        XCTAssertEqual(expandCount, 1)
+
+        bar.convertToQueryButton.sendAction(bar.convertToQueryButton.action, to: bar.convertToQueryButton.target)
+        XCTAssertEqual(convertCount, 1)
+
+        bar.clearButton.sendAction(bar.clearButton.action, to: bar.clearButton.target)
+        XCTAssertEqual(clearCount, 1)
+
+        // 切回无约束范围后收起至 0 高度
+        controller.updateScopeBar(scope: .all, isOffline: false, canExpandSubtree: false)
+        XCTAssertFalse(bar.isScopeVisible)
+        XCTAssertEqual(controller.scopeBarHeightConstraint?.constant, 0)
+        XCTAssertTrue(bar.isHidden)
+    }
+
+    @MainActor
+    func testLoadMorePreservesSelectionScrollAndClientSort() throws {
+        let controller = SearchResultsViewController()
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 320))
+        controller.view.frame = host.bounds
+        host.addSubview(controller.view)
+        controller.view.autoresizingMask = [.width, .height]
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(controller.bottomBar.subviews.contains(controller.loadMoreButton))
+
+        func makeBatch(count: Int) -> [FfiSearchResult] {
+            var items: [FfiSearchResult] = []
+            items.reserveCapacity(count)
+            for idx in (0..<count).reversed() {
+                let name = String(format: "file_%03d.txt", idx)
+                let path = String(format: "/tmp/batch/file_%03d.txt", idx)
+                items.append(TestFixture.searchResult(
+                    name: name,
+                    path: path,
+                    extension: "txt",
+                    size: UInt64(idx + 1) * 100,
+                    modified: UInt64(1_000 + idx)
+                ))
+            }
+            return items
+        }
+
+        // 初始 60 条结果并启用名称升序客户端排序
+        let initialItems = makeBatch(count: 60)
+        controller.displayResults(initialItems, preserveSelection: false)
+        let nameDescriptor = NSSortDescriptor(
+            key: "name",
+            ascending: true,
+            selector: #selector(NSString.localizedStandardCompare(_:))
+        )
+        controller.tableView.sortDescriptors = [nameDescriptor]
+        let expectedSelectedItem = controller.results[25]
+        controller.tableView.selectRowIndexes(IndexSet(integer: 25), byExtendingSelection: false)
+
+        // 滚动至中部位置
+        controller.tableView.tile()
+        let clipView = controller.tableScrollView.contentView
+        let targetScrollY: CGFloat = 360
+        clipView.setBoundsOrigin(NSPoint(x: 0, y: targetScrollY))
+        controller.tableScrollView.reflectScrolledClipView(clipView)
+        let scrollBefore = clipView.bounds.origin.y
+        XCTAssertGreaterThan(scrollBefore, 0)
+
+        // 追加至 120 条（故意打乱顺序）并要求保留选区、滚动位置与客户端排序
+        let expandedItems = makeBatch(count: 120)
+        controller.displayResults(
+            expandedItems,
+            preserveSelection: true,
+            preserveScrollOrigin: true
+        )
+
+        XCTAssertEqual(controller.results.count, 120)
+        XCTAssertEqual(controller.results.first?.name, "file_000.txt")
+        XCTAssertEqual(controller.results.last?.name, "file_119.txt")
+        XCTAssertEqual(controller.selectedResult?.path, expectedSelectedItem.path)
+        XCTAssertEqual(controller.tableScrollView.contentView.bounds.origin.y, scrollBefore, accuracy: 1.0)
+
+        // 加载更多胶囊状态切换：可点击 -> 加载中禁用 -> 已达上限禁用 -> 无更多时隐藏
+        var loadMoreClicks = 0
+        controller.onRequestLoadMore = { loadMoreClicks += 1 }
+
+        controller.updateLoadMoreState(hasMore: true, nextStepDelta: 1_000, cap: 10_000, isLoading: false)
+        XCTAssertFalse(controller.loadMoreButton.isHidden)
+        XCTAssertTrue(controller.loadMoreButton.isEnabled)
+        XCTAssertEqual(controller.loadMoreButton.title, L("search.loadMore.title"))
+        controller.loadMoreButton.sendAction(controller.loadMoreButton.action, to: controller.loadMoreButton.target)
+        XCTAssertEqual(loadMoreClicks, 1)
+
+        controller.updateLoadMoreState(hasMore: true, nextStepDelta: 1_000, cap: 10_000, isLoading: true)
+        XCTAssertFalse(controller.loadMoreButton.isHidden)
+        XCTAssertFalse(controller.loadMoreButton.isEnabled)
+        XCTAssertEqual(controller.loadMoreButton.title, L("search.loadMore.title"))
+
+        controller.updateLoadMoreState(hasMore: true, nextStepDelta: nil, cap: 10_000, isLoading: false)
+        XCTAssertFalse(controller.loadMoreButton.isHidden)
+        XCTAssertFalse(controller.loadMoreButton.isEnabled)
+        XCTAssertEqual(controller.loadMoreButton.title, L("search.loadMore.capReached"))
+
+        // 临时状态栏反馈期间隐藏/淡出加载更多按钮，恢复后重新呈现
+        controller.updateLoadMoreState(hasMore: true, nextStepDelta: 2_000, cap: 10_000, isLoading: false)
+        controller.showBlockedActionFeedback("offline")
+        XCTAssertTrue(controller.loadMoreButton.isHidden || controller.loadMoreButton.alphaValue == 0)
+        controller.cancelTemporaryStatus()
+        XCTAssertFalse(controller.loadMoreButton.isHidden)
+        XCTAssertEqual(controller.loadMoreButton.alphaValue, 1.0)
+
+        controller.updateLoadMoreState(hasMore: false, nextStepDelta: nil, cap: 10_000, isLoading: false)
+        XCTAssertTrue(controller.loadMoreButton.isHidden)
+        XCTAssertEqual(controller.loadMoreWidthConstraint?.constant, 0)
+    }
+
+    @MainActor
+    func testScopedReadyAndScopedZeroMatchRecoveryShowsAllLocationsButton() throws {
+        let controller = SearchResultsViewController()
+        _ = controller.view
+
+        // 保持空态辅助判定函数契约
+        XCTAssertTrue(SearchResultsViewController.shouldShowScopedReadyState(
+            hideWhenEmpty: true,
+            query: "  ",
+            isFilterUnconstrained: true,
+            hasActiveDirectory: false,
+            isBrowsingScopedRecent: false,
+            isIndexingIdle: true
+        ))
+        XCTAssertFalse(SearchResultsViewController.shouldShowScopedReadyState(
+            hideWhenEmpty: true,
+            query: "",
+            isFilterUnconstrained: true,
+            hasActiveDirectory: false,
+            isBrowsingScopedRecent: true,
+            isIndexingIdle: true
+        ))
+
+        controller.displayResults([], preserveSelection: false)
+        controller.updateTrackedVolumeStatuses([
+            TestFixture.volumeStatus(
+                volumeId: "vol-home2",
+                configuredPath: "/Volumes/Home2",
+                activePath: nil,
+                displayName: "Home2",
+                kind: "network",
+                state: .offline,
+                entryCount: 65_238
+            )
+        ])
+        controller.emptyState = .scopedReady(scopeName: "Home2", entryCount: 65_238, isOffline: true)
+
+        XCTAssertEqual(
+            controller.emptyTitleLabel.stringValue,
+            String(format: L("search.empty.scopedReady.title"), "Home2")
+        )
+        let formattedCount = NumberFormatter.localizedString(from: NSNumber(value: 65_238), number: .decimal)
+        XCTAssertEqual(
+            controller.emptySubtitleLabel.stringValue,
+            String(format: L("search.empty.scopedReady.subtitleOffline"), formattedCount)
+        )
+        XCTAssertFalse(controller.emptyScopedButtonsRow.isHidden)
+        XCTAssertTrue(controller.emptyVolumesSection.isHidden)
+        XCTAssertTrue(controller.emptyNoMatchScopeRow.isHidden)
+        XCTAssertTrue(controller.emptyNoMatchActionsGrid.isHidden)
+        XCTAssertFalse(controller.emptySyntaxSection.isHidden)
+        // emptyManageRulesButton 仍须为 emptyStateContainer 的首个直接 NSButton 子项
+        XCTAssertTrue(
+            controller.emptyStateContainer.arrangedSubviews.compactMap { $0 as? NSButton }.first
+                === controller.emptyManageRulesButton
+        )
+
+        var browseCount = 0
+        var switchAllCount = 0
+        controller.onBrowseScopedRecent = { browseCount += 1 }
+        controller.onSwitchToAllLocations = { switchAllCount += 1 }
+
+        controller.emptyScopedBrowseRecentButton.sendAction(
+            controller.emptyScopedBrowseRecentButton.action,
+            to: controller.emptyScopedBrowseRecentButton.target
+        )
+        controller.emptyScopedAllLocationsButton.sendAction(
+            controller.emptyScopedAllLocationsButton.action,
+            to: controller.emptyScopedAllLocationsButton.target
+        )
+        XCTAssertEqual(browseCount, 1)
+        XCTAssertEqual(switchAllCount, 1)
+
+        // 受限作用域零命中（含行内 in: 交集）展示「在全部位置中搜索」主按钮
+        controller.updateEmptyContext(query: "report", isFuzzyActive: false, isMatchPathActive: false)
+        controller.updateEmptyScopeContext(scopeName: "Home1", hasInlineScope: true)
+        controller.emptyState = .noMatches
+
+        XCTAssertTrue(controller.emptyScopedButtonsRow.isHidden)
+        XCTAssertFalse(controller.emptyNoMatchScopeRow.isHidden)
+        XCTAssertFalse(controller.emptyNoMatchActionsGrid.isHidden)
+        XCTAssertEqual(
+            controller.emptySubtitleLabel.stringValue,
+            String(format: L("search.empty.subtitleWithScopeAndInlineIn"), "report", "Home1")
+        )
+        XCTAssertEqual(controller.emptyNoMatchAllLocationsButton.title, L("search.empty.searchAllLocations"))
+
+        controller.emptyNoMatchAllLocationsButton.sendAction(
+            controller.emptyNoMatchAllLocationsButton.action,
+            to: controller.emptyNoMatchAllLocationsButton.target
+        )
+        XCTAssertEqual(switchAllCount, 2)
+
+        // 清除范围上下文后恢复常规无结果文案并隐藏恢复按钮行
+        controller.updateEmptyScopeContext(scopeName: nil, hasInlineScope: false)
+        XCTAssertTrue(controller.emptyNoMatchScopeRow.isHidden)
+        XCTAssertEqual(
+            controller.emptySubtitleLabel.stringValue,
+            String(format: L("search.empty.subtitleWithQuery"), "report")
+        )
+    }
+
+    @MainActor
+    func testFocusDirectoryContextMenuTriggersDelegateAndClosure() throws {
+        let controller = SearchResultsViewController()
+        _ = controller.view
+        let delegate = MockDelegate()
+        controller.delegate = delegate
+
+        let fileItem = TestFixture.searchResult(name: "notes.md", path: "/Volumes/Home2/docs/notes.md")
+        controller.displayResults([fileItem], preserveSelection: false)
+        controller.selectFirstRow()
+
+        var focusedViaClosure: [String] = []
+        controller.onFocusDirectory = { focusedViaClosure.append($0) }
+        controller.focusDirectorySelected()
+        XCTAssertEqual(focusedViaClosure, ["/Volumes/Home2/docs"])
+
+        // 验证面包屑右键菜单包含聚焦此目录项
+        let url = URL(fileURLWithPath: "/Volumes/Home2/docs")
+        let breadcrumbMenu = try XCTUnwrap(controller.breadcrumbPathControl(controller.pathBar, menuFor: url))
+        let focusItem = try XCTUnwrap(breadcrumbMenu.items.first { $0.title == L("search.ctx.focusDirectory") })
+        XCTAssertTrue(controller.validateMenuItem(focusItem))
+        _ = controller.perform(focusItem.action, with: focusItem)
+        XCTAssertEqual(focusedViaClosure, ["/Volumes/Home2/docs", "/Volumes/Home2/docs"])
     }
 }
