@@ -143,7 +143,7 @@ mod macos_cf {
 
     impl OwnedCfRef {
         unsafe fn from_owned(ptr: cf::CFRef) -> Option<Self> {
-            (!ptr.is_null()).then_some(Self(ptr))
+            (!ptr.is_null()).then(|| Self(ptr))
         }
 
         fn as_ptr(&self) -> cf::CFRef {
@@ -648,6 +648,24 @@ impl LocalizedNameResolver for SystemLocalizedNameResolver {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn skips_malformed_strings_and_keeps_valid_bundle_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Example.app");
+        let localized = app.join("Contents/Resources/zh_CN.lproj");
+        fs::create_dir_all(&localized).unwrap();
+        fs::write(localized.join("InfoPlist.strings"), b"{ CFBundleName = ").unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            r#"{ CFBundleDisplayName = "示例应用"; }"#,
+        )
+        .unwrap();
+
+        let names = extract_app_localized_names(&app, "Example.app");
+        assert!(names.aliases.iter().any(|name| name == "示例应用"));
+    }
 
     #[test]
     fn extracts_openstep_strings_and_info_plist_aliases() {
