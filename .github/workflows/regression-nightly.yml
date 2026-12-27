@@ -13,56 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: select modern Xcode
-        run: |
-          XCODE_PATH=$(find /Applications -maxdepth 1 -name "Xcode_2*.app" | sort -V | tail -n 1)
-          if [ -z "$XCODE_PATH" ]; then
-            XCODE_PATH=$(find /Applications -maxdepth 1 -name "Xcode_16*.app" | sort -V | tail -n 1)
-          fi
-          if [ -z "$XCODE_PATH" ] && [ -d "/Applications/Xcode.app" ]; then
-            XCODE_PATH="/Applications/Xcode.app"
-          fi
-          if [ -n "$XCODE_PATH" ]; then
-            sudo xcode-select -s "$XCODE_PATH"
-            echo "DEVELOPER_DIR=$XCODE_PATH/Contents/Developer" >> $GITHUB_ENV
-          fi
-          xcodebuild -version
-          swift --version
-
-      - name: setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-macos-env
         with:
-          targets: aarch64-apple-darwin
-
-      - name: rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: spm cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            Lokii/.build/artifacts
-            Lokii/.build/checkouts
-            Lokii/.build/repositories
-          key: ${{ runner.os }}-arm64-spm-${{ hashFiles('Lokii/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-arm64-spm-
-
-      - name: resolve swift packages with retry
-        run: |
-          cd Lokii
-          for i in 1 2 3 4 5; do
-            echo "Resolving Swift package dependencies (attempt $i)..."
-            if swift package resolve; then
-              echo "Swift packages resolved successfully."
-              exit 0
-            fi
-            echo "Package resolution failed with exit code $?, retrying in 5 seconds..."
-            sleep 5
-          done
-          echo "Failed to resolve Swift packages after 5 attempts."
-          exit 1
+          rust-targets: aarch64-apple-darwin
 
       - name: check and test
         run: |

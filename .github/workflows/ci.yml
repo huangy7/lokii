@@ -9,6 +9,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   macos:
     name: macOS arm64 + x86_64（检查/测试 + 构建）
@@ -16,64 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # 优先匹配最新的现代 Xcode 工具链（支持 Xcode 26+，最低满足 Swift 6）
-      - name: select modern Xcode
-        run: |
-          XCODE_PATH=$(find /Applications -maxdepth 1 -name "Xcode_2*.app" | sort -V | tail -n 1)
-          if [ -z "$XCODE_PATH" ]; then
-            XCODE_PATH=$(find /Applications -maxdepth 1 -name "Xcode_16*.app" | sort -V | tail -n 1)
-          fi
-          if [ -z "$XCODE_PATH" ] && [ -d "/Applications/Xcode.app" ]; then
-            XCODE_PATH="/Applications/Xcode.app"
-          fi
-          if [ -n "$XCODE_PATH" ]; then
-            echo "Selecting $XCODE_PATH"
-            sudo xcode-select -s "$XCODE_PATH"
-            echo "DEVELOPER_DIR=$XCODE_PATH/Contents/Developer" >> $GITHUB_ENV
-          fi
-          xcodebuild -version
-          swift --version
-
-      - name: setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-macos-env
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: rust cache
-        uses: Swatinem/rust-cache@v2
-
-      # 确保 macOS runner 具备 Rosetta 2 转译支持（用于 x86_64 单元测试执行）
-      - name: setup rosetta (x86_64)
-        run: sudo softwareupdate --install-rosetta --agree-to-license || true
-
-      # 缓存 Swift Package Manager 依赖库与二进制产物（如 Sparkle.xcframework），避免网络抖动
-      - name: spm cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            Lokii/.build/artifacts
-            Lokii/.build/checkouts
-            Lokii/.build/repositories
-          key: ${{ runner.os }}-spm-${{ hashFiles('Lokii/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-spm-
-
-      # 预解析 Swift 依赖并加入 5 次重试机制，免疫 GitHub Release 静态资产 CDN 偶发 504 网关超时
-      - name: resolve swift packages with retry
-        run: |
-          cd Lokii
-          for i in 1 2 3 4 5; do
-            echo "Resolving Swift package dependencies (attempt $i)..."
-            if swift package resolve; then
-              echo "Swift packages resolved successfully."
-              exit 0
-            fi
-            echo "Package resolution failed with exit code $?, retrying in 5 seconds..."
-            sleep 5
-          done
-          echo "Failed to resolve Swift packages after 5 attempts."
-          exit 1
+          rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+          install-rosetta: 'true'
 
       # 安装 create-dmg 以生成原生拖拽布局的 DMG（仅手动触发打包时执行）
       - name: install create-dmg

@@ -4,42 +4,59 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: '要发布的版本标签（例如 v0.2.6）'
+        required: true
+        type: string
 
 concurrency:
   group: lokii-release-updates
   cancel-in-progress: false
 
 jobs:
-  # 版本一致性校验与草稿预建统一收在 prepare 任务中。
-  # 避免多矩阵腿并发创建 draft 产生竞态与权限问题，同时在编译前阻断 tag 与 VERSION 不一致的发布。
+  # 版本解析、一致性校验与 Draft Release 预建下沉至 ubuntu-latest，避免在准备阶段抢占 macOS runner。
   prepare:
     name: 准备发布（版本校验与草稿创建）
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
+      - name: resolve target tag
+        id: resolve
+        shell: bash
+        env:
+          RAW_TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "[FAIL] tag '${RAW_TAG}' 格式非法，应为 vMAJOR.MINOR.PATCH（例如 v0.2.6）" >&2
+            exit 1
+          fi
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${RAW_TAG#v}" >> "$GITHUB_OUTPUT"
+
       # 不可启用 fetch-tags: true：actions/checkout 会将 commit SHA 写入 refs/tags/<tag>，
       # 与附注标签自动跟随写入同一 ref 冲突；附注标签对象由下方显式 git fetch 精准拉取。
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
 
       - name: verify tag matches crate version
         shell: bash
+        env:
+          TARGET_TAG: ${{ steps.resolve.outputs.tag }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.version }}
         run: |
-          case "${GITHUB_REF_NAME}" in
-            v*) ;;
-            *)
-              echo "[FAIL] tag '${GITHUB_REF_NAME}' 不以 v 开头，无法解析出发布版本号"
-              echo "       约定的发布 tag 形如 v0.1.0；请改用带 v 前缀的 tag 重新发布。"
-              exit 1
-              ;;
-          esac
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
           PKG_VERSION="$(grep -m1 '^version = ' lokii-core/Cargo.toml | cut -d '"' -f2)"
-          if [ "${TAG_VERSION}" != "${PKG_VERSION}" ]; then
-            echo "[FAIL] tag 版本与 lokii-core/Cargo.toml 版本不一致"
-            echo "       tag:                   ${GITHUB_REF_NAME} -> ${TAG_VERSION}"
-            echo "       lokii-core/Cargo.toml: ${PKG_VERSION}"
-            echo "       请将 lokii-core/Cargo.toml 的 version 更新为 ${TAG_VERSION} 后重新打 tag。"
+          if [ "${TARGET_VERSION}" != "${PKG_VERSION}" ]; then
+            echo "[FAIL] tag 版本与 lokii-core/Cargo.toml 版本不一致" >&2
+            echo "       tag:                   ${TARGET_TAG} -> ${TARGET_VERSION}" >&2
+            echo "       lokii-core/Cargo.toml: ${PKG_VERSION}" >&2
+            echo "       请将 lokii-core/Cargo.toml 的 version 更新为 ${TARGET_VERSION} 后重新打 tag。" >&2
             exit 1
           fi
           echo "[INFO] tag 与 lokii-core/Cargo.toml 版本一致：${PKG_VERSION}"
@@ -48,117 +65,75 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.resolve.outputs.tag }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "[INFO] draft release $GITHUB_REF_NAME 已存在，复用"
+          if gh release view "$TARGET_TAG" >/dev/null 2>&1; then
+            echo "[INFO] draft release $TARGET_TAG 已存在，复用"
             exit 0
           fi
           # actions/checkout 默认按 commit SHA 写入轻量本地 ref，需强制拉取远端 tag 对象以还原附注说明
-          git fetch --no-tags --force --depth=1 origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-          TAG_OBJECT_TYPE="$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || echo unknown)"
-          echo "[INFO] tag ${GITHUB_REF_NAME} 对象类型：${TAG_OBJECT_TYPE}"
+          git fetch --no-tags --force --depth=1 origin "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}"
+          TAG_OBJECT_TYPE="$(git cat-file -t "refs/tags/${TARGET_TAG}" 2>/dev/null || echo unknown)"
+          echo "[INFO] tag ${TARGET_TAG} 对象类型：${TAG_OBJECT_TYPE}"
 
-          # 附注标签优先直接提取更新说明；轻量标签直接走 --generate-notes，避免把发版 commit 文案写入更新日志
+          # 附注标签优先直接提取更新说明；轻量标签走 --generate-notes，避免把发版 commit 文案写入更新日志
           if [ "${TAG_OBJECT_TYPE}" = "tag" ]; then
-            gh release create "$GITHUB_REF_NAME" \
+            gh release create "$TARGET_TAG" \
               --draft \
-              --title "Lokii $GITHUB_REF_NAME" \
+              --title "Lokii $TARGET_TAG" \
               --notes-from-tag \
-            || gh release create "$GITHUB_REF_NAME" \
+            || gh release create "$TARGET_TAG" \
               --draft \
-              --title "Lokii $GITHUB_REF_NAME" \
+              --title "Lokii $TARGET_TAG" \
               --generate-notes \
-            || gh release create "$GITHUB_REF_NAME" \
+            || gh release create "$TARGET_TAG" \
               --draft \
-              --title "Lokii $GITHUB_REF_NAME" \
+              --title "Lokii $TARGET_TAG" \
               --notes "See the assets to download this version and install." \
-            || gh release view "$GITHUB_REF_NAME" >/dev/null
+            || gh release view "$TARGET_TAG" >/dev/null
           else
-            gh release create "$GITHUB_REF_NAME" \
+            gh release create "$TARGET_TAG" \
               --draft \
-              --title "Lokii $GITHUB_REF_NAME" \
+              --title "Lokii $TARGET_TAG" \
               --generate-notes \
-            || gh release create "$GITHUB_REF_NAME" \
+            || gh release create "$TARGET_TAG" \
               --draft \
-              --title "Lokii $GITHUB_REF_NAME" \
+              --title "Lokii $TARGET_TAG" \
               --notes "See the assets to download this version and install." \
-            || gh release view "$GITHUB_REF_NAME" >/dev/null
+            || gh release view "$TARGET_TAG" >/dev/null
           fi
 
-  release:
-    name: 构建发布包（macOS ${{ matrix.arch }}）
+  # 全流程唯一占用 macos-26 runner 的任务：单机串行完成双架构打包与本地 Sparkle 更新清单签名，
+  # 避免多矩阵并行或拆分成多阶段 macOS 任务引发排队容量超时，同时复用 Rust 与 SwiftPM 缓存。
+  build-and-sign:
+    name: 构建与签名发布包（macOS arm64 + x86_64）
     needs: prepare
     runs-on: macos-26
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: 'arm64'
-            target: 'aarch64-apple-darwin'
-          - arch: 'x86_64'
-            target: 'x86_64-apple-darwin'
     steps:
       - uses: actions/checkout@v5
-
-      # 优先匹配最新的现代 Xcode 工具链（支持 Xcode 26+，最低满足 Swift 6）
-      - name: select modern Xcode
-        run: |
-          XCODE_PATH=$(find /Applications -maxdepth 1 -name "Xcode_2*.app" | sort -V | tail -n 1)
-          if [ -z "$XCODE_PATH" ]; then
-            XCODE_PATH=$(find /Applications -maxdepth 1 -name "Xcode_16*.app" | sort -V | tail -n 1)
-          fi
-          if [ -z "$XCODE_PATH" ] && [ -d "/Applications/Xcode.app" ]; then
-            XCODE_PATH="/Applications/Xcode.app"
-          fi
-          if [ -n "$XCODE_PATH" ]; then
-            echo "Selecting $XCODE_PATH"
-            sudo xcode-select -s "$XCODE_PATH"
-            echo "DEVELOPER_DIR=$XCODE_PATH/Contents/Developer" >> $GITHUB_ENV
-          fi
-          xcodebuild -version
-          swift --version
-
-      - name: setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          ref: ${{ needs.prepare.outputs.tag }}
 
-      - name: rust cache
-        uses: Swatinem/rust-cache@v2
-
-      # 缓存 Swift Package Manager 依赖库与二进制产物（如 Sparkle.xcframework），避免网络抖动
-      - name: spm cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            Lokii/.build/artifacts
-            Lokii/.build/checkouts
-            Lokii/.build/repositories
-          key: ${{ runner.os }}-${{ matrix.arch }}-spm-${{ hashFiles('Lokii/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.arch }}-spm-
-
-      # 预解析 Swift 依赖并加入 5 次重试机制，免疫 GitHub Release 静态资产 CDN 偶发 504 网关超时
-      - name: resolve swift packages with retry
+      # 通过 workflow_dispatch 重发历史 tag 时，旧提交可能尚未包含复合 Action 定义，按当前工作流提交补齐
+      - name: sync workflow action for historical tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
         run: |
-          cd Lokii
-          for i in 1 2 3 4 5; do
-            echo "Resolving Swift package dependencies (attempt $i)..."
-            if swift package resolve; then
-              echo "Swift packages resolved successfully."
-              exit 0
-            fi
-            echo "Package resolution failed with exit code $?, retrying in 5 seconds..."
-            sleep 5
-          done
-          echo "Failed to resolve Swift packages after 5 attempts."
-          exit 1
+          if [ ! -f ".github/actions/setup-macos-env/action.yml" ]; then
+            git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+            git checkout FETCH_HEAD -- .github/actions/setup-macos-env
+            git reset -q HEAD -- .github/actions/setup-macos-env
+          fi
+
+      - uses: ./.github/actions/setup-macos-env
+        with:
+          rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       # 优雅兼容开发者正式证书：若仓库配置了证书 Secret 则自动导入并激活签名钥匙串
       - name: setup apple certificate (optional)
+        shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -168,87 +143,37 @@ jobs:
             echo "[INFO] 未配置 APPLE_CERTIFICATE 密钥，跳过开发者证书导入并启用 Ad-hoc 签名。"
             exit 0
           fi
-          KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security default-keychain -s "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > $RUNNER_TEMP/certificate.p12
-          security import $RUNNER_TEMP/certificate.p12 -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
       # 安装 create-dmg 以生成原生拖拽布局的 DMG（若 brew 异常脚本自带 fallback 至 hdiutil）
       - name: install create-dmg
+        shell: bash
         run: brew install create-dmg || true
 
-      # 执行打包脚本产出固定资产名 Lokii-<arch>.dmg
-      - name: package app and dmg
+      # 单机串行打包双架构资产：分别产出 output/Lokii-<arch>.dmg 与 output/Lokii-<version>-<arch>.zip
+      - name: package arm64 and x86_64
+        shell: bash
         env:
           LOKII_SIGN_IDENTITY: ${{ secrets.LOKII_SIGN_IDENTITY }}
           LOKII_NOTARY_PROFILE: ${{ secrets.LOKII_NOTARY_PROFILE }}
         run: |
-          make package ARCH=${{ matrix.arch }}
+          make package ARCH=arm64
+          make package ARCH=x86_64
 
-      # 上传至工作流 Artifact，便于构建日志追踪与产物留存；启用 overwrite 以支持任务重跑
-      - name: upload workflow artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: Lokii-${{ matrix.arch }}
-          path: |
-            output/Lokii-*.dmg
-            output/Lokii-*.zip
-          if-no-files-found: error
-          overwrite: true
-
-      # 挂载产物至 GitHub Draft Release
-      - name: upload to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "$GITHUB_REF_NAME" output/Lokii-*.dmg output/Lokii-*.zip --clobber
-
-  update-feed:
-    name: 验证更新资产和清单
-    needs: release
-    runs-on: macos-26
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
-        with:
-          pattern: Lokii-*
-          merge-multiple: true
-          path: output
-      - name: spm cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            Lokii/.build/artifacts
-            Lokii/.build/checkouts
-            Lokii/.build/repositories
-          key: ${{ runner.os }}-arm64-spm-${{ hashFiles('Lokii/Package.resolved') }}
-          restore-keys: |
-            ${{ runner.os }}-arm64-spm-
-
-      - name: resolve update tools
-        run: |
-          cd Lokii
-          for i in 1 2 3 4 5; do
-            echo "Resolving update tools (attempt $i)..."
-            if swift package resolve; then
-              echo "Update tools resolved successfully."
-              exit 0
-            fi
-            echo "Package resolution failed with exit code $?, retrying in 5 seconds..."
-            sleep 5
-          done
-          echo "Failed to resolve update tools after 5 attempts."
-          exit 1
-      - name: create verified update feeds
+      # 就地签名并校验 Sparkle 更新清单，直接复用本地 ZIP 与已解析的 generate_appcast，免去二次排 macOS 机
+      - name: generate and verify update feeds
+        shell: bash
         env:
           LOKII_UPDATE_PRIVATE_KEY: ${{ secrets.LOKII_UPDATE_PRIVATE_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           set +x
@@ -257,55 +182,81 @@ jobs:
           KEY_FILE="$(mktemp)"
           trap 'rm -f "$KEY_FILE"' EXIT
           printf '%s' "$LOKII_UPDATE_PRIVATE_KEY" > "$KEY_FILE"
-          mkdir -p feeds/updates
+          mkdir -p output feeds/updates
           for ARCH in arm64 x86_64; do
             STATUS="$(curl --silent --show-error --output "feeds/updates/$ARCH.xml" --write-out '%{http_code}' "https://huangy7.github.io/lokii/updates/$ARCH.xml")"
             if [ "$STATUS" = 404 ]; then
-              rm "feeds/updates/$ARCH.xml"
+              rm -f "feeds/updates/$ARCH.xml"
             elif [ "$STATUS" != 200 ]; then
               exit 1
             fi
-            gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json body --jq .body > "output/Lokii-${GITHUB_REF_NAME#v}-$ARCH.md"
+            gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body > "output/Lokii-${TARGET_VERSION}-$ARCH.md"
           done
-          LOKII_UPDATE_PRIVATE_KEY_FILE="$KEY_FILE" bash scripts/publish-update-feed.sh "${GITHUB_REF_NAME#v}" output feeds/updates
-      - uses: actions/upload-artifact@v5
+          LOKII_UPDATE_PRIVATE_KEY_FILE="$KEY_FILE" bash scripts/publish-update-feed.sh "$TARGET_VERSION" output feeds/updates
+
+      - name: upload assets to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release upload "$TARGET_TAG" \
+            "output/Lokii-arm64.dmg" \
+            "output/Lokii-x86_64.dmg" \
+            "output/Lokii-${TARGET_VERSION}-arm64.zip" \
+            "output/Lokii-${TARGET_VERSION}-x86_64.zip" \
+            --clobber
+
+      - name: upload package artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: Lokii-packages
+          path: |
+            output/Lokii-*.dmg
+            output/Lokii-*.zip
+          if-no-files-found: error
+          overwrite: true
+
+      - name: upload verified update feeds
+        uses: actions/upload-artifact@v5
         with:
           name: verified-update-feeds
           path: feeds
           if-no-files-found: error
           overwrite: true
 
-  # 所有矩阵构建任务成功后，将 Draft Release 一键转为正式发布并标记为 Latest
+  # 构建与更新清单全部就绪后，在 ubuntu-latest 秒级将 Draft Release 转为正式发布并标记为 Latest
   publish:
     name: 正式发布 Release
-    needs: [release, update-feed]
-    runs-on: macos-26
+    needs: [prepare, build-and-sign]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-
       - name: publish draft release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          gh release edit "$GITHUB_REF_NAME" --draft=false --latest -R "$GITHUB_REPOSITORY"
+          gh release edit "$TARGET_TAG" --draft=false --latest -R "$GITHUB_REPOSITORY"
 
   # 发布后同步 cask 到 homebrew-tap。作为 reusable workflow 直接调用，
   # 不依赖 release: published 事件（GITHUB_TOKEN 触发的该事件不会启动新 run）。
   homebrew:
     name: 更新 Homebrew Cask
-    needs: publish
+    needs: [prepare, publish]
     uses: ./.github/workflows/update-homebrew.yml
     with:
-      tag_name: ${{ github.ref_name }}
+      tag_name: ${{ needs.prepare.outputs.tag }}
     secrets: inherit
 
+  # 公开链路验签与 GitHub Pages 部署全部运行在 ubuntu-latest，通过跨平台 Python 脚本校验公开下载包的 Ed25519 签名
   deploy-updates:
     name: 发布更新清单
-    needs: publish
-    runs-on: macos-26
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
     concurrency:
       group: lokii-update-feed
       cancel-in-progress: false
@@ -324,14 +275,24 @@ jobs:
           name: verified-update-feeds
           path: feeds
       - name: verify public downloads
+        shell: bash
+        env:
+          TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p downloaded
-          PUBLIC_KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' Lokii/Lokii/Info.plist)"
           for ARCH in arm64 x86_64; do
-            NAME="Lokii-${GITHUB_REF_NAME#v}-$ARCH.zip"
-            curl --fail --location --retry 3 "https://github.com/huangy7/lokii/releases/download/$GITHUB_REF_NAME/$NAME" --output "downloaded/$NAME"
-            swift scripts/verify-update-feed.swift "feeds/updates/$ARCH.xml" "downloaded/$NAME" "$PUBLIC_KEY" "${GITHUB_REF_NAME#v}" "$ARCH"
+            NAME="Lokii-${TARGET_VERSION}-${ARCH}.zip"
+            curl --fail --location --retry 3 \
+              "https://github.com/huangy7/lokii/releases/download/${TARGET_TAG}/${NAME}" \
+              --output "downloaded/${NAME}"
+            python3 scripts/verify-update-feed.py \
+              "feeds/updates/${ARCH}.xml" \
+              "downloaded/${NAME}" \
+              "Lokii/Lokii/Info.plist" \
+              "${TARGET_VERSION}" \
+              "${ARCH}"
           done
       - uses: actions/configure-pages@v5
       # 按运行重试次数隔离 Pages 产物名，避免重跑同一次 run 时出现多个同名 github-pages 产物导致部署失败
@@ -341,6 +302,7 @@ jobs:
           path: feeds
       # 缓冲并轮询确认产物元数据已同步可见，规避刚上传后立即部署命中 GitHub Artifacts API 最终一致性延迟
       - name: wait for pages artifact metadata
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_NAME: github-pages-attempt-${{ github.run_attempt }}
@@ -363,4 +325,3 @@ jobs:
         uses: actions/deploy-pages@v4
         with:
           artifact_name: github-pages-attempt-${{ github.run_attempt }}
-
