@@ -1194,4 +1194,51 @@ final class SplitViewControllerTests: XCTestCase {
         floatingEngine.setVolumeStatusesForTesting([volA], lifecycleChanged: true)
         XCTAssertEqual(floatingSearchCount, 1)
     }
+
+    func testTotalChangedDeduplicatesDefersWhileHiddenAndFlushesOnShow() {
+        _ = NSApplication.shared
+        let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { true }
+        let originalCoalesce = SearchWindow.totalChangedCoalesceInterval
+        SearchWindow.totalChangedCoalesceInterval = 0
+        defer {
+            SearchWindow.totalChangedCoalesceInterval = originalCoalesce
+            searchWindow.session.invalidate()
+        }
+
+        searchWindow.window?.orderOut(nil)
+        XCTAssertNotEqual(searchWindow.window?.isVisible, true)
+        let initialReloads = searchWindow.sidebarTreeViewController.outlineView.reloadDataCallCount
+        let initialStatus = searchWindow.statusText.string
+
+        // Sending repeated and changing totals while hidden must not reload the sidebar or reformat statusText.
+        for step in 0..<20 {
+            let total = UInt64(1_000 + (step / 2))
+            searchWindow.render(.totalChanged(total))
+        }
+        XCTAssertEqual(searchWindow.sidebarTreeViewController.outlineView.reloadDataCallCount, initialReloads)
+        XCTAssertEqual(searchWindow.statusText.string, initialStatus)
+
+        // Flushing pending updates applies the latest total once.
+        searchWindow.flushPendingTotalChangedIfNeeded()
+        XCTAssertEqual(searchWindow.statusText.string, String(format: L("search.indexedCount"), formatFileCount(1_009)))
+
+        // Sending the exact same total again is a no-op.
+        let reloadsAfterFlush = searchWindow.sidebarTreeViewController.outlineView.reloadDataCallCount
+        searchWindow.render(.totalChanged(1_009))
+        searchWindow.flushPendingTotalChangedIfNeeded()
+        XCTAssertEqual(searchWindow.sidebarTreeViewController.outlineView.reloadDataCallCount, reloadsAfterFlush)
+    }
+
+    @MainActor
+    func testMenuItemShortcutObserverDoesNotRetainMenuItem() {
+        weak var weakItem: NSMenuItem?
+        autoreleasepool {
+            let item = NSMenuItem(title: "Test", action: nil, keyEquivalent: "")
+            item.setShortcut(for: .toggleWindow)
+            weakItem = item
+            XCTAssertNotNil(weakItem)
+        }
+        XCTAssertNil(weakItem, "NSMenuItem shortcut observer must not retain the menu item")
+    }
 }

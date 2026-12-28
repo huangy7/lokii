@@ -16,32 +16,18 @@ final class FloatingSearchWindowController: NSWindowController {
     /// 悬浮搜索条主动收起前的钩子：用于及时撤销窗口保活状态。
     var onWillHide: (() -> Void)?
     var isDraggingOut: Bool = false
-    var isReconnectingOrConfirming: Bool = false
-    var volumeReconnectService: VolumeReconnectService = .shared
-    var confirmOfflineReconnectHandler: VolumeReconnectService.ReconnectConfirmHandler = { descriptor, itemName, action, parentWindow, completion in
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                VolumeReconnectService.presentReconnectConfirmation(
-                    descriptor: descriptor,
-                    itemName: itemName,
-                    action: action,
-                    parentWindow: parentWindow,
-                    completion: completion
-                )
-            }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    VolumeReconnectService.presentReconnectConfirmation(
-                        descriptor: descriptor,
-                        itemName: itemName,
-                        action: action,
-                        parentWindow: parentWindow,
-                        completion: completion
-                    )
-                }
-            }
-        }
+    let offlineActionCoordinator = OfflineResultActionCoordinator()
+    var isReconnectingOrConfirming: Bool {
+        get { offlineActionCoordinator.isReconnectingOrConfirming }
+        set { offlineActionCoordinator.isReconnectingOrConfirming = newValue }
+    }
+    var volumeReconnectService: VolumeReconnectService {
+        get { offlineActionCoordinator.volumeReconnectService }
+        set { offlineActionCoordinator.volumeReconnectService = newValue }
+    }
+    var confirmOfflineReconnectHandler: VolumeReconnectService.ReconnectConfirmHandler {
+        get { offlineActionCoordinator.confirmHandler }
+        set { offlineActionCoordinator.confirmHandler = newValue }
     }
 
     // MARK: - Search, Position & Mode State

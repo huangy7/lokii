@@ -527,4 +527,96 @@ final class VolumeReconnectTests: XCTestCase {
         XCTAssertEqual(mountCalls, 0)
         XCTAssertFalse(vm.reconnectingVolumeIds.contains(staleOfflineItem.id))
     }
+
+    func testOfflineResultActionCoordinatorCoversUnavailableCancelAndMountedReveal() {
+        let engine = SearchEngine()
+        let nasStatus = TestFixture.volumeStatus(
+            volumeId: "nas-coord-1",
+            configuredPath: "/Volumes/CoordNAS",
+            activePath: nil,
+            displayName: "CoordNAS",
+            kind: "network",
+            state: .offline,
+            hasCache: true,
+            mountUrl: "smb://bob@nas.local/Share"
+        )
+        let localDiskStatus = TestFixture.volumeStatus(
+            volumeId: "usb-coord-1",
+            configuredPath: "/Volumes/CoordUSB",
+            activePath: nil,
+            displayName: "CoordUSB",
+            kind: "external",
+            state: .offline,
+            hasCache: true,
+            mountUrl: nil
+        )
+        engine.setVolumeStatusesForTesting([nasStatus, localDiskStatus])
+
+        var blockedMessages: [String] = []
+        var progressMessages: [String] = []
+        var cancelCount = 0
+        var revealedPaths: [String] = []
+        var confirmResult = false
+        var mountCalls = 0
+        let mockService = VolumeReconnectService(timeoutSeconds: 2) { _, _, _, _, completion in
+            mountCalls += 1
+            completion(.success(mountPoint: "/Volumes/CoordNAS"))
+        }
+
+        let coordinator = OfflineResultActionCoordinator(
+            volumeReconnectService: mockService,
+            confirmHandler: { _, _, _, _, completion in
+                completion(confirmResult)
+            }
+        )
+        let presentation = OfflineResultActionCoordinator.Presentation(
+            window: { nil },
+            onShowBlocked: { blockedMessages.append($0) },
+            onShowProgress: { message, _ in progressMessages.append(message) },
+            onCancelProgress: { cancelCount += 1 },
+            onOpenSucceeded: {},
+            onRevealResolved: { revealedPaths.append($0) }
+        )
+
+        let usbItem = TestFixture.searchResult(
+            name: "doc.pdf",
+            path: "/Volumes/CoordUSB/doc.pdf",
+            volumeName: "CoordUSB"
+        )
+        coordinator.handle(item: usbItem, action: .reveal, engine: engine, presentation: presentation)
+        XCTAssertEqual(blockedMessages.count, 1)
+        XCTAssertFalse(coordinator.isReconnectingOrConfirming)
+        XCTAssertEqual(mountCalls, 0)
+
+        let nasItem = TestFixture.searchResult(
+            name: "spec.md",
+            path: "/Volumes/CoordNAS/spec.md",
+            volumeName: "CoordNAS"
+        )
+        confirmResult = false
+        coordinator.handle(item: nasItem, action: .reveal, engine: engine, presentation: presentation)
+        XCTAssertFalse(coordinator.isReconnectingOrConfirming)
+        XCTAssertEqual(mountCalls, 0)
+
+        confirmResult = true
+        let revealExp = expectation(description: "mounted reveal dispatched")
+        let revealPresentation = OfflineResultActionCoordinator.Presentation(
+            window: { nil },
+            onShowBlocked: { blockedMessages.append($0) },
+            onShowProgress: { message, _ in progressMessages.append(message) },
+            onCancelProgress: { cancelCount += 1 },
+            onOpenSucceeded: {},
+            onRevealResolved: {
+                revealedPaths.append($0)
+                revealExp.fulfill()
+            }
+        )
+        coordinator.handle(item: nasItem, action: .reveal, engine: engine, presentation: revealPresentation)
+        wait(for: [revealExp], timeout: 2)
+        XCTAssertEqual(mountCalls, 1)
+        XCTAssertEqual(progressMessages.count, 1)
+        XCTAssertEqual(cancelCount, 1)
+        XCTAssertEqual(revealedPaths, ["/Volumes/CoordNAS/spec.md"])
+        XCTAssertFalse(coordinator.isReconnectingOrConfirming)
+    }
 }

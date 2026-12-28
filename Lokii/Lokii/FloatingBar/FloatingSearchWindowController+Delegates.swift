@@ -22,46 +22,28 @@ extension FloatingSearchWindowController: NSWindowDelegate {
 
 extension FloatingSearchWindowController: NSSearchFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
+        let currentQuery = searchField.currentEditor()?.string ?? searchField.stringValue
         if recentSearchDropdownController.isShown {
-            if !searchField.stringValue.isEmpty {
+            if !currentQuery.isEmpty {
                 recentSearchDropdownController.close()
             } else {
                 recentSearchDropdownController.clearSelection()
             }
         }
-        applyQuerySyntaxHighlighting()
-        updateCaseSensitivityButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        searchChanged()
+        let filterState = syncInputChrome(for: currentQuery)
+        searchChanged(precomputedFilterState: filterState)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if recentSearchDropdownController.isShown {
-            if commandSelector == #selector(NSResponder.moveDown(_:)) {
-                recentSearchDropdownController.moveSelectionDown()
-                return true
-            }
-            if commandSelector == #selector(NSResponder.moveUp(_:)) {
-                recentSearchDropdownController.moveSelectionUp()
-                return true
-            }
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                if textView.hasMarkedText() {
-                    return false
-                }
-                if recentSearchDropdownController.selectedIndex != nil {
-                    recentSearchDropdownController.confirmSelection()
-                    return true
-                }
-            }
-            if commandSelector == #selector(NSResponder.deleteBackward(_:)) ||
-                commandSelector == #selector(NSResponder.deleteForward(_:)) {
-                if !textView.hasMarkedText() && recentSearchDropdownController.selectedIndex != nil {
-                    recentSearchDropdownController.removeSelection()
-                    return true
-                }
-            }
+        if SearchBarChromeHelper.handleSharedFieldCommand(
+            commandSelector,
+            textView: textView,
+            recentSearchDropdownController: recentSearchDropdownController,
+            hasActiveScope: !session.scope.isUnconstrained,
+            onStepOutScope: { _ = stepOutScopeAndRefresh() },
+            onEscape: { handleEscape() }
+        ) {
+            return true
         }
 
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
@@ -74,22 +56,6 @@ extension FloatingSearchWindowController: NSSearchFieldDelegate {
                 openSelectedAndDismiss()
             }
             return true
-        }
-
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            if textView.hasMarkedText() {
-                return false
-            }
-            handleEscape()
-            return true
-        }
-
-        // 空输入退格命令：非输入法组字且作用域受限时，按「子目录 -> 聚焦根 -> 位置 -> 全部位置」逐级退栈
-        if commandSelector == #selector(NSResponder.deleteBackward(_:)) {
-            if !textView.hasMarkedText() && textView.string.isEmpty && !session.scope.isUnconstrained {
-                stepOutScopeAndRefresh()
-                return true
-            }
         }
 
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
@@ -116,6 +82,10 @@ extension FloatingSearchWindowController: NSSearchFieldDelegate {
                 searchField.stringValue = last
                 session.adoptQuery(last)
                 clearButton.isHidden = false
+                let filterState = syncInputChrome(for: last)
+                if isFilterBarExpanded {
+                    inlineFilterBar.update(state: filterState)
+                }
                 focusSearchField()
                 evaluateQueryAndSearch(query: last)
                 return true

@@ -177,12 +177,8 @@ public final class FilterQuerySyncCoordinator {
     }
 
     /// 从复合查询字符串中提取剥离内联语法后的纯检索关键字，并还原结构化 FilterState（词法与值语义统一由 Rust 核心裁决）
-    public static func deserialize(query: String) -> (keyword: String, state: FilterState) {
-        let trimmed = query.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
-            return ("", FilterState())
-        }
-        let analysis = analyzeQuery(query: trimmed, mode: .auto)
+    /// 从已完成的 `FfiQueryAnalysis` 直接构建 `FilterState`，避免单次击键重复跨 FFI 词法分析。
+    public static func filterState(from analysis: FfiQueryAnalysis) -> FilterState {
         var state = FilterState()
         state.selectedTypes = Set(analysis.selectedTypes)
         state.minSizeBytes = analysis.minSizeBytes
@@ -192,7 +188,16 @@ public final class FilterQuerySyncCoordinator {
         } else if !analysis.customModifiedTokens.isEmpty {
             state.modifiedTime = .custom(analysis.customModifiedTokens)
         }
-        return (analysis.keyword, state)
+        return state
+    }
+
+    public static func deserialize(query: String) -> (keyword: String, state: FilterState) {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            return ("", FilterState())
+        }
+        let analysis = analyzeQuery(query: trimmed, mode: .auto)
+        return (analysis.keyword, filterState(from: analysis))
     }
 
     // MARK: - 辅助分类与数值解析器

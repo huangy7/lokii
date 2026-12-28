@@ -675,11 +675,7 @@ extension SearchResultsViewController: BreadcrumbPathControlDelegate {
     @objc private func breadcrumbFocusDirectory(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
         delegate?.searchResultsDidConsumeResult()
-        if let onFocusDirectory {
-            onFocusDirectory(url.path)
-        } else {
-            delegate?.searchResultsDidRequestFocusDirectory(path: url.path)
-        }
+        delegate?.searchResultsDidRequestFocusDirectory(path: url.path)
     }
 
     @objc private func breadcrumbShowInfo(_ sender: NSMenuItem) {

@@ -10,6 +10,7 @@ class PreferencesViewModel: ObservableObject {
 
     @Published var dockIconMode: LokiiConfig.DockIconMode = .whenOpen {
         didSet {
+            guard dockIconMode != oldValue else { return }
             saveGeneralConfig()
         }
     }
@@ -42,12 +43,14 @@ class PreferencesViewModel: ObservableObject {
 
     @Published var hideOnBlur: Bool = true {
         didSet {
+            guard hideOnBlur != oldValue else { return }
             saveGeneralConfig()
         }
     }
 
     @Published var rememberPosition: Bool = false {
         didSet {
+            guard rememberPosition != oldValue else { return }
             saveGeneralConfig()
         }
     }
@@ -73,12 +76,14 @@ class PreferencesViewModel: ObservableObject {
 
     @Published var maxResults: Int = 500 {
         didSet {
+            guard maxResults != oldValue else { return }
             saveGeneralConfig()
         }
     }
 
     @Published var hideResultsWhenEmpty: Bool = true {
         didSet {
+            guard hideResultsWhenEmpty != oldValue else { return }
             saveGeneralConfig()
         }
     }

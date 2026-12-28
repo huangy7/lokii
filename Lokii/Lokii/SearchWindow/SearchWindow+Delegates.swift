@@ -143,46 +143,28 @@ extension SearchWindow: NSWindowDelegate {
 
 extension SearchWindow: NSSearchFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
+        let currentQuery = searchField.currentEditor()?.string ?? searchField.stringValue
         if recentSearchDropdownController.isShown {
-            if !searchField.stringValue.isEmpty {
+            if !currentQuery.isEmpty {
                 recentSearchDropdownController.close()
             } else {
                 recentSearchDropdownController.clearSelection()
             }
         }
-        applyQuerySyntaxHighlighting()
-        updateCaseSensitivityButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        searchChanged()
+        let filterState = syncInputChrome(for: currentQuery)
+        searchChanged(precomputedFilterState: filterState)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if recentSearchDropdownController.isShown {
-            if commandSelector == #selector(NSResponder.moveDown(_:)) {
-                recentSearchDropdownController.moveSelectionDown()
-                return true
-            }
-            if commandSelector == #selector(NSResponder.moveUp(_:)) {
-                recentSearchDropdownController.moveSelectionUp()
-                return true
-            }
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                if textView.hasMarkedText() {
-                    return false
-                }
-                if recentSearchDropdownController.selectedIndex != nil {
-                    recentSearchDropdownController.confirmSelection()
-                    return true
-                }
-            }
-            if commandSelector == #selector(NSResponder.deleteBackward(_:)) ||
-                commandSelector == #selector(NSResponder.deleteForward(_:)) {
-                if !textView.hasMarkedText() && recentSearchDropdownController.selectedIndex != nil {
-                    recentSearchDropdownController.removeSelection()
-                    return true
-                }
-            }
+        if SearchBarChromeHelper.handleSharedFieldCommand(
+            commandSelector,
+            textView: textView,
+            recentSearchDropdownController: recentSearchDropdownController,
+            hasActiveScope: !session.scope.isUnconstrained,
+            onStepOutScope: { _ = stepOutScopeAndRefresh() },
+            onEscape: { handleEscape() }
+        ) {
+            return true
         }
 
         // 回车确认命令：输入法组字期间放行上屏；其余场景归档有效搜索历史并打开当前选定条目
@@ -194,31 +176,13 @@ extension SearchWindow: NSSearchFieldDelegate {
             return true
         }
 
-        // 取消命令 (Escape)：
-        // 1. 若处于输入法组字/候选态（markedText），放行交由输入法取消候选；
-        // 2. 其余场景统一由 handleEscape 分层响应（关闭浮层/清空输入保留范围/清除范围/退出窗口）。
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            if textView.hasMarkedText() {
-                return false
-            }
-            handleEscape()
-            return true
-        }
-
-        // 空输入退格命令：非输入法组字且作用域受限时，按「子目录 -> 聚焦根 -> 位置 -> 全部位置」逐级退栈
-        if commandSelector == #selector(NSResponder.deleteBackward(_:)) {
-            if !textView.hasMarkedText() && textView.string.isEmpty && !session.scope.isUnconstrained {
-                _ = stepOutScopeAndRefresh()
-                return true
-            }
-        }
-
         // 方向上键语义命令：当输入为空时，按向上键回填上一次搜索词
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
             let length = (textView.string as NSString).length
             if length == 0, let lastQuery = session.history.entries.first {
                 session.adoptQuery(lastQuery)
                 searchField.stringValue = lastQuery
+                syncInputChrome(for: lastQuery)
                 focusSearchField()
                 performSearch(query: lastQuery)
                 return true

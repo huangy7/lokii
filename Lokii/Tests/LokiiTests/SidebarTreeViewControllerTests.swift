@@ -752,4 +752,259 @@ final class SidebarTreeViewControllerTests: XCTestCase {
             )
         }
     }
+
+    func testDisclosureButtonRecyclingBoundsCreationAcrossRepeatedReloads() {
+        let controller = SidebarTreeViewController()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 260, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = controller
+        _ = controller.view
+        window.setContentSize(NSSize(width: 260, height: 400))
+        controller.view.frame = NSRect(x: 0, y: 0, width: 260, height: 400)
+        window.layoutIfNeeded()
+        controller.outlineView.layoutSubtreeIfNeeded()
+        defer {
+            window.orderOut(nil)
+            window.contentViewController = nil
+        }
+
+        let docsPath = SettingsPathStatusResolver.normalizePath("~/Documents")
+        let snapshot = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 500, primaryCount: 500, isReady: true),
+            localIndexPaths: [docsPath, "/opt/work"],
+            volumeStatuses: []
+        )
+        controller.updateLocations(snapshot, activeScope: .all, showCounts: true)
+
+        func makeTree(prefix: String) -> ResultDirectoryTree {
+            let leafA = DirectoryTreeNode(component: "alpha", fullPath: "\(prefix)/a/alpha", directMatchCount: 2, recursiveMatchCount: 2, children: [])
+            let leafB = DirectoryTreeNode(component: "beta", fullPath: "\(prefix)/b/beta", directMatchCount: 3, recursiveMatchCount: 3, children: [])
+            let dirA = DirectoryTreeNode(component: "a", fullPath: "\(prefix)/a", directMatchCount: 1, recursiveMatchCount: 3, children: [leafA])
+            let dirB = DirectoryTreeNode(component: "b", fullPath: "\(prefix)/b", directMatchCount: 1, recursiveMatchCount: 4, children: [leafB])
+            return ResultDirectoryTree(rootNodes: [dirA, dirB], totalMatchCount: 7)
+        }
+
+        let tree1 = makeTree(prefix: "/workspace/one")
+        let tree2 = makeTree(prefix: "/workspace/two")
+        controller.updateDirectoryTree(tree1, hasMore: false, focusedRoot: nil, activeDirectoryPath: nil)
+        window.layoutIfNeeded()
+        controller.outlineView.layoutSubtreeIfNeeded()
+
+        let startReloads = controller.outlineView.reloadDataCallCount
+        for iteration in 0..<200 {
+            let tree = iteration.isMultiple(of: 2) ? tree2 : tree1
+            controller.updateDirectoryTree(tree, hasMore: false, focusedRoot: nil, activeDirectoryPath: nil)
+            if iteration % 25 == 0 {
+                controller.outlineView.expandItem(snapshot.items[1])
+                controller.outlineView.collapseItem(snapshot.items[1])
+            }
+            window.layoutIfNeeded()
+            controller.outlineView.layoutSubtreeIfNeeded()
+        }
+
+        let performedReloads = controller.outlineView.reloadDataCallCount - startReloads
+        XCTAssertGreaterThanOrEqual(performedReloads, 200)
+        XCTAssertGreaterThan(
+            controller.outlineView.disclosureButtonCreationCount,
+            0,
+            "Expected outline view to materialize at least one disclosure button in test window"
+        )
+        XCTAssertLessThanOrEqual(
+            controller.outlineView.disclosureButtonCreationCount,
+            16,
+            "Expected disclosure buttons to be recycled instead of recreated on every reloadData()"
+        )
+
+        // Confirm visible expandable directory rows retain valid disclosure button subviews after recycling.
+        var foundDisclosureButton = false
+        for row in 0..<controller.outlineView.numberOfRows {
+            guard let item = controller.outlineView.item(atRow: row),
+                  controller.outlineView.isExpandable(item),
+                  !(item is SidebarSectionHeaderItem),
+                  let rowView = controller.outlineView.rowView(atRow: row, makeIfNecessary: false) else {
+                continue
+            }
+            if rowView.subviews.contains(where: { $0.identifier == NSOutlineView.disclosureButtonIdentifier }) {
+                foundDisclosureButton = true
+                break
+            }
+        }
+        XCTAssertTrue(foundDisclosureButton)
+    }
+
+    func testUpdateLocationsNoOpAndInPlaceUpdateAvoidReloadData() {
+        let controller = SidebarTreeViewController()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 260, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = controller
+        _ = controller.view
+        window.setContentSize(NSSize(width: 260, height: 400))
+        controller.view.frame = NSRect(x: 0, y: 0, width: 260, height: 400)
+        window.layoutIfNeeded()
+        controller.outlineView.layoutSubtreeIfNeeded()
+        defer {
+            window.orderOut(nil)
+            window.contentViewController = nil
+        }
+
+        let vol1 = TestFixture.volumeStatus(
+            volumeId: "vol-1",
+            configuredPath: "/Volumes/Disk1",
+            displayName: "Disk1",
+            kind: "external",
+            state: .online,
+            entryCount: 10
+        )
+        let snapshot1 = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 100, primaryCount: 90, isReady: true),
+            localIndexPaths: ["~"],
+            volumeStatuses: [vol1]
+        )
+        controller.updateLocations(snapshot1, activeScope: .all, showCounts: true)
+        window.layoutIfNeeded()
+        controller.outlineView.layoutSubtreeIfNeeded()
+        let initialReloads = controller.outlineView.reloadDataCallCount
+
+        // Identical snapshot, scope, and count visibility should short-circuit without reloadData().
+        let identicalSnapshot = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 100, primaryCount: 90, isReady: true),
+            localIndexPaths: ["~"],
+            volumeStatuses: [vol1]
+        )
+        controller.updateLocations(identicalSnapshot, activeScope: .all, showCounts: true)
+        XCTAssertEqual(controller.outlineView.reloadDataCallCount, initialReloads)
+
+        // Changing counts and badge state with identical structure updates cells in-place without reloadData().
+        let vol1Syncing = TestFixture.volumeStatus(
+            volumeId: "vol-1",
+            configuredPath: "/Volumes/Disk1",
+            displayName: "Disk1",
+            kind: "external",
+            state: .syncing,
+            entryCount: 25,
+            scannedCount: 25
+        )
+        let snapshot2 = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 250, primaryCount: 225, isReady: true),
+            localIndexPaths: ["~"],
+            volumeStatuses: [vol1Syncing]
+        )
+        controller.updateLocations(snapshot2, activeScope: .all, showCounts: true)
+        XCTAssertEqual(controller.outlineView.reloadDataCallCount, initialReloads)
+
+        let allRow = controller.outlineView.row(forItem: snapshot2.items[0])
+        XCTAssertGreaterThanOrEqual(allRow, 0)
+        let allCell = controller.outlineView.view(atColumn: 0, row: allRow, makeIfNecessary: false) as? SidebarTreeCellView
+        XCTAssertEqual(allCell?.countBadgeLabel.stringValue, "250")
+
+        let volRow = controller.outlineView.row(forItem: snapshot2.items[2])
+        XCTAssertGreaterThanOrEqual(volRow, 0)
+        let volCell = controller.outlineView.view(atColumn: 0, row: volRow, makeIfNecessary: false) as? SidebarTreeCellView
+        XCTAssertEqual(volCell?.countBadgeLabel.stringValue, "25")
+        XCTAssertEqual(volCell?.badgePillLabel.stringValue, L("search.sidebar.location.syncing"))
+
+        // Structural change (new volume added) triggers a single reloadData().
+        let vol2 = TestFixture.volumeStatus(
+            volumeId: "vol-2",
+            configuredPath: "/Volumes/Disk2",
+            displayName: "Disk2",
+            kind: "external",
+            state: .online,
+            entryCount: 50
+        )
+        let snapshot3 = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 300, primaryCount: 225, isReady: true),
+            localIndexPaths: ["~"],
+            volumeStatuses: [vol1Syncing, vol2]
+        )
+        controller.updateLocations(snapshot3, activeScope: .all, showCounts: true)
+        XCTAssertEqual(controller.outlineView.reloadDataCallCount, initialReloads + 1)
+        XCTAssertGreaterThanOrEqual(controller.outlineView.row(forItem: snapshot3.items[3]), 0)
+    }
+
+    func testUpdateLocationsPreservesAllResultsSelectionAcrossInPlaceAndStructuralRefreshes() {
+        let controller = SidebarTreeViewController()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 260, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = controller
+        _ = controller.view
+        window.setContentSize(NSSize(width: 260, height: 400))
+        controller.view.frame = NSRect(x: 0, y: 0, width: 260, height: 400)
+        window.layoutIfNeeded()
+        controller.outlineView.layoutSubtreeIfNeeded()
+        defer {
+            window.orderOut(nil)
+            window.contentViewController = nil
+        }
+
+        let snapshot1 = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 100, primaryCount: 100, isReady: true),
+            localIndexPaths: ["~"],
+            volumeStatuses: []
+        )
+        controller.updateLocations(snapshot1, activeScope: .all, showCounts: false)
+
+        let child = DirectoryTreeNode(
+            component: "docs",
+            fullPath: "/workspace/docs",
+            directMatchCount: 5,
+            recursiveMatchCount: 5,
+            children: []
+        )
+        controller.updateDirectoryTree(
+            ResultDirectoryTree(rootNodes: [child], totalMatchCount: 5),
+            hasMore: false,
+            focusedRoot: nil,
+            activeDirectoryPath: nil
+        )
+        window.layoutIfNeeded()
+        controller.outlineView.layoutSubtreeIfNeeded()
+
+        controller.selectAllResults()
+        XCTAssertTrue(controller.outlineView.item(atRow: controller.outlineView.selectedRow) is SidebarAllResultsItem)
+
+        let reloadsBeforePassiveUpdate = controller.outlineView.reloadDataCallCount
+        let snapshot2 = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 105, primaryCount: 105, isReady: true),
+            localIndexPaths: ["~"],
+            volumeStatuses: []
+        )
+        controller.updateLocations(snapshot2, activeScope: .all, showCounts: false)
+        XCTAssertEqual(controller.outlineView.reloadDataCallCount, reloadsBeforePassiveUpdate)
+        XCTAssertTrue(controller.outlineView.item(atRow: controller.outlineView.selectedRow) is SidebarAllResultsItem)
+
+        let vol = TestFixture.volumeStatus(
+            volumeId: "vol-new",
+            configuredPath: "/Volumes/NewDisk",
+            displayName: "NewDisk",
+            kind: "external",
+            state: .online,
+            entryCount: 10
+        )
+        let snapshot3 = SidebarLocationsSnapshot.build(
+            stats: FfiIndexStats(totalCount: 115, primaryCount: 105, isReady: true),
+            localIndexPaths: ["~"],
+            volumeStatuses: [vol]
+        )
+        controller.updateLocations(snapshot3, activeScope: .all, showCounts: false)
+        XCTAssertTrue(controller.outlineView.item(atRow: controller.outlineView.selectedRow) is SidebarAllResultsItem)
+
+        // Switching scope explicitly should move selection to the new active location.
+        let localScope = SearchScope(location: .localOnly, directoryPath: nil, locationDisplayName: "On This Mac", focusedDirectoryRoot: nil)
+        controller.updateLocations(snapshot3, activeScope: localScope, showCounts: false)
+        let selectedLocation = controller.outlineView.item(atRow: controller.outlineView.selectedRow) as? SidebarLocationItem
+        XCTAssertEqual(selectedLocation?.location, .localOnly)
+    }
 }

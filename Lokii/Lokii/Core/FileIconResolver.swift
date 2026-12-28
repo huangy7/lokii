@@ -16,7 +16,11 @@ final class FileIconResolver {
         cache.countLimit = 256
         return cache
     }()
-    private var typeIconCache: [String: NSImage] = [:]
+    private let typeIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 512
+        return cache
+    }()
     private let iconLoadQueue: DispatchQueue
 
     init(qos: DispatchQoS = .userInitiated) {
@@ -109,18 +113,18 @@ final class FileIconResolver {
     }
 
     func cloudBadgedIcon(base: NSImage, baseKey: String, kind: CloudBadgeKind) -> NSImage {
-        let badgedKey = "\(baseKey)__cloud_\(kind.rawValue)"
-        if let cached = typeIconCache[badgedKey] { return cached }
+        let badgedKey = "\(baseKey)__cloud_\(kind.rawValue)" as NSString
+        if let cached = typeIconCache.object(forKey: badgedKey) { return cached }
         let composed = composeCloudBadgedIcon(base: base, kind: kind)
-        typeIconCache[badgedKey] = composed
+        typeIconCache.setObject(composed, forKey: badgedKey)
         return composed
     }
 
     func nonBlockingVolumeIcon() -> NSImage {
-        let key = "__type_icon_volume__"
-        if let cached = typeIconCache[key] { return cached }
+        let key = "__type_icon_volume__" as NSString
+        if let cached = typeIconCache.object(forKey: key) { return cached }
         let icon = NSWorkspace.shared.icon(for: .volume)
-        typeIconCache[key] = icon
+        typeIconCache.setObject(icon, forKey: key)
         return icon
     }
 
@@ -129,25 +133,27 @@ final class FileIconResolver {
         let isBundleDir = isDir && (Self.needsCustomBundleIcon(path: path) || Self.isPackageBundle(path: path))
         if isDir && !isBundleDir {
             let key = "__type_icon_dir__"
+            let cacheKey = key as NSString
             let base: NSImage
-            if let cached = typeIconCache[key] {
+            if let cached = typeIconCache.object(forKey: cacheKey) {
                 base = cached
             } else {
                 let icon = NSWorkspace.shared.icon(for: .folder)
-                typeIconCache[key] = icon
+                typeIconCache.setObject(icon, forKey: cacheKey)
                 base = icon
             }
             return badgeKind.map { cloudBadgedIcon(base: base, baseKey: key, kind: $0) } ?? base
         }
         let ext = (fileExtension?.isEmpty == false ? fileExtension!.lowercased() : Self.fileExtensionLowercased(of: path))
         let key = isBundleDir ? "__type_icon_pkg_\(ext)" : "__type_icon_ext_\(ext)"
+        let cacheKey = key as NSString
         let base: NSImage
-        if let cached = typeIconCache[key] {
+        if let cached = typeIconCache.object(forKey: cacheKey) {
             base = cached
         } else {
             let utType = Self.resolvedUTType(forExtension: ext, isBundleDir: isBundleDir)
             let icon = NSWorkspace.shared.icon(for: utType)
-            typeIconCache[key] = icon
+            typeIconCache.setObject(icon, forKey: cacheKey)
             base = icon
         }
         return badgeKind.map { cloudBadgedIcon(base: base, baseKey: key, kind: $0) } ?? base

@@ -605,15 +605,21 @@ final class SearchSession {
 
     // MARK: - Inline Pill Indicators
 
-    /// 大小写胶囊：锁定策略直接映射；自动策略优先采用后端回传的实际判定，否则按查询文本本地预判
-    func caseIndicator(query: String, responseCaseSensitive: Bool? = nil) -> InlinePillButton.VisualState {
+    /// 大小写胶囊：锁定策略直接映射；自动策略优先采用后端回传的实际判定，否则读取预计算 preview 或按查询文本本地预判
+    func caseIndicator(
+        query: String,
+        responseCaseSensitive: Bool? = nil,
+        preview: FfiQueryPreview? = nil
+    ) -> InlinePillButton.VisualState {
         switch caseSensitivity {
         case .sensitive:
             return .locked
         case .insensitive:
             return .inactiveSlashed
         case .auto:
-            let effective = responseCaseSensitive ?? Self.hasEffectiveUppercase(query: query, mode: mode)
+            let effective = responseCaseSensitive
+                ?? preview?.hasEffectiveUppercase
+                ?? Self.hasEffectiveUppercase(query: query, mode: mode)
             return effective ? .autoActive : .inactive
         }
     }
@@ -622,10 +628,16 @@ final class SearchSession {
         mode == .fuzzy ? .locked : .inactive
     }
 
-    /// 正则胶囊：锁定模式直接映射；自动模式优先采用后端回传的实际生效模式，否则按正则语法糖本地预判
-    func regexIndicator(query: String, effectiveMode: FfiSearchMode? = nil) -> InlinePillButton.VisualState {
+    /// 正则胶囊：锁定模式直接映射；自动模式优先采用后端回传的实际生效模式，否则读取预计算 preview 或按正则语法糖本地预判
+    func regexIndicator(
+        query: String,
+        effectiveMode: FfiSearchMode? = nil,
+        preview: FfiQueryPreview? = nil
+    ) -> InlinePillButton.VisualState {
         if mode == .regex { return .locked }
-        let effective = effectiveMode.map { $0 == .regex } ?? Self.hasRegexSugar(query: query)
+        let effective = effectiveMode.map { $0 == .regex }
+            ?? preview?.hasRegexSugar
+            ?? Self.hasRegexSugar(query: query)
         return effective ? .autoActive : .inactive
     }
 
@@ -633,13 +645,17 @@ final class SearchSession {
     /// - 模糊模式下暂停完整路径匹配：若开关本身为开启则呈现带斜线禁用态，否则为未激活态；
     /// - 显式开启为锁定实心；
     /// - 未开启且非正则时若查询显式包含 `/` 或 `in:` 路径语法，呈现柔和微光。
-    func matchPathIndicator(query: String) -> InlinePillButton.VisualState {
+    func matchPathIndicator(
+        query: String,
+        preview: FfiQueryPreview? = nil
+    ) -> InlinePillButton.VisualState {
         if mode == .fuzzy {
             return matchPath ? .inactiveSlashed : .inactive
         }
         if matchPath { return .locked }
         if mode == .regex { return .inactive }
-        return Self.hasPathSyntax(query: query, mode: mode) ? .autoActive : .inactive
+        let hasPath = preview?.hasPathSyntax ?? Self.hasPathSyntax(query: query, mode: mode)
+        return hasPath ? .autoActive : .inactive
     }
 
     /// 智能大小写预判与后端派发共用同一套查询解释规则，保证胶囊提示与实际检索一致

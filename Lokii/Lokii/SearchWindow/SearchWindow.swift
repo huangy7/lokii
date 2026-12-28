@@ -94,35 +94,29 @@ final class SearchWindow: NSWindowController {
     var isIndexReady: () -> Bool = { false }
     /// 视窗隐藏空闲超过阈值后回收结果缓冲，重新唤起时按需补搜恢复。
     static var idleBufferTrimDelay: TimeInterval = 300
+    /// 窗口可见时对高频 `.totalChanged` 做的尾沿合并节流间隔。
+    static var totalChangedCoalesceInterval: TimeInterval = 0.5
     private var idleTrimWorkItem: DispatchWorkItem?
+    /// 缓存已配置的本地索引路径，避免每次侧边栏刷新都跨 UniFFI 反序列化完整配置。
+    var cachedLocalIndexPaths: [String]?
+    private var lastRenderedTotalCount: UInt64?
+    private var pendingDeferredTotalCount: UInt64?
+    private var totalChangedCoalesceWorkItem: DispatchWorkItem?
+    private var needsSidebarLocationsRefreshOnShow = false
     private(set) var didTrimResultsWhileHidden = false
     private var unindexedVolumeMonitor: UnindexedVolumeMonitor?
-    var isReconnectingOrConfirming: Bool = false
-    var volumeReconnectService: VolumeReconnectService = .shared
-    var confirmOfflineReconnectHandler: VolumeReconnectService.ReconnectConfirmHandler = { descriptor, itemName, action, parentWindow, completion in
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                VolumeReconnectService.presentReconnectConfirmation(
-                    descriptor: descriptor,
-                    itemName: itemName,
-                    action: action,
-                    parentWindow: parentWindow,
-                    completion: completion
-                )
-            }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    VolumeReconnectService.presentReconnectConfirmation(
-                        descriptor: descriptor,
-                        itemName: itemName,
-                        action: action,
-                        parentWindow: parentWindow,
-                        completion: completion
-                    )
-                }
-            }
-        }
+    let offlineActionCoordinator = OfflineResultActionCoordinator()
+    var isReconnectingOrConfirming: Bool {
+        get { offlineActionCoordinator.isReconnectingOrConfirming }
+        set { offlineActionCoordinator.isReconnectingOrConfirming = newValue }
+    }
+    var volumeReconnectService: VolumeReconnectService {
+        get { offlineActionCoordinator.volumeReconnectService }
+        set { offlineActionCoordinator.volumeReconnectService = newValue }
+    }
+    var confirmOfflineReconnectHandler: VolumeReconnectService.ReconnectConfirmHandler {
+        get { offlineActionCoordinator.confirmHandler }
+        set { offlineActionCoordinator.confirmHandler = newValue }
     }
 
     @objc func togglePin() {
@@ -308,9 +302,6 @@ final class SearchWindow: NSWindowController {
         searchResultsViewController.onSwitchToAllLocations = { [weak self] in
             self?.clearScopeAndRefresh()
         }
-        searchResultsViewController.onFocusDirectory = { [weak self] path in
-            self?.focusDirectoryAndRefresh(path)
-        }
         searchResultsViewController.scopeBarView.onSelectSegment = { [weak self] target in
             guard let self else { return }
             switch target {
@@ -342,9 +333,6 @@ final class SearchWindow: NSWindowController {
         }
         searchResultsViewController.onClearRecentSearches = { [weak self] in
             self?.clearRecentSearches()
-        }
-        searchResultsViewController.onFocusSearchField = { [weak self] in
-            self?.focusSearchField()
         }
         searchResultsViewController.onEnableMatchPath = { [weak self] in
             self?.enableMatchPathFromEmptyState()
@@ -489,6 +477,10 @@ final class SearchWindow: NSWindowController {
 
     deinit {
         volumeStatusCancellable?.cancel()
+        idleTrimWorkItem?.cancel()
+        idleTrimWorkItem = nil
+        totalChangedCoalesceWorkItem?.cancel()
+        totalChangedCoalesceWorkItem = nil
         cancelPendingScreenOverflowCheck()
         NotificationCenter.default.removeObserver(self)
     }
@@ -541,6 +533,7 @@ final class SearchWindow: NSWindowController {
         idleTrimWorkItem?.cancel()
         idleTrimWorkItem = nil
         syncRecentSearchesUI()
+        flushPendingTotalChangedIfNeeded()
 
         let isFirstAppear = !window.isVisible
         if isFirstAppear {
@@ -859,10 +852,7 @@ final class SearchWindow: NSWindowController {
     func selectRecentSearch(_ query: String) {
         session.adoptQuery(query)
         searchField.stringValue = query
-        applyQuerySyntaxHighlighting()
-        updateCaseSensitivityButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
+        syncInputChrome(for: query)
         focusSearchField()
         performSearch(query: query)
     }
@@ -1041,11 +1031,43 @@ final class SearchWindow: NSWindowController {
             }
 
         case let .totalChanged(total):
-            statusText = .formatted("search.indexedCount", formatFileCount(total))
-            overlayState?.scannedCount = total
-            refreshSidebarLocations()
+            if total == lastRenderedTotalCount && pendingDeferredTotalCount == nil {
+                return
+            }
+            if pendingDeferredTotalCount == total {
+                return
+            }
+            if overlayState != nil {
+                overlayState?.scannedCount = total
+            }
+            pendingDeferredTotalCount = total
+            if window?.isVisible != true {
+                // 窗口不可见时仅登记最新总数并延后到 showWindow 一次性补刷，避免后台 FSEvents 持续触发 AppKit 布局。
+                needsSidebarLocationsRefreshOnShow = true
+                totalChangedCoalesceWorkItem?.cancel()
+                totalChangedCoalesceWorkItem = nil
+                return
+            }
+            if Self.totalChangedCoalesceInterval <= 0 {
+                flushPendingTotalChangedIfNeeded()
+                return
+            }
+            if totalChangedCoalesceWorkItem == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.flushPendingTotalChangedIfNeeded()
+                }
+                totalChangedCoalesceWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.totalChangedCoalesceInterval, execute: work)
+            }
 
         case let .finished(fromColdStart):
+            let hadDeferredTotal = pendingDeferredTotalCount != nil || needsSidebarLocationsRefreshOnShow
+            cancelTotalChangedCoalescing()
+            let total = engine.stats.totalCount
+            lastRenderedTotalCount = total
+            if hadDeferredTotal {
+                statusText = .formatted("search.indexedCount", formatFileCount(total))
+            }
             if fromColdStart {
                 hideLoadingOverlay()
             } else {
@@ -1058,6 +1080,13 @@ final class SearchWindow: NSWindowController {
             refreshCurrentResults()
 
         case .refreshResults:
+            let hadDeferredTotal = pendingDeferredTotalCount != nil || needsSidebarLocationsRefreshOnShow
+            cancelTotalChangedCoalescing()
+            let total = engine.stats.totalCount
+            lastRenderedTotalCount = total
+            if hadDeferredTotal {
+                statusText = .formatted("search.indexedCount", formatFileCount(total))
+            }
             searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
             refreshSidebarLocations()
             refreshCurrentResults()
@@ -1196,8 +1225,34 @@ final class SearchWindow: NSWindowController {
         )
     }
 
+    private func cancelTotalChangedCoalescing() {
+        totalChangedCoalesceWorkItem?.cancel()
+        totalChangedCoalesceWorkItem = nil
+        pendingDeferredTotalCount = nil
+        needsSidebarLocationsRefreshOnShow = false
+    }
+
+    func flushPendingTotalChangedIfNeeded() {
+        totalChangedCoalesceWorkItem?.cancel()
+        totalChangedCoalesceWorkItem = nil
+        if let pending = pendingDeferredTotalCount {
+            pendingDeferredTotalCount = nil
+            needsSidebarLocationsRefreshOnShow = false
+            if lastRenderedTotalCount != pending {
+                lastRenderedTotalCount = pending
+                statusText = .formatted("search.indexedCount", formatFileCount(pending))
+                overlayState?.scannedCount = pending
+                refreshSidebarLocations()
+            }
+        } else if needsSidebarLocationsRefreshOnShow {
+            needsSidebarLocationsRefreshOnShow = false
+            refreshSidebarLocations()
+        }
+    }
+
     func reloadWindowBehavior() {
         let cfg = engine.getConfig()
+        cachedLocalIndexPaths = cfg?.index.indexPaths ?? []
         shouldRememberWindowPosition = cfg?.window.rememberPosition ?? false
         hideResultsWhenEmpty = cfg?.general.hideResultsWhenEmpty ?? true
         let newDefaultSort = cfg?.general.defaultSort ?? .relevance

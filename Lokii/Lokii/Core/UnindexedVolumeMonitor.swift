@@ -34,7 +34,8 @@ final class UnindexedVolumeMonitor {
             name: SearchEngine.configReloadedNotification,
             object: nil
         )
-        engine.$volumeStatuses
+        engine.volumeStatusUpdates
+            .filter(\.lifecycleChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.scheduleRefresh()

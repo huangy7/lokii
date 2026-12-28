@@ -1226,4 +1226,17 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(controller.session.scope, .all)
         XCTAssertTrue(controller.scopePillView.isHidden)
     }
+
+    func testSelectRecentSearchUpdatesFilterBadgeAndInlineBarImmediately() {
+        _ = NSApplication.shared
+        let controller = FloatingSearchWindowController(engine: SearchEngine())
+        controller.shouldReduceMotion = { true }
+        defer { controller.window?.orderOut(nil) }
+
+        controller.isFilterBarExpanded = true
+        controller.selectRecentSearch("type:code notes")
+
+        XCTAssertEqual(controller.filterButton.activeCount, 1)
+        XCTAssertEqual(controller.inlineFilterBar.state.selectedTypes, [.code])
+    }
 }
