@@ -708,24 +708,15 @@ extension FloatingSearchWindowController {
     }
 
     func removeRecentSearch(_ query: String) {
-        session.history.remove(query)
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.update(entries: session.history.entries)
-        }
+        session.removeHistoryEntry(query)
     }
 
     func clearRecentSearches() {
-        session.history.clear()
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.update(entries: [])
-        }
+        session.clearHistory()
     }
 
     func recordCurrentSearchQueryIfNeeded() {
-        guard session.history.record(searchField.stringValue, hasResults: !results.isEmpty) else { return }
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.update(entries: session.history.entries)
-        }
+        session.noteResultConsumed()
     }
 
     // MARK: - Syntax Highlighting & Escape / Focus

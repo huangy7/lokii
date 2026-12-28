@@ -338,6 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toolkitController?.cancelActiveOperations()
         }
         dockCoordinator?.beginTermination()
+        presentation?.prepareForTermination()
         // 存下索引与回放检查点，下次启动只需回放此后的变更（数百万条约数百毫秒）。
         engine.persistIndex()
     }

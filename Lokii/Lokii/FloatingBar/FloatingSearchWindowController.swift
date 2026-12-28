@@ -118,6 +118,11 @@ final class FloatingSearchWindowController: NSWindowController {
         let panel = FloatingSearchPanel(contentRect: initialRect)
         super.init(window: panel)
 
+        self.session.onHistoryDidChange = { [weak self] in
+            guard let self, self.recentSearchDropdownController.isShown else { return }
+            self.recentSearchDropdownController.update(entries: self.session.history.entries)
+        }
+
         panel.delegate = self
         panel.previewPanelHandler = self
         panel.onEscape = { [weak self] in self?.handleEscape() }
@@ -251,7 +256,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
     }
 
-    func hideWindow(animated: Bool = false) {
+    func hideWindow(animated: Bool = false, endReason: SearchSession.ViewingEndReason = .dismissed) {
         if recentSearchDropdownController.isShown {
             recentSearchDropdownController.close()
         }
@@ -259,6 +264,7 @@ final class FloatingSearchWindowController: NSWindowController {
             QLPreviewPanel.shared().orderOut(nil)
         }
         guard let panel = window, panel.isVisible else { return }
+        session.endViewing(reason: endReason)
         onWillHide?()
         if let sheet = panel.attachedSheet {
             panel.endSheet(sheet, returnCode: .cancel)

@@ -1239,4 +1239,99 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(controller.filterButton.activeCount, 1)
         XCTAssertEqual(controller.inlineFilterBar.state.selectedTypes, [.code])
     }
+
+    func testFloatingBarRecordsViewedQueryOnHideClearAndEscapeAndSkipsHandoff() throws {
+        _ = NSApplication.shared
+        let suiteName = "FloatingBarHistoryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let syncScheduler = SearchSession.Scheduler(
+            background: { $0() },
+            main: { $0() },
+            mainAfter: { _, work in work.perform() }
+        )
+        var nextResults: [FfiSearchResult] = []
+        let session = SearchSession(
+            search: { _ in
+                FfiSearchResponse(
+                    results: nextResults,
+                    error: nil,
+                    isCaseSensitive: false,
+                    effectiveMode: .auto,
+                    hint: nil,
+                    hasMore: false
+                )
+            },
+            history: RecentSearchHistory(defaults: defaults),
+            scheduler: syncScheduler,
+            defaults: defaults
+        )
+        let controller = FloatingSearchWindowController(engine: SearchEngine(), session: session)
+        controller.shouldReduceMotion = { true }
+        let panel = try XCTUnwrap(controller.window)
+        defer {
+            session.invalidate()
+            panel.orderOut(nil)
+        }
+
+        // 1. 点击清除按钮归档当前有结果查询
+        nextResults = [TestFixture.searchResult(name: "report.pdf", path: "/tmp/report.pdf")]
+        controller.searchField.stringValue = "report.pdf"
+        _ = session.noteQuery("report.pdf")
+        controller.performSearch(query: "report.pdf")
+        controller.clearButtonClicked()
+        XCTAssertEqual(session.history.entries, ["report.pdf"])
+
+        // 2. 按 Esc 清空归档当前有结果查询
+        controller.searchField.stringValue = "nginx.conf"
+        _ = session.noteQuery("nginx.conf")
+        controller.performSearch(query: "nginx.conf")
+        controller.handleEscape()
+        XCTAssertEqual(session.history.entries, ["nginx.conf", "report.pdf"])
+
+        // 3. 窗口可见时隐藏归档当前有结果查询
+        panel.orderFront(nil)
+        controller.searchField.stringValue = "Makefile"
+        _ = session.noteQuery("Makefile")
+        controller.performSearch(query: "Makefile")
+        controller.hideWindow(animated: false)
+        XCTAssertEqual(session.history.entries, ["Makefile", "nginx.conf", "report.pdf"])
+
+        // 4. 模式切换隐藏（endReason: .modeHandoff）不归档并丢弃候选
+        panel.orderFront(nil)
+        controller.searchField.stringValue = "handoff_query"
+        _ = session.noteQuery("handoff_query")
+        controller.performSearch(query: "handoff_query")
+        controller.hideWindow(animated: false, endReason: .modeHandoff)
+        XCTAssertEqual(session.history.entries, ["Makefile", "nginx.conf", "report.pdf"])
+        XCTAssertNil(session.pendingHistoryQuery)
+
+        // 5. 零结果查询关窗/清空均不污染历史
+        nextResults = []
+        panel.orderFront(nil)
+        controller.searchField.stringValue = "nonexistent_xyz"
+        _ = session.noteQuery("nonexistent_xyz")
+        controller.performSearch(query: "nonexistent_xyz")
+        controller.hideWindow(animated: false)
+        XCTAssertEqual(session.history.entries, ["Makefile", "nginx.conf", "report.pdf"])
+
+        // 6. 显式删除/清空后隐藏不得复活已删条目
+        nextResults = [TestFixture.searchResult(name: "Cargo.toml", path: "/tmp/Cargo.toml")]
+        panel.orderFront(nil)
+        controller.searchField.stringValue = "Cargo.toml"
+        _ = session.noteQuery("Cargo.toml")
+        controller.performSearch(query: "Cargo.toml")
+        controller.removeRecentSearch("Cargo.toml")
+        controller.hideWindow(animated: false)
+        XCTAssertFalse(session.history.entries.contains("Cargo.toml"))
+
+        panel.orderFront(nil)
+        controller.searchField.stringValue = "Package.swift"
+        _ = session.noteQuery("Package.swift")
+        controller.performSearch(query: "Package.swift")
+        controller.clearRecentSearches()
+        controller.hideWindow(animated: false)
+        XCTAssertTrue(session.history.entries.isEmpty)
+    }
 }

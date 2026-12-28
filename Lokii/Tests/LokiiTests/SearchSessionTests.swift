@@ -62,6 +62,7 @@ final class SearchSessionTests: XCTestCase {
         notificationCenter: NotificationCenter = NotificationCenter(),
         defaultSort: FfiSearchSort = .relevance,
         isIndexReady: @escaping () -> Bool = { true },
+        now: @escaping () -> TimeInterval = { 0 },
         onSearch: @escaping (SearchSession.Request) -> FfiSearchResponse
     ) -> SearchSession {
         SearchSession(
@@ -71,7 +72,8 @@ final class SearchSessionTests: XCTestCase {
             defaults: defaults,
             notificationCenter: notificationCenter,
             defaultSort: defaultSort,
-            isIndexReady: isIndexReady
+            isIndexReady: isIndexReady,
+            now: now
         )
     }
 
@@ -926,5 +928,163 @@ final class SearchSessionTests: XCTestCase {
         XCTAssertFalse(focusedSameDir.hasUnfocusedSubdirectory)
         XCTAssertEqual(focusedSameDir.resolvedLocationTitle, L("search.sidebar.location.local"))
         XCTAssertEqual(focusedSameDir.noMatchScopeName(volumeStatuses: [], stats: stats), "Codes")
+    }
+
+    func testHistoryLifecycleCollapsesSameLineageAndClearsOnZeroMatchOrError() {
+        var currentTime: TimeInterval = 10.0
+        var nextResponse = response(["item"])
+        let clock = ManualClock()
+        let session = makeSession(clock: clock, now: { currentTime }) { _ in nextResponse }
+        var didChangeCount = 0
+        session.onHistoryDidChange = { didChangeCount += 1 }
+
+        // 同源输入与叠加过滤器：不产生任何中间碎片写盘
+        for query in ["rep", "report", "report.pdf", "type:document report.pdf"] {
+            XCTAssertTrue(session.noteQuery(query))
+            session.run(session.request(for: query)) { _ in }
+            currentTime += 0.3
+        }
+        XCTAssertEqual(session.pendingHistoryQuery, "type:document report.pdf")
+        XCTAssertTrue(session.history.entries.isEmpty)
+        XCTAssertEqual(didChangeCount, 0)
+
+        // 同源继续输入变为零结果或语法报错：清空候选，避免误记先前前缀或无效查询
+        nextResponse = response([])
+        XCTAssertTrue(session.noteQuery("type:document report.pdf_2026"))
+        session.run(session.request(for: "type:document report.pdf_2026")) { _ in }
+        XCTAssertNil(session.pendingHistoryQuery)
+        XCTAssertFalse(session.endViewing(reason: .dismissed))
+        XCTAssertTrue(session.history.entries.isEmpty)
+
+        nextResponse = response(["report"])
+        XCTAssertTrue(session.noteQuery("report"))
+        session.run(session.request(for: "report")) { _ in }
+        nextResponse = FfiSearchResponse(
+            results: response(["report"]).results,
+            error: "syntax error",
+            isCaseSensitive: false,
+            effectiveMode: .auto,
+            hint: nil,
+            hasMore: false
+        )
+        XCTAssertTrue(session.noteQuery("report["))
+        session.run(session.request(for: "report[")) { _ in }
+        XCTAssertNil(session.pendingHistoryQuery)
+        XCTAssertFalse(session.endViewing(reason: .dismissed))
+        XCTAssertTrue(session.history.entries.isEmpty)
+
+        // 单字符查询忽略
+        nextResponse = response(["a"])
+        XCTAssertTrue(session.noteQuery("a"))
+        session.run(session.request(for: "a")) { _ in }
+        XCTAssertNil(session.pendingHistoryQuery)
+        XCTAssertFalse(session.endViewing(reason: .dismissed))
+        XCTAssertTrue(session.history.entries.isEmpty)
+
+        // defaultResultsRequest（trackHistory: false）不记录也不清除现有候选
+        nextResponse = response(["nginx.conf"])
+        XCTAssertTrue(session.noteQuery("nginx.conf"))
+        session.run(session.request(for: "nginx.conf")) { _ in }
+        nextResponse = response(["default.txt"])
+        session.run(session.defaultResultsRequest(), trackHistory: false) { _ in }
+        XCTAssertEqual(session.pendingHistoryQuery, "nginx.conf")
+        XCTAssertTrue(session.history.entries.isEmpty)
+        XCTAssertEqual(didChangeCount, 0)
+    }
+
+    func testHistoryLifecycleCommitsOnCloseClearConsumedAndPreventsResurrection() {
+        var currentTime: TimeInterval = 50.0
+        let nextResponse = response(["hit"])
+        let clock = ManualClock()
+        let session = makeSession(clock: clock, now: { currentTime }) { _ in nextResponse }
+        var didChangeCount = 0
+        session.onHistoryDidChange = { didChangeCount += 1 }
+
+        // 即使只停留 0.2s，关窗时只要匹配当前查询仍立即入库，且不触发 onHistoryDidChange（避免淡出卡顿）
+        XCTAssertTrue(session.noteQuery("nginx.conf"))
+        session.run(session.request(for: "nginx.conf")) { _ in }
+        currentTime = 50.2
+        XCTAssertTrue(session.endViewing(reason: .dismissed))
+        XCTAssertEqual(session.history.entries, ["nginx.conf"])
+        XCTAssertNil(session.pendingHistoryQuery)
+        XCTAssertEqual(didChangeCount, 0)
+
+        // Bug 1 回归：通过 adoptQuery("")（如过滤气泡「全部清除」）清空过滤词时自动提交并通知 UI
+        session.adoptQuery("type:code")
+        session.run(session.request(for: "type:code")) { _ in }
+        session.adoptQuery("")
+        XCTAssertEqual(session.history.entries, ["type:code", "nginx.conf"])
+        XCTAssertEqual(didChangeCount, 1)
+
+        // 若输入框已变成尚未返回结果的新查询，关窗丢弃旧候选避免误记前缀
+        XCTAssertTrue(session.noteQuery("report"))
+        session.run(session.request(for: "report")) { _ in }
+        XCTAssertTrue(session.noteQuery("report_xyz"))
+        XCTAssertFalse(session.endViewing(reason: .dismissed))
+        XCTAssertNil(session.pendingHistoryQuery)
+        XCTAssertEqual(session.history.entries, ["type:code", "nginx.conf"])
+
+        // Bug 2 回归：消费结果后不再重复提交；随后输入未确认查询再消费也不得误记新词
+        XCTAssertTrue(session.noteQuery("strongSwan"))
+        session.run(session.request(for: "strongSwan")) { _ in }
+        XCTAssertTrue(session.noteResultConsumed())
+        XCTAssertEqual(session.history.entries.first, "strongSwan")
+        XCTAssertEqual(didChangeCount, 2)
+        XCTAssertFalse(session.endViewing(reason: .dismissed))
+        XCTAssertTrue(session.noteQuery("*.pdf_notfound"))
+        XCTAssertFalse(session.noteResultConsumed())
+        XCTAssertEqual(session.history.entries.first, "strongSwan")
+
+        // 无候选时直接消费也不得记录未搜索的输入
+        session.adoptQuery("xy")
+        XCTAssertFalse(session.noteResultConsumed())
+        XCTAssertEqual(session.history.entries.first, "strongSwan")
+
+        // Bug 3 回归：显式删除或清空历史后，关窗不得把已删条目写回
+        XCTAssertTrue(session.noteQuery("Makefile"))
+        session.run(session.request(for: "Makefile")) { _ in }
+        session.removeHistoryEntry("Makefile")
+        XCTAssertEqual(didChangeCount, 3)
+        XCTAssertFalse(session.endViewing(reason: .dismissed))
+        XCTAssertFalse(session.history.entries.contains("Makefile"))
+
+        XCTAssertTrue(session.noteQuery("Cargo.toml"))
+        session.run(session.request(for: "Cargo.toml")) { _ in }
+        session.clearHistory()
+        XCTAssertEqual(didChangeCount, 4)
+        XCTAssertFalse(session.endViewing(reason: .dismissed))
+        XCTAssertTrue(session.history.entries.isEmpty)
+    }
+
+    func testHistoryLifecycleTopicPivotRespectsDwellAndPreservesMatchedAtOnSameQueryRefresh() {
+        var currentTime: TimeInterval = 100.0
+        let clock = ManualClock()
+        let session = makeSession(clock: clock, now: { currentTime }) { [unowned self] _ in self.response(["hit"]) }
+        var didChangeCount = 0
+        session.onHistoryDidChange = { didChangeCount += 1 }
+
+        // 短暂误输（0.4s < 1.2s）后切到新主题：不记录旧词
+        XCTAssertTrue(session.noteQuery("am"))
+        session.run(session.request(for: "am")) { _ in }
+        currentTime = 100.4
+        XCTAssertTrue(session.noteQuery("Makefile"))
+        session.run(session.request(for: "Makefile")) { _ in }
+        XCTAssertTrue(session.history.entries.isEmpty)
+        XCTAssertEqual(session.pendingHistoryQuery, "Makefile")
+        XCTAssertEqual(didChangeCount, 0)
+
+        // 同词刷新（如切排序/分页）不重置 matchedAt，确保停留时长按首次命中累积
+        currentTime = 101.1 // Makefile 已停留 0.7s
+        session.run(session.request(for: "Makefile")) { _ in }
+        currentTime = 101.7 // 距首次命中 1.3s >= 1.2s，距同词刷新仅 0.6s
+        XCTAssertTrue(session.noteQuery("strongSwan"))
+        session.run(session.request(for: "strongSwan")) { _ in }
+        XCTAssertEqual(session.history.entries, ["Makefile"])
+        XCTAssertEqual(session.pendingHistoryQuery, "strongSwan")
+        XCTAssertEqual(didChangeCount, 1)
+
+        // 模式移交接收端清空残留候选
+        session.apply(SearchHandoffState(query: "strongSwan", mode: .auto, caseSensitivity: .auto))
+        XCTAssertNil(session.pendingHistoryQuery)
     }
 }

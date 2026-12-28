@@ -203,6 +203,10 @@ final class SearchWindow: NSWindowController {
 
         super.init(window: window)
 
+        self.session.onHistoryDidChange = { [weak self] in
+            self?.syncRecentSearchesUI()
+        }
+
         splitViewController.delegate = self
         window.contentViewController = splitViewController
 
@@ -613,7 +617,7 @@ final class SearchWindow: NSWindowController {
     }
 
     /// 统一窗口收起入口：成对关闭过滤浮层与快速查看面板，避免失焦隐藏或全局快捷键收起残留浮窗
-    func hideWindow(animated: Bool = true) {
+    func hideWindow(animated: Bool = true, endReason: SearchSession.ViewingEndReason = .dismissed) {
         cancelPendingScreenOverflowCheck()
         if recentSearchDropdownController.isShown {
             recentSearchDropdownController.close()
@@ -631,6 +635,8 @@ final class SearchWindow: NSWindowController {
             }
         }
         guard let window = window, window.isVisible else { return }
+        // 收起期间仅更新持久化队列，不重建空态胶囊视图；下次 showWindow 时会统一同步 UI，保持淡出零卡顿。
+        session.endViewing(reason: endReason)
         if let sheet = window.attachedSheet {
             window.endSheet(sheet, returnCode: .cancel)
         }
@@ -843,10 +849,9 @@ final class SearchWindow: NSWindowController {
 
     // MARK: - Recent Searches Dropdown (attached under the search bar)
 
-    /// 记录当前检索词，队列变化时同步历史下拉列表与空态胶囊
+    /// 记录当前检索词，队列变化由 `session.onHistoryDidChange` 统一同步至 UI
     func recordCurrentSearchQueryIfNeeded() {
-        guard session.history.record(searchField.stringValue, hasResults: !splitViewController.rawResults.isEmpty) else { return }
-        syncRecentSearchesUI()
+        session.noteResultConsumed()
     }
 
     func selectRecentSearch(_ query: String) {
@@ -858,13 +863,11 @@ final class SearchWindow: NSWindowController {
     }
 
     func removeRecentSearch(_ query: String) {
-        session.history.remove(query)
-        syncRecentSearchesUI()
+        session.removeHistoryEntry(query)
     }
 
     func clearRecentSearches() {
-        session.history.clear()
-        syncRecentSearchesUI()
+        session.clearHistory()
     }
 
     @objc func toggleRecentSearchesDropdown(_ sender: Any?) {
