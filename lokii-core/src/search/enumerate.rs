@@ -755,17 +755,34 @@ pub fn execute_page(shards: &[ShardHandle], req: &EnumerateRequest) -> PageOutco
             }
         };
 
-    // 路径 1：第 1 页且非 PathAsc，直接复用现有检索引擎的 limit + 1 快路径（零首屏退化）
+    // 路径 1：非 PathAsc 的首页先请求 limit + 1 条，检查是否还有下一页。
     if decoded_cursor.is_none() && effective_sort != QuerySort::PathAsc {
-        let probe_limit = req.limit.saturating_add(1);
-        let outcome = run_existing_search_shards(
-            shards,
-            req,
-            &effective_q,
-            scope,
-            plan.effective_sort,
-            probe_limit,
-        );
+        // 分片内部按索引序号截断同名同分项，合并结果和游标则按完整路径排序。
+        // 仅在首屏边界出现并列时扩大候选集，避免下一页跳过路径靠前的文件。
+        let mut probe_limit = req.limit.saturating_add(1);
+        let outcome = loop {
+            let outcome = run_existing_search_shards(
+                shards,
+                req,
+                &effective_q,
+                scope.clone(),
+                plan.effective_sort,
+                probe_limit,
+            );
+            if effective_sort != QuerySort::Relevance
+                || outcome.error.is_some()
+                || outcome.results.len() < probe_limit
+                || probe_limit >= COMPLEX_SCAN_CAP
+            {
+                break outcome;
+            }
+            let boundary = &outcome.results[req.limit - 1].result;
+            let last = &outcome.results[probe_limit - 1].result;
+            if boundary.entry.name != last.entry.name || boundary.score != last.score {
+                break outcome;
+            }
+            probe_limit = (probe_limit * 2).min(COMPLEX_SCAN_CAP);
+        };
         if let Some(err) = outcome.error {
             return PageOutcome::error(
                 err,

@@ -152,6 +152,8 @@ pub struct CompiledRecordFilter {
     exclude_slash_paths: Vec<String>,
     exclude_ext_mask: Vec<bool>,
     exclude_name_mask: Vec<bool>,
+    // 按记录区分同名应用，保留完整路径供实时目录视图匹配。
+    excluded_aliases: std::collections::HashMap<(u32, u32, bool), String>,
     exclude_parent_mask: Vec<bool>,
     exclude_raw_path_mask: Vec<bool>,
     exclude_path_leaf_mask: Vec<bool>,
@@ -191,6 +193,7 @@ impl Default for CompiledRecordFilter {
             exclude_slash_paths: Vec::new(),
             exclude_ext_mask: Vec::new(),
             exclude_name_mask: Vec::new(),
+            excluded_aliases: Default::default(),
             exclude_parent_mask: Vec::new(),
             exclude_raw_path_mask: Vec::new(),
             exclude_path_leaf_mask: Vec::new(),
@@ -554,6 +557,23 @@ impl CompiledRecordFilter {
             })
         };
 
+        let mut excluded_aliases = std::collections::HashMap::new();
+        if !exclude_terms.is_empty() {
+            let aliases = crate::search::query::alias_index::localized_aliases_for(index);
+            let store = index.record_store();
+            for entry in &aliases.entries {
+                if entry.variants.iter().any(|alias| {
+                    exclude_terms.iter().any(|term| {
+                        text_contains_excluded_term(&alias.orig, term, case_sensitive)
+                    })
+                }) {
+                    if let Some(hot) = store.get_hot(entry.ordinal) {
+                        excluded_aliases.insert((hot.name, hot.path, hot.raw_path), entry.path.clone());
+                    }
+                }
+            }
+        }
+
         let exclude_path_leaf_mask = if exclude_rel_single_paths.is_empty() {
             Vec::new()
         } else {
@@ -678,6 +698,7 @@ impl CompiledRecordFilter {
             exclude_slash_paths,
             exclude_ext_mask,
             exclude_name_mask,
+            excluded_aliases,
             exclude_parent_mask,
             exclude_raw_path_mask,
             exclude_path_leaf_mask,
@@ -709,6 +730,9 @@ impl CompiledRecordFilter {
 
         // 1. 否定排除优先拦截（必须先于正向直通或目录放行执行）
         if self.has_negative_filter {
+            if view.is_dir && self.excluded_aliases.values().any(|path| view.path_equals(path)) {
+                return false;
+            }
             if !self.exclude_exts.is_empty()
                 && self
                     .exclude_exts
@@ -900,6 +924,11 @@ impl CompiledRecordFilter {
 
         // 0b. 否定排除优先拦截（必须先于仅大小放行、目录放行与无正向约束放行）
         if self.has_negative_filter {
+            if record.is_dir
+                && self.excluded_aliases.contains_key(&(record.name, record.path, record.raw_path))
+            {
+                return false;
+            }
             if self
                 .exclude_ext_mask
                 .get(record.extension as usize)
