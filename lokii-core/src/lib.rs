@@ -25,4 +25,8 @@ pub(crate) use primary::{primary_index, primary_scope, store_persist};
 pub use text::{cjk, pinyin, pinyin_data};
 pub(crate) use text::cjk_data;
 
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static GLOBAL_ALLOC: platform::memory::BigMmapAlloc = platform::memory::BigMmapAlloc;
+
 uniffi::setup_scaffolding!();

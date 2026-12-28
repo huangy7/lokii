@@ -384,6 +384,76 @@ impl<T: Copy> TempPodBuf<T> {
     }
 }
 
+/// macOS 进程级大块匿名映射分配器：
+/// 将 `>= 1 MiB` 的内存请求直接交由 `mmap`/`munmap` 托管，确保大索引构建、缓存序列化与排序
+/// 释放的物理页立即归还内核，避免滞留在系统分配器的脏页缓存中；小块仍透传系统分配器。
+#[cfg(target_os = "macos")]
+pub struct BigMmapAlloc;
+
+#[cfg(target_os = "macos")]
+const BIG_MMAP_THRESHOLD: usize = 1 << 20;
+#[cfg(target_os = "macos")]
+const BIG_MMAP_MAX_ALIGN: usize = 16 * 1024;
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn use_big_mmap(layout: std::alloc::Layout) -> bool {
+    layout.size() >= BIG_MMAP_THRESHOLD && layout.align() <= BIG_MMAP_MAX_ALIGN
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl std::alloc::GlobalAlloc for BigMmapAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if use_big_mmap(layout) {
+            let raw = libc::mmap(
+                std::ptr::null_mut(),
+                layout.size(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            return if raw == libc::MAP_FAILED {
+                std::ptr::null_mut()
+            } else {
+                raw as *mut u8
+            };
+        }
+        std::alloc::System.alloc(layout)
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // 新分配的匿名映射页由内核保证初始全零。
+        if use_big_mmap(layout) {
+            return self.alloc(layout);
+        }
+        std::alloc::System.alloc_zeroed(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        if use_big_mmap(layout) {
+            let _ = libc::munmap(ptr.cast::<libc::c_void>(), layout.size());
+            return;
+        }
+        std::alloc::System.dealloc(ptr, layout);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let Ok(new_layout) = std::alloc::Layout::from_size_align(new_size, layout.align()) else {
+            return std::ptr::null_mut();
+        };
+        if !use_big_mmap(layout) && !use_big_mmap(new_layout) {
+            return std::alloc::System.realloc(ptr, layout, new_size);
+        }
+        let next = self.alloc(new_layout);
+        if !next.is_null() {
+            std::ptr::copy_nonoverlapping(ptr, next, layout.size().min(new_size));
+            self.dealloc(ptr, layout);
+        }
+        next
+    }
+}
+
 /// 在大规模索引构建、压缩或解码释放大块临时堆对象后，提示 macOS 分配器向内核归还空闲页。
 ///
 /// 禁止在实时搜索热路径或高频单文件增量快路径调用。
@@ -472,5 +542,52 @@ mod tests {
         assert_eq!(pod.as_slice()[0], (0, 0));
 
         release_allocator_memory();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn big_mmap_alloc_handles_small_large_and_cross_threshold_realloc() {
+        use std::alloc::{GlobalAlloc, Layout};
+
+        let allocator = BigMmapAlloc;
+        unsafe {
+            let small_layout = Layout::from_size_align(128, 16).unwrap();
+            let small = allocator.alloc(small_layout);
+            assert!(!small.is_null());
+            std::ptr::write_bytes(small, 0x5A, 128);
+
+            // 小块 -> 大块 (>= 1 MiB)
+            let large_size = BIG_MMAP_THRESHOLD + 4096;
+            let grown = allocator.realloc(small, small_layout, large_size);
+            assert!(!grown.is_null());
+            let grown_layout = Layout::from_size_align(large_size, 16).unwrap();
+            assert!(std::slice::from_raw_parts(grown, 128)
+                .iter()
+                .all(|&b| b == 0x5A));
+
+            // 大块 -> 更大
+            let larger_size = BIG_MMAP_THRESHOLD * 2;
+            let regrown = allocator.realloc(grown, grown_layout, larger_size);
+            assert!(!regrown.is_null());
+            let regrown_layout = Layout::from_size_align(larger_size, 16).unwrap();
+            assert!(std::slice::from_raw_parts(regrown, 128)
+                .iter()
+                .all(|&b| b == 0x5A));
+
+            // 大块 -> 小块
+            let shrunk = allocator.realloc(regrown, regrown_layout, 64);
+            assert!(!shrunk.is_null());
+            assert!(std::slice::from_raw_parts(shrunk, 64)
+                .iter()
+                .all(|&b| b == 0x5A));
+            allocator.dealloc(shrunk, Layout::from_size_align(64, 16).unwrap());
+
+            // 大块零初始化
+            let zeroed = allocator.alloc_zeroed(grown_layout);
+            assert!(!zeroed.is_null());
+            assert_eq!(std::slice::from_raw_parts(zeroed, 1)[0], 0);
+            assert_eq!(std::slice::from_raw_parts(zeroed, large_size)[large_size - 1], 0);
+            allocator.dealloc(zeroed, grown_layout);
+        }
     }
 }

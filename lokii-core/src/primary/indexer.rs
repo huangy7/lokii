@@ -209,9 +209,8 @@ impl IndexStore {
         self.entries.read().is_mmap_v7()
     }
 
-    pub(crate) fn needs_heap_remmap(&self, min_entries: usize) -> bool {
-        let guard = self.entries.read();
-        !guard.is_mmap_v7() && guard.len() >= min_entries
+    pub(crate) fn needs_mmap_compaction(&self, min_entries: usize) -> bool {
+        self.entries.read().needs_mmap_compaction(min_entries)
     }
 
     pub fn replace(&self, entries: Vec<FileEntry>) {

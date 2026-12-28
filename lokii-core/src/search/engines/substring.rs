@@ -486,8 +486,25 @@ fn scan_extension_only_matches(
     }
 }
 
-fn scan_filter_only_matches(
-    read: &CompactIndex,
+#[inline]
+fn zone_max_sort_key(
+    zone: &crate::compact_index::RecordZone,
+    sort: super::super::SearchSort,
+) -> u64 {
+    use super::super::SearchSort;
+    match sort {
+        SearchSort::SizeDesc => zone.max_size,
+        SearchSort::SizeAsc => u64::MAX - zone.min_size,
+        SearchSort::ModifiedDesc => zone.max_modified,
+        SearchSort::ModifiedAsc => u64::MAX - zone.min_modified,
+        SearchSort::CreatedDesc => zone.max_created,
+        SearchSort::CreatedAsc => u64::MAX - zone.min_created,
+        SearchSort::Relevance => 0,
+    }
+}
+
+fn scan_filter_only_matches<'idx>(
+    read: &'idx CompactIndex,
     filter: &CompiledRecordFilter,
     max_results: usize,
     sort: super::super::SearchSort,
@@ -500,85 +517,76 @@ fn scan_filter_only_matches(
     let passthrough = filter.is_passthrough();
     let store = read.record_store();
     if sort != super::super::SearchSort::Relevance {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
         let total_records = store.len();
+        let zones = read.record_zones();
+        let zone_size = crate::compact_index::RECORD_ZONE_SIZE;
+        let eval_zone_range = |z_start: usize,
+                               z_end: usize,
+                               local: &mut super::super::top_k::TopK<'idx, u64>,
+                               global_floor: Option<&AtomicU64>| {
+            let mut floor_cache = global_floor.map_or(0, |f| f.load(AtomicOrdering::Relaxed));
+            for (offset, zone) in zones[z_start..z_end].iter().enumerate() {
+                if !zone.has_live || (!passthrough && !filter.may_match_zone(zone)) {
+                    continue;
+                }
+                let zone_max = zone_max_sort_key(zone, sort);
+                if zone_max < floor_cache || local.worst().is_some_and(|w| zone_max < w.score) {
+                    continue;
+                }
+                for ordinal in crate::compact_index::RecordZone::ordinal_range(z_start + offset, total_records) {
+                    let Some(hot) = store.get_hot(ordinal) else {
+                        continue;
+                    };
+                    let key = super::super::sort_key_for_store(store, ordinal, sort);
+                    if key < floor_cache || local.worst().is_some_and(|w| key < w.score) {
+                        continue;
+                    }
+                    if !passthrough && !filter.matches_hot_in(read, store, ordinal, hot, None) {
+                        continue;
+                    }
+                    if let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) {
+                        local.offer_path(ordinal, key, view);
+                        if let (Some(worst), Some(gf)) = (local.worst(), global_floor) {
+                            if worst.score > floor_cache {
+                                gf.fetch_max(worst.score, AtomicOrdering::Relaxed);
+                            }
+                            floor_cache = gf.load(AtomicOrdering::Relaxed);
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut top: super::super::top_k::TopK<'_, u64> =
+            super::super::top_k::TopK::new(max_results);
         if total_records >= super::super::pool::PAR_RECORDS_MIN {
             use rayon::prelude::*;
-            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
             let global_floor = AtomicU64::new(0);
-            let chunk_size = super::super::pool::PAR_RECORDS_CHUNK;
-            let num_chunks = total_records.div_ceil(chunk_size);
+            let chunk_zones = (super::super::pool::PAR_RECORDS_CHUNK / zone_size).max(1);
+            let num_chunks = zones.len().div_ceil(chunk_zones);
             let chunk_tops: Vec<super::super::top_k::TopK<'_, u64>> =
                 super::super::pool::search_pool().install(|| {
                     (0..num_chunks)
                         .into_par_iter()
                         .map(|chunk_idx| {
-                            let mut local: super::super::top_k::TopK<'_, u64> =
-                                super::super::top_k::TopK::new(max_results);
-                            let mut floor_cache = global_floor.load(AtomicOrdering::Relaxed);
-                            let start_ord = chunk_idx * chunk_size;
-                            let end_ord = (start_ord + chunk_size).min(total_records);
-                            for ordinal in start_ord..end_ord {
-                                let Some(hot) = store.get_hot(ordinal) else {
-                                    continue;
-                                };
-                                let key = super::super::sort_key_for_store(store, ordinal, sort);
-                                if key < floor_cache {
-                                    continue;
-                                }
-                                if let Some(worst) = local.worst() {
-                                    if key < worst.score {
-                                        continue;
-                                    }
-                                }
-                                if !passthrough
-                                    && !filter.matches_hot_in(read, store, ordinal, hot, None)
-                                {
-                                    continue;
-                                }
-                                if let Some(view) =
-                                    read.view(crate::compact_index::EntryId(ordinal))
-                                {
-                                    local.offer_path(ordinal, key, view);
-                                    if let Some(worst) = local.worst() {
-                                        if worst.score > floor_cache {
-                                            global_floor
-                                                .fetch_max(worst.score, AtomicOrdering::Relaxed);
-                                        }
-                                        floor_cache = global_floor.load(AtomicOrdering::Relaxed);
-                                    }
-                                }
-                            }
+                            let mut local = super::super::top_k::TopK::new(max_results);
+                            let z_start = chunk_idx * chunk_zones;
+                            let z_end = (z_start + chunk_zones).min(zones.len());
+                            eval_zone_range(z_start, z_end, &mut local, Some(&global_floor));
                             local
                         })
                         .collect()
                 });
-            let mut top = super::super::top_k::TopK::new(max_results);
             for chunk_top in chunk_tops {
                 top.merge(chunk_top);
             }
-            top.finish().into_iter().map(|c| (c.ordinal, 1.0)).collect()
         } else {
-            let mut top: super::super::top_k::TopK<'_, u64> = super::super::top_k::TopK::new(max_results);
-            for ordinal in 0..total_records {
-                let Some(hot) = store.get_hot(ordinal) else {
-                    continue;
-                };
-                let key = super::super::sort_key_for_store(store, ordinal, sort);
-                if let Some(worst) = top.worst() {
-                    if key < worst.score {
-                        continue;
-                    }
-                }
-                if !passthrough && !filter.matches_hot_in(read, store, ordinal, hot, None) {
-                    continue;
-                }
-                if let Some(view) = read.view(crate::compact_index::EntryId(ordinal)) {
-                    top.offer_path(ordinal, key, view);
-                }
-            }
-            top.finish().into_iter().map(|c| (c.ordinal, 1.0)).collect()
+            eval_zone_range(0, zones.len(), &mut top, None);
         }
+        top.finish().into_iter().map(|c| (c.ordinal, 1.0)).collect()
     } else {
         let ranked = read.ranked_handle();
         let dyn_bonus = rank_ctx.max_dynamic_bonus();

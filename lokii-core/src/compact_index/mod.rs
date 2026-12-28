@@ -25,8 +25,8 @@ use query_index::record_parent_meta_fast;
 pub use record::{CompactRecord, EntryView};
 pub(crate) use record::{
     ColumnarQueryPlan, ColumnarRef, ColumnarSignatures, CsrBucket, HotRecord, NameStaticMeta,
-    OrderedNameIds, QueryView, RankedHandle, RecordStore,
-    FLAG_CSR_MIXED_HIDDEN,
+    OrderedNameIds, QueryView, RankedHandle, RecordStore, RecordZone,
+    FLAG_CSR_MIXED_HIDDEN, RECORD_ZONE_SIZE,
 };
 use record::{FLAG_HAS_DIR, FLAG_IS_APP_BUNDLE, FLAG_IS_ASCII, FLAG_IS_NAME_HIDDEN};
 
@@ -297,6 +297,7 @@ pub(crate) trait DerivedAliasCache: Send + Sync + std::any::Any {
 pub struct CompactIndex {
     backing: IndexBacking,
     derived_cache: std::sync::OnceLock<Box<dyn DerivedAliasCache>>,
+    zone_cache: std::sync::OnceLock<Vec<RecordZone>>,
 }
 
 impl Default for CompactIndex {
@@ -316,6 +317,7 @@ impl CompactIndex {
         Self {
             backing,
             derived_cache: std::sync::OnceLock::new(),
+            zone_cache: std::sync::OnceLock::new(),
         }
     }
 
@@ -345,14 +347,29 @@ impl CompactIndex {
     }
 
     #[inline]
-    fn invalidate_derived(&mut self) {
-        self.derived_cache.take();
+    pub(crate) fn record_zones(&self) -> &[RecordZone] {
+        self.zone_cache
+            .get_or_init(|| RecordZone::build_all(self.record_store()))
     }
 
     #[inline]
-    fn invalidate_derived_if(&mut self, changed: bool) {
-        if changed {
+    pub(crate) fn needs_mmap_compaction(&self, min_entries: usize) -> bool {
+        if self.len() < min_entries {
+            return false;
+        }
+        match &self.backing {
+            IndexBacking::Heap(_) => true,
+            IndexBacking::MmapV7(s) => s.should_compact_delta(),
+        }
+    }
+
+    #[inline]
+    fn invalidate_caches(&mut self, derived_stale: bool, zones_stale: bool) {
+        if derived_stale {
             self.derived_cache.take();
+        }
+        if zones_stale {
+            self.zone_cache.take();
         }
     }
 
@@ -410,7 +427,7 @@ impl CompactIndex {
                 .materialize_to_heap()
                 .expect("valid v7 index materialization");
             self.backing = IndexBacking::Heap(Box::new(heap));
-            self.invalidate_derived();
+            self.invalidate_caches(true, true);
         }
         match &mut self.backing {
             IndexBacking::Heap(h) => h,
@@ -600,7 +617,7 @@ impl CompactIndex {
                 self.maybe_materialize_delta();
             }
         }
-        self.invalidate_derived_if(affects);
+        self.invalidate_caches(affects, true);
         Ok(())
     }
 
@@ -620,7 +637,7 @@ impl CompactIndex {
         let res = self.as_heap_mut().push_borrowed_with_hints(
             name, path, is_dir, size, modified, created_at, extension, hints,
         );
-        self.invalidate_derived_if(res.is_ok() && affects);
+        self.invalidate_caches(res.is_ok() && affects, res.is_ok());
         res
     }
 
@@ -780,7 +797,7 @@ impl CompactIndex {
 
     pub fn remove_matching(&mut self, predicate: impl FnMut(EntryView<'_>) -> bool) -> usize {
         let removed = self.as_heap_mut().remove_matching(predicate);
-        self.invalidate_derived_if(removed > 0);
+        self.invalidate_caches(removed > 0, removed > 0);
         removed
     }
 
@@ -793,7 +810,7 @@ impl CompactIndex {
                 removed
             }
         };
-        self.invalidate_derived_if(removed > 0);
+        self.invalidate_caches(removed > 0, removed > 0);
         removed
     }
 
@@ -807,14 +824,14 @@ impl CompactIndex {
             IndexBacking::MmapV7(s) => {
                 if entries.len() + s.delta_records.len() + s.tombstone_count >= MMAP_DELTA_MAX_RECORDS {
                     self.as_heap_mut().add_entries(entries)?;
-                    self.invalidate_derived();
+                    self.invalidate_caches(true, true);
                     return Ok(());
                 }
                 s.add_entries(entries)?;
                 self.maybe_materialize_delta();
             }
         }
-        self.invalidate_derived_if(affects);
+        self.invalidate_caches(affects, true);
         Ok(())
     }
 
@@ -824,7 +841,7 @@ impl CompactIndex {
         predicate: impl FnMut(EntryView<'_>) -> bool,
     ) -> Result<usize, IndexError> {
         let res = self.as_heap_mut().upsert_batch(entries, predicate);
-        self.invalidate_derived();
+        self.invalidate_caches(true, true);
         res
     }
 
@@ -840,13 +857,13 @@ impl CompactIndex {
                 }
             }
         };
-        self.invalidate_derived_if(count > 0);
+        self.invalidate_caches(count > 0, count > 0);
         Ok(count)
     }
 
     pub fn rebase_mount_root(&mut self, old_root: &str, new_root: &str) -> Result<usize, IndexError> {
         let count = self.as_heap_mut().rebase_mount_root(old_root, new_root)?;
-        self.invalidate_derived_if(count > 0);
+        self.invalidate_caches(count > 0, count > 0);
         Ok(count)
     }
 
@@ -888,7 +905,7 @@ impl CompactIndex {
             && (alias_touched
                 || before_is_mmap != self.is_mmap_v7()
                 || self.record_store().len() < before_slots);
-        self.invalidate_derived_if(stale);
+        self.invalidate_caches(stale, true);
         Ok(counts)
     }
 
@@ -904,7 +921,7 @@ impl CompactIndex {
                 }
             },
         };
-        self.invalidate_derived_if(removed > 0);
+        self.invalidate_caches(removed > 0, removed > 0);
         removed
     }
 
@@ -930,7 +947,7 @@ impl CompactIndex {
             return None;
         };
         let removed = s.apply_tombstones(ordinals);
-        self.invalidate_derived_if(removed > 0);
+        self.invalidate_caches(removed > 0, removed > 0);
         Some(removed)
     }
 

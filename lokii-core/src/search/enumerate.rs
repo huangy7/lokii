@@ -600,6 +600,29 @@ fn run_existing_search_shards(
     search_shards(&search_shards_vec, &search_req, req.include_offline)
 }
 
+fn for_each_matching_zone_ordinal(
+    read: &CompactIndex,
+    filter: &CompiledRecordFilter,
+    mut on_match: impl FnMut(usize),
+) {
+    let store = read.record_store();
+    let passthrough = filter.is_passthrough();
+    let total = store.len();
+    for (z_idx, zone) in read.record_zones().iter().enumerate() {
+        if !zone.has_live || (!passthrough && !filter.may_match_zone(zone)) {
+            continue;
+        }
+        for ordinal in crate::compact_index::RecordZone::ordinal_range(z_idx, total) {
+            let Some(hot) = store.get_hot(ordinal) else {
+                continue;
+            };
+            if passthrough || filter.matches_hot_in(read, store, ordinal, hot, None) {
+                on_match(ordinal);
+            }
+        }
+    }
+}
+
 fn scan_pure_filter_rows(
     shards: &[ShardHandle],
     plan: &QueryPlan,
@@ -609,27 +632,15 @@ fn scan_pure_filter_rows(
     for shard in shards {
         let read = shard.store.read();
         let filter = compile_pure_filter_for_shard(&read, plan, shard);
-        let store = read.record_store();
-        let passthrough = filter.is_passthrough();
-        let total = store.len();
-
-        for ordinal in 0..total {
-            let Some(hot) = store.get_hot(ordinal) else {
-                continue;
-            };
-            if !passthrough && !filter.matches_hot_in(&read, store, ordinal, hot, None) {
-                continue;
-            }
+        for_each_matching_zone_ordinal(&read, &filter, |ordinal| {
             let Some(row) = materialize_with_alias(&read, ordinal, shard) else {
-                continue;
+                return;
             };
-            if let Some(c) = cursor {
-                if !c.is_strictly_after(&row.entry, row.score) {
-                    continue;
-                }
+            if cursor.is_some_and(|c| !c.is_strictly_after(&row.entry, row.score)) {
+                return;
             }
             on_row(row);
-        }
+        });
     }
 }
 
@@ -956,18 +967,7 @@ pub fn execute_count(shards: &[ShardHandle], req: &EnumerateRequest) -> CountOut
         for shard in shards {
             let read = shard.store.read();
             let filter = compile_pure_filter_for_shard(&read, &plan, shard);
-            let store = read.record_store();
-            let passthrough = filter.is_passthrough();
-            let total = store.len();
-
-            for ordinal in 0..total {
-                let Some(hot) = store.get_hot(ordinal) else {
-                    continue;
-                };
-                if passthrough || filter.matches_hot_in(&read, store, ordinal, hot, None) {
-                    total_count += 1;
-                }
-            }
+            for_each_matching_zone_ordinal(&read, &filter, |_| total_count += 1);
         }
         return CountOutcome {
             total_count,

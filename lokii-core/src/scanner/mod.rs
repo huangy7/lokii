@@ -125,6 +125,23 @@ fn dummy_filter() -> std::sync::Arc<crate::filter::CompiledFilter> {
     std::sync::Arc::new(crate::filter::CompiledFilter::from_config(&cfg))
 }
 
+/// 在 macOS 上禁止当前扫描线程触发云端占位文件的隐式物化下载（内核级兜底）。
+#[inline]
+pub(super) fn disable_dataless_materialization_on_thread() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn setiopolicy_np(
+                iotype: libc::c_int,
+                scope: libc::c_int,
+                policy: libc::c_int,
+            ) -> libc::c_int;
+        }
+        // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES(3), IOPOL_SCOPE_THREAD(1), OFF(1)
+        let _ = setiopolicy_np(3, 1, 1);
+    }
+}
+
 /// macOS `<sys/stat.h>` `SF_DATALESS`：云端未物化占位条目，避免 `open()` 触发云端下载或阻塞。
 #[cfg(target_os = "macos")]
 const SF_DATALESS: u32 = 0x4000_0000;
