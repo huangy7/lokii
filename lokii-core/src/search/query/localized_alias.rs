@@ -10,7 +10,7 @@ use super::alias_index::{localized_aliases_for, AliasVariant, LocalizedAliasInde
 use super::path_query::{
     apply_scope_highlights, find_scope_highlight_range, PathCandidate, PathQuery,
 };
-use super::plan::{cmp_advanced_by_sort, QueryPlan, SearchShard};
+use super::plan::{cmp_advanced_by_sort, QueryPlan};
 use super::super::engines::wildcard::{
     find_wildcard_positions, has_glob_meta, matches_wildcard_terms,
 };
@@ -833,13 +833,11 @@ pub(super) struct AliasOverlay<'a> {
 
 impl<'a> AliasOverlay<'a> {
     #[inline]
-    pub(super) fn new(
-        read: &'a CompactIndex,
-        shard_context: Option<(&SearchShard<'_>, &[SearchShard<'_>])>,
-    ) -> Self {
-        let enabled = shard_context
-            .is_none_or(|(shard, _)| shard.volume_name.is_none() && !shard.is_offline);
-        Self { read, enabled }
+    pub(super) fn new(shard_ctx: &super::plan::ShardContext<'a>) -> Self {
+        Self {
+            read: shard_ctx.index(),
+            enabled: shard_ctx.supports_localized_aliases(),
+        }
     }
 
     pub(super) fn apply_disjunction(
@@ -1234,5 +1232,43 @@ mod tests {
         };
         let offline_res = search_shards(&[offline_shard], &SearchRequest::new("飞书", 20), true);
         assert!(offline_res.results.is_empty());
+    }
+
+    #[test]
+    fn non_primary_and_offline_shards_skip_alias_cache_on_exclude_queries() {
+        let store = IndexStore::new();
+        store.replace(vec![FileEntry {
+            name: "report.txt".to_string(),
+            path: "/Volumes/Ext/report.txt".to_string(),
+            is_dir: false,
+            size: 16,
+            modified: 1,
+            created_at: 1,
+            extension: "txt".to_string(),
+        }]);
+        let read = store.read();
+        assert!(!read.has_derived_cache());
+
+        let ext_shard = SearchShard {
+            index: &read,
+            configured_path: Some("/Volumes/Ext"),
+            active_path: Some("/Volumes/Ext"),
+            volume_name: Some("Ext"),
+            is_offline: false,
+        };
+        let ext_res = search_shards(&[ext_shard], &SearchRequest::new("report !微信", 20), true);
+        assert_eq!(ext_res.results.len(), 1);
+        assert!(!read.has_derived_cache());
+
+        let offline_shard = SearchShard {
+            index: &read,
+            configured_path: None,
+            active_path: None,
+            volume_name: None,
+            is_offline: true,
+        };
+        let offline_res = search_shards(&[offline_shard], &SearchRequest::new("report !微信", 20), true);
+        assert_eq!(offline_res.results.len(), 1);
+        assert!(!read.has_derived_cache());
     }
 }

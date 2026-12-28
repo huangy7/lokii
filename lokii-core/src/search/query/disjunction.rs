@@ -1,6 +1,6 @@
 use crate::search::filter::{is_dotfile_query, parse_query_structured, ParsedQuery, QueryFilter};
 use crate::search::path_query::{build_scope_candidates_from_tokens, PathCandidate};
-use crate::search::{detect_mode_from_tokens, resolve_case_sensitive_tokens, CaseSensitivity, SearchMode};
+use crate::search::{CaseSensitivity, SearchMode};
 use crate::string_pool::NameSignature;
 
 /// 表示并集检索中的单个子句元数据。
@@ -12,6 +12,8 @@ pub struct OrClause {
     pub is_case_sensitive: bool,
     /// 候选文件扩展名（小写，不含前导点号）；`Some` 即代表扩展名匹配子句
     pub extension: Option<String>,
+    /// 区分大小写时从通配符 `*.ext` 提取的规范化原始后缀（含前导点号）
+    pub(crate) exact_suffix: Option<String>,
     /// 该子句是否为非纯扩展名通配符子句（如 `test_*` / `report *2026*.pdf`）
     pub(crate) is_wildcard: bool,
     /// 参与匹配与高亮计算的关键词集合（大小写已按敏感态规范化）
@@ -76,10 +78,22 @@ impl DisjunctionQuery {
             (false, None)
         };
 
-        let search_mode = detect_mode_from_tokens(&content_tokens);
+        let (search_mode, is_case_sensitive) =
+            crate::search::query::plan::resolve_clause_mode_and_case(&content_tokens, case_setting);
         let is_wildcard = !is_extension && search_mode == SearchMode::Wildcard;
-        let is_case_sensitive =
-            resolve_case_sensitive_tokens(&content_tokens, case_setting, search_mode);
+        // 扩展名索引已折叠大小写，区分大小写时保存原始通配符后缀供子句精确核对。
+        let exact_suffix = if is_extension && is_case_sensitive {
+            content_tokens.first().and_then(|token| {
+                token
+                    .text
+                    .trim()
+                    .strip_prefix("*.")
+                    .filter(|ext| !ext.is_empty())
+                    .map(|ext| format!(".{}", crate::cjk::normalize_and_simplify_cow(ext)))
+            })
+        } else {
+            None
+        };
 
         let mut keywords = Vec::new();
         let mut raw_keywords = Vec::new();
@@ -124,6 +138,7 @@ impl DisjunctionQuery {
             raw_query: raw,
             is_case_sensitive,
             extension,
+            exact_suffix,
             is_wildcard,
             keywords,
             raw_keywords,

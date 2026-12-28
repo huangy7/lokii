@@ -198,8 +198,8 @@ pub fn is_rotational_device(from_name: &str) -> bool {
         fn CFGetTypeID(cf: CfRef) -> CfTypeId;
         fn CFDictionaryGetTypeID() -> CfTypeId;
         fn CFStringGetTypeID() -> CfTypeId;
-        fn CFRelease(cf: CfRef);
     }
+    use crate::platform::cf_guard::OwnedCfRef;
 
     let trimmed = from_name.trim();
     let Some(bsd_name) = trimmed.strip_prefix("/dev/") else {
@@ -223,63 +223,58 @@ pub fn is_rotational_device(from_name: &str) -> bool {
             return false;
         }
 
-        let key_chars = CFStringCreateWithCString(
+        let Some(key_chars) = OwnedCfRef::from_owned(CFStringCreateWithCString(
             std::ptr::null_mut(),
             c"Device Characteristics".as_ptr(),
             K_CF_STRING_ENCODING_UTF8,
-        );
-        if key_chars.is_null() {
+        )) else {
             IOObjectRelease(service);
             return false;
-        }
-        let prop = IORegistryEntrySearchCFProperty(
+        };
+        let prop = OwnedCfRef::from_owned(IORegistryEntrySearchCFProperty(
             service,
             c"IOService".as_ptr(),
-            key_chars,
+            key_chars.as_ptr(),
             std::ptr::null_mut(),
             K_IO_REGISTRY_ITERATE_RECURSIVELY | K_IO_REGISTRY_ITERATE_PARENTS,
-        );
-        CFRelease(key_chars);
+        ));
+        drop(key_chars);
         IOObjectRelease(service);
 
-        if prop.is_null() {
+        let Some(prop) = prop else {
             return false;
-        }
-        let rotational = if CFGetTypeID(prop) == CFDictionaryGetTypeID() {
-            let key_medium = CFStringCreateWithCString(
+        };
+        if CFGetTypeID(prop.as_ptr()) == CFDictionaryGetTypeID() {
+            let Some(key_medium) = OwnedCfRef::from_owned(CFStringCreateWithCString(
                 std::ptr::null_mut(),
                 c"Medium Type".as_ptr(),
                 K_CF_STRING_ENCODING_UTF8,
-            );
-            if key_medium.is_null() {
-                false
-            } else {
-                let val = CFDictionaryGetValue(prop, key_medium);
-                CFRelease(key_medium);
-                if !val.is_null() && CFGetTypeID(val) == CFStringGetTypeID() {
-                    let mut buf = [0u8; 64];
-                    if CFStringGetCString(
-                        val,
-                        buf.as_mut_ptr() as *mut std::os::raw::c_char,
-                        buf.len() as isize,
-                        K_CF_STRING_ENCODING_UTF8,
-                    ) {
-                        CStr::from_bytes_until_nul(&buf)
-                            .ok()
-                            .and_then(|c| c.to_str().ok())
-                            .is_some_and(|s| s.eq_ignore_ascii_case("Rotational"))
-                    } else {
-                        false
-                    }
+            )) else {
+                return false;
+            };
+            let val = CFDictionaryGetValue(prop.as_ptr(), key_medium.as_ptr());
+            drop(key_medium);
+            if !val.is_null() && CFGetTypeID(val) == CFStringGetTypeID() {
+                let mut buf = [0u8; 64];
+                if CFStringGetCString(
+                    val,
+                    buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                ) {
+                    CStr::from_bytes_until_nul(&buf)
+                        .ok()
+                        .and_then(|c| c.to_str().ok())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("Rotational"))
                 } else {
                     false
                 }
+            } else {
+                false
             }
         } else {
             false
-        };
-        CFRelease(prop);
-        rotational
+        }
     }
 }
 

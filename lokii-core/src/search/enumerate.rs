@@ -14,7 +14,7 @@ use crate::compact_index::{CompactIndex, EntryId};
 use crate::indexer::{FileEntry, IndexStore};
 use crate::search::filter::CompiledRecordFilter;
 use crate::search::query::alias_index::localized_aliases_for;
-use crate::search::query::path_query::{self, DriftRewrite};
+use crate::search::query::path_query;
 use crate::search::query::plan::{sort_key_for_entry, QueryPlan};
 use crate::search::{
     search_shards, CaseSensitivity, QueryFilter, SearchMode, SearchRequest, SearchShard,
@@ -247,15 +247,17 @@ impl ShardHandle {
         }
     }
 
-    fn drift_rewrite(&self) -> Option<DriftRewrite> {
-        self.configured_path
-            .as_deref()
-            .zip(self.active_path.as_deref())
-            .and_then(|(configured, active)| DriftRewrite::new(configured, active))
-    }
-
     fn supports_localized_aliases(&self) -> bool {
         self.volume_name.is_none() && !self.is_offline
+    }
+
+    fn context<'a>(&self, index: &'a CompactIndex) -> crate::search::query::plan::ShardContext<'a> {
+        crate::search::query::plan::ShardContext::from_parts(
+            index,
+            self.configured_path.as_deref(),
+            self.active_path.as_deref(),
+            self.supports_localized_aliases(),
+        )
     }
 }
 
@@ -554,14 +556,11 @@ fn compile_pure_filter_for_shard(
     shard: &ShardHandle,
 ) -> CompiledRecordFilter {
     let inline_scopes = path_query::build_scope_candidates_from_tokens(&plan.parsed.positive_tokens);
-    let drift = shard.drift_rewrite();
-    let groups =
-        path_query::build_shard_scope_groups(&inline_scopes, &plan.root_scope_candidates, drift.as_ref());
-    CompiledRecordFilter::compile_with_case_and_scope_groups(
-        read,
+    shard.context(read).compile_filter(
         &plan.effective_filter,
         plan.is_case_sensitive,
-        &groups,
+        &inline_scopes,
+        &plan.root_scope_candidates,
     )
 }
 
@@ -778,11 +777,18 @@ pub fn execute_page(shards: &[ShardHandle], req: &EnumerateRequest) -> PageOutco
             }
             let boundary = &outcome.results[req.limit - 1].result;
             let last = &outcome.results[probe_limit - 1].result;
-            if boundary.entry.name != last.entry.name || boundary.score != last.score {
+            if boundary.entry.name != last.entry.name
+                || normalize_score_f64(boundary.score).to_bits()
+                    != normalize_score_f64(last.score).to_bits()
+            {
                 break outcome;
             }
-            probe_limit = (probe_limit * 2).min(COMPLEX_SCAN_CAP);
+            probe_limit = probe_limit
+                .saturating_mul(4)
+                .clamp(64, COMPLEX_SCAN_CAP);
         };
+        let hit_scan_cap =
+            probe_limit >= COMPLEX_SCAN_CAP && outcome.results.len() >= COMPLEX_SCAN_CAP;
         if let Some(err) = outcome.error {
             return PageOutcome::error(
                 err,
@@ -820,7 +826,7 @@ pub fn execute_page(shards: &[ShardHandle], req: &EnumerateRequest) -> PageOutco
             effective_mode: outcome.effective_mode,
             effective_sort,
             has_more,
-            truncated: has_more,
+            truncated: has_more || hit_scan_cap,
             next_cursor,
             error: None,
         };

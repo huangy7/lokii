@@ -106,3 +106,20 @@ fn pagination_keeps_files_with_the_same_name() {
         }
     }
 }
+
+#[test]
+fn pagination_keeps_many_tied_same_name_files() {
+    let paths: Vec<String> = (0..100)
+        .map(|i| format!("/workspace/pkg-{i:03}/package.json"))
+        .collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut expected = paths.clone();
+    expected.sort();
+    for limit in [1, 7] {
+        assert_eq!(
+            search(&refs, "package.json", limit),
+            expected,
+            "limit={limit}"
+        );
+    }
+}

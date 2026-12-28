@@ -1,6 +1,7 @@
 //! FSEvents 文件级事件流：从检查点事件 ID 起流时先回放历史（启动追赶），
 //! 再无缝转入实时监听；事件带 ID 与 inode，供索引服务精确推进检查点、配对目录重命名。
 
+use crate::platform::cf_guard::OwnedCfRef;
 use fsevent_sys as fs;
 use fsevent_sys::core_foundation as cf;
 use std::ffi::{c_void, CStr, CString, OsStr};
@@ -29,21 +30,15 @@ pub(crate) fn journal_uuid_for_path(path: &std::path::Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let dev = std::fs::metadata(path).ok()?.dev() as libc::dev_t;
     unsafe {
-        let uuid_ref = FSEventsCopyUUIDForDevice(dev);
-        if uuid_ref.is_null() {
-            return None;
-        }
-        let str_ref = CFUUIDCreateString(cf::kCFAllocatorDefault, uuid_ref);
-        cf::CFRelease(uuid_ref);
-        if str_ref.is_null() {
-            return None;
-        }
-        let uuid = cf_string_with_bytes(str_ref, |bytes| {
+        let uuid_ref = OwnedCfRef::from_owned(FSEventsCopyUUIDForDevice(dev))?;
+        let str_ref = OwnedCfRef::from_owned(CFUUIDCreateString(
+            cf::kCFAllocatorDefault,
+            uuid_ref.as_ptr(),
+        ))?;
+        cf_string_with_bytes(str_ref.as_ptr(), |bytes| {
             std::str::from_utf8(bytes).ok().map(str::to_owned)
         })
-        .flatten();
-        cf::CFRelease(str_ref);
-        uuid
+        .flatten()
     }
 }
 
@@ -340,26 +335,24 @@ pub(crate) fn watch(
         return None;
     }
     unsafe {
-        let array = cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 0, &cf::kCFTypeArrayCallBacks);
-        if array.is_null() {
-            return None;
-        }
+        let array = OwnedCfRef::from_owned(cf::CFArrayCreateMutable(
+            cf::kCFAllocatorDefault,
+            0,
+            &cf::kCFTypeArrayCallBacks,
+        ))?;
         for root in roots {
             let Ok(c_path) = CString::new(root.as_os_str().as_bytes()) else {
                 continue;
             };
-            let string = cf::CFStringCreateWithCString(
+            if let Some(string) = OwnedCfRef::from_owned(cf::CFStringCreateWithCString(
                 cf::kCFAllocatorDefault,
                 c_path.as_ptr(),
                 cf::kCFStringEncodingUTF8,
-            );
-            if !string.is_null() {
-                cf::CFArrayAppendValue(array, string);
-                cf::CFRelease(string);
+            )) {
+                cf::CFArrayAppendValue(array.as_ptr(), string.as_ptr());
             }
         }
-        if cf::CFArrayGetCount(array) == 0 {
-            cf::CFRelease(array);
+        if cf::CFArrayGetCount(array.as_ptr()) == 0 {
             return None;
         }
         let mut create_flags = fs::kFSEventStreamCreateFlagFileEvents
@@ -378,13 +371,12 @@ pub(crate) fn watch(
                 cf::kCFAllocatorDefault,
                 on_stream_events,
                 context,
-                array,
+                array.as_ptr(),
                 since,
                 0.05,
                 flags,
             )
         });
-        cf::CFRelease(array);
         if stream.is_null() {
             eprintln!("[Lokii] FSEventStreamCreate failed for {} roots", roots.len());
             return None;
@@ -420,21 +412,18 @@ pub(crate) fn watch_device(
     let c_rel = CString::new(rel).ok()?;
 
     unsafe {
-        let array = cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 1, &cf::kCFTypeArrayCallBacks);
-        if array.is_null() {
-            return None;
-        }
-        let string = cf::CFStringCreateWithCString(
+        let array = OwnedCfRef::from_owned(cf::CFArrayCreateMutable(
+            cf::kCFAllocatorDefault,
+            1,
+            &cf::kCFTypeArrayCallBacks,
+        ))?;
+        let string = OwnedCfRef::from_owned(cf::CFStringCreateWithCString(
             cf::kCFAllocatorDefault,
             c_rel.as_ptr(),
             cf::kCFStringEncodingUTF8,
-        );
-        if string.is_null() {
-            cf::CFRelease(array);
-            return None;
-        }
-        cf::CFArrayAppendValue(array, string);
-        cf::CFRelease(string);
+        ))?;
+        cf::CFArrayAppendValue(array.as_ptr(), string.as_ptr());
+        drop(string);
 
         let mut create_flags = fs::kFSEventStreamCreateFlagFileEvents
             | fs::kFSEventStreamCreateFlagNoDefer
@@ -454,13 +443,12 @@ pub(crate) fn watch_device(
                 on_stream_events,
                 context,
                 dev,
-                array,
+                array.as_ptr(),
                 since,
                 0.05,
                 flags,
             )
         });
-        cf::CFRelease(array);
         if stream.is_null() {
             return None;
         }
@@ -480,21 +468,18 @@ pub(crate) fn watch_network(
 ) -> Option<Stream> {
     let c_path = CString::new(root.as_os_str().as_bytes()).ok()?;
     unsafe {
-        let array = cf::CFArrayCreateMutable(cf::kCFAllocatorDefault, 1, &cf::kCFTypeArrayCallBacks);
-        if array.is_null() {
-            return None;
-        }
-        let string = cf::CFStringCreateWithCString(
+        let array = OwnedCfRef::from_owned(cf::CFArrayCreateMutable(
+            cf::kCFAllocatorDefault,
+            1,
+            &cf::kCFTypeArrayCallBacks,
+        ))?;
+        let string = OwnedCfRef::from_owned(cf::CFStringCreateWithCString(
             cf::kCFAllocatorDefault,
             c_path.as_ptr(),
             cf::kCFStringEncodingUTF8,
-        );
-        if string.is_null() {
-            cf::CFRelease(array);
-            return None;
-        }
-        cf::CFArrayAppendValue(array, string);
-        cf::CFRelease(string);
+        ))?;
+        cf::CFArrayAppendValue(array.as_ptr(), string.as_ptr());
+        drop(string);
 
         let mut create_flags = fs::kFSEventStreamCreateFlagFileEvents
             | fs::kFSEventStreamCreateFlagUseCFTypes
@@ -511,13 +496,12 @@ pub(crate) fn watch_network(
                 cf::kCFAllocatorDefault,
                 on_stream_events,
                 context,
-                array,
+                array.as_ptr(),
                 SINCE_NOW,
                 1.0,
                 flags,
             )
         });
-        cf::CFRelease(array);
         if stream.is_null() {
             return None;
         }

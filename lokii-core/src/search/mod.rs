@@ -54,7 +54,7 @@ pub use enumerate::{
 pub use multi::{dispatch_multi, dispatch_multi_with_sort, search_shards};
 pub use plan::{detect_mode, extract_content_terms_for_smart_case, has_effective_uppercase, preview_query_flags, resolve_case_sensitive, AdvancedSearchResult, CaseSensitivity, MultiSearchResult, QueryPreview, SearchMode, SearchShard, SearchSort};
 pub(crate) use plan::{
-    cmp_advanced_by_sort, cmp_multi_by_sort, detect_mode_from_tokens,
+    cmp_advanced_by_sort, cmp_multi_by_sort,
     extract_content_terms_from_tokens, resolve_case_sensitive_tokens, routes_to_disjunction,
     sort_key_for_store,
 };
