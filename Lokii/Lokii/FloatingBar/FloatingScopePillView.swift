@@ -6,7 +6,7 @@ import AppKit
 /// 完整路径与离线缓存状态保留于 `toolTip` 中。`.all` 与 `.localOnly` 文案始终按当前语言动态解析。
 final class FloatingScopePillView: NSView {
     static let maxWidth: CGFloat = 180
-    static let pillHeight: CGFloat = 26
+    static let pillHeight: CGFloat = 22
 
     var onClearScope: (() -> Void)?
 
@@ -73,7 +73,7 @@ final class FloatingScopePillView: NSView {
 
         let clearDesc = L("search.scopeBar.clear")
         clearButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: clearDesc)?
-            .withSymbolConfiguration(.init(pointSize: 11.5, weight: .regular))
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
         clearButton.toolTip = clearDesc
         clearButton.setAccessibilityLabel(clearDesc)
 
@@ -112,35 +112,14 @@ final class FloatingScopePillView: NSView {
         guard !isHidden else { return }
         let pillRect = bounds.insetBy(dx: 0.5, dy: 0.5)
         guard pillRect.width > 0, pillRect.height > 0 else { return }
-        let radius = pillRect.height / 2.0
-        let path = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-
-        let fillColor: NSColor
-        let borderColor: NSColor
-        if isOffline {
-            if isDark {
-                fillColor = NSColor.white.withAlphaComponent(0.065)
-                borderColor = NSColor.white.withAlphaComponent(0.11)
-            } else {
-                fillColor = NSColor.black.withAlphaComponent(0.038)
-                borderColor = NSColor.black.withAlphaComponent(0.06)
-            }
-        } else {
-            if isDark {
-                fillColor = NSColor.white.withAlphaComponent(0.14)
-                borderColor = NSColor.white.withAlphaComponent(0.20)
-            } else {
-                fillColor = NSColor.black.withAlphaComponent(0.08)
-                borderColor = NSColor.black.withAlphaComponent(0.11)
-            }
-        }
-
+        let path = NSBezierPath(
+            roundedRect: pillRect,
+            xRadius: SonomaStyle.Radius.control,
+            yRadius: SonomaStyle.Radius.control
+        )
+        let fillColor: NSColor = isOffline ? SonomaStyle.hoverFill : SonomaStyle.accentSoftFill
         fillColor.setFill()
         path.fill()
-        borderColor.setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
     }
 
     private func setupViews() {
@@ -156,7 +135,7 @@ final class FloatingScopePillView: NSView {
         iconView.setAccessibilityElement(false)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        titleLabel.font = SonomaStyle.callout(.medium)
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.maximumNumberOfLines = 1
         titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)

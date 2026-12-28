@@ -18,12 +18,8 @@ final class FloatingBarHairlineDividerView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let lineColor = isDark
-            ? NSColor.white.withAlphaComponent(0.10)
-            : NSColor.black.withAlphaComponent(0.06)
-        lineColor.setFill()
-        let lineHeight: CGFloat = 0.5
+        NSColor.separatorColor.setFill()
+        let lineHeight: CGFloat = 1
         let y = floor((bounds.height - lineHeight) * 0.5)
         NSRect(x: 0, y: max(0, y), width: bounds.width, height: lineHeight).fill()
     }
@@ -87,9 +83,9 @@ final class FloatingGlassPillButton: NSButton {
 
     override var intrinsicContentSize: NSSize {
         let labelSize = textLabel.intrinsicContentSize
-        let hPad: CGFloat = (visualStyle == .prominentAction) ? 14 : 9
+        let hPad: CGFloat = (visualStyle == .prominentAction) ? 14 : 8
         let chevronExtra: CGFloat = trailingChevron ? 11 : 0
-        let height: CGFloat = (visualStyle == .prominentAction) ? 28 : 25
+        let height: CGFloat = (visualStyle == .prominentAction) ? 28 : 22
         return NSSize(width: ceil(labelSize.width) + hPad * 2 + chevronExtra, height: height)
     }
 
@@ -110,7 +106,7 @@ final class FloatingGlassPillButton: NSButton {
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        textLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        textLabel.font = SonomaStyle.small(.medium)
         textLabel.alignment = .center
         textLabel.lineBreakMode = .byTruncatingTail
         textLabel.isEditable = false
@@ -164,11 +160,6 @@ final class FloatingGlassPillButton: NSButton {
         trackingAreaRef = area
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
         isHovered = true
@@ -186,21 +177,25 @@ final class FloatingGlassPillButton: NSButton {
     private func updateAppearance() {
         let fg: NSColor
         let weight: NSFont.Weight
+        let fontSize: CGFloat
         switch visualStyle {
         case .inactive:
-            fg = NSColor.labelColor.withAlphaComponent(0.78)
+            fg = .secondaryLabelColor
             weight = .medium
+            fontSize = SonomaStyle.FontSize.small
         case .neutralActive:
             fg = .labelColor
-            weight = .semibold
+            weight = .medium
+            fontSize = SonomaStyle.FontSize.small
         case .accentActive:
-            fg = .white
-            weight = .semibold
-        case .prominentAction:
             fg = .controlAccentColor
+            weight = .medium
+            fontSize = SonomaStyle.FontSize.small
+        case .prominentAction:
+            fg = .alternateSelectedControlTextColor
             weight = .semibold
+            fontSize = SonomaStyle.FontSize.body
         }
-        let fontSize: CGFloat = (visualStyle == .prominentAction) ? 12 : 11.5
         textLabel.font = .systemFont(ofSize: fontSize, weight: weight)
         textLabel.textColor = fg
         chevronView.contentTintColor = fg
@@ -210,58 +205,25 @@ final class FloatingGlassPillButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         let pillRect = bounds.insetBy(dx: 0.5, dy: 0.5)
         guard pillRect.width > 0, pillRect.height > 0 else { return }
-        let radius = pillRect.height / 2.0
+        let radius: CGFloat = visualStyle == .prominentAction
+            ? SonomaStyle.Radius.button
+            : SonomaStyle.Radius.control
         let path = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
 
+        let fillColor: NSColor?
         switch visualStyle {
         case .accentActive:
-            let fill = isHighlighted
-                ? (NSColor.controlAccentColor.blended(withFraction: 0.14, of: .black) ?? .controlAccentColor)
-                : NSColor.controlAccentColor
-            fill.setFill()
-            path.fill()
+            fillColor = SonomaStyle.accentSoftFill
         case .neutralActive:
-            let fillColor: NSColor
-            let borderColor: NSColor
-            if isDark {
-                let alpha: CGFloat = isHighlighted ? 0.25 : (isHovered ? 0.22 : 0.18)
-                fillColor = NSColor.white.withAlphaComponent(alpha)
-                borderColor = NSColor.white.withAlphaComponent(0.20)
-            } else {
-                let alpha: CGFloat = isHighlighted ? 0.15 : (isHovered ? 0.12 : 0.09)
-                fillColor = NSColor.black.withAlphaComponent(alpha)
-                borderColor = NSColor.black.withAlphaComponent(0.10)
-            }
-            fillColor.setFill()
-            path.fill()
-            borderColor.setStroke()
-            path.lineWidth = 0.75
-            path.stroke()
+            fillColor = SonomaStyle.hoverFill
         case .prominentAction:
-            let fillAlpha: CGFloat = isHighlighted ? 0.24 : (isHovered ? 0.19 : 0.13)
-            NSColor.controlAccentColor.withAlphaComponent(fillAlpha).setFill()
-            path.fill()
-            NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.42 : 0.28).setStroke()
-            path.lineWidth = 0.75
-            path.stroke()
+            fillColor = .controlAccentColor
         case .inactive:
-            let fillColor: NSColor
-            let borderColor: NSColor
-            if isDark {
-                let alpha: CGFloat = isHighlighted ? 0.16 : (isHovered ? 0.12 : 0.07)
-                fillColor = NSColor.white.withAlphaComponent(alpha)
-                borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.18 : 0.10)
-            } else {
-                let alpha: CGFloat = isHighlighted ? 0.105 : (isHovered ? 0.075 : 0.038)
-                fillColor = NSColor.black.withAlphaComponent(alpha)
-                borderColor = NSColor.black.withAlphaComponent(isHovered ? 0.11 : 0.055)
-            }
+            fillColor = (isHighlighted || isHovered) ? SonomaStyle.hoverFill : nil
+        }
+        if let fillColor {
             fillColor.setFill()
             path.fill()
-            borderColor.setStroke()
-            path.lineWidth = 0.75
-            path.stroke()
         }
     }
 }
@@ -388,7 +350,7 @@ final class FloatingInlineFilterBarView: NSView {
         chipsStack.layer?.masksToBounds = true
         chipsStack.orientation = .horizontal
         chipsStack.alignment = .centerY
-        chipsStack.spacing = 5
+        chipsStack.spacing = 6
         chipsStack.setClippingResistancePriority(.defaultLow, for: .horizontal)
         chipsStack.setHuggingPriority(.required, for: .horizontal)
 
@@ -416,11 +378,11 @@ final class FloatingInlineFilterBarView: NSView {
         addSubview(sizeMenuButton)
 
         NSLayoutConstraint.activate([
-            chipsStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            chipsStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             chipsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             chipsStack.trailingAnchor.constraint(lessThanOrEqualTo: sizeMenuButton.leadingAnchor, constant: -8),
 
-            sizeMenuButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            sizeMenuButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             sizeMenuButton.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }

@@ -64,4 +64,25 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(toolbarSrc.contains("xRadius: 6"))
         XCTAssertTrue(toolbarSrc.contains("SonomaStyle.Radius.control"))
     }
+
+    func testFloatingFilterPillsUseSonomaControlGeometry() throws {
+        let small = FloatingGlassPillButton()
+        small.title = "PDF"
+        small.visualStyle = .inactive
+        XCTAssertEqual(small.intrinsicContentSize.height, 22)
+
+        let prominent = FloatingGlassPillButton()
+        prominent.title = "继续"
+        prominent.visualStyle = .prominentAction
+        XCTAssertEqual(prominent.intrinsicContentSize.height, 28)
+
+        let inlineSrc = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingBarInlineViews.swift")
+        XCTAssertFalse(inlineSrc.contains("cornerRadius: 6.5"))
+        XCTAssertFalse(inlineSrc.contains("bestMatch(from: [.darkAqua, .aqua])"))
+        XCTAssertTrue(inlineSrc.contains("separatorColor"))
+
+        let scopeSrc = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingScopePillView.swift")
+        XCTAssertFalse(scopeSrc.contains("withAlphaComponent(0.20)"))
+        XCTAssertTrue(scopeSrc.contains("SonomaStyle.Radius.control"))
+    }
 }

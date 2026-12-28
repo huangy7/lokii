@@ -513,7 +513,7 @@ final class FloatingSearchWindowController: NSWindowController {
         inputBarContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(inputBarContainer)
 
-        let iconConfig = NSImage.SymbolConfiguration(pointSize: 19, weight: .regular)
+        let iconConfig = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
         searchIconButton.translatesAutoresizingMaskIntoConstraints = false
         searchIconButton.isBordered = false
         searchIconButton.focusRingType = .none
@@ -539,7 +539,7 @@ final class FloatingSearchWindowController: NSWindowController {
         searchField.isBezeled = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
-        searchField.font = .systemFont(ofSize: 20, weight: .regular)
+        searchField.font = .systemFont(ofSize: 17, weight: .regular)
         searchField.delegate = self
         searchField.sendsSearchStringImmediately = false
         searchField.sendsWholeSearchString = false
@@ -555,14 +555,11 @@ final class FloatingSearchWindowController: NSWindowController {
         selectedPreviewIconButton.isBordered = false
         selectedPreviewIconButton.focusRingType = .none
         selectedPreviewIconButton.imageScaling = .scaleProportionallyUpOrDown
-        selectedPreviewIconButton.wantsLayer = true
-        selectedPreviewIconButton.layer?.cornerRadius = 7
-        selectedPreviewIconButton.layer?.masksToBounds = true
         selectedPreviewIconButton.target = self
         selectedPreviewIconButton.action = #selector(selectedPreviewClicked)
         selectedPreviewIconButton.isHidden = true
 
-        let clearConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        let clearConfig = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
         clearButton.translatesAutoresizingMaskIntoConstraints = false
         clearButton.isBordered = false
         clearButton.focusRingType = .none
@@ -592,7 +589,7 @@ final class FloatingSearchWindowController: NSWindowController {
         modeDivider.translatesAutoresizingMaskIntoConstraints = false
         modeDivider.boxType = .custom
         modeDivider.borderWidth = 0
-        modeDivider.fillColor = NSColor.separatorColor.withAlphaComponent(0.45)
+        modeDivider.fillColor = .separatorColor
 
         filterButton.translatesAutoresizingMaskIntoConstraints = false
         filterButton.isBordered = false
@@ -648,10 +645,10 @@ final class FloatingSearchWindowController: NSWindowController {
             inputBarContainer.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
             inputBarContainer.heightAnchor.constraint(equalToConstant: FloatingSearchBarLayout.inputBarHeight),
 
-            searchIconButton.leadingAnchor.constraint(equalTo: inputBarContainer.leadingAnchor, constant: 18),
+            searchIconButton.leadingAnchor.constraint(equalTo: inputBarContainer.leadingAnchor, constant: 16),
             searchIconButton.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
-            searchIconButton.widthAnchor.constraint(equalToConstant: 24),
-            searchIconButton.heightAnchor.constraint(equalToConstant: 24),
+            searchIconButton.widthAnchor.constraint(equalToConstant: 22),
+            searchIconButton.heightAnchor.constraint(equalToConstant: 22),
 
             indexingSpinner.centerXAnchor.constraint(equalTo: searchIconButton.centerXAnchor),
             indexingSpinner.centerYAnchor.constraint(equalTo: searchIconButton.centerYAnchor),
@@ -664,7 +661,7 @@ final class FloatingSearchWindowController: NSWindowController {
             searchFieldLeadingCollapsedConstraint,
             searchField.trailingAnchor.constraint(equalTo: controlsStack.leadingAnchor, constant: -8),
             searchField.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
-            searchField.heightAnchor.constraint(equalToConstant: 30),
+            searchField.heightAnchor.constraint(equalToConstant: 28),
 
             controlsStack.trailingAnchor.constraint(equalTo: inputBarContainer.trailingAnchor, constant: -16),
             controlsStack.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
@@ -680,13 +677,13 @@ final class FloatingSearchWindowController: NSWindowController {
             matchPathButton.widthAnchor.constraint(equalToConstant: 24),
             matchPathButton.heightAnchor.constraint(equalToConstant: 20),
             modeDivider.widthAnchor.constraint(equalToConstant: 1),
-            modeDivider.heightAnchor.constraint(equalToConstant: 14),
+            modeDivider.heightAnchor.constraint(equalToConstant: 16),
             filterButton.widthAnchor.constraint(equalToConstant: 32),
             filterButton.heightAnchor.constraint(equalToConstant: 22),
             expandWindowButton.widthAnchor.constraint(equalToConstant: 24),
             expandWindowButton.heightAnchor.constraint(equalToConstant: 22),
-            selectedPreviewIconButton.widthAnchor.constraint(equalToConstant: 28),
-            selectedPreviewIconButton.heightAnchor.constraint(equalToConstant: 28),
+            selectedPreviewIconButton.widthAnchor.constraint(equalToConstant: 20),
+            selectedPreviewIconButton.heightAnchor.constraint(equalToConstant: 20),
         ])
 
         inlineFilterBar.onStateChanged = { [weak self] newState in
@@ -835,12 +832,12 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     func updateControlVisualOpacity() {
-        caseSensitivityButton.alphaValue = (caseSensitivityButton.visualState == .inactive) ? 0.72 : 1.0
-        fuzzyModeButton.alphaValue = (fuzzyModeButton.visualState == .inactive) ? 0.72 : 1.0
-        regexModeButton.alphaValue = (regexModeButton.visualState == .inactive) ? 0.72 : 1.0
-        matchPathButton.alphaValue = (matchPathButton.visualState == .inactive || matchPathButton.visualState == .inactiveSlashed) ? 0.72 : 1.0
-        filterButton.alphaValue = (isFilterBarExpanded || filterButton.activeCount > 0) ? 1.0 : 0.72
-        expandWindowButton.alphaValue = 0.72
+        caseSensitivityButton.alphaValue = 1.0
+        fuzzyModeButton.alphaValue = 1.0
+        regexModeButton.alphaValue = 1.0
+        matchPathButton.alphaValue = 1.0
+        filterButton.alphaValue = 1.0
+        expandWindowButton.alphaValue = 1.0
     }
 
     func setupContextMenu() {

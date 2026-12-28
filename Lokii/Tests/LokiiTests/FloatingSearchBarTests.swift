@@ -506,7 +506,7 @@ final class FloatingSearchBarTests: XCTestCase {
                 let frameInBar = button.convert(button.bounds, to: filterBar)
                 XCTAssertGreaterThan(frameInBar.width, 20)
                 XCTAssertGreaterThanOrEqual(frameInBar.width, button.intrinsicContentSize.width - 0.5)
-                XCTAssertGreaterThanOrEqual(frameInBar.height, 24)
+                XCTAssertGreaterThanOrEqual(frameInBar.height, 22)
                 XCTAssertGreaterThanOrEqual(frameInBar.minX, 0)
                 XCTAssertLessThanOrEqual(frameInBar.maxX, filterBar.bounds.width)
             }
