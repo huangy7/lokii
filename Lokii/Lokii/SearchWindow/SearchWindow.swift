@@ -128,16 +128,15 @@ final class SearchWindow: NSWindowController {
 
     func updatePinButtonState() {
         let symbolName = isPinned ? "pin.fill" : "pin"
-        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: isPinned ? .semibold : .regular)
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         pinButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: L("search.toolbar.pin"))?
             .withSymbolConfiguration(config)
-        pinButton.contentTintColor = isPinned ? .controlAccentColor : .secondaryLabelColor
+        pinButton.state = isPinned ? .on : .off
         pinButton.toolTip = L("search.toolbar.pin")
     }
 
     var searchField: NSSearchField!
     let searchContainer = NSView()
-    let searchDivider = NSBox()
     let caseSensitivityButton = CaseSensitivityButton()
     let fuzzyModeButton = FuzzyModeButton()
     let regexModeButton = RegexModeButton()
@@ -237,7 +236,6 @@ final class SearchWindow: NSWindowController {
         reloadWindowBehavior()
         applyInitialWindowFrame()
         window.delegate = self
-        window.contentView?.wantsLayer = true
         configureRecentSearchTrigger()
         syncRecentSearchesUI()
         setupNotifications()
@@ -705,21 +703,15 @@ final class SearchWindow: NSWindowController {
         searchField = NSSearchField()
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.placeholderString = L("search.placeholder")
-        searchField.font = .systemFont(ofSize: 14)
+        searchField.font = SonomaStyle.body()
         // 启用单行文本原生水平滚动，确保输入与粘贴超长路径时光标始终在末尾可视区
         searchField.cell?.isScrollable = true
         searchField.cell?.wraps = false
         searchField.cell?.lineBreakMode = .byClipping
-        // 禁用内层独立外焦点环，由外层工具栏胶囊统一承载边缘轮廓，消除双重线框嵌套
-        searchField.focusRingType = .none
+        searchField.focusRingType = .default
         searchField.delegate = self
         searchField.sendsSearchStringImmediately = false
         searchField.sendsWholeSearchString = false
-
-        searchDivider.translatesAutoresizingMaskIntoConstraints = false
-        searchDivider.boxType = .custom
-        searchDivider.borderWidth = 0
-        searchDivider.fillColor = .separatorColor
 
         caseSensitivityButton.translatesAutoresizingMaskIntoConstraints = false
         caseSensitivityButton.target = self
@@ -760,7 +752,6 @@ final class SearchWindow: NSWindowController {
         searchContainer.addSubview(fuzzyModeButton)
         searchContainer.addSubview(regexModeButton)
         searchContainer.addSubview(matchPathButton)
-        searchContainer.addSubview(searchDivider)
         searchContainer.addSubview(filterButton)
 
         NSLayoutConstraint.activate([
@@ -788,15 +779,10 @@ final class SearchWindow: NSWindowController {
             regexModeButton.widthAnchor.constraint(equalToConstant: 28),
             regexModeButton.heightAnchor.constraint(equalToConstant: 20),
 
-            matchPathButton.trailingAnchor.constraint(equalTo: searchDivider.leadingAnchor, constant: -5),
+            matchPathButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -8),
             matchPathButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             matchPathButton.widthAnchor.constraint(equalToConstant: 28),
             matchPathButton.heightAnchor.constraint(equalToConstant: 20),
-
-            searchDivider.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -5),
-            searchDivider.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            searchDivider.widthAnchor.constraint(equalToConstant: 1),
-            searchDivider.heightAnchor.constraint(equalToConstant: 14),
 
             filterButton.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor, constant: -4),
             filterButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
@@ -885,11 +871,6 @@ final class SearchWindow: NSWindowController {
         if let searchCell = searchField?.cell as? NSSearchFieldCell {
             searchCell.searchMenuTemplate = nil
             if let searchButtonCell = searchCell.searchButtonCell {
-                let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-                if let image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: historyTitle)?.withSymbolConfiguration(config) {
-                    image.isTemplate = true
-                    searchButtonCell.image = image
-                }
                 searchButtonCell.target = self
                 searchButtonCell.action = #selector(toggleRecentSearchesDropdown(_:))
             }

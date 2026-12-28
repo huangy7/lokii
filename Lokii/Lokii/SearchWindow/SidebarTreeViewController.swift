@@ -145,8 +145,7 @@ final class SidebarTreeViewController: NSViewController {
 
     private func setupOutlineView() {
         outlineView.style = .sourceList
-        outlineView.rowHeight = 24
-        outlineView.intercellSpacing = NSSize(width: 0, height: 2)
+        outlineView.rowSizeStyle = .default
         outlineView.floatsGroupRows = false
         outlineView.headerView = nil
         outlineView.allowsMultipleSelection = false
@@ -958,10 +957,6 @@ extension SidebarTreeViewController: NSOutlineViewDelegate {
         !(item is SidebarSectionHeaderItem)
     }
 
-    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-        item is SidebarSectionHeaderItem ? 22 : 24
-    }
-
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         if let header = item as? SidebarSectionHeaderItem {
             let cell = outlineView.makeView(withIdentifier: .sidebarSectionHeaderCell, owner: nil)
@@ -1204,13 +1199,11 @@ final class SidebarTreeCellView: NSTableCellView {
         self.textField = label
 
         badgePillView.translatesAutoresizingMaskIntoConstraints = false
-        badgePillView.wantsLayer = true
-        badgePillView.layer?.cornerRadius = 7
         badgePillView.setContentHuggingPriority(.required, for: .horizontal)
         badgePillView.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         badgePillLabel.translatesAutoresizingMaskIntoConstraints = false
-        badgePillLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        badgePillLabel.font = SonomaStyle.small(.medium)
         badgePillLabel.alignment = .center
         badgePillLabel.lineBreakMode = .byClipping
         badgePillLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -1218,14 +1211,14 @@ final class SidebarTreeCellView: NSTableCellView {
         badgePillView.addSubview(badgePillLabel)
 
         NSLayoutConstraint.activate([
-            badgePillLabel.leadingAnchor.constraint(equalTo: badgePillView.leadingAnchor, constant: 5),
-            badgePillLabel.trailingAnchor.constraint(equalTo: badgePillView.trailingAnchor, constant: -5),
-            badgePillLabel.topAnchor.constraint(equalTo: badgePillView.topAnchor, constant: 1),
-            badgePillLabel.bottomAnchor.constraint(equalTo: badgePillView.bottomAnchor, constant: -1),
+            badgePillLabel.leadingAnchor.constraint(equalTo: badgePillView.leadingAnchor),
+            badgePillLabel.trailingAnchor.constraint(equalTo: badgePillView.trailingAnchor),
+            badgePillLabel.topAnchor.constraint(equalTo: badgePillView.topAnchor),
+            badgePillLabel.bottomAnchor.constraint(equalTo: badgePillView.bottomAnchor),
         ])
 
         countBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        countBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        countBadgeLabel.font = SonomaStyle.monospacedDigit(11)
         countBadgeLabel.alignment = .right
         countBadgeLabel.textColor = .secondaryLabelColor
         countBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -1305,29 +1298,19 @@ final class SidebarTreeCellView: NSTableCellView {
 
     private func updateAppearance() {
         let isSelected = backgroundStyle == .emphasized
-        let useAnchorStyle = !isSelected && isActiveAnchor
 
-        textField?.font = .systemFont(ofSize: 13, weight: useAnchorStyle ? .semibold : .regular)
+        textField?.font = SonomaStyle.body()
 
         if isSelected {
-            textField?.textColor = .white
-            iconImageView.contentTintColor = .white
-            countBadgeLabel.textColor = NSColor.white.withAlphaComponent(0.82)
-            badgePillLabel.textColor = NSColor.white.withAlphaComponent(0.92)
-            badgePillView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+            textField?.textColor = SonomaStyle.selectionTextColor(emphasized: true)
+            iconImageView.contentTintColor = SonomaStyle.selectionTextColor(emphasized: true)
+            countBadgeLabel.textColor = SonomaStyle.secondarySelectionTextColor(emphasized: true)
+            badgePillLabel.textColor = SonomaStyle.secondarySelectionTextColor(emphasized: true)
         } else {
             textField?.textColor = isOffline ? .secondaryLabelColor : .labelColor
-            iconImageView.contentTintColor = useAnchorStyle
-                ? .controlAccentColor
-                : (isOffline ? .tertiaryLabelColor : .secondaryLabelColor)
+            iconImageView.contentTintColor = isOffline ? .tertiaryLabelColor : .secondaryLabelColor
             countBadgeLabel.textColor = .secondaryLabelColor
-            if isSyncing {
-                badgePillLabel.textColor = .controlAccentColor
-                badgePillView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-            } else {
-                badgePillLabel.textColor = .secondaryLabelColor
-                badgePillView.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.14).cgColor
-            }
+            badgePillLabel.textColor = isSyncing ? .controlAccentColor : .secondaryLabelColor
         }
     }
 }

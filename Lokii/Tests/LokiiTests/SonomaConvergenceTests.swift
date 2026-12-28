@@ -124,4 +124,23 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(src.contains("RoundedRectangle(cornerRadius: 14"))
         XCTAssertFalse(src.contains("checkboxIndicator"))
     }
+
+    func testMainSearchFieldAndSidebarUseSonomaDefaults() throws {
+        let windowSrc = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/SearchWindow.swift")
+        XCTAssertTrue(windowSrc.contains("SonomaStyle.body()"))
+        XCTAssertTrue(windowSrc.contains("focusRingType = .default"))
+        XCTAssertFalse(windowSrc.contains("searchDivider"))
+        XCTAssertFalse(windowSrc.contains("contentView?.wantsLayer = true"))
+
+        XCTAssertTrue(windowSrc.contains("pinButton.state = isPinned ? .on : .off"))
+
+        let toolbarSrc = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift")
+        XCTAssertTrue(toolbarSrc.contains("pinButton.isBordered = true"))
+        XCTAssertFalse(toolbarSrc.contains("pinButton.isBordered = false"))
+
+        let sidebarSrc = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/SidebarTreeViewController.swift")
+        XCTAssertFalse(sidebarSrc.contains("outlineView.rowHeight = 24"))
+        XCTAssertFalse(sidebarSrc.contains("textColor = .white"))
+        XCTAssertTrue(sidebarSrc.contains("rowSizeStyle = .default"))
+    }
 }

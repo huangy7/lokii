@@ -54,7 +54,7 @@ extension SearchWindow: NSToolbarDelegate {
 
         case .pinWindow:
             pinButton.bezelStyle = .toolbar
-            pinButton.isBordered = false
+            pinButton.isBordered = true
             pinButton.target = self
             pinButton.action = #selector(togglePin)
             updatePinButtonState()
@@ -70,9 +70,8 @@ extension SearchWindow: NSToolbarDelegate {
             let button = NSButton()
             button.image = NSImage(systemSymbolName: "textformat.size", accessibilityDescription: L("window.viewOptions"))
             button.bezelStyle = .toolbar
-            button.isBordered = false
+            button.isBordered = true
             button.toolTip = L("window.viewOptions")
-            button.contentTintColor = .secondaryLabelColor
             button.target = self
             button.action = #selector(showViewOptionsMenu(_:))
 

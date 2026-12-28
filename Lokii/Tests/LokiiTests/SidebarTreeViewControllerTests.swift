@@ -383,7 +383,7 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         XCTAssertEqual(delegate.directoryCallbackCount, 1)
         let anchorCell = controller.outlineView(controller.outlineView, viewFor: column, item: home2Item) as? SidebarTreeCellView
         XCTAssertTrue(anchorCell?.isActiveAnchor ?? false)
-        XCTAssertEqual(anchorCell?.iconImageView.contentTintColor, .controlAccentColor)
+        XCTAssertEqual(anchorCell?.iconImageView.contentTintColor, .secondaryLabelColor)
 
         // Idempotent repeat selection does not emit duplicate delegate callbacks
         controller.selectDirectory(path: "/Volumes/Home2/src")
