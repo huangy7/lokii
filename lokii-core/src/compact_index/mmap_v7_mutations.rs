@@ -552,7 +552,7 @@ impl MmapV7State {
             &excluded_prefixes,
             removes,
             &remove_prefixes,
-            &creates,
+            creates,
         ) {
             return Ok(None);
         }
