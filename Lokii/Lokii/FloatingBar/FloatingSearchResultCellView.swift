@@ -3,7 +3,9 @@ import UniformTypeIdentifiers
 
 /// 悬浮搜索条高饱和胶囊行选区视图：使用系统强调色圆角胶囊呈现选中项，并与玻璃容器边缘保持 10pt 内缩
 final class FloatingGlassRowView: NSTableRowView {
-    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        isSelected && isEmphasized ? .emphasized : .normal
+    }
 
     override var isSelected: Bool {
         didSet {
@@ -15,24 +17,32 @@ final class FloatingGlassRowView: NSTableRowView {
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
         if let cell = subview as? FloatingSearchResultCellView {
-            cell.setRowSelected(isSelected)
+            cell.setRowSelection(selected: isSelected, emphasized: isSelected && isEmphasized)
         }
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
+        propagateSelectionState()
         guard isSelected else { return }
-        let pillRect = bounds.insetBy(dx: 10, dy: 2)
-        guard pillRect.width > 0, pillRect.height > 0 else { return }
+        let selectionRect = bounds.insetBy(dx: 8, dy: 1)
+        guard selectionRect.width > 0, selectionRect.height > 0 else { return }
 
-        let path = NSBezierPath(roundedRect: pillRect, xRadius: 14, yRadius: 14)
-        NSColor.controlAccentColor.setFill()
+        let path = NSBezierPath(
+            roundedRect: selectionRect,
+            xRadius: SonomaStyle.Radius.button,
+            yRadius: SonomaStyle.Radius.button
+        )
+        let fillColor: NSColor = isEmphasized
+            ? .selectedContentBackgroundColor
+            : .unemphasizedSelectedContentBackgroundColor
+        fillColor.setFill()
         path.fill()
     }
 
     private func propagateSelectionState() {
         for subview in subviews {
             if let cell = subview as? FloatingSearchResultCellView {
-                cell.setRowSelected(isSelected)
+                cell.setRowSelection(selected: isSelected, emphasized: isSelected && isEmphasized)
             }
         }
     }
@@ -51,6 +61,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
 
     var representedPath: String?
     private(set) var isRowSelected = false
+    private(set) var isRowEmphasized = false
 
     private var resolvedTitle: SearchResultTitleFormatter.ResolvedTitle = .empty
     private var resolvedPathTitle: SearchResultTitleFormatter.ResolvedTitle = .empty
@@ -58,13 +69,13 @@ final class FloatingSearchResultCellView: NSTableCellView {
     private var textContainerTrailingToCell: NSLayoutConstraint?
     private var textContainerTrailingToBadge: NSLayoutConstraint?
 
-    private static let nameFont = NSFont.systemFont(ofSize: 14.5, weight: .regular)
-    private static let nameBoldFont = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
-    private static let secondaryNameFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
-    private static let secondaryNameBoldFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-    private static let pathFont = NSFont.systemFont(ofSize: 12, weight: .regular)
-    private static let pathBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-    private static let badgeFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private static let nameFont = SonomaStyle.body()
+    private static let nameBoldFont = SonomaStyle.body(.semibold)
+    private static let secondaryNameFont = SonomaStyle.small()
+    private static let secondaryNameBoldFont = SonomaStyle.small(.semibold)
+    private static let pathFont = SonomaStyle.small()
+    private static let pathBoldFont = SonomaStyle.small(.semibold)
+    private static let badgeFont = SonomaStyle.small(.medium)
 
     private static let kindDescriptionCache: NSCache<NSString, NSString> = {
         let cache = NSCache<NSString, NSString>()
@@ -109,9 +120,14 @@ final class FloatingSearchResultCellView: NSTableCellView {
         renderText()
     }
 
-    func setRowSelected(_ selected: Bool) {
+    func setRowSelection(selected: Bool, emphasized: Bool) {
         isRowSelected = selected
+        isRowEmphasized = selected && emphasized
         renderText()
+    }
+
+    func setRowSelected(_ selected: Bool) {
+        setRowSelection(selected: selected, emphasized: true)
     }
 
     func configure(
@@ -160,7 +176,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
             let symbolName = volumeKind == "network"
                 ? "externaldrive.connected.to.line.below"
                 : "externaldrive"
-            let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
             volumeBadgeIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(config)
         } else {
@@ -168,11 +184,8 @@ final class FloatingSearchResultCellView: NSTableCellView {
             volumeBadgeIconView.image = nil
         }
 
-        let alpha: CGFloat = isOffline ? 0.55 : 1.0
-        iconView.alphaValue = alpha
-        nameLabel.alphaValue = alpha
-        pathLabel.alphaValue = alpha
-        volumeBadgeView.alphaValue = isOffline ? 0.95 : 1.0
+        iconView.alphaValue = isOffline ? 0.55 : 1.0
+        volumeBadgeView.alphaValue = 1.0
 
         toolTip = SearchResultTitleFormatter.toolTip(
             diskName: result.name,
@@ -288,7 +301,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
 
         volumeBadgeView.translatesAutoresizingMaskIntoConstraints = false
         volumeBadgeView.wantsLayer = true
-        volumeBadgeView.layer?.cornerRadius = 6
+        volumeBadgeView.layer?.cornerRadius = SonomaStyle.Radius.button
         volumeBadgeView.layer?.cornerCurve = .continuous
         volumeBadgeView.isHidden = true
         volumeBadgeView.setContentHuggingPriority(.required, for: .horizontal)
@@ -307,19 +320,19 @@ final class FloatingSearchResultCellView: NSTableCellView {
         volumeBadgeView.addSubview(volumeBadgeLabel)
         addSubview(volumeBadgeView)
 
-        let trailingToCell = textContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20)
-        let trailingToBadge = textContainer.trailingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: -10)
+        let trailingToCell = textContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
+        let trailingToBadge = textContainer.trailingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: -8)
         trailingToBadge.isActive = false
         textContainerTrailingToCell = trailingToCell
         textContainerTrailingToBadge = trailingToBadge
 
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 32),
-            iconView.heightAnchor.constraint(equalToConstant: 32),
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            iconView.heightAnchor.constraint(equalToConstant: 24),
 
-            textContainer.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            textContainer.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
             trailingToCell,
             textContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
 
@@ -332,18 +345,18 @@ final class FloatingSearchResultCellView: NSTableCellView {
             pathLabel.trailingAnchor.constraint(equalTo: textContainer.trailingAnchor),
             pathLabel.bottomAnchor.constraint(equalTo: textContainer.bottomAnchor),
 
-            volumeBadgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            volumeBadgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             volumeBadgeView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            volumeBadgeView.heightAnchor.constraint(equalToConstant: 22),
+            volumeBadgeView.heightAnchor.constraint(equalToConstant: 18),
             volumeBadgeView.widthAnchor.constraint(lessThanOrEqualToConstant: 165),
 
-            volumeBadgeIconView.leadingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: 7),
+            volumeBadgeIconView.leadingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: 5),
             volumeBadgeIconView.centerYAnchor.constraint(equalTo: volumeBadgeView.centerYAnchor),
-            volumeBadgeIconView.widthAnchor.constraint(equalToConstant: 12),
-            volumeBadgeIconView.heightAnchor.constraint(equalToConstant: 12),
+            volumeBadgeIconView.widthAnchor.constraint(equalToConstant: 11),
+            volumeBadgeIconView.heightAnchor.constraint(equalToConstant: 11),
 
-            volumeBadgeLabel.leadingAnchor.constraint(equalTo: volumeBadgeIconView.trailingAnchor, constant: 4),
-            volumeBadgeLabel.trailingAnchor.constraint(equalTo: volumeBadgeView.trailingAnchor, constant: -7),
+            volumeBadgeLabel.leadingAnchor.constraint(equalTo: volumeBadgeIconView.trailingAnchor, constant: 3),
+            volumeBadgeLabel.trailingAnchor.constraint(equalTo: volumeBadgeView.trailingAnchor, constant: -5),
             volumeBadgeLabel.centerYAnchor.constraint(equalTo: volumeBadgeView.centerYAnchor),
         ])
     }
@@ -361,30 +374,26 @@ final class FloatingSearchResultCellView: NSTableCellView {
     }
 
     private func renderText() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let emphasized = isRowSelected && (isRowEmphasized || backgroundStyle == .emphasized)
 
         let nameBaseColor: NSColor
-        let nameHighlightColor: NSColor
         let pathBaseColor: NSColor
-        let pathHighlightColor: NSColor
-        let badgeBackgroundColor: NSColor
-        let badgeForegroundColor: NSColor
-
-        if isRowSelected {
-            nameBaseColor = NSColor.white.withAlphaComponent(0.94)
-            nameHighlightColor = .white
-            pathBaseColor = NSColor.white.withAlphaComponent(0.80)
-            pathHighlightColor = .white
-            badgeBackgroundColor = NSColor.white.withAlphaComponent(0.18)
-            badgeForegroundColor = NSColor.white.withAlphaComponent(0.92)
+        if emphasized {
+            nameBaseColor = SonomaStyle.selectionTextColor(emphasized: true)
+            pathBaseColor = SonomaStyle.secondarySelectionTextColor(emphasized: true)
+        } else if isOfflineItem {
+            nameBaseColor = .tertiaryLabelColor
+            pathBaseColor = .tertiaryLabelColor
         } else {
             nameBaseColor = .labelColor
-            nameHighlightColor = isDark ? .controlAccentColor : .labelColor
             pathBaseColor = .secondaryLabelColor
-            pathHighlightColor = isDark ? .controlAccentColor : .labelColor
-            badgeBackgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.09 : 0.055)
-            badgeForegroundColor = .secondaryLabelColor
         }
+        let badgeBackgroundColor: NSColor = emphasized
+            ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.18)
+            : SonomaStyle.hoverFill
+        let badgeForegroundColor: NSColor = emphasized
+            ? SonomaStyle.secondarySelectionTextColor(emphasized: true)
+            : .secondaryLabelColor
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             volumeBadgeView.layer?.backgroundColor = badgeBackgroundColor.cgColor
@@ -399,7 +408,6 @@ final class FloatingSearchResultCellView: NSTableCellView {
             secondaryFont: Self.secondaryNameFont,
             secondaryBoldFont: Self.secondaryNameBoldFont,
             secondaryColor: pathBaseColor,
-            highlightColor: nameHighlightColor,
             paragraphStyle: Self.tailTruncateStyle
         )
         SearchResultTitleFormatter.apply(to: nameLabel, title: resolvedTitle, style: titleStyle)
@@ -411,7 +419,6 @@ final class FloatingSearchResultCellView: NSTableCellView {
             secondaryFont: Self.pathFont,
             secondaryBoldFont: Self.pathBoldFont,
             secondaryColor: pathBaseColor,
-            highlightColor: pathHighlightColor,
             paragraphStyle: Self.tailTruncateStyle
         )
         SearchResultTitleFormatter.apply(to: pathLabel, title: resolvedPathTitle, style: pathStyle)

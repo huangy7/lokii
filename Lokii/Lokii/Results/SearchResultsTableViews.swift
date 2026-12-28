@@ -220,7 +220,6 @@ enum SearchResultTitleFormatter {
         let secondaryFont: NSFont
         let secondaryBoldFont: NSFont
         let secondaryColor: NSColor
-        let highlightColor: NSColor
         let paragraphStyle: NSParagraphStyle?
     }
 
@@ -316,7 +315,6 @@ enum SearchResultTitleFormatter {
         for range in title.primaryRanges {
             attributed.addAttributes([
                 .font: style.primaryBoldFont,
-                .foregroundColor: style.highlightColor,
             ], range: range)
         }
 
@@ -340,7 +338,6 @@ enum SearchResultTitleFormatter {
                 )
                 suffix.addAttributes([
                     .font: style.secondaryBoldFont,
-                    .foregroundColor: style.highlightColor,
                 ], range: shifted)
             }
             attributed.append(suffix)
@@ -435,11 +432,11 @@ class SearchHighlightCellView: NSTableCellView {
 
     private func renderText() {
         let isSelected = backgroundStyle == .emphasized
-        let defaultColor: NSColor = isSelected ? NSColor.white.withAlphaComponent(selectedAlpha) : baseColor
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let highlightColor: NSColor = isSelected ? .white : (isDark ? .controlAccentColor : .labelColor)
+        let defaultColor: NSColor = isSelected
+            ? SonomaStyle.selectionTextColor(emphasized: true).withAlphaComponent(selectedAlpha)
+            : baseColor
         let secondaryColor: NSColor = isSelected
-            ? NSColor.white.withAlphaComponent(0.62)
+            ? SonomaStyle.secondarySelectionTextColor(emphasized: true)
             : .secondaryLabelColor
 
         let style = SearchResultTitleFormatter.RenderStyle(
@@ -449,7 +446,6 @@ class SearchHighlightCellView: NSTableCellView {
             secondaryFont: regularFont,
             secondaryBoldFont: boldFont,
             secondaryColor: secondaryColor,
-            highlightColor: highlightColor,
             paragraphStyle: paragraphStyle
         )
         SearchResultTitleFormatter.apply(to: textField, title: resolvedTitle, style: style)

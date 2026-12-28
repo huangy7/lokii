@@ -2131,7 +2131,6 @@ final class SearchResultsViewControllerTests: XCTestCase {
             secondaryFont: secondaryRegular,
             secondaryBoldFont: secondaryBold,
             secondaryColor: .secondaryLabelColor,
-            highlightColor: .controlAccentColor,
             paragraphStyle: nil
         )
 

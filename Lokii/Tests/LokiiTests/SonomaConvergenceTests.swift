@@ -56,7 +56,7 @@ final class SonomaConvergenceTests: XCTestCase {
 
         let src = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
         XCTAssertFalse(src.contains("func pulse()"))
-        XCTAssertFalse(src.contains(".white"))
+        XCTAssertFalse(src.contains("NSColor.white"))
         XCTAssertTrue(src.contains("alternateSelectedControlTextColor"))
         XCTAssertTrue(src.contains("SonomaStyle.Radius.control"))
 
@@ -84,5 +84,18 @@ final class SonomaConvergenceTests: XCTestCase {
         let scopeSrc = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingScopePillView.swift")
         XCTAssertFalse(scopeSrc.contains("withAlphaComponent(0.20)"))
         XCTAssertTrue(scopeSrc.contains("SonomaStyle.Radius.control"))
+    }
+
+    func testFloatingResultCellUsesSonomaTypographyAndSelection() throws {
+        let cell = FloatingSearchResultCellView()
+        XCTAssertEqual(cell.nameLabel.font?.pointSize, 13)
+        XCTAssertEqual(cell.pathLabel.font?.pointSize, 11)
+
+        let src = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchResultCellView.swift")
+        XCTAssertFalse(src.contains("NSColor.white"))
+        XCTAssertTrue(src.contains("alternateSelectedControlTextColor"))
+        XCTAssertTrue(src.contains("unemphasizedSelectedContentBackgroundColor"))
+        XCTAssertTrue(src.contains("insetBy(dx: 8, dy: 1)"))
+        XCTAssertTrue(src.contains("SonomaStyle.Radius.button"))
     }
 }

@@ -362,16 +362,16 @@ final class FloatingSearchBarTests: XCTestCase {
         // 验证本机在线行隐藏右侧卷标后，文件名横跨完整内容区宽度
         XCTAssertGreaterThan(cell.nameLabel.frame.width, 400)
 
-        // 选中行切入强调态高对比白色字样
+        // 选中行切入强调态系统选中文字色（命中只加粗，不改色）
         cell.setRowSelected(true)
         XCTAssertTrue(cell.isRowSelected)
         XCTAssertEqual(
             cell.nameLabel.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
-            .white
+            .alternateSelectedControlTextColor
         )
         XCTAssertEqual(
             cell.nameLabel.attributedStringValue.attribute(.foregroundColor, at: 7, effectiveRange: nil) as? NSColor,
-            NSColor.white.withAlphaComponent(0.94)
+            .alternateSelectedControlTextColor
         )
 
         // 在线外置盘与网络卷在右侧显示轻量卷标胶囊，次行保持原版紧凑格式
@@ -420,7 +420,7 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(cell.nameLabel.stringValue, "Archive")
         XCTAssertFalse(cell.volumeBadgeView.isHidden)
         XCTAssertEqual(cell.volumeBadgeLabel.stringValue, "\(L("search.result.offline")) · NAS")
-        XCTAssertEqual(cell.volumeBadgeLabel.textColor, NSColor.white.withAlphaComponent(0.92))
+        XCTAssertEqual(cell.volumeBadgeLabel.textColor, SonomaStyle.secondarySelectionTextColor(emphasized: true))
         XCTAssertEqual(cell.iconView.alphaValue, 0.55, accuracy: 0.001)
         XCTAssertGreaterThanOrEqual(cell.volumeBadgeView.alphaValue, 0.9)
 
@@ -910,11 +910,11 @@ final class FloatingSearchBarTests: XCTestCase {
         let primaryFont = attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
         let secondaryHitFont = attr.attribute(.font, at: 4, effectiveRange: nil) as? NSFont
         let secondaryTailFont = attr.attribute(.font, at: 7, effectiveRange: nil) as? NSFont
-        XCTAssertEqual(primaryFont?.pointSize, 14.5)
+        XCTAssertEqual(primaryFont?.pointSize, 13)
         XCTAssertTrue(primaryFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
-        XCTAssertEqual(secondaryHitFont?.pointSize, 12.5)
+        XCTAssertEqual(secondaryHitFont?.pointSize, 11)
         XCTAssertTrue(secondaryHitFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
-        XCTAssertEqual(secondaryTailFont?.pointSize, 12.5)
+        XCTAssertEqual(secondaryTailFont?.pointSize, 11)
         XCTAssertFalse(secondaryTailFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? true)
     }
 
