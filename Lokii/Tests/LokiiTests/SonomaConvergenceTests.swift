@@ -224,4 +224,28 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(toolkit.contains("safeAreaInset(edge: .top)"))
         XCTAssertTrue(toolkit.contains("ContentUnavailableView"))
     }
+
+    func testGlobalSonomaInvariants() throws {
+        let files = try TestFixture.repoSwiftFilePaths(inDirectory: "Lokii/Lokii")
+        for file in files {
+            let src = try TestFixture.readRepoFile(file)
+            XCTAssertFalse(src.contains("pointingHand"), "\(file) 仍使用手型光标")
+            XCTAssertFalse(src.contains("NSGlassEffectView"), "\(file) 仍引用 NSGlassEffectView")
+        }
+
+        let recorder = try TestFixture.readRepoFile("Lokii/Lokii/KeyboardShortcuts/RecorderCocoa.swift")
+        XCTAssertTrue(recorder.contains("SonomaStyle") || recorder.contains("bezelStyle = .rounded"))
+
+        let scan = try TestFixture.readRepoFile("Lokii/Lokii/Components/VolumeScanPopoverView.swift")
+        XCTAssertFalse(scan.contains("size: 10.5"))
+        XCTAssertTrue(scan.contains("ProgressView"))
+
+        let icon = try TestFixture.readRepoFile("Lokii/Lokii/Core/FileIconResolver.swift")
+        XCTAssertFalse(icon.contains("bestMatch(from: [.darkAqua, .aqua])"))
+        XCTAssertTrue(icon.contains("quaternaryLabelColor") || icon.contains("controlBackgroundColor"))
+
+        let fda = try TestFixture.readRepoFile("Lokii/Lokii/Components/FDAGuideView.swift")
+        XCTAssertFalse(fda.contains("NSCursor.pointingHand"))
+        XCTAssertFalse(fda.contains("shimmer"))
+    }
 }

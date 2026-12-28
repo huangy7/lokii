@@ -13,27 +13,28 @@ struct VolumeScanPopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(L("volume.scanProgress.popoverTitle"))
-                .font(.system(size: 12, weight: .semibold))
+                .font(.headline)
             ForEach(model.volumes, id: \.volumeId) { status in
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(VolumeBannerResolver.displayName(for: status))
-                            .font(.system(size: 12))
+                            .font(.system(size: 13))
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text(status.scannedCount > 0
                             ? String(format: L("prefs.volume.status.syncingWithCount"), formatFileCount(status.scannedCount))
                             : L("prefs.volume.status.scanning"))
-                            .font(.system(size: 10.5).monospacedDigit())
+                            .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 12)
                     Button(L("prefs.volume.cancelScan")) {
                         model.onCancel?(status)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
                 }
             }
         }

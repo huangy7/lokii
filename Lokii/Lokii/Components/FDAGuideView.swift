@@ -186,9 +186,9 @@ struct FDAGuideView: View {
 
                     HStack(spacing: 3) {
                         Image(systemName: "hand.draw.fill")
-                            .font(.system(size: 8.5))
+                            .font(.system(size: 11))
                         Text(L("fda.drag.badge"))
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                     }
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 6)
@@ -207,7 +207,7 @@ struct FDAGuideView: View {
                 // Right: Text info & Finder fallback
                 VStack(alignment: .leading, spacing: 6) {
                     Text(L("fda.title"))
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.primary)
 
                     Text(L("fda.description"))
@@ -221,20 +221,13 @@ struct FDAGuideView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "folder")
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 11))
                             Text(L("fda.showInFinder"))
                                 .font(.system(size: 11))
                         }
                         .foregroundColor(.accentColor)
                     }
-                    .buttonStyle(.plain)
-                    .onHover { isHovered in
-                        if isHovered {
-                            NSCursor.pointingHand.push()
-                        } else {
-                            NSCursor.pop()
-                        }
-                    }
+                    .buttonStyle(.link)
                     .padding(.top, 2)
                 }
             }
@@ -261,7 +254,7 @@ struct FDAGuideView: View {
         HStack(alignment: .center) {
             Toggle(L("fda.dontShowAgain"), isOn: $dontShowAgain)
                 .toggleStyle(.checkbox)
-                .font(.system(size: 11.5))
+                .font(.system(size: 11))
                 .foregroundColor(.secondary)
 
             Spacer()
@@ -281,7 +274,7 @@ struct FDAGuideView: View {
                         Text(L("fda.openSystemSettings"))
                             .font(.system(size: 12, weight: .medium))
                         Image(systemName: "arrow.up.forward.app")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -299,15 +292,14 @@ struct FDAGuideView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: 13.5, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.panel), style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 13.5, style: .continuous)
+                        RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.panel), style: .continuous)
                             .strokeBorder(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.5)
                     )
-                    .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 3)
             } else {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 13.5, style: .continuous)
+                    RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.panel), style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: [Color.accentColor, Color(nsColor: .systemIndigo)],
@@ -317,10 +309,9 @@ struct FDAGuideView: View {
                         )
                         .frame(width: size, height: size)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 13.5, style: .continuous)
+                            RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.panel), style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
                         )
-                        .shadow(color: Color.black.opacity(0.14), radius: 6, x: 0, y: 3)
 
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 24, weight: .bold))
@@ -364,88 +355,31 @@ final class IndexingOverlayState: ObservableObject {
     }
 }
 
-// MARK: - Slim Shimmer Progress Bar
-struct SlimShimmerProgressBar: View {
-    @State private var phase: CGFloat = 0
-
+// MARK: - Slim Indexing Progress Bar
+struct SlimIndexingProgressBar: View {
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Color.secondary.opacity(0.12))
-
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.accentColor.opacity(0.2),
-                                Color.accentColor,
-                                Color(nsColor: .systemTeal),
-                                Color.accentColor.opacity(0.2)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: max(geo.size.width * 0.45, 60))
-                    .offset(x: phase * (geo.size.width - max(geo.size.width * 0.45, 60)))
-            }
-        }
-        .frame(height: 2.5)
-        .clipShape(RoundedRectangle(cornerRadius: 1.5, style: .continuous))
-        .onAppear {
-            withAnimation(
-                .easeInOut(duration: 1.8)
-                .repeatForever(autoreverses: true)
-            ) {
-                phase = 1.0
-            }
-        }
+        ProgressView()
+            .progressViewStyle(.linear)
+            .frame(height: 4)
     }
 }
 
 // MARK: - Bottom Trailing FDA Pill
 struct BottomTrailingFDAPill: View {
     @ObservedObject var state: IndexingOverlayState
-    @State private var isHovered = false
 
     var body: some View {
         if !state.hasFDA && !state.promptDismissed {
             Button {
                 FDAGuideWindowController.show()
             } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 5, height: 5)
-                        .shadow(color: Color.orange.opacity(0.6), radius: 2)
-
-                    Text(L("fda.restrictedHint"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(isHovered ? .primary : .secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(Color(nsColor: .controlBackgroundColor).opacity(isHovered ? 1.0 : 0.94))
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(isHovered ? 0.6 : 0.35), lineWidth: 0.75)
-                )
-                .shadow(color: Color.black.opacity(isHovered ? 0.08 : 0.04), radius: 6, x: 0, y: 2)
+                Label(L("fda.restrictedHint"), systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .labelStyle(.titleAndIcon)
             }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                isHovered = hovering
-                if hovering {
-                    NSCursor.pointingHand.push()
-                } else {
-                    NSCursor.pop()
-                }
-            }
-            .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .transition(.opacity)
         }
     }
 }
@@ -490,7 +424,7 @@ struct IndexingFullScreenOverlayView: View {
                 }
 
                 // 2.5pt 原生微流光细条
-                SlimShimmerProgressBar()
+                SlimIndexingProgressBar()
                     .frame(width: 200)
                     .padding(.top, 2)
             }

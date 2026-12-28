@@ -113,7 +113,8 @@ extension KeyboardShortcuts {
 
 		private func setupUI() {
 			wantsLayer = true
-			layer?.cornerRadius = 5
+			layer?.cornerRadius = SonomaStyle.Radius.button
+			layer?.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner, .layerMaxXMinYCorner]
 			layer?.masksToBounds = true
 
 			setContentHuggingPriority(.required, for: .horizontal)
@@ -189,36 +190,27 @@ extension KeyboardShortcuts {
 				clearButton.isHidden = true
 			}
 
-			let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-			// 0.5pt 边框在 1x 屏上只落在右/下两条边，按屏幕缩放取一个物理像素保证四边完整
-			let hairline = 1 / (window?.backingScaleFactor ?? 1)
-
-			// 单体原生按钮质感调色（彻底消灭多层小框嵌套）
-			if isRecording {
-				layer.borderColor = NSColor.controlAccentColor.cgColor
-				layer.borderWidth = 1
-				layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.12 : 0.06).cgColor
-			} else {
-				if isDark {
-					layer.borderColor = NSColor(white: 1.0, alpha: 0.10).cgColor
-					layer.borderWidth = hairline
-					let baseAlpha: CGFloat = isHovered ? 0.18 : 0.10
-					layer.backgroundColor = NSColor(white: 1.0, alpha: baseAlpha).cgColor
+			effectiveAppearance.performAsCurrentDrawingAppearance {
+				if isRecording {
+					layer.borderColor = NSColor.controlAccentColor.cgColor
+					layer.borderWidth = 1
+					layer.backgroundColor = SonomaStyle.accentSoftFill.cgColor
 				} else {
-					layer.borderColor = NSColor.separatorColor.withAlphaComponent(0.2).cgColor
-					layer.borderWidth = hairline
-					let baseAlpha: CGFloat = isHovered ? 0.12 : 0.06
-					layer.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(baseAlpha).cgColor
+					layer.borderColor = NSColor.separatorColor.cgColor
+					layer.borderWidth = 1
+					layer.backgroundColor = (isHovered
+						? NSColor.unemphasizedSelectedContentBackgroundColor
+						: NSColor.controlBackgroundColor).cgColor
 				}
 			}
 
 			// 单体文本格式化与排版渲染
 			if let notice = temporaryNotice {
 				displayLabel.stringValue = notice
-				displayLabel.font = .systemFont(ofSize: 10, weight: .medium)
+				displayLabel.font = SonomaStyle.small(.medium)
 				displayLabel.textColor = .systemOrange
 			} else if isRecording {
-				displayLabel.font = .systemFont(ofSize: 11, weight: .medium)
+				displayLabel.font = SonomaStyle.small(.medium)
 				if currentModifiers.isEmpty {
 					displayLabel.textColor = .secondaryLabelColor
 					displayLabel.stringValue = "press_shortcut".localized
@@ -228,11 +220,11 @@ extension KeyboardShortcuts {
 					displayLabel.stringValue = symbols.joined(separator: " ") + " …"
 				}
 			} else if let shortcut = getShortcut(for: shortcutName) {
-				displayLabel.font = .systemFont(ofSize: 11, weight: .medium)
+				displayLabel.font = SonomaStyle.small(.medium)
 				displayLabel.textColor = .labelColor
 				displayLabel.stringValue = formattedShortcutString(for: shortcut)
 			} else {
-				displayLabel.font = .systemFont(ofSize: 11, weight: .regular)
+				displayLabel.font = SonomaStyle.small()
 				displayLabel.textColor = .secondaryLabelColor
 				displayLabel.stringValue = "record_shortcut".localized
 			}
@@ -565,10 +557,6 @@ extension KeyboardShortcuts {
 			updateUI()
 		}
 
-		override public func resetCursorRects() {
-			super.resetCursorRects()
-			addCursorRect(bounds, cursor: .pointingHand)
-		}
 	}
 }
 

@@ -94,14 +94,11 @@ final class FileIconResolver {
         return NSImage(size: size, flipped: false) { rect in
             base.draw(in: rect)
             let pillRect = NSRect(x: 7.5, y: 0.0, width: 10.5, height: 8.0)
-            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let pillBg = isDark ? NSColor(calibratedWhite: 0.16, alpha: 0.94) : NSColor.white.withAlphaComponent(0.94)
-            let pillBorder = isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.08)
-            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 3.5, yRadius: 3.5)
-            pillBg.setFill()
+            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 3, yRadius: 3)
+            NSColor.controlBackgroundColor.setFill()
             pillPath.fill()
-            pillBorder.setStroke()
-            pillPath.lineWidth = 0.75
+            NSColor.separatorColor.setStroke()
+            pillPath.lineWidth = 1
             pillPath.stroke()
             if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
                 let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemBlue])
