@@ -324,7 +324,8 @@ final class ToolkitUITests: XCTestCase {
         XCTAssertGreaterThan(viewportHeight, 200)
         XCTAssertLessThan(viewportHeight, windowHeight)
         XCTAssertGreaterThan(documentHeight, viewportHeight)
-        XCTAssertGreaterThanOrEqual(documentHeight, 40 * 50)
+        // Sonoma 行高 44pt：40 行文档高度至少为 40 * 44
+        XCTAssertGreaterThanOrEqual(documentHeight, 40 * 44)
         XCTAssertTrue(listScrollView.hasVerticalScroller)
 
         let maxScrollY = documentHeight - viewportHeight

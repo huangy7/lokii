@@ -50,15 +50,9 @@ enum ToolkitSection: String, CaseIterable, Identifiable {
     var iconGradientColors: (top: Color, bottom: Color) {
         switch self {
         case .largeFiles:
-            return (
-                Color(red: 0.22, green: 0.58, blue: 1.00),
-                Color(red: 0.04, green: 0.44, blue: 0.98)
-            )
+            return (Color(nsColor: .systemBlue), Color(nsColor: .systemBlue))
         case .uninstaller:
-            return (
-                Color(red: 1.00, green: 0.67, blue: 0.22),
-                Color(red: 0.96, green: 0.51, blue: 0.00)
-            )
+            return (Color(nsColor: .systemOrange), Color(nsColor: .systemOrange))
         }
-    }
+        }
 }

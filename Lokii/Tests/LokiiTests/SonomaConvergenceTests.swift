@@ -207,4 +207,21 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(sources.contains("monospaced"))
         XCTAssertTrue(sources.contains("SonomaStyle"))
     }
+
+    func testToolkitUsesSonomaSurfaces() throws {
+        let pane = try TestFixture.readRepoFile("Lokii/Lokii/Toolkit/LargeFilesPane.swift")
+        XCTAssertFalse(pane.contains("textBackgroundColor"))
+        XCTAssertFalse(pane.contains("clipShape(Capsule())"))
+        XCTAssertTrue(pane.contains("windowBackgroundColor"))
+        XCTAssertTrue(pane.contains("ContentUnavailableView"))
+
+        let support = try TestFixture.readRepoFile("Lokii/Lokii/Toolkit/LargeFilesSupportingViews.swift")
+        XCTAssertFalse(support.contains("minHeight: 54"))
+        XCTAssertTrue(support.contains("minHeight: 44"))
+
+        let toolkit = try TestFixture.readRepoFile("Lokii/Lokii/Toolkit/ToolkitView.swift")
+        XCTAssertFalse(toolkit.contains("LinearGradient"))
+        XCTAssertFalse(toolkit.contains("safeAreaInset(edge: .top)"))
+        XCTAssertTrue(toolkit.contains("ContentUnavailableView"))
+    }
 }

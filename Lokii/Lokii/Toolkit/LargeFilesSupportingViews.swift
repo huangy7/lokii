@@ -208,7 +208,7 @@ struct LargeFileCategoryRow: View {
                 )
 
                 Text(title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .font(.system(size: 13))
                     .foregroundStyle(titleForeground)
                     .lineLimit(1)
 
@@ -221,14 +221,14 @@ struct LargeFileCategoryRow: View {
                 }
 
                 Text(bytesText)
-                    .font(.system(size: 12, weight: isSelected ? .medium : .regular).monospacedDigit())
+                    .font(.system(size: 11, weight: isSelected ? .medium : .regular).monospacedDigit())
                     .foregroundStyle(bytesForeground)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.button), style: .continuous)
                     .fill(rowBackground)
             )
             .contentShape(Rectangle())
@@ -242,7 +242,7 @@ struct LargeFileCategoryRow: View {
 
     private var titleForeground: AnyShapeStyle {
         if isSelected {
-            return AnyShapeStyle(Color.accentColor)
+            return AnyShapeStyle(Color(nsColor: .alternateSelectedControlTextColor))
         }
         if isEmpty {
             return AnyShapeStyle(.secondary)
@@ -252,7 +252,7 @@ struct LargeFileCategoryRow: View {
 
     private var bytesForeground: AnyShapeStyle {
         if isSelected {
-            return AnyShapeStyle(Color.accentColor)
+            return AnyShapeStyle(Color(nsColor: .alternateSelectedControlTextColor))
         }
         if isEmpty {
             return AnyShapeStyle(.tertiary)
@@ -262,10 +262,10 @@ struct LargeFileCategoryRow: View {
 
     private var rowBackground: Color {
         if isSelected {
-            return Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.12)
+            return Color(nsColor: .selectedContentBackgroundColor)
         }
         if isHovered {
-            return Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04)
+            return Color(nsColor: .quaternaryLabelColor)
         }
         return .clear
     }
@@ -349,25 +349,21 @@ struct LargeFileRow: View, Equatable {
             VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 6) {
                     Text(item.name)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
 
                     if let volumeName = item.volumeName, !volumeName.isEmpty {
                         Text(volumeName)
-                            .font(.system(size: 10))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.primary.opacity(0.06))
-                            .clipShape(Capsule())
                             .lineLimit(1)
                     }
                 }
 
                 Text(row.displayParent)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -391,14 +387,14 @@ struct LargeFileRow: View, Equatable {
                 .frame(width: 118, alignment: .trailing)
 
             Text(row.formattedSize)
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .font(.system(size: 13).monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .frame(width: 78, alignment: .trailing)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .background(rowBackground)
         .clipped()
         .contentShape(Rectangle())
@@ -483,11 +479,14 @@ struct LargeFileRow: View, Equatable {
     }
 
     private var rowBackground: Color {
+        if isSelected {
+            return Color.accentColor.opacity(0.14)
+        }
         if isFocused {
-            return Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.085)
+            return Color(nsColor: .quaternaryLabelColor)
         }
         if isHovered {
-            return Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.03)
+            return Color(nsColor: .quaternaryLabelColor).opacity(0.6)
         }
         return .clear
     }
@@ -497,11 +496,9 @@ struct LargeFileRow: View, Equatable {
             Image(systemName: symbol)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .background(Color.primary.opacity(isHovered ? 0.06 : 0.03))
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .frame(width: 22, height: 22)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .help(help)
         .disabled(isInteractionDisabled)
     }
@@ -532,13 +529,13 @@ struct TableSortHeaderButton: View {
                 }
 
                 Text(title)
-                    .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? .primary : .secondary)
                     .lineLimit(1)
 
                 if isActive {
                     Image(systemName: isAscending ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
 
@@ -548,15 +545,10 @@ struct TableSortHeaderButton: View {
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(isHovered && !isDisabled ? Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05) : .clear)
-            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .onHover { isHovered = $0 }
     }
 }
 

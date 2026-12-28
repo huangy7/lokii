@@ -77,7 +77,7 @@ struct ToolkitMinSizePicker: View {
                             .lineLimit(1)
 
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 6)
@@ -99,7 +99,7 @@ struct ToolkitMinSizePicker: View {
                             .font(.system(size: 12).monospacedDigit())
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 3)
@@ -129,7 +129,7 @@ struct ToolkitMinSizePicker: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(Color.accentColor)
                                 .opacity(isSelected ? 1 : 0)
                                 .frame(width: 12)
@@ -181,7 +181,7 @@ struct ToolkitMinSizePicker: View {
                         applyCustomThreshold()
                     }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                 }
 
                 if showInvalidHint {

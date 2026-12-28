@@ -117,7 +117,7 @@ struct LargeFilesPane: View {
             permanentBottomBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Color(nsColor: .windowBackgroundColor))
         .background(
             QuickLookHost(
                 previewURL: $quickLookURL,
@@ -217,7 +217,7 @@ struct LargeFilesPane: View {
         .padding(.vertical, 12)
         .frame(width: 200)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color.primary.opacity(colorScheme == .dark ? 0.03 : 0.018))
+        .background(.regularMaterial)
     }
 
     // MARK: - 右栏：标题与文件主工作区
@@ -263,7 +263,7 @@ struct LargeFilesPane: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             Text(categoryTitle(viewModel.categoryFilter))
-                .font(.system(size: 18, weight: .bold))
+                .font(.title3.bold())
                 .foregroundStyle(.primary)
 
             HStack(spacing: 12) {
@@ -277,14 +277,14 @@ struct LargeFilesPane: View {
                     isDisabled: controlsLocked,
                     hostWindowProvider: hostWindowProvider,
                     prefixLabel: L("toolkit.largeFiles.filterLocationPrefix"),
-                    useInlineStyle: true
+                    useInlineStyle: false
                 )
 
                 ToolkitMinSizePicker(
                     minSizeBytes: $viewModel.minSizeBytes,
                     isDisabled: controlsLocked,
                     prefixLabel: L("toolkit.largeFiles.filterMinSizePrefix"),
-                    useInlineStyle: true
+                    useInlineStyle: false
                 )
 
                 if !badges.isEmpty {
@@ -292,19 +292,19 @@ struct LargeFilesPane: View {
                         isInfoPopoverPresented.toggle()
                     } label: {
                         Image(systemName: "info.circle")
-                            .font(.system(size: 12))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
                     .popover(isPresented: $isInfoPopoverPresented, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(L("toolkit.largeFiles.infoDetailsTitle"))
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.primary)
 
                             ForEach(badges) { badge in
                                 Text(badge.text)
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 11))
                                     .foregroundStyle(badge.tint)
                             }
                         }
@@ -322,10 +322,8 @@ struct LargeFilesPane: View {
                 ) {
                     viewModel.toggleSelectAllDisplayed()
                 }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .fixedSize()
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(isTrashing || visibleRows.isEmpty)
             }
         }
@@ -394,8 +392,8 @@ struct LargeFilesPane: View {
                 .frame(width: 78, alignment: .trailing)
             }
             .padding(.horizontal, 16)
-            .frame(height: 32)
-            .background(Color.primary.opacity(colorScheme == .dark ? 0.025 : 0.015))
+            .frame(height: 28)
+            .background(Color(nsColor: .windowBackgroundColor))
         }
     }
 
@@ -420,11 +418,6 @@ struct LargeFilesPane: View {
                         )
                         .equatable()
                         .id(row.id)
-
-                        if index < rows.count - 1 {
-                            Divider()
-                                .opacity(0.6)
-                        }
                     }
                 }
             }
@@ -459,8 +452,8 @@ struct LargeFilesPane: View {
             HStack(spacing: 16) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(Self.formatBytes(selectedBytes))
-                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(selectedCount > 0 ? Color.accentColor : Color.primary)
+                        .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
 
                     Text(
@@ -468,7 +461,7 @@ struct LargeFilesPane: View {
                             ? String(format: L("toolkit.largeFiles.bottomSelectedCountLabel"), selectedCount)
                             : L("toolkit.largeFiles.bottomSelectedLabel")
                     )
-                    .font(.system(size: 12))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 }
 
@@ -477,12 +470,12 @@ struct LargeFilesPane: View {
 
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(Self.formatBytes(totalBytes))
-                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 15, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
                     Text(L("toolkit.largeFiles.bottomTotalLabel"))
-                        .font(.system(size: 12))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -496,20 +489,19 @@ struct LargeFilesPane: View {
                             .controlSize(.small)
                     } else {
                         Image(systemName: "trash")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                     }
                     Text(L("toolkit.largeFiles.moveToTrash"))
                         .font(.system(size: 13, weight: .semibold))
                 }
-                .frame(minWidth: 124, minHeight: 32)
+                .frame(minWidth: 120, minHeight: 28)
             }
             .buttonStyle(.borderedProminent)
             .tint(.accentColor)
-            .clipShape(Capsule())
             .disabled(selectedCount == 0 || isTrashing)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
         .background(.bar)
     }
 
@@ -540,112 +532,130 @@ struct LargeFilesPane: View {
             Spacer()
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.orange.opacity(0.10))
+            RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.card), style: .continuous)
+                .fill(Color(nsColor: .quaternaryLabelColor))
         )
     }
 
     private var noScopeSelectedState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "externaldrive.badge.questionmark")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(.tertiary)
-
-            Text(L("toolkit.largeFiles.noScopeTitle"))
-                .font(.system(size: 15, weight: .semibold))
-
-            Text(L("toolkit.largeFiles.noScopeDescription"))
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-
-            HStack(spacing: 8) {
-                Button(L("toolkit.largeFiles.includePrimaryAction")) {
-                    viewModel.includePrimary = true
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Button(L("toolkit.largeFiles.quickChooseFolder")) {
-                    presentQuickFolderPicker()
-                }
-                .controlSize(.small)
+        sonomaUnavailableState(
+            title: L("toolkit.largeFiles.noScopeTitle"),
+            description: L("toolkit.largeFiles.noScopeDescription"),
+            systemImage: "externaldrive.badge.questionmark"
+        ) {
+            Button(L("toolkit.largeFiles.includePrimaryAction")) {
+                viewModel.includePrimary = true
             }
+            .buttonStyle(.borderedProminent)
+
+            Button(L("toolkit.largeFiles.quickChooseFolder")) {
+                presentQuickFolderPicker()
+            }
+            .buttonStyle(.bordered)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var noLargeFilesState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "checkmark.circle")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(.tertiary)
-
-            Text(L("toolkit.largeFiles.summary.empty"))
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary)
-
-            Text(L("toolkit.largeFiles.emptySuggestDescription"))
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-
-            HStack(spacing: 8) {
-                if viewModel.minSizeBytes > ToolkitMinSizePreset.hundredMB.rawValue {
-                    Button(L("toolkit.largeFiles.quickThresholdHundredMB")) {
-                        viewModel.applyMinSizePreset(.hundredMB)
-                    }
-                    .controlSize(.small)
+        sonomaUnavailableState(
+            title: L("toolkit.largeFiles.summary.empty"),
+            description: L("toolkit.largeFiles.emptySuggestDescription"),
+            systemImage: "checkmark.circle"
+        ) {
+            if viewModel.minSizeBytes > ToolkitMinSizePreset.hundredMB.rawValue {
+                Button(L("toolkit.largeFiles.quickThresholdHundredMB")) {
+                    viewModel.applyMinSizePreset(.hundredMB)
                 }
-
-                if viewModel.minSizeBytes > 0 {
-                    Button(L("toolkit.largeFiles.quickThresholdAll")) {
-                        viewModel.applyMinSizePreset(.all)
-                    }
-                    .controlSize(.small)
-                }
-
-                if viewModel.categoryFilter != .all {
-                    Button(L("toolkit.largeFiles.quickResetCategory")) {
-                        viewModel.categoryFilter = .all
-                        viewModel.refresh()
-                    }
-                    .controlSize(.small)
-                }
-
-                Button(L("toolkit.largeFiles.quickChooseFolder")) {
-                    presentQuickFolderPicker()
-                }
-                .controlSize(.small)
+                .buttonStyle(.bordered)
             }
-            .padding(.top, 2)
+            if viewModel.minSizeBytes > 0 {
+                Button(L("toolkit.largeFiles.quickThresholdAll")) {
+                    viewModel.applyMinSizePreset(.all)
+                }
+                .buttonStyle(.bordered)
+            }
+            if viewModel.categoryFilter != .all {
+                Button(L("toolkit.largeFiles.quickResetCategory")) {
+                    viewModel.categoryFilter = .all
+                    viewModel.refresh()
+                }
+                .buttonStyle(.bordered)
+            }
+            Button(L("toolkit.largeFiles.quickChooseFolder")) {
+                presentQuickFolderPicker()
+            }
+            .buttonStyle(.bordered)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var filteredOutEmptyView: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(.tertiary)
-
-            Text(L("toolkit.largeFiles.searchNoMatch"))
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-
-            Button(L("toolkit.largeFiles.clearSearch")) {
-                viewModel.searchQuery = ""
+        Group {
+            if #available(macOS 14.0, *) {
+                ContentUnavailableView {
+                    Label(L("toolkit.largeFiles.searchNoMatch"), systemImage: "magnifyingglass")
+                } actions: {
+                    Button(L("toolkit.largeFiles.clearSearch")) {
+                        viewModel.searchQuery = ""
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.tertiary)
+                    Text(L("toolkit.largeFiles.searchNoMatch"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Button(L("toolkit.largeFiles.clearSearch")) {
+                        viewModel.searchQuery = ""
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(24)
             }
-            .controlSize(.small)
         }
-        .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func sonomaUnavailableState<Actions: View>(
+        title: String,
+        description: String,
+        systemImage: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        if #available(macOS 14.0, *) {
+            ContentUnavailableView {
+                Label(title, systemImage: systemImage)
+            } description: {
+                Text(description)
+            } actions: {
+                HStack(spacing: 8) {
+                    actions()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 34, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(description)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+                HStack(spacing: 8) {
+                    actions()
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     // MARK: - 文案映射

@@ -162,24 +162,18 @@ enum LargeFileCategoryFilter: String, CaseIterable, Identifiable {
     }
 
     var iconGradientColors: (top: Color, bottom: Color) {
+        let color: Color
         switch self {
-        case .all:
-            return (Color(red: 0.21, green: 0.60, blue: 1.00), Color(red: 0.00, green: 0.48, blue: 1.00))
-        case .video:
-            return (Color(red: 0.68, green: 0.42, blue: 0.98), Color(red: 0.52, green: 0.24, blue: 0.88))
-        case .audio:
-            return (Color(red: 0.98, green: 0.42, blue: 0.58), Color(red: 0.88, green: 0.24, blue: 0.44))
-        case .image:
-            return (Color(red: 1.00, green: 0.64, blue: 0.26), Color(red: 0.94, green: 0.46, blue: 0.10))
-        case .document:
-            return (Color(red: 0.24, green: 0.80, blue: 0.48), Color(red: 0.10, green: 0.66, blue: 0.34))
-        case .archive:
-            return (Color(red: 0.39, green: 0.54, blue: 0.99), Color(red: 0.24, green: 0.36, blue: 0.88))
-        case .code:
-            return (Color(red: 0.24, green: 0.78, blue: 0.86), Color(red: 0.04, green: 0.58, blue: 0.72))
-        case .other:
-            return (Color(red: 0.60, green: 0.64, blue: 0.70), Color(red: 0.44, green: 0.48, blue: 0.54))
+        case .all: color = Color(nsColor: .systemBlue)
+        case .video: color = Color(nsColor: .systemPurple)
+        case .audio: color = Color(nsColor: .systemPink)
+        case .image: color = Color(nsColor: .systemOrange)
+        case .document: color = Color(nsColor: .systemGreen)
+        case .archive: color = Color(nsColor: .systemIndigo)
+        case .code: color = Color(nsColor: .systemTeal)
+        case .other: color = Color(nsColor: .systemGray)
         }
+        return (color, color)
     }
 }
 

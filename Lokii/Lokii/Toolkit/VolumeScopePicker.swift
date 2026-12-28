@@ -103,7 +103,7 @@ struct VolumeScopePicker: View {
                         }
 
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 6)
@@ -122,14 +122,14 @@ struct VolumeScopePicker: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: scopePath != nil ? "folder.badge.gearshape" : "externaldrive")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(scopePath != nil ? Color.accentColor : .secondary)
                         Text(summaryLabel)
                             .font(.system(size: 12))
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 3)
@@ -170,12 +170,12 @@ struct VolumeScopePicker: View {
                         Button(L("toolkit.scope.selectFolder")) {
                             presentFolderPicker()
                         }
-                        .controlSize(.small)
+                        .controlSize(.regular)
 
                         Button(L("toolkit.scope.clearFolder")) {
                             onClearScopePath()
                         }
-                        .controlSize(.small)
+                        .controlSize(.regular)
                     }
                 }
             } else {
@@ -186,7 +186,7 @@ struct VolumeScopePicker: View {
                         .font(.system(size: 12))
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
             }
 
             Divider()
@@ -199,7 +199,7 @@ struct VolumeScopePicker: View {
                 Toggle(isOn: $includePrimary) {
                     HStack(spacing: 6) {
                         Image(systemName: "laptopcomputer")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                         Text(L("toolkit.scope.primaryLocation"))
                             .font(.system(size: 12))
@@ -242,7 +242,7 @@ struct VolumeScopePicker: View {
             Toggle(isOn: binding) {
                 HStack(spacing: 6) {
                     Image(systemName: isNetwork ? "externaldrive.connected.to.line.below" : "externaldrive")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(volume.isOffline ? Color.secondary.opacity(0.6) : .secondary)
                     Text(volume.displayName)
                         .font(.system(size: 12))
@@ -267,12 +267,12 @@ struct VolumeScopePicker: View {
 
     private func statusBadge(_ text: String, tint: Color) -> some View {
         Text(text)
-            .font(.system(size: 10, weight: .medium))
+            .font(.system(size: 11, weight: .medium))
             .foregroundStyle(tint)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(tint.opacity(0.12))
-            .clipShape(Capsule())
+            .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.button), style: .continuous))
     }
 
     private func presentFolderPicker() {
