@@ -56,7 +56,7 @@ final class VolumeBannerView: NSView {
         icon.setContentHuggingPriority(.required, for: .horizontal)
         icon.setAccessibilityElement(false)
 
-        messageLabel.font = .systemFont(ofSize: 12)
+        messageLabel.font = SonomaStyle.body()
         messageLabel.textColor = .labelColor
         messageLabel.lineBreakMode = .byTruncatingTail
         messageLabel.maximumNumberOfLines = 1
@@ -65,28 +65,26 @@ final class VolumeBannerView: NSView {
 
         for button in [primaryButton, secondaryButton, closeButton] {
             button.refusesFirstResponder = true
-            button.focusRingType = .none
             button.setContentHuggingPriority(.required, for: .horizontal)
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
-        // 唯一的主操作用小号强调色按钮；次操作退为无边框灰色文字按钮，层级一眼可辨
-        primaryButton.bezelStyle = .push
+        // 唯一的主操作使用系统小号圆角按钮的强调色染色；次操作使用标准小号圆角按钮
+        primaryButton.bezelStyle = .rounded
         primaryButton.controlSize = .small
-        primaryButton.font = .systemFont(ofSize: 11.5, weight: .medium)
-        primaryButton.bezelColor = .controlAccentColor
+        primaryButton.contentTintColor = .controlAccentColor
         primaryButton.target = self
         primaryButton.action = #selector(primaryClicked)
 
-        secondaryButton.isBordered = false
-        secondaryButton.font = .systemFont(ofSize: 11.5)
-        secondaryButton.contentTintColor = .secondaryLabelColor
+        secondaryButton.isBordered = true
+        secondaryButton.bezelStyle = .rounded
+        secondaryButton.controlSize = .small
         secondaryButton.target = self
         secondaryButton.action = #selector(secondaryClicked)
 
         closeButton.isBordered = false
         closeButton.imagePosition = .imageOnly
         closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L("volume.banner.action.close"))?
-            .withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
         closeButton.contentTintColor = .secondaryLabelColor
         closeButton.toolTip = L("volume.banner.action.close")
         closeButton.target = self
@@ -111,8 +109,8 @@ final class VolumeBannerView: NSView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             stack.centerYAnchor.constraint(equalTo: bottomAnchor, constant: -Self.barHeight / 2),
 
-            icon.widthAnchor.constraint(equalToConstant: 15),
-            icon.heightAnchor.constraint(equalToConstant: 15),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
             closeButton.widthAnchor.constraint(equalToConstant: 18),
             closeButton.heightAnchor.constraint(equalToConstant: 18),
 

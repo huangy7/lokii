@@ -424,13 +424,13 @@ final class SearchResultsViewController: NSViewController {
     ]
 
     static let idleSearchSymbolImage = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 34, weight: .light))
     static let noMatchSymbolImage = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 34, weight: .light))
     static let excludedSymbolImage = NSImage(systemSymbolName: "folder.badge.minus", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 34, weight: .light))
     static let indexingSymbolImage = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .regular))
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 34, weight: .light))
 
     /// 首次结果集是否已写入；建库完成到默认列表返回之间结果仍为空，此时不能把空态当成「未找到匹配项」闪出来
     var hasAppliedResults = false

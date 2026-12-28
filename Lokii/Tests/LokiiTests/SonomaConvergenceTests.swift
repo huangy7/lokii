@@ -161,4 +161,20 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(scopeSrc.contains("pointingHand"))
         XCTAssertFalse(scopeSrc.contains("class LoadMorePillButton"))
     }
+
+    func testEmptyStateAndBannerAreSonomaConverged() throws {
+        let emptySources = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/Results/SearchResultsEmptyStateViews.swift",
+            "Lokii/Lokii/Results/SearchResultsViewController+EmptyState.swift",
+        ])
+        XCTAssertFalse(emptySources.contains("pointingHand"))
+        XCTAssertFalse(emptySources.contains("bestMatch(from: [.darkAqua, .aqua])"))
+        XCTAssertFalse(emptySources.contains("class StatusFeedbackCapsuleView"))
+        XCTAssertTrue(emptySources.contains("SonomaStyle.FontSize.emptyTitle"))
+
+        let bannerSrc = try TestFixture.readRepoFile("Lokii/Lokii/Components/VolumeBannerView.swift")
+        XCTAssertFalse(bannerSrc.contains("pointingHand"))
+        XCTAssertFalse(bannerSrc.contains("bezelColor = .controlAccentColor"))
+        XCTAssertTrue(bannerSrc.contains("SonomaStyle.body()"))
+    }
 }

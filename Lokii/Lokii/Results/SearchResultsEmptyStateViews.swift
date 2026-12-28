@@ -17,15 +17,10 @@ final class SearchResultsCenterSpinContainerView: NSView {
     }
 }
 
-/// 底栏克制权限提示按钮：提供原生手型指针交互响应
-final class InteractiveHintButton: NSButton {
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-}
+/// 底栏克制权限提示按钮：标准无边框按钮，保持系统箭头光标。
+final class InteractiveHintButton: NSButton {}
 
-/// 空态顶部柔和圆形图标徽章：在深浅色下维持轻盈层级，不抢占标题视觉权重
+/// 空态顶部 SF Symbol：Sonoma 风格无圆形底托与描边，低对比度不抢标题视觉权重
 final class EmptyIconBadgeView: NSView {
     let imageView = NSImageView()
 
@@ -38,42 +33,29 @@ final class EmptyIconBadgeView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerRadius = 22
-        layer.borderWidth = 1.0
-        layer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.065 : 0.042).cgColor
-        layer.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.11 : 0.065).cgColor
-    }
-
     private func setupView() {
-        wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityElement(false)
 
         imageView.translatesAutoresizingMaskIntoConstraints = false
-        imageView.contentTintColor = .secondaryLabelColor
+        imageView.contentTintColor = .tertiaryLabelColor
         imageView.imageScaling = .scaleProportionallyDown
         imageView.setAccessibilityElement(false)
         addSubview(imageView)
 
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 44),
-            heightAnchor.constraint(equalToConstant: 44),
+            widthAnchor.constraint(equalToConstant: 36),
+            heightAnchor.constraint(equalToConstant: 36),
             imageView.centerXAnchor.constraint(equalTo: centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            imageView.widthAnchor.constraint(equalToConstant: 21),
-            imageView.heightAnchor.constraint(equalToConstant: 21),
+            imageView.widthAnchor.constraint(equalToConstant: 36),
+            imageView.heightAnchor.constraint(equalToConstant: 36),
         ])
     }
 }
 
 /// 空搜索状态下的常用检索语法速查卡片：支持深浅色自适应高对比度、无位移悬停反馈与一键直填试搜
-final class SyntaxTipCardView: NSView {
+final class SyntaxTipCardView: NSButton {
     let syntaxExample: String
     let descriptionKey: String
     var onSelect: ((String) -> Void)?
@@ -83,14 +65,14 @@ final class SyntaxTipCardView: NSView {
     private var isHovered = false {
         didSet { needsDisplay = true }
     }
-    private var isPressed = false {
-        didSet { needsDisplay = true }
-    }
-
     init(syntaxExample: String, descriptionKey: String) {
         self.syntaxExample = syntaxExample
         self.descriptionKey = descriptionKey
         super.init(frame: .zero)
+        isBordered = false
+        focusRingType = .default
+        target = self
+        action = #selector(handleClick)
         setupView()
         refreshLocalization()
     }
@@ -104,30 +86,18 @@ final class SyntaxTipCardView: NSView {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerRadius = 9
-        layer.borderWidth = 1.0
-        if isDark {
-            if isPressed {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.50).cgColor
+        layer.cornerRadius = SonomaStyle.Radius.card
+        layer.borderWidth = 1
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if isHighlighted {
+                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
+                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
             } else if isHovered {
-                layer.backgroundColor = NSColor.white.withAlphaComponent(0.085).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
                 layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
             } else {
-                layer.backgroundColor = NSColor.white.withAlphaComponent(0.048).cgColor
-                layer.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-            }
-        } else {
-            if isPressed {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.09).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.48).cgColor
-            } else if isHovered {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.04).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.40).cgColor
-            } else {
                 layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+                layer.borderColor = NSColor.separatorColor.cgColor
             }
         }
     }
@@ -145,32 +115,16 @@ final class SyntaxTipCardView: NSView {
         ))
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-        isPressed = false
     }
 
-    override func mouseDown(with event: NSEvent) {
-        isPressed = true
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let wasPressed = isPressed
-        isPressed = false
-        guard wasPressed else { return }
-        let location = convert(event.locationInWindow, from: nil)
-        if bounds.contains(location) {
-            onSelect?(syntaxExample)
-        }
+    @objc private func handleClick() {
+        onSelect?(syntaxExample)
     }
 
     /// 供自动化测试触发与鼠标点击完全一致的回调路径
@@ -192,9 +146,6 @@ final class SyntaxTipCardView: NSView {
     private func setupView() {
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-
         syntaxLabel.translatesAutoresizingMaskIntoConstraints = false
         syntaxLabel.stringValue = syntaxExample
         syntaxLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
@@ -204,7 +155,7 @@ final class SyntaxTipCardView: NSView {
         syntaxLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         descriptionLabel.translatesAutoresizingMaskIntoConstraints = false
-        descriptionLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        descriptionLabel.font = SonomaStyle.small()
         descriptionLabel.textColor = .secondaryLabelColor
         descriptionLabel.alignment = .right
         descriptionLabel.lineBreakMode = .byTruncatingTail
@@ -225,7 +176,7 @@ final class SyntaxTipCardView: NSView {
 }
 
 /// 最近搜索历史单行胶囊：悬停时右上角浮现圆形移除按钮，支持一键回填与单条移除
-final class RecentSearchChipView: NSView {
+final class RecentSearchChipView: NSButton {
     let query: String
     var onSelect: ((String) -> Void)?
     var onRemove: ((String) -> Void)?
@@ -241,13 +192,6 @@ final class RecentSearchChipView: NSView {
             needsDisplay = true
         }
     }
-    private var isPressed = false {
-        didSet {
-            guard oldValue != isPressed else { return }
-            needsDisplay = true
-        }
-    }
-
     var isRemoveIconActive: Bool {
         !removeButton.isHidden
     }
@@ -255,6 +199,10 @@ final class RecentSearchChipView: NSView {
     init(query: String) {
         self.query = query
         super.init(frame: .zero)
+        isBordered = false
+        focusRingType = .default
+        target = self
+        action = #selector(handleClick)
         setupView()
     }
 
@@ -267,21 +215,19 @@ final class RecentSearchChipView: NSView {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerRadius = 8
-        layer.borderWidth = 1.0
-        if isDark {
-            layer.backgroundColor = NSColor.white.withAlphaComponent(isPressed ? 0.12 : (isHovered ? 0.085 : 0.048)).cgColor
-            layer.borderColor = (isHovered
-                ? NSColor.controlAccentColor.withAlphaComponent(0.45)
-                : NSColor.white.withAlphaComponent(0.10)).cgColor
-        } else {
-            layer.backgroundColor = (isPressed
-                ? NSColor.controlAccentColor.withAlphaComponent(0.08)
-                : (isHovered ? NSColor.controlAccentColor.withAlphaComponent(0.04) : NSColor.controlBackgroundColor)).cgColor
-            layer.borderColor = (isHovered
-                ? NSColor.controlAccentColor.withAlphaComponent(0.40)
-                : NSColor.separatorColor.withAlphaComponent(0.55)).cgColor
+        layer.cornerRadius = SonomaStyle.Radius.button
+        layer.borderWidth = 1
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if isHighlighted {
+                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
+                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+            } else if isHovered {
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
+                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+            } else {
+                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
+                layer.borderColor = NSColor.separatorColor.cgColor
+            }
         }
     }
 
@@ -298,38 +244,16 @@ final class RecentSearchChipView: NSView {
         ))
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-        isPressed = false
     }
 
-    override func mouseDown(with event: NSEvent) {
-        let location = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(location), !hitsRemoveButton(at: location) else { return }
-        isPressed = true
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let wasPressed = isPressed
-        isPressed = false
-        guard wasPressed else { return }
-        let location = convert(event.locationInWindow, from: nil)
-        if bounds.contains(location) && !hitsRemoveButton(at: location) {
-            onSelect?(query)
-        }
-    }
-
-    private func hitsRemoveButton(at location: NSPoint) -> Bool {
-        !removeButton.isHidden && removeButton.frame.contains(location)
+    @objc private func handleClick() {
+        onSelect?(query)
     }
 
     func simulateClick() {
@@ -354,8 +278,6 @@ final class RecentSearchChipView: NSView {
         // 由父容器 FlowWrapView 直接基于 frame 执行自动换行排布，保留 autoresizing 转换避免约束冲突
         translatesAutoresizingMaskIntoConstraints = true
         toolTip = query
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
         setAccessibilityLabel(query)
 
         let iconConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
@@ -374,7 +296,7 @@ final class RecentSearchChipView: NSView {
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.stringValue = query
-        titleLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        titleLabel.font = SonomaStyle.callout()
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.maximumNumberOfLines = 1
@@ -486,7 +408,7 @@ final class FlowWrapView: NSView {
 }
 
 /// 无结果页的可点击行动建议卡片：图标底托 + 标题 + 说明，支持禁用态（例如模糊匹配已开启）
-final class EmptyActionCardView: NSView {
+final class EmptyActionCardView: NSButton {
     let normalSymbol: String
     let disabledSymbol: String?
     let titleKey: String
@@ -505,18 +427,13 @@ final class EmptyActionCardView: NSView {
     private var isHovered = false {
         didSet { needsDisplay = true }
     }
-    private var isPressed = false {
-        didSet { needsDisplay = true }
-    }
-
     var isCardEnabled: Bool = true {
         didSet {
             if !isCardEnabled {
                 isHovered = false
-                isPressed = false
             }
+            isEnabled = isCardEnabled
             refreshContent()
-            window?.invalidateCursorRects(for: self)
         }
     }
 
@@ -533,6 +450,10 @@ final class EmptyActionCardView: NSView {
         self.subtitleKey = subtitleKey
         self.disabledSubtitleKey = disabledSubtitleKey
         super.init(frame: .zero)
+        isBordered = false
+        focusRingType = .default
+        target = self
+        action = #selector(handleClick)
         setupView()
         refreshContent()
     }
@@ -550,49 +471,29 @@ final class EmptyActionCardView: NSView {
 
     private func updateAppearance() {
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerRadius = 10
-        layer.borderWidth = 1.0
-        alphaValue = isCardEnabled ? 1.0 : 0.58
-
-        if !isCardEnabled {
-            layer.backgroundColor = (isDark
-                ? NSColor.white.withAlphaComponent(0.03)
-                : NSColor.labelColor.withAlphaComponent(0.025)).cgColor
-            layer.borderColor = (isDark
-                ? NSColor.white.withAlphaComponent(0.07)
-                : NSColor.separatorColor.withAlphaComponent(0.35)).cgColor
-            iconView.contentTintColor = .tertiaryLabelColor
-        } else if isDark {
-            if isPressed {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.50).cgColor
-            } else if isHovered {
-                layer.backgroundColor = NSColor.white.withAlphaComponent(0.085).cgColor
+        layer.cornerRadius = SonomaStyle.Radius.card
+        layer.borderWidth = 1
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if !isCardEnabled {
+                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
+                layer.borderColor = NSColor.separatorColor.cgColor
+                iconView.contentTintColor = .tertiaryLabelColor
+            } else if isHighlighted {
+                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
                 layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
-            } else {
-                layer.backgroundColor = NSColor.white.withAlphaComponent(0.048).cgColor
-                layer.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-            }
-            iconView.contentTintColor = isHovered ? .controlAccentColor : .secondaryLabelColor
-        } else {
-            if isPressed {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.09).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.48).cgColor
+                iconView.contentTintColor = .controlAccentColor
             } else if isHovered {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.04).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.40).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
+                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                iconView.contentTintColor = .controlAccentColor
             } else {
                 layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+                layer.borderColor = NSColor.separatorColor.cgColor
+                iconView.contentTintColor = .secondaryLabelColor
             }
-            iconView.contentTintColor = isHovered ? .controlAccentColor : .secondaryLabelColor
         }
-
-        iconWell.layer?.cornerRadius = 7
-        iconWell.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(
-            isDark ? (isHovered && isCardEnabled ? 0.09 : 0.06) : (isHovered && isCardEnabled ? 0.06 : 0.042)
-        ).cgColor
+        iconWell.layer?.cornerRadius = SonomaStyle.Radius.button
+        iconWell.layer?.backgroundColor = SonomaStyle.hoverFill.cgColor
     }
 
     override func updateTrackingAreas() {
@@ -608,13 +509,6 @@ final class EmptyActionCardView: NSView {
         ))
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if isCardEnabled {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-
     override func mouseEntered(with event: NSEvent) {
         guard isCardEnabled else { return }
         isHovered = true
@@ -622,22 +516,11 @@ final class EmptyActionCardView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-        isPressed = false
     }
 
-    override func mouseDown(with event: NSEvent) {
+    @objc private func handleClick() {
         guard isCardEnabled else { return }
-        isPressed = true
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let wasPressed = isPressed
-        isPressed = false
-        guard isCardEnabled, wasPressed else { return }
-        let location = convert(event.locationInWindow, from: nil)
-        if bounds.contains(location) {
-            onAction?()
-        }
+        onAction?()
     }
 
     func simulateClick() {
@@ -673,9 +556,6 @@ final class EmptyActionCardView: NSView {
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-
         iconWell.wantsLayer = true
         iconWell.translatesAutoresizingMaskIntoConstraints = false
         iconWell.setAccessibilityElement(false)
@@ -686,7 +566,7 @@ final class EmptyActionCardView: NSView {
         iconWell.addSubview(iconView)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        titleLabel.font = SonomaStyle.body(.medium)
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
@@ -695,7 +575,7 @@ final class EmptyActionCardView: NSView {
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        subtitleLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        subtitleLabel.font = SonomaStyle.small()
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.maximumNumberOfLines = 1
@@ -825,7 +705,7 @@ struct IdleVolumeChipItem: Equatable {
 }
 
 /// 首页（空搜索态）外置卷轻量状态胶囊：沿用「最近搜索」胶囊视觉语言，展示在线/同步/离线/待确认/未索引态
-final class IdleVolumeChipView: NSView {
+final class IdleVolumeChipView: NSButton {
     let item: IdleVolumeChipItem
     var onClick: ((IdleVolumeChipItem) -> Void)?
 
@@ -838,10 +718,6 @@ final class IdleVolumeChipView: NSView {
     private var isHovered = false {
         didSet { needsDisplay = true }
     }
-    private var isPressed = false {
-        didSet { needsDisplay = true }
-    }
-
     private var isUnindexed: Bool {
         if case .unindexed = item.status { return true }
         return false
@@ -855,6 +731,10 @@ final class IdleVolumeChipView: NSView {
     init(item: IdleVolumeChipItem) {
         self.item = item
         super.init(frame: .zero)
+        isBordered = false
+        focusRingType = .default
+        target = self
+        action = #selector(handleClick)
         setupView()
     }
 
@@ -867,37 +747,21 @@ final class IdleVolumeChipView: NSView {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerRadius = 8
-        layer.borderWidth = 1.0
-        alphaValue = isOffline ? 0.72 : 1.0
+        layer.cornerRadius = SonomaStyle.Radius.button
+        layer.borderWidth = 1
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if isDark {
-                let bgAlpha: CGFloat = isPressed ? 0.12 : (isHovered ? 0.085 : 0.048)
-                layer.backgroundColor = NSColor.white.withAlphaComponent(bgAlpha).cgColor
-                if isHovered {
-                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.48).cgColor
-                } else if isUnindexed {
-                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.32).cgColor
-                } else {
-                    layer.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-                }
+            if isHighlighted {
+                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
+                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+            } else if isHovered {
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
+                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
             } else {
-                if isPressed {
-                    layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
-                } else if isHovered {
-                    layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.04).cgColor
-                } else {
-                    layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                }
-                if isHovered {
-                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
-                } else if isUnindexed {
-                    layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.32).cgColor
-                } else {
-                    layer.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-                }
+                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
+                layer.borderColor = isUnindexed
+                    ? NSColor.controlAccentColor.withAlphaComponent(0.32).cgColor
+                    : NSColor.separatorColor.cgColor
             }
 
             dotView.layer?.cornerRadius = 3
@@ -929,34 +793,16 @@ final class IdleVolumeChipView: NSView {
         ))
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-        isPressed = false
     }
 
-    override func mouseDown(with event: NSEvent) {
-        let location = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(location) else { return }
-        isPressed = true
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let wasPressed = isPressed
-        isPressed = false
-        guard wasPressed else { return }
-        let location = convert(event.locationInWindow, from: nil)
-        if bounds.contains(location) {
-            onClick?(item)
-        }
+    @objc private func handleClick() {
+        onClick?(item)
     }
 
     func simulateClick() {
@@ -993,15 +839,13 @@ final class IdleVolumeChipView: NSView {
         translatesAutoresizingMaskIntoConstraints = true
         let tip = resolvedToolTip()
         toolTip = tip
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
         setAccessibilityLabel(
             item.status.shortStatusText.map { "\(item.displayName), \($0)" } ?? item.displayName
         )
 
         let indicatorView: NSView
         if isUnindexed {
-            let plusConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            let plusConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
             plusIconView.translatesAutoresizingMaskIntoConstraints = false
             plusIconView.image = NSImage(systemSymbolName: "plus.circle", accessibilityDescription: nil)?
                 .withSymbolConfiguration(plusConfig)
@@ -1027,8 +871,8 @@ final class IdleVolumeChipView: NSView {
 
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         nameLabel.stringValue = item.displayName
-        nameLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        nameLabel.textColor = .labelColor
+        nameLabel.font = SonomaStyle.callout()
+        nameLabel.textColor = isOffline ? .secondaryLabelColor : .labelColor
         nameLabel.lineBreakMode = .byTruncatingMiddle
         nameLabel.maximumNumberOfLines = 1
         nameLabel.cell?.wraps = false
@@ -1058,7 +902,7 @@ final class IdleVolumeChipView: NSView {
         if let statusText = item.status.shortStatusText, !statusText.isEmpty {
             statusLabel.translatesAutoresizingMaskIntoConstraints = false
             statusLabel.stringValue = statusText
-            statusLabel.font = .systemFont(ofSize: 11, weight: .regular)
+            statusLabel.font = SonomaStyle.small()
             statusLabel.textColor = .secondaryLabelColor
             statusLabel.lineBreakMode = .byTruncatingTail
             statusLabel.maximumNumberOfLines = 1
@@ -1088,7 +932,7 @@ final class IdleVolumeChipView: NSView {
         } else {
             statusWidth = 0
         }
-        return NSSize(width: 10 + indicatorWidth + 5 + 12 + 5 + nameWidth + statusWidth + 10, height: 28)
+        return NSSize(width: 10 + indicatorWidth + 5 + 12 + 5 + nameWidth + statusWidth + 10, height: 26)
     }
 }
 

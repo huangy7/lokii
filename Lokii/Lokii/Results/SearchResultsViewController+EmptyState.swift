@@ -328,7 +328,7 @@ extension SearchResultsViewController {
         switch emptyState {
         case .noMatches:
             emptyTitleLabel.stringValue = L("search.empty.title")
-            emptyTitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+            emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
             if emptyContextQuery.isEmpty {
                 emptySubtitleLabel.stringValue = L("search.empty.subtitle")
             } else if let scopeName = emptyScopeName {
@@ -364,7 +364,7 @@ extension SearchResultsViewController {
             isNoMatches = true
         case .excluded(let rule):
             emptyTitleLabel.stringValue = L("search.empty.excluded.title")
-            emptyTitleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
             emptySubtitleLabel.stringValue = L("search.empty.excluded.subtitle")
             emptyRuleNameLabel.stringValue = rule
             emptyIconImageView.image = Self.excludedSymbolImage
@@ -374,7 +374,7 @@ extension SearchResultsViewController {
             isNoMatches = false
         case .loading:
             emptyTitleLabel.stringValue = L("search.empty.loading.title")
-            emptyTitleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
             emptySubtitleLabel.stringValue = L("search.empty.loading.subtitle")
             emptyIconImageView.image = Self.indexingSymbolImage
             isExcluded = false
@@ -383,7 +383,7 @@ extension SearchResultsViewController {
             isNoMatches = false
         case .indexing:
             emptyTitleLabel.stringValue = L("search.empty.indexing.title")
-            emptyTitleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
             emptySubtitleLabel.stringValue = L("search.empty.indexing.subtitle")
             emptyIconImageView.image = Self.indexingSymbolImage
             isExcluded = false
@@ -392,7 +392,7 @@ extension SearchResultsViewController {
             isNoMatches = false
         case .idleEmpty:
             emptyTitleLabel.stringValue = L("search.empty.idle.title")
-            emptyTitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+            emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
             emptySubtitleLabel.stringValue = L("search.empty.idle.subtitle")
             emptyIconImageView.image = Self.idleSearchSymbolImage
             emptySyntaxSectionTitle.stringValue = L("search.empty.idle.section.syntax")
@@ -409,7 +409,7 @@ extension SearchResultsViewController {
             isNoMatches = false
         case .scopedReady(let scopeName, let entryCount, let isOffline):
             emptyTitleLabel.stringValue = String(format: L("search.empty.scopedReady.title"), scopeName)
-            emptyTitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+            emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
             let formattedCount = NumberFormatter.localizedString(from: NSNumber(value: entryCount), number: .decimal)
             let subtitleKey = isOffline
                 ? "search.empty.scopedReady.subtitleOffline"
@@ -460,10 +460,10 @@ extension SearchResultsViewController {
         emptyStateContainer.spacing = 8
         emptyStateScrollView.documentContainer.addSubview(emptyStateContainer)
 
-        emptyTitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+        emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
         emptyTitleLabel.textColor = .labelColor
         emptyTitleLabel.alignment = .center
-        emptySubtitleLabel.font = .systemFont(ofSize: 12.5)
+        emptySubtitleLabel.font = SonomaStyle.callout()
         emptySubtitleLabel.textColor = .secondaryLabelColor
         emptySubtitleLabel.alignment = .center
         emptySubtitleLabel.maximumNumberOfLines = 2
@@ -472,11 +472,11 @@ extension SearchResultsViewController {
         emptyRuleRow.alignment = .centerY
         emptyRuleRow.spacing = 4
 
-        emptyRuleTagLabel.font = .systemFont(ofSize: 12)
+        emptyRuleTagLabel.font = SonomaStyle.callout()
         emptyRuleTagLabel.textColor = .secondaryLabelColor
         emptyRuleTagLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        emptyRuleNameLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        emptyRuleNameLabel.font = SonomaStyle.callout(.medium)
         emptyRuleNameLabel.textColor = .labelColor
         emptyRuleNameLabel.lineBreakMode = .byTruncatingMiddle
         emptyRuleNameLabel.maximumNumberOfLines = 1
@@ -538,7 +538,7 @@ extension SearchResultsViewController {
         emptySyntaxSection.spacing = 8
 
         emptySyntaxSectionTitle.translatesAutoresizingMaskIntoConstraints = false
-        emptySyntaxSectionTitle.font = .systemFont(ofSize: 11.5, weight: .medium)
+        emptySyntaxSectionTitle.font = SonomaStyle.small(.medium)
         emptySyntaxSectionTitle.textColor = .secondaryLabelColor
 
         emptySyntaxGrid.translatesAutoresizingMaskIntoConstraints = false
@@ -582,7 +582,7 @@ extension SearchResultsViewController {
         emptyRecentHeaderRow.spacing = 8
 
         emptyRecentTitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyRecentTitleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        emptyRecentTitleLabel.font = SonomaStyle.small(.medium)
         emptyRecentTitleLabel.textColor = .secondaryLabelColor
 
         let spacer = NSView()
@@ -591,13 +591,7 @@ extension SearchResultsViewController {
 
         emptyClearRecentButton.translatesAutoresizingMaskIntoConstraints = false
         emptyClearRecentButton.isBordered = false
-        emptyClearRecentButton.focusRingType = .none
         emptyClearRecentButton.contentTintColor = .secondaryLabelColor
-        let trashConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
-        emptyClearRecentButton.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)?
-            .withSymbolConfiguration(trashConfig)
-        emptyClearRecentButton.imagePosition = .imageTrailing
-        emptyClearRecentButton.imageHugsTitle = true
         emptyClearRecentButton.target = self
         emptyClearRecentButton.action = #selector(clearRecentSearchesClicked)
         updateClearRecentButtonTitle()
@@ -628,7 +622,7 @@ extension SearchResultsViewController {
         emptyVolumesHeaderRow.spacing = 8
 
         emptyVolumesTitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyVolumesTitleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        emptyVolumesTitleLabel.font = SonomaStyle.small(.medium)
         emptyVolumesTitleLabel.textColor = .secondaryLabelColor
 
         let volumesSpacer = NSView()
@@ -637,13 +631,7 @@ extension SearchResultsViewController {
 
         emptyManageVolumesButton.translatesAutoresizingMaskIntoConstraints = false
         emptyManageVolumesButton.isBordered = false
-        emptyManageVolumesButton.focusRingType = .none
         emptyManageVolumesButton.contentTintColor = .secondaryLabelColor
-        let manageIconConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .regular)
-        emptyManageVolumesButton.image = NSImage(systemSymbolName: "arrow.up.right", accessibilityDescription: nil)?
-            .withSymbolConfiguration(manageIconConfig)
-        emptyManageVolumesButton.imagePosition = .imageTrailing
-        emptyManageVolumesButton.imageHugsTitle = true
         emptyManageVolumesButton.target = self
         emptyManageVolumesButton.action = #selector(manageIndexRulesClicked)
         updateManageVolumesButtonTitle()
@@ -805,7 +793,7 @@ extension SearchResultsViewController {
         emptyClearRecentButton.attributedTitle = NSAttributedString(
             string: title + " ",
             attributes: [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                .font: SonomaStyle.small(),
                 .foregroundColor: NSColor.secondaryLabelColor,
             ]
         )
@@ -817,7 +805,7 @@ extension SearchResultsViewController {
         emptyManageVolumesButton.attributedTitle = NSAttributedString(
             string: title + " ",
             attributes: [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                .font: SonomaStyle.small(),
                 .foregroundColor: NSColor.secondaryLabelColor,
             ]
         )
