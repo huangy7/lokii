@@ -10,33 +10,22 @@ struct IndexPathDiagnosticSection: View {
     let onChooseTarget: () -> Void
 
     @State private var isDropTargeted = false
-    @State private var isChooseHovered = false
-    @State private var isClearHovered = false
-    @FocusState private var isInputFocused: Bool
-
-    private var isRingActive: Bool {
-        isDropTargeted || isInputFocused
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : "magnifyingglass")
-                    .foregroundStyle(isRingActive ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(isDropTargeted ? Color.accentColor : Color.secondary)
                     .font(.system(size: 12, weight: .medium))
 
-                // 显式置空标题并隐藏标签，防止分组表单把首参占位文渲染成左侧多行标签而挤压输入框
                 TextField(
                     "",
                     text: $viewModel.diagnosticInput,
                     prompt: Text(L("prefs.diagnostic.placeholder"))
                 )
-                .textFieldStyle(.plain)
+                .textFieldStyle(.roundedBorder)
                 .labelsHidden()
-                .multilineTextAlignment(.leading)
-                .font(viewModel.isDiagnosticInputPath ? .system(size: 12, design: .monospaced) : .system(size: 12))
-                .focused($isInputFocused)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(.system(size: 12))
                 .onSubmit {
                     viewModel.refreshDiagnostic()
                 }
@@ -44,72 +33,21 @@ struct IndexPathDiagnosticSection: View {
                 if !viewModel.diagnosticInput.isEmpty {
                     Button {
                         viewModel.diagnosticInput = ""
-                        isInputFocused = true
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(isClearHovered ? Color.primary.opacity(0.65) : Color.secondary.opacity(0.65))
+                            .foregroundStyle(.secondary)
                             .font(.system(size: 12))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .help(L("prefs.diagnostic.clear"))
-                    .onHover { hovering in
-                        isClearHovered = hovering
-                    }
                 }
-
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.6))
-                    .frame(width: 1, height: 14)
 
                 Button(action: onChooseTarget) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 11))
-                        Text(L("prefs.diagnostic.chooseButton"))
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(isChooseHovered ? Color.primary : Color.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(isChooseHovered ? Color.primary.opacity(0.07) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
+                    Label(L("prefs.diagnostic.chooseButton"), systemImage: "folder")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .help(L("prefs.diagnostic.chooseHelp"))
-                .onHover { hovering in
-                    isChooseHovered = hovering
-                }
-            }
-            .padding(.leading, 10)
-            .padding(.trailing, 5)
-            .frame(height: 32)
-            .background(
-                ZStack {
-                    Color(nsColor: .textBackgroundColor)
-                    if isDropTargeted {
-                        Color.accentColor.opacity(0.06)
-                    }
-                }
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        isRingActive ? Color.accentColor.opacity(0.85) : Color(nsColor: .separatorColor),
-                        lineWidth: 1
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .stroke(Color.accentColor.opacity(isRingActive ? 0.28 : 0), lineWidth: 2.5)
-                    .padding(-1.5)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                isInputFocused = true
             }
 
             switch viewModel.diagnosticResult {
@@ -165,11 +103,6 @@ struct IndexPathDiagnosticSection: View {
             : "exclamationmark.triangle.fill"
 
         HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(statusColor.opacity(0.85))
-                .frame(width: 2.5)
-                .padding(.vertical, 1)
-
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 6) {
                     Image(systemName: iconName)
@@ -177,22 +110,22 @@ struct IndexPathDiagnosticSection: View {
                         .font(.system(size: 12))
 
                     Text(diagnosisTitle(draft: draft, saved: saved))
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.primary)
 
                     if let rule = draft.matchedRule, !rule.isEmpty, draft.status != .indexed {
                         Text(rule)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11))
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(Color.primary.opacity(0.06))
-                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .background(Color(nsColor: .quaternaryLabelColor))
+                            .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.control), style: .continuous))
 
                         if draft.isPresetRule {
                             Text(L("prefs.diagnostic.presetBadge"))
-                                .font(.system(size: 10))
+                                .font(.system(size: 11))
                                 .foregroundStyle(.tertiary)
                                 .fixedSize()
                         }
@@ -219,20 +152,20 @@ struct IndexPathDiagnosticSection: View {
 
                 if draft.status == .indexed, let symlinkTarget = draft.symlinkTarget, !symlinkTarget.isEmpty {
                     Text(String(format: L("prefs.diagnostic.symlinkTargetNote"), symlinkTarget))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
 
                 if draft.alsoRequiresFda {
                     Text(L("prefs.diagnostic.alsoRequiresFda"))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if draft.existsOnDisk == false {
                     Text(L("prefs.diagnostic.notFoundOnDisk"))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.orange)
                 }
 
@@ -295,7 +228,7 @@ struct IndexPathDiagnosticSection: View {
                        draft.suggestedIndexPath != nil,
                        let rule = draft.matchedRule {
                         Text(String(format: L("prefs.diagnostic.fix.pierceNote"), rule))
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -315,7 +248,7 @@ struct IndexPathDiagnosticSection: View {
                 if !match.matchedCloudDrives.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L("prefs.diagnostic.keyword.cloudDrives"))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                         ForEach(match.matchedCloudDrives) { drive in
                             ManagedCloudDriveRow(item: drive) { enabled in
@@ -328,7 +261,7 @@ struct IndexPathDiagnosticSection: View {
                 if !match.matchedExcludePaths.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L("prefs.diagnostic.keyword.excludePaths"))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                         FlowLayout(spacing: 6) {
                             ForEach(match.matchedExcludePaths) { item in
@@ -337,9 +270,9 @@ struct IndexPathDiagnosticSection: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(item.value)
-                                            .font(.system(size: 11, design: .monospaced))
+                                            .font(.system(size: 11))
                                         Text(L(item.isPreset ? "prefs.diagnostic.presetShort" : "prefs.diagnostic.customShort"))
-                                            .font(.system(size: 9.5))
+                                            .font(.system(size: 11))
                                             .foregroundStyle(.secondary)
                                     }
                                     .padding(.horizontal, 8)
@@ -357,7 +290,7 @@ struct IndexPathDiagnosticSection: View {
                 if !match.matchedExcludePatterns.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L("prefs.diagnostic.keyword.excludePatterns"))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                         FlowLayout(spacing: 6) {
                             ForEach(match.matchedExcludePatterns) { item in
@@ -366,10 +299,10 @@ struct IndexPathDiagnosticSection: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(item.value)
-                                            .font(.system(size: 11, design: .monospaced))
+                                            .font(.system(size: 11))
                                         Text(L(item.isGlob ? "prefs.excludeGlobs.title" :
                                             item.isPreset ? "prefs.diagnostic.presetShort" : "prefs.diagnostic.customShort"))
-                                            .font(.system(size: 9.5))
+                                            .font(.system(size: 11))
                                             .foregroundStyle(.secondary)
                                     }
                                     .padding(.horizontal, 8)
@@ -387,12 +320,12 @@ struct IndexPathDiagnosticSection: View {
                 if !match.matchedIndexPaths.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L("prefs.diagnostic.keyword.indexPaths"))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                         FlowLayout(spacing: 6) {
                             ForEach(match.matchedIndexPaths, id: \.self) { path in
                                 Text(path)
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(.system(size: 11))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(Color.accentColor.opacity(0.10))

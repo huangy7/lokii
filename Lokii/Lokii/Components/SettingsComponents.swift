@@ -247,43 +247,25 @@ struct PillTagView: View {
     var isHighlighted: Bool = false
     let onRemove: () -> Void
 
-    @State private var isHovered = false
-
     var body: some View {
         HStack(spacing: 4) {
             Text(title)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11))
                 .foregroundStyle(isHighlighted ? Color.accentColor : Color.primary)
                 .lineLimit(1)
-            
+
             Button(action: onRemove) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(isHovered ? Color.red : Color.secondary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .help(L("prefs.action.remove"))
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            isHighlighted
-                ? Color.accentColor.opacity(0.14)
-                : Color.primary.opacity(isHovered ? 0.08 : 0.04)
-        )
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(
-                    isHighlighted
-                        ? Color.accentColor.opacity(0.65)
-                        : (isHovered ? Color.primary.opacity(0.18) : Color.primary.opacity(0.08)),
-                    lineWidth: isHighlighted ? 1.25 : 1
-                )
-        )
-        .onHover { hovering in
-            isHovered = hovering
-        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(isHighlighted ? Color.accentColor.opacity(0.14) : Color(nsColor: .quaternaryLabelColor))
+        .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.control), style: .continuous))
     }
 }
 
@@ -292,29 +274,11 @@ struct AddPillButton: View {
     let title: String
     let action: () -> Void
 
-    @State private var isHovered = false
-
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 3) {
-                Image(systemName: "plus")
-                    .font(.system(size: 9, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(isHovered ? Color.accentColor.opacity(0.12) : Color.accentColor.opacity(0.06))
-            .foregroundStyle(Color.accentColor)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.accentColor.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            )
+            Label(title, systemImage: "plus")
         }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
-        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
     }
 }

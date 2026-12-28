@@ -125,7 +125,7 @@ struct SettingsPathRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(path)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11))
                         .lineLimit(1)
                         .truncationMode(.middle)
 
@@ -134,10 +134,10 @@ struct SettingsPathRow: View {
                     if let conflict {
                         HStack(spacing: 3) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 9))
+                                .font(.system(size: 11))
                                 .foregroundStyle(.orange)
                             Text(conflict.label)
-                                .font(.system(size: 10))
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .fixedSize()
                         }
@@ -145,10 +145,10 @@ struct SettingsPathRow: View {
                     } else if let piercedRule {
                         HStack(spacing: 3) {
                             Image(systemName: "checkmark.shield.fill")
-                                .font(.system(size: 9))
+                                .font(.system(size: 11))
                                 .foregroundStyle(.green)
                             Text(piercedRule.label)
-                                .font(.system(size: 10))
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .fixedSize()
                         }
@@ -158,7 +158,7 @@ struct SettingsPathRow: View {
 
                 if let activePath = remountedActivePath, !activePath.isEmpty {
                     Text(String(format: L("prefs.volume.status.remounted"), activePath))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -171,21 +171,14 @@ struct SettingsPathRow: View {
 
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(isHovered ? Color.red.opacity(0.85) : Color.secondary.opacity(0.35))
-                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
             }
-            .buttonStyle(.plain)
-            .opacity(isHovered ? 1.0 : 0.25)
-            .animation(.easeInOut(duration: 0.15), value: isHovered)
+            .buttonStyle(.borderless)
         }
         .padding(.vertical, 2)
-        .padding(.horizontal, isHighlighted ? 6 : 0)
         .background(isHighlighted ? Color.accentColor.opacity(0.10) : Color.clear)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(isHighlighted ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
-        )
+        .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.control), style: .continuous))
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovered = hovering
@@ -202,12 +195,12 @@ struct SettingsPathRow: View {
                         .fill(Color.green.opacity(0.85))
                         .frame(width: 6, height: 6)
                     Text(String(format: L("prefs.volume.status.online"), formatFileCount(entryCount)))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                     if kind == "local_external" && !supportsPersistentJournal {
                         Image(systemName: "info.circle")
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .help(L("prefs.volume.nonPersistentJournalHint"))
                     }
@@ -222,7 +215,7 @@ struct SettingsPathRow: View {
                         ? String(format: L("prefs.volume.status.syncingWithCount"), formatFileCount(scannedCount))
                         : L("prefs.volume.status.scanning")
                     Text(label)
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
@@ -234,8 +227,8 @@ struct SettingsPathRow: View {
                         .fill(Color.orange)
                         .frame(width: 6, height: 6)
                     Text(L("prefs.volume.status.needsConfirmation"))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                         .fixedSize()
                 }
                 .help(volumeConfirmReasonTooltip(confirmReason))
@@ -254,7 +247,7 @@ struct SettingsPathRow: View {
                         : L("prefs.volume.status.offlineNoCount")
                 }()
                 Text(label)
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
@@ -264,24 +257,24 @@ struct SettingsPathRow: View {
                     .fill(Color.secondary.opacity(0.45))
                     .frame(width: 6, height: 6)
                 Text(L("prefs.volume.state.offlineUncached"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
         case .localMissing:
             HStack(spacing: 3) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 9))
+                    .font(.system(size: 11))
                     .foregroundStyle(.orange)
                 Text(L("prefs.index.pathNotFound"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
             .help(L("prefs.index.pathNotFound.help"))
         case .localChecking:
             Text(L("prefs.index.pathChecking"))
-                .font(.system(size: 10))
+                .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
                 .fixedSize()
         case .localAvailable:
@@ -296,7 +289,7 @@ struct SettingsPathRow: View {
             if let onRescan {
                 Button(L("prefs.volume.rescan"), action: onRescan)
                     .buttonStyle(.borderless)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.accentColor)
                     .fixedSize()
             }
@@ -304,7 +297,7 @@ struct SettingsPathRow: View {
             if let onConfirmScan {
                 Button(L("prefs.volume.updateIndex"), action: onConfirmScan)
                     .buttonStyle(.borderless)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.accentColor)
                     .fixedSize()
             }
@@ -312,7 +305,7 @@ struct SettingsPathRow: View {
             if let onCancelScan {
                 Button(L("prefs.volume.cancelScan"), action: onCancelScan)
                     .buttonStyle(.borderless)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
@@ -320,7 +313,7 @@ struct SettingsPathRow: View {
             if entryCount > 0, let onClearCache {
                 Button(L("prefs.volume.clearCache"), action: onClearCache)
                     .buttonStyle(.borderless)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }

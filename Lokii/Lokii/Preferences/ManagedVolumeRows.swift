@@ -104,13 +104,13 @@ struct ManagedVolumeRow: View {
 
                 if let status = item.status, status.isRemounted, let activePath = status.activePath, !activePath.isEmpty {
                     Text(String(format: L("prefs.volume.status.remounted"), activePath))
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else {
                     Text(item.configuredPath)
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -139,12 +139,12 @@ struct ManagedVolumeRow: View {
     private var statusBadge: some View {
         if item.isIndexed != item.isSavedIndexed {
             Text(L("prefs.volume.status.pendingSave"))
-                .font(.system(size: 10))
+                .font(.system(size: 11))
                 .foregroundStyle(.orange)
                 .fixedSize()
         } else if !item.isIndexed {
             Text(L("prefs.volume.status.notIndexed"))
-                .font(.system(size: 10))
+                .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
                 .fixedSize()
         } else if let status = item.status {
@@ -155,18 +155,18 @@ struct ManagedVolumeRow: View {
                         .fill(Color.green.opacity(0.85))
                         .frame(width: 6, height: 6)
                     Text(String(format: L("prefs.volume.status.online"), formatFileCount(status.entryCount)))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                     if status.kind == "local_external" && !status.supportsPersistentJournal {
                         Image(systemName: "info.circle")
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .help(L("prefs.volume.nonPersistentJournalHint"))
                     }
                     if status.kind == "network" && status.networkLiveWatchState == .active {
                         Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .help(L("prefs.volume.networkLive.active.help"))
                             .accessibilityLabel(L("prefs.volume.networkLive.active"))
@@ -175,12 +175,12 @@ struct ManagedVolumeRow: View {
             case .syncing:
                 HStack(spacing: 4) {
                     ProgressView()
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     let label = status.scannedCount > 0
                         ? String(format: L("prefs.volume.status.syncingWithCount"), formatFileCount(status.scannedCount))
                         : L("prefs.volume.status.scanning")
                     Text(label)
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
@@ -190,8 +190,8 @@ struct ManagedVolumeRow: View {
                         .fill(Color.orange)
                         .frame(width: 6, height: 6)
                     Text(L("prefs.volume.status.needsConfirmation"))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                         .fixedSize()
                 }
                 .help(volumeConfirmReasonTooltip(status.confirmReason))
@@ -204,7 +204,7 @@ struct ManagedVolumeRow: View {
                         ? String(format: L("prefs.volume.status.offline"), formatFileCount(status.entryCount))
                         : L("prefs.volume.state.offlineUncached")
                     Text(label)
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
@@ -214,7 +214,7 @@ struct ManagedVolumeRow: View {
                         .fill(Color.secondary.opacity(0.45))
                         .frame(width: 6, height: 6)
                     Text(L("prefs.volume.state.offlineUncached"))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
@@ -222,9 +222,9 @@ struct ManagedVolumeRow: View {
         } else if item.isMounted {
             HStack(spacing: 4) {
                 ProgressView()
-                    .controlSize(.mini)
+                    .controlSize(.small)
                 Text(L("prefs.volume.status.scanning"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
@@ -234,7 +234,7 @@ struct ManagedVolumeRow: View {
                     .fill(Color.secondary.opacity(0.45))
                     .frame(width: 6, height: 6)
                 Text(L("prefs.volume.state.offlineUncached"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
@@ -267,7 +267,7 @@ struct ManagedVolumeRow: View {
                 }
             } else {
                 Text(L("prefs.volume.updateMode.live"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
                     .fixedSize()
                     .help(L("prefs.volume.updateMode.live.help"))
@@ -350,7 +350,7 @@ struct ManagedVolumeRow: View {
             case .needsConfirmation:
                 Button(L("prefs.volume.updateIndex"), action: onConfirmScan)
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .fixedSize()
             case .syncing:
                 Button(L("prefs.volume.cancelScan"), action: onCancelScan)
@@ -365,7 +365,7 @@ struct ManagedVolumeRow: View {
                     if isReconnecting {
                         HStack(spacing: 4) {
                             ProgressView()
-                                .controlSize(.mini)
+                                .controlSize(.small)
                             Text(L("prefs.volume.reconnecting"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
@@ -426,7 +426,7 @@ struct ManagedCloudDriveRow: View {
                 }
 
                 Text(item.path)
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -450,12 +450,12 @@ struct ManagedCloudDriveRow: View {
     private var statusBadge: some View {
         if item.isIndexed != item.isSavedIndexed {
             Text(L("prefs.volume.status.pendingSave"))
-                .font(.system(size: 10))
+                .font(.system(size: 11))
                 .foregroundStyle(.orange)
                 .fixedSize()
         } else if !item.isIndexed {
             Text(L("prefs.volume.status.notIndexed"))
-                .font(.system(size: 10))
+                .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
                 .fixedSize()
         } else if let status = item.volumeStatus {
@@ -466,16 +466,16 @@ struct ManagedCloudDriveRow: View {
                         .fill(Color.green.opacity(0.85))
                         .frame(width: 6, height: 6)
                     Text(String(format: L("prefs.volume.status.online"), formatFileCount(status.entryCount)))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
             case .syncing:
                 HStack(spacing: 4) {
                     ProgressView()
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     Text(L("prefs.volume.status.scanning"))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
@@ -485,17 +485,17 @@ struct ManagedCloudDriveRow: View {
                         .fill(Color.orange)
                         .frame(width: 6, height: 6)
                     Text(L("prefs.volume.status.needsConfirmation"))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                         .fixedSize()
                 }
             case .offline, .missing:
                 HStack(spacing: 3) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9))
+                        .font(.system(size: 11))
                         .foregroundStyle(.orange)
                     Text(L("prefs.index.pathNotFound"))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
@@ -503,10 +503,10 @@ struct ManagedCloudDriveRow: View {
         } else if !item.isAvailableOnDisk {
             HStack(spacing: 3) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 9))
+                    .font(.system(size: 11))
                     .foregroundStyle(.orange)
                 Text(L("prefs.index.pathNotFound"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
@@ -516,7 +516,7 @@ struct ManagedCloudDriveRow: View {
                     .fill(Color.green.opacity(0.85))
                     .frame(width: 6, height: 6)
                 Text(L("prefs.cloudDrive.status.indexed"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }

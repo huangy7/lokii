@@ -191,4 +191,20 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(components.contains("struct SettingsSegmentedControl"))
         XCTAssertFalse(components.contains("struct SettingsNumberStepper"))
     }
+
+    func testIndexPreferencesUseSonomaSurfaces() throws {
+        let sources = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/Preferences/PreferencesIndexPane.swift",
+            "Lokii/Lokii/Preferences/SettingsPathRow.swift",
+            "Lokii/Lokii/Preferences/ManagedVolumeRows.swift",
+            "Lokii/Lokii/Preferences/IndexPathDiagnosticSection.swift",
+        ])
+        XCTAssertFalse(sources.contains("frame(width: 2.5"))
+        XCTAssertFalse(sources.contains("size: 9)"))
+        XCTAssertFalse(sources.contains("size: 9.5"))
+        XCTAssertFalse(sources.contains("size: 10)"))
+        XCTAssertFalse(sources.contains("size: 10.5"))
+        XCTAssertFalse(sources.contains("monospaced"))
+        XCTAssertTrue(sources.contains("SonomaStyle"))
+    }
 }

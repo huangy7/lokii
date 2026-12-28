@@ -71,8 +71,10 @@ struct PreferencesIndexPane: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(Color.orange.opacity(0.12))
-                Divider()
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.card), style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             }
 
             ScrollViewReader { scrollProxy in
@@ -162,7 +164,6 @@ struct PreferencesIndexPane: View {
                                 Label(L("prefs.index.addPath"), systemImage: "plus")
                             }
                             .menuStyle(.borderedButton)
-                            .menuIndicator(.hidden)
                             .controlSize(.small)
                         }
                     }
@@ -375,7 +376,6 @@ struct PreferencesIndexPane: View {
                                 Label(L("prefs.index.addExcludePath"), systemImage: "plus")
                             }
                             .menuStyle(.borderedButton)
-                            .menuIndicator(.hidden)
                             .controlSize(.small)
                         }
                         .id("excludePathsSection")
@@ -472,7 +472,6 @@ struct PreferencesIndexPane: View {
                                 Label(L("prefs.index.excludePatterns.add"), systemImage: "plus")
                             }
                             .menuStyle(.borderedButton)
-                            .menuIndicator(.hidden)
                             .controlSize(.small)
                         }
                         .id("excludePatternsSection")
@@ -500,7 +499,6 @@ struct PreferencesIndexPane: View {
                                 description: L("prefs.excludeSensitive.description"),
                                 isOn: $viewModel.excludeSensitive
                             )
-                            .padding(.leading, 16)
                         }
                     }
                 }
@@ -720,8 +718,8 @@ struct PreferencesIndexPane: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!viewModel.isIndexDirty)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
             .background(.bar)
         }
     }
