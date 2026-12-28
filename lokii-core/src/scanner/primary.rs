@@ -215,6 +215,7 @@ pub(super) fn scan_borrowed_with_sink(
         for _ in 0..worker_count {
             let worker_tx = tx.clone();
             scope.spawn(move || {
+                super::disable_dataless_materialization_on_thread();
                 #[cfg(target_os = "macos")]
                 let mut bulk_buf = vec![0u64; 8192];
                 let mut path_buf = String::with_capacity(512);

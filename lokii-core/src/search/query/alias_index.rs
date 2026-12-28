@@ -6,7 +6,7 @@ use crate::compact_index::{split_path, CompactIndex, DerivedAliasCache, EntryId}
 use crate::localized_names::{
     extract_app_localized_names_cached, is_supported_system_dir_path,
     is_system_dir_candidate_name, LocalizedAliasSet, LocalizedNameResolver,
-    SystemLocalizedNameResolver,
+    SystemLocalizedNameResolver, SYSTEM_DIR_CANDIDATE_NAMES,
 };
 use crate::search::ranking::is_app_bundle_name;
 use crate::string_pool::find_ascii_ignore_case;
@@ -92,18 +92,54 @@ fn build_variants(alias_set: LocalizedAliasSet) -> Option<(String, Vec<AliasVari
 }
 
 /// 从 `CompactIndex` 中筛出有资格参与本地化名称索引的顶层 `.app` 包与系统目录候选。
+/// 通过扩展名桶与精确哈希桶精准定位候选唯一名，避免首次触达时线性扫描全名表并触发冷缺页；
 /// 仅执行纯内存路径筛选，不在索引读锁内触及磁盘或 CoreFoundation。
 pub(crate) fn collect_alias_candidates(
     index: &CompactIndex,
     home_dir: Option<&Path>,
 ) -> Vec<AliasCandidate> {
+    let ranked = index.ranked_handle();
     let qv = index.query_view();
     let store = index.record_store();
-    let slot_count = qv.slot_count();
+    let has_overlay = qv.has_overlay();
+    let mut candidate_name_ids = Vec::new();
+    let mut push_base_dir_name = |name_id: u32| {
+        if !(has_overlay && qv.is_overlay_name(name_id)) && ranked.name_meta(name_id).has_dir() {
+            candidate_name_ids.push(name_id);
+        }
+    };
+
+    let app_ext_hash = crate::string_pool::hash_ascii_lower_64(b"app");
+    let ranked_len = ranked.len();
+    for &rank_pos in ranked.ext_bucket(app_ext_hash) {
+        let pos = rank_pos as usize;
+        if pos < ranked_len {
+            push_base_dir_name(ranked.rank_name_id(pos));
+        }
+    }
+
+    for &sys_name in SYSTEM_DIR_CANDIDATE_NAMES {
+        let h = crate::string_pool::hash_ascii_lower_64(sys_name.as_bytes());
+        for &name_id in ranked.exact_bucket(h) {
+            push_base_dir_name(name_id);
+        }
+    }
+
+    if has_overlay {
+        for &name_id in qv.overlay_names() {
+            if qv.is_ready(name_id) {
+                candidate_name_ids.push(name_id);
+            }
+        }
+    }
+
+    candidate_name_ids.sort_unstable();
+    candidate_name_ids.dedup();
+
     let mut candidates = Vec::new();
     let mut path_buf = String::new();
 
-    for name_id in 0..slot_count as u32 {
+    for name_id in candidate_name_ids {
         let Some(name) = index.name_text(name_id) else {
             continue;
         };

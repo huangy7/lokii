@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::string_pool::StringPool;
 
+pub(super) const MMAP_DELTA_SOFT_RECORDS: usize = 4_096;
+pub(super) const MMAP_DELTA_SOFT_OVERLAY_NAMES: usize = 1_024;
 pub(super) const MMAP_DELTA_MAX_RECORDS: usize = 16_384;
 pub(super) const MMAP_DELTA_MAX_OVERLAY_NAMES: usize = 4_096;
 
@@ -55,6 +57,12 @@ impl MmapV7State {
     #[inline]
     pub(super) fn has_delta(&self) -> bool {
         self.tombstone_count > 0 || !self.delta_records.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn should_compact_delta(&self) -> bool {
+        self.delta_records.len() + self.tombstone_count >= MMAP_DELTA_SOFT_RECORDS
+            || self.overlay_names.len() >= MMAP_DELTA_SOFT_OVERLAY_NAMES
     }
 
     #[inline]

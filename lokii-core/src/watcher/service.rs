@@ -394,7 +394,7 @@ where
             && self.batch.is_empty()
             && quiet_or_max_wait
             && self.last_persist.elapsed() >= HEAP_REMMAP_COOLDOWN
-            && self.store.needs_heap_remmap(remmap_min_entries);
+            && self.store.needs_mmap_compaction(remmap_min_entries);
         if periodic_due || heap_remmap_due {
             self.persist_now_with_min(remmap_min_entries);
         }

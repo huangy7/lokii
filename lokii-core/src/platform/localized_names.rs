@@ -513,22 +513,24 @@ const SYSTEM_DIR_SPECS: &[SystemDirSpec] = &[
     },
 ];
 
+/// 受支持的顶层系统目录候选名清单，供别名索引直接经精确哈希桶定位，避免扫描全量唯一名表。
+pub(crate) const SYSTEM_DIR_CANDIDATE_NAMES: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Public",
+    "Library",
+    "Applications",
+    "Users",
+];
+
 /// O(1) 判断唯一名是否属于受支持的顶层系统目录候选名（避免遍历非目标目录）。
 #[inline]
 pub(crate) fn is_system_dir_candidate_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Desktop"
-            | "Documents"
-            | "Downloads"
-            | "Pictures"
-            | "Movies"
-            | "Music"
-            | "Public"
-            | "Library"
-            | "Applications"
-            | "Users"
-    )
+    SYSTEM_DIR_CANDIDATE_NAMES.contains(&name)
 }
 
 /// 返回系统目录规格表匹配项（纯路径比对，不在索引读锁内触发磁盘或 Finder 查询）。

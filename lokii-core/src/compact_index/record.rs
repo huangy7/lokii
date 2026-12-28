@@ -129,6 +129,84 @@ impl<'a> RecordStore<'a> {
 }
 
 
+/// 每个块级记录摘要覆盖的槽位数。
+pub(crate) const RECORD_ZONE_SIZE: usize = 1024;
+
+/// 固定粒度的记录块属性摘要：在纯过滤枚举和按大小/时间排序前整块跳过不可能命中的槽位区间。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecordZone {
+    pub(crate) min_size: u64,
+    pub(crate) max_size: u64,
+    pub(crate) min_modified: u64,
+    pub(crate) max_modified: u64,
+    pub(crate) min_created: u64,
+    pub(crate) max_created: u64,
+    pub(crate) has_live: bool,
+    pub(crate) has_dir: bool,
+    pub(crate) has_file: bool,
+    pub(crate) has_nonzero_modified: bool,
+}
+
+impl RecordZone {
+    #[inline]
+    pub(crate) fn ordinal_range(zone_idx: usize, total: usize) -> std::ops::Range<usize> {
+        let start = zone_idx * RECORD_ZONE_SIZE;
+        start..(start + RECORD_ZONE_SIZE).min(total)
+    }
+
+    pub(crate) fn build_all(store: RecordStore<'_>) -> Vec<Self> {
+        let total = store.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let num_zones = total.div_ceil(RECORD_ZONE_SIZE);
+        let mut zones = Vec::with_capacity(num_zones);
+        for z in 0..num_zones {
+            let mut min_size = u64::MAX;
+            let mut max_size = 0u64;
+            let mut min_modified = u64::MAX;
+            let mut max_modified = 0u64;
+            let mut min_created = u64::MAX;
+            let mut max_created = 0u64;
+            let mut has_live = false;
+            let mut has_dir = false;
+            let mut has_file = false;
+            let mut has_nonzero_modified = false;
+            for ord in Self::ordinal_range(z, total) {
+                let Some(hot) = store.get_hot(ord) else {
+                    continue;
+                };
+                has_live = true;
+                has_dir |= hot.is_dir;
+                has_file |= !hot.is_dir;
+                let size = store.size(ord);
+                let modified = store.modified(ord);
+                let created = store.created_at(ord);
+                min_size = min_size.min(size);
+                max_size = max_size.max(size);
+                has_nonzero_modified |= modified != 0;
+                min_modified = min_modified.min(modified);
+                max_modified = max_modified.max(modified);
+                min_created = min_created.min(created);
+                max_created = max_created.max(created);
+            }
+            zones.push(Self {
+                min_size: if has_live { min_size } else { 0 },
+                max_size,
+                min_modified: if has_live { min_modified } else { 0 },
+                max_modified,
+                min_created: if has_live { min_created } else { 0 },
+                max_created,
+                has_live,
+                has_dir,
+                has_file,
+                has_nonzero_modified,
+            });
+        }
+        zones
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct EntryView<'a> {
     pub name: &'a str,

@@ -219,6 +219,33 @@ impl CompiledRecordFilter {
             || self.has_scope_filter
     }
 
+    /// 基于固定粒度块摘要判定整块记录是否不可能命中当前过滤器，用于纯过滤枚举与属性排序整块跳扫。
+    #[inline]
+    pub(crate) fn may_match_zone(&self, zone: &crate::compact_index::RecordZone) -> bool {
+        if !zone.has_live {
+            return false;
+        }
+        if self.dirs_only && !zone.has_dir {
+            return false;
+        }
+        if !self.allow_dirs && !zone.has_file {
+            return false;
+        }
+        if self.has_modified_filter
+            && (!zone.has_nonzero_modified
+                || zone.max_modified < self.min_modified
+                || zone.min_modified > self.max_modified)
+        {
+            return false;
+        }
+        if self.has_size_filter
+            && (zone.max_size < self.min_size_bytes || zone.min_size > self.max_size_bytes)
+        {
+            return false;
+        }
+        true
+    }
+
     /// 是否存在大小区间过滤。
     #[inline]
     pub fn has_size_filter(&self) -> bool {
