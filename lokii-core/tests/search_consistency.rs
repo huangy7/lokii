@@ -90,3 +90,19 @@ fn or_respects_smart_case_on_extensions() {
         2
     );
 }
+
+#[test]
+fn pagination_keeps_files_with_the_same_name() {
+    let files = [
+        "/One/alpha.log",
+        "/OneMore/alpha.log",
+        "/One Space/alpha.log",
+    ];
+    let mut expected = files;
+    expected.sort();
+    for q in ["alpha", "alpha | beta", "*.log", "/^alpha/", "!backup"] {
+        for limit in 1..=files.len() {
+            assert_eq!(search(&files, q, limit), expected, "{q} limit={limit}");
+        }
+    }
+}
