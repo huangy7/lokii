@@ -27,4 +27,22 @@ final class SonomaConvergenceTests: XCTestCase {
             XCTAssertFalse(src.contains("NSGlassEffectView"), "\(file) 仍引用 NSGlassEffectView")
         }
     }
+
+    func testFloatingPanelUsesSonomaMaterialAndFixedRadius() throws {
+        XCTAssertEqual(FloatingSearchBarLayout.panelCornerRadius, 12)
+        XCTAssertEqual(FloatingSearchBarLayout.cornerRadius(for: .collapsed), 12)
+        XCTAssertEqual(FloatingSearchBarLayout.cornerRadius(for: .results(count: 3)), 12)
+
+        let layout = try TestFixture.readRepoFile("Lokii/Lokii/App/WindowPresentationMode.swift")
+        XCTAssertFalse(layout.contains("collapsedCornerRadius"))
+        XCTAssertFalse(layout.contains("expandedCornerRadius"))
+
+        let controller = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift")
+        XCTAssertTrue(controller.contains("material = .popover"))
+        XCTAssertFalse(controller.contains("material = .hudWindow"))
+        XCTAssertFalse(controller.contains("FloatingBarSpecularRimView"))
+
+        let backing = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift")
+        XCTAssertFalse(backing.contains("FloatingBarSpecularRimView"))
+    }
 }

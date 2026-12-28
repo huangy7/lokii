@@ -60,7 +60,6 @@ final class FloatingSearchWindowController: NSWindowController {
     let contentContainer = NSView()
     let reduceTransparencyBackingView = FloatingBarReduceTransparencyBackingView()
     var fallbackEffectView: NSVisualEffectView?
-    var fallbackSpecularRimView: FloatingBarSpecularRimView?
 
     let inputBarContainer = NSView()
     let searchIconButton = NSButton()
@@ -460,7 +459,7 @@ final class FloatingSearchWindowController: NSWindowController {
         glassHostView.wantsLayer = true
         glassHostView.layer?.backgroundColor = NSColor.clear.cgColor
         glassHostView.layer?.cornerCurve = .continuous
-        glassHostView.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
+        glassHostView.layer?.cornerRadius = FloatingSearchBarLayout.panelCornerRadius
         glassHostView.layer?.masksToBounds = true
         panel.contentView = glassHostView
 
@@ -468,7 +467,7 @@ final class FloatingSearchWindowController: NSWindowController {
         contentContainer.wantsLayer = true
         contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
         contentContainer.layer?.cornerCurve = .continuous
-        contentContainer.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
+        contentContainer.layer?.cornerRadius = FloatingSearchBarLayout.panelCornerRadius
         contentContainer.layer?.masksToBounds = true
 
         reduceTransparencyBackingView.translatesAutoresizingMaskIntoConstraints = false
@@ -476,34 +475,24 @@ final class FloatingSearchWindowController: NSWindowController {
 
         let visualView = NSVisualEffectView(frame: glassHostView.bounds)
         visualView.autoresizingMask = [.width, .height]
-        visualView.material = .hudWindow
+        visualView.material = .popover
         visualView.blendingMode = .behindWindow
         visualView.state = .active
         visualView.wantsLayer = true
         visualView.layer?.backgroundColor = NSColor.clear.cgColor
         visualView.layer?.cornerCurve = .continuous
-        visualView.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
+        visualView.layer?.cornerRadius = FloatingSearchBarLayout.panelCornerRadius
         visualView.layer?.masksToBounds = true
         glassHostView.addSubview(visualView)
         fallbackEffectView = visualView
 
         visualView.addSubview(contentContainer)
 
-        let rimView = FloatingBarSpecularRimView()
-        rimView.translatesAutoresizingMaskIntoConstraints = false
-        visualView.addSubview(rimView)
-        fallbackSpecularRimView = rimView
-
         NSLayoutConstraint.activate([
             contentContainer.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
             contentContainer.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
             contentContainer.topAnchor.constraint(equalTo: visualView.topAnchor),
             contentContainer.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
-
-            rimView.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
-            rimView.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
-            rimView.topAnchor.constraint(equalTo: visualView.topAnchor),
-            rimView.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
         ])
 
         NSLayoutConstraint.activate([
@@ -878,12 +867,11 @@ final class FloatingSearchWindowController: NSWindowController {
     // MARK: - Expansion, Glass Morphing & Frame Transitions
 
     func updateGlassCornerRadius(for state: FloatingSearchBarLayout.ExpansionState) {
-        let radius = FloatingSearchBarLayout.cornerRadius(for: state, filterBarExpanded: isFilterBarExpanded)
+        let radius = FloatingSearchBarLayout.panelCornerRadius
         glassHostView.layer?.cornerRadius = radius
         contentContainer.layer?.cornerRadius = radius
         reduceTransparencyBackingView.cornerRadius = radius
         fallbackEffectView?.layer?.cornerRadius = radius
-        fallbackSpecularRimView?.cornerRadius = radius
     }
 
     func applyExpansionState(_ newState: FloatingSearchBarLayout.ExpansionState, animate: Bool) {

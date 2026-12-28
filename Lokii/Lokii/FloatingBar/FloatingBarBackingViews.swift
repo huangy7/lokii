@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 
 /// 降低透明度无障碍模式下的不透明底衬视图，确保禁用半透明效果时文字对比度稳定可读
 final class FloatingBarReduceTransparencyBackingView: NSView {
-    var cornerRadius: CGFloat = FloatingSearchBarLayout.collapsedCornerRadius {
+    var cornerRadius: CGFloat = SonomaStyle.Radius.panel {
         didSet {
             if oldValue != cornerRadius {
                 needsDisplay = true
@@ -37,42 +37,6 @@ final class FloatingBarReduceTransparencyBackingView: NSView {
         } else {
             layer.backgroundColor = NSColor.clear.cgColor
         }
-    }
-}
-
-/// 兼容旧版系统的半透明镜面高光与细线玻璃描边覆盖层，完全透传鼠标命中事件
-final class FloatingBarSpecularRimView: NSView {
-    var cornerRadius: CGFloat = FloatingSearchBarLayout.collapsedCornerRadius {
-        didSet {
-            if oldValue != cornerRadius {
-                needsDisplay = true
-            }
-        }
-    }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerCurve = .continuous
-        layer.cornerRadius = cornerRadius
-        layer.borderWidth = 1.0
-        layer.backgroundColor = NSColor.clear.cgColor
-        layer.borderColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.20)
-            : NSColor.white.withAlphaComponent(0.55)).cgColor
     }
 }
 
