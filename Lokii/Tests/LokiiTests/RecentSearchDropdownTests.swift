@@ -43,8 +43,7 @@ final class RecentSearchDropdownTests: XCTestCase {
         XCTAssertTrue(history.entries.isEmpty)
     }
 
-    func testNativeGlassHostsClickableHistoryRows() throws {
-        guard #available(macOS 26.0, *) else { return }
+    func testPopoverMaterialHostsClickableHistoryRows() throws {
         let controller = RecentSearchDropdownController(animates: false)
         let (window, anchorView) = makeHostWindow()
         defer {
@@ -56,11 +55,12 @@ final class RecentSearchDropdownTests: XCTestCase {
         controller.show(relativeTo: anchorView, entries: ["notes.md"])
 
         let row = try XCTUnwrap(controller.rowViewsForTesting.first)
-        let glassView = try XCTUnwrap(
+        let materialView = try XCTUnwrap(
             sequence(first: row as NSView, next: { $0.superview })
-                .first { $0 is NSGlassEffectView } as? NSGlassEffectView
+                .first { $0 is NSVisualEffectView } as? NSVisualEffectView
         )
-        XCTAssertTrue(row.isDescendant(of: try XCTUnwrap(glassView.contentView)))
+        XCTAssertEqual(materialView.material, .popover)
+        XCTAssertTrue(row.isDescendant(of: materialView))
 
         let panelRoot = try XCTUnwrap(row.window?.contentView)
         panelRoot.layoutSubtreeIfNeeded()

@@ -47,3 +47,51 @@ final class ThemeManager: ObservableObject {
         }
     }
 }
+
+/// Sonoma 原生视觉 token：圆角、字号与语义选中态的唯一来源。
+enum SonomaStyle {
+    enum Radius {
+        static let control: CGFloat = 5
+        static let button: CGFloat = 6
+        static let card: CGFloat = 8
+        static let hud: CGFloat = 10
+        static let panel: CGFloat = 12
+    }
+
+    enum FontSize {
+        static let emptyTitle: CGFloat = 17
+        static let body: CGFloat = NSFont.systemFontSize
+        static let callout: CGFloat = 12
+        static let small: CGFloat = NSFont.smallSystemFontSize
+    }
+
+    static func body(_ weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: FontSize.body, weight: weight)
+    }
+
+    static func callout(_ weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: FontSize.callout, weight: weight)
+    }
+
+    static func small(_ weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: FontSize.small, weight: weight)
+    }
+
+    static func monospacedDigit(_ size: CGFloat = FontSize.callout, weight: NSFont.Weight = .regular) -> NSFont {
+        .monospacedDigitSystemFont(ofSize: size, weight: weight)
+    }
+
+    static let hoverFill: NSColor = .quaternaryLabelColor
+
+    static var accentSoftFill: NSColor {
+        NSColor.controlAccentColor.withAlphaComponent(0.14)
+    }
+
+    static func selectionTextColor(emphasized: Bool) -> NSColor {
+        emphasized ? .alternateSelectedControlTextColor : .labelColor
+    }
+
+    static func secondarySelectionTextColor(emphasized: Bool) -> NSColor {
+        emphasized ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.8) : .secondaryLabelColor
+    }
+}

@@ -59,7 +59,6 @@ final class FloatingSearchWindowController: NSWindowController {
     let glassHostView = NSView()
     let contentContainer = NSView()
     let reduceTransparencyBackingView = FloatingBarReduceTransparencyBackingView()
-    var glassEffectViewRef: AnyObject?
     var fallbackEffectView: NSVisualEffectView?
     var fallbackSpecularRimView: FloatingBarSpecularRimView?
 
@@ -475,47 +474,37 @@ final class FloatingSearchWindowController: NSWindowController {
         reduceTransparencyBackingView.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(reduceTransparencyBackingView)
 
-        if #available(macOS 26.0, *) {
-            let glassView = NSGlassEffectView(frame: glassHostView.bounds)
-            glassView.autoresizingMask = [.width, .height]
-            glassView.style = .regular
-            glassView.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
-            glassView.contentView = contentContainer
-            glassHostView.addSubview(glassView)
-            glassEffectViewRef = glassView
-        } else {
-            let visualView = NSVisualEffectView(frame: glassHostView.bounds)
-            visualView.autoresizingMask = [.width, .height]
-            visualView.material = .hudWindow
-            visualView.blendingMode = .behindWindow
-            visualView.state = .active
-            visualView.wantsLayer = true
-            visualView.layer?.backgroundColor = NSColor.clear.cgColor
-            visualView.layer?.cornerCurve = .continuous
-            visualView.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
-            visualView.layer?.masksToBounds = true
-            glassHostView.addSubview(visualView)
-            fallbackEffectView = visualView
+        let visualView = NSVisualEffectView(frame: glassHostView.bounds)
+        visualView.autoresizingMask = [.width, .height]
+        visualView.material = .hudWindow
+        visualView.blendingMode = .behindWindow
+        visualView.state = .active
+        visualView.wantsLayer = true
+        visualView.layer?.backgroundColor = NSColor.clear.cgColor
+        visualView.layer?.cornerCurve = .continuous
+        visualView.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
+        visualView.layer?.masksToBounds = true
+        glassHostView.addSubview(visualView)
+        fallbackEffectView = visualView
 
-            visualView.addSubview(contentContainer)
+        visualView.addSubview(contentContainer)
 
-            let rimView = FloatingBarSpecularRimView()
-            rimView.translatesAutoresizingMaskIntoConstraints = false
-            visualView.addSubview(rimView)
-            fallbackSpecularRimView = rimView
+        let rimView = FloatingBarSpecularRimView()
+        rimView.translatesAutoresizingMaskIntoConstraints = false
+        visualView.addSubview(rimView)
+        fallbackSpecularRimView = rimView
 
-            NSLayoutConstraint.activate([
-                contentContainer.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
-                contentContainer.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
-                contentContainer.topAnchor.constraint(equalTo: visualView.topAnchor),
-                contentContainer.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
+        NSLayoutConstraint.activate([
+            contentContainer.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
+            contentContainer.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
+            contentContainer.topAnchor.constraint(equalTo: visualView.topAnchor),
+            contentContainer.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
 
-                rimView.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
-                rimView.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
-                rimView.topAnchor.constraint(equalTo: visualView.topAnchor),
-                rimView.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
-            ])
-        }
+            rimView.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
+            rimView.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
+            rimView.topAnchor.constraint(equalTo: visualView.topAnchor),
+            rimView.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
+        ])
 
         NSLayoutConstraint.activate([
             reduceTransparencyBackingView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
@@ -893,9 +882,6 @@ final class FloatingSearchWindowController: NSWindowController {
         glassHostView.layer?.cornerRadius = radius
         contentContainer.layer?.cornerRadius = radius
         reduceTransparencyBackingView.cornerRadius = radius
-        if #available(macOS 26.0, *), let glassView = glassEffectViewRef as? NSGlassEffectView {
-            glassView.cornerRadius = radius
-        }
         fallbackEffectView?.layer?.cornerRadius = radius
         fallbackSpecularRimView?.cornerRadius = radius
     }

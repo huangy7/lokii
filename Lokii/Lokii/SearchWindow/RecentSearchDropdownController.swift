@@ -134,21 +134,12 @@ final class RecentSearchDropdownController: NSObject {
         let contentView = contentController.view
         contentView.translatesAutoresizingMaskIntoConstraints = false
 
-        let effectView: NSView
-        if #available(macOS 26.0, *) {
-            let glassView = NSGlassEffectView(frame: hostView.bounds)
-            glassView.style = .regular
-            glassView.cornerRadius = Self.cornerRadius
-            glassView.contentView = contentView
-            effectView = glassView
-        } else {
-            let blurView = NSVisualEffectView(frame: hostView.bounds)
-            blurView.material = .popover
-            blurView.blendingMode = .behindWindow
-            blurView.state = .active
-            blurView.addSubview(contentView)
-            effectView = blurView
-        }
+        let blurView = NSVisualEffectView(frame: hostView.bounds)
+        blurView.material = .popover
+        blurView.blendingMode = .behindWindow
+        blurView.state = .active
+        blurView.addSubview(contentView)
+        let effectView: NSView = blurView
         effectView.autoresizingMask = [.width, .height]
         hostView.addSubview(effectView)
         let rimView = RecentSearchDropdownRimView(frame: hostView.bounds, cornerRadius: Self.cornerRadius)
