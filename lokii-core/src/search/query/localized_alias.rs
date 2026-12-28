@@ -872,6 +872,7 @@ impl<'a> AliasOverlay<'a> {
     pub(super) fn apply_path_query(
         &self,
         results: &mut Vec<AdvancedSearchResult>,
+        shard_ctx: &crate::search::plan::ShardContext<'_>,
         plan: &QueryPlan,
         path_query: &PathQuery,
         compiled_filter: &CompiledRecordFilter,
@@ -887,11 +888,11 @@ impl<'a> AliasOverlay<'a> {
             && !path_query.name_terms.is_empty()
         {
             let scoped_filter = (!path_query.scope_candidates.is_empty()).then(|| {
-                CompiledRecordFilter::compile_with_case_and_scope(
-                    self.read,
+                shard_ctx.compile_filter_with_drifted_scope(
                     &plan.effective_filter,
                     plan.is_case_sensitive,
                     &path_query.scope_candidates,
+                    &plan.root_scope_candidates,
                 )
             });
             let filter_ref = scoped_filter.as_ref().unwrap_or(compiled_filter);

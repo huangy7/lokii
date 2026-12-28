@@ -638,13 +638,12 @@ impl LokiiCore {
         outcome.results.truncate(effective_limit);
         let hint = if outcome.results.is_empty() {
             let cfg = self.config_store.read();
-            crate::filter::empty_results_hint(0, &request.query, &cfg).or_else(|| {
-                core_request
-                    .filter
-                    .scope_dir
-                    .as_deref()
-                    .and_then(|s| crate::filter::exclusion_hint_for_path(s, &cfg))
-            })
+            crate::filter::empty_results_hint_with_scope(
+                0,
+                &request.query,
+                core_request.filter.scope_dir.as_deref(),
+                &cfg,
+            )
         } else {
             None
         };

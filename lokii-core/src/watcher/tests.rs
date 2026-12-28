@@ -2508,3 +2508,25 @@ fn watcher_resume_handles_v025_filter_rules_upgrade_via_tombstone_prune_only() {
         "persist_after_catchup must fire promptly once HISTORY_DONE arrives"
     );
 }
+
+#[test]
+fn persist_now_retains_dirty_and_unpersisted_events_when_v7_save_fails() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let unwritable_path = root.join("target_is_directory");
+    std::fs::create_dir(&unwritable_path).unwrap();
+
+    let store = IndexStore::new();
+    let mut service = idle_service_persisting(&store, &root, |_, _, _| {});
+    service.persist_v7_path = Some(unwritable_path);
+    service.dirty = true;
+    service.unpersisted_events = 42;
+
+    service.persist_now_with_min(16);
+
+    assert!(service.dirty, "failed v7 save must keep dirty=true");
+    assert_eq!(
+        service.unpersisted_events, 42,
+        "failed v7 save must preserve unpersisted_events"
+    );
+}
