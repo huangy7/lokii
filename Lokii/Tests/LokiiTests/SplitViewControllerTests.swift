@@ -1241,4 +1241,93 @@ final class SplitViewControllerTests: XCTestCase {
         }
         XCTAssertNil(weakItem, "NSMenuItem shortcut observer must not retain the menu item")
     }
+
+    func testSearchWindowRecordsViewedQueryOnHideEscapeAndClearWithoutConsumingResult() throws {
+        _ = NSApplication.shared
+        let suiteName = "SearchWindowHistoryTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let syncScheduler = SearchSession.Scheduler(
+            background: { $0() },
+            main: { $0() },
+            mainAfter: { _, work in work.perform() }
+        )
+        var nextResults: [FfiSearchResult] = []
+        let session = SearchSession(
+            search: { _ in
+                FfiSearchResponse(
+                    results: nextResults,
+                    error: nil,
+                    isCaseSensitive: false,
+                    effectiveMode: .auto,
+                    hint: nil,
+                    hasMore: false
+                )
+            },
+            history: RecentSearchHistory(defaults: defaults),
+            scheduler: syncScheduler,
+            defaults: defaults
+        )
+        let searchWindow = SearchWindow(engine: SearchEngine(), session: session)
+        searchWindow.shouldReduceMotion = { true }
+        let window = try XCTUnwrap(searchWindow.window)
+        defer {
+            session.invalidate()
+            window.orderOut(nil)
+        }
+
+        // 1. 按 Esc 清空输入框时归档最近有结果查询并即时同步空态胶囊
+        nextResults = [TestFixture.searchResult(name: "sdn.pdf", path: "/tmp/sdn.pdf")]
+        searchWindow.searchField.stringValue = "*.pdf"
+        _ = session.noteQuery("*.pdf")
+        searchWindow.performSearch(query: "*.pdf")
+        searchWindow.handleEscape()
+        XCTAssertEqual(session.history.entries, ["*.pdf"])
+        XCTAssertEqual(searchWindow.searchResultsViewController.recentSearchQueries, ["*.pdf"])
+
+        // 2. 通过清空文本并触发 searchChanged（覆盖原生 × 按钮与 Cmd+A 删除）归档
+        searchWindow.searchField.stringValue = "strongSwan"
+        _ = session.noteQuery("strongSwan")
+        searchWindow.performSearch(query: "strongSwan")
+        searchWindow.searchField.stringValue = ""
+        searchWindow.searchChanged()
+        XCTAssertEqual(session.history.entries, ["strongSwan", "*.pdf"])
+        XCTAssertEqual(searchWindow.searchResultsViewController.recentSearchQueries, ["strongSwan", "*.pdf"])
+
+        // 3. 窗口可见时收起（红叉/失焦/快捷键）归档
+        window.orderFront(nil)
+        searchWindow.searchField.stringValue = "nginx.conf"
+        _ = session.noteQuery("nginx.conf")
+        searchWindow.performSearch(query: "nginx.conf")
+        searchWindow.hideWindow(animated: false)
+        XCTAssertEqual(session.history.entries, ["nginx.conf", "strongSwan", "*.pdf"])
+
+        // 4. 模式切换收起（endReason: .modeHandoff）不归档并丢弃候选
+        window.orderFront(nil)
+        searchWindow.searchField.stringValue = "handoff_only"
+        _ = session.noteQuery("handoff_only")
+        searchWindow.performSearch(query: "handoff_only")
+        searchWindow.hideWindow(animated: false, endReason: .modeHandoff)
+        XCTAssertEqual(session.history.entries, ["nginx.conf", "strongSwan", "*.pdf"])
+        XCTAssertNil(session.pendingHistoryQuery)
+
+        // 5. 零结果查询关窗/清空均不污染历史
+        nextResults = []
+        window.orderFront(nil)
+        searchWindow.searchField.stringValue = "missing_query_999"
+        _ = session.noteQuery("missing_query_999")
+        searchWindow.performSearch(query: "missing_query_999")
+        searchWindow.hideWindow(animated: false)
+        XCTAssertEqual(session.history.entries, ["nginx.conf", "strongSwan", "*.pdf"])
+
+        // 6. 过滤气泡清空（adoptQuery("")）同样归档纯过滤查询并立即同步空态胶囊
+        nextResults = [TestFixture.searchResult(name: "main.swift", path: "/tmp/main.swift")]
+        searchWindow.searchField.stringValue = "type:code"
+        session.adoptQuery("type:code")
+        searchWindow.performSearch(query: "type:code")
+        session.adoptQuery("")
+        XCTAssertEqual(session.history.entries.first, "type:code")
+        XCTAssertEqual(searchWindow.searchResultsViewController.recentSearchQueries.first, "type:code")
+    }
 }

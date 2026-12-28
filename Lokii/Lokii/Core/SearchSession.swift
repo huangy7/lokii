@@ -81,8 +81,27 @@ final class SearchSession {
     private(set) var resultLimitOverride: UInt64?
     private(set) var loadMoreClickCount: Int = 0
     private(set) var baseLimitProvider: () -> UInt64
+    enum ViewingEndReason {
+        case dismissed
+        case modeHandoff
+    }
+
+    private struct MatchedQueryCandidate {
+        let query: String
+        let matchedAt: TimeInterval
+        var isCommitted: Bool
+    }
+
+    static let topicPivotMinDwellSeconds: TimeInterval = 1.2
+
     private(set) var lastQuery: String = ""
     private(set) var pendingSelectionPath: String?
+    private var matchedCandidate: MatchedQueryCandidate?
+    var pendingHistoryQuery: String? {
+        guard let candidate = matchedCandidate, !candidate.isCommitted else { return nil }
+        return candidate.query
+    }
+    var onHistoryDidChange: (() -> Void)?
 
     /// 当前配置的基准单次结果上限（配置不可用或为非正数时保底为 500）
     var configuredBaseLimit: UInt64 {
@@ -97,6 +116,7 @@ final class SearchSession {
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
     private let isIndexReady: () -> Bool
+    private let now: () -> TimeInterval
     private let generationLock = NSLock()
     private var latestGeneration: UInt64 = 0
     private var pendingWorkItem: DispatchWorkItem?
@@ -109,7 +129,8 @@ final class SearchSession {
         notificationCenter: NotificationCenter = .default,
         defaultSort: FfiSearchSort = .relevance,
         isIndexReady: @escaping () -> Bool = { true },
-        baseLimitProvider: @escaping () -> UInt64 = { 500 }
+        baseLimitProvider: @escaping () -> UInt64 = { 500 },
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.search = search
         self.history = history
@@ -118,6 +139,7 @@ final class SearchSession {
         self.notificationCenter = notificationCenter
         self.isIndexReady = isIndexReady
         self.baseLimitProvider = baseLimitProvider
+        self.now = now
         self.matchPath = defaults.bool(forKey: Self.matchPathDefaultsKey)
         self.defaultSort = defaultSort
         self.sort = defaultSort
@@ -165,20 +187,32 @@ final class SearchSession {
     @discardableResult
     func noteQuery(_ query: String) -> Bool {
         guard query != lastQuery else { return false }
+        let previousQuery = lastQuery
         lastQuery = query
         sort = defaultSort
         resetPagination()
         pendingSelectionPath = nil
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            commitCandidateOnClear(previousQuery: previousQuery)
+        }
         return true
     }
 
-    /// 程序化写入查询（历史回填、移交）时同步基准文本，防止随后的文本变更回调重复触发检索，
+    /// 程序化写入查询（历史回填、移交、过滤清空）时同步基准文本，防止随后的文本变更回调重复触发检索，
     /// 同时复位临时分页上限并作废旧的外部预选路径。
-    func adoptQuery(_ query: String) {
+    func adoptQuery(_ query: String, commitClearedHistory: Bool = true) {
+        let previousQuery = lastQuery
         lastQuery = query
         sort = defaultSort
         resetPagination()
         pendingSelectionPath = nil
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if commitClearedHistory {
+                commitCandidateOnClear(previousQuery: previousQuery)
+            } else {
+                matchedCandidate = nil
+            }
+        }
     }
 
     /// 将当前会话排序重置为默认排序
@@ -460,7 +494,8 @@ final class SearchSession {
         matchPath = state.matchPath
         scope = state.scope
         defaults.set(state.matchPath, forKey: Self.matchPathDefaultsKey)
-        adoptQuery(state.query)
+        matchedCandidate = nil
+        adoptQuery(state.query, commitClearedHistory: false)
     }
 
     /// 应用外部深链接检索参数并产出渲染意图。
@@ -549,29 +584,36 @@ final class SearchSession {
     func run<Payload>(
         _ request: Request,
         debounce: Bool = false,
+        trackHistory: Bool = true,
         prepare: @escaping (FfiSearchResponse, _ isCurrent: () -> Bool) -> Payload?,
         deliver: @escaping (Payload) -> Void
     ) {
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
         guard debounce else {
-            execute(request, prepare: prepare, deliver: deliver)
+            execute(request, trackHistory: trackHistory, prepare: prepare, deliver: deliver)
             return
         }
         let item = DispatchWorkItem { [weak self] in
             self?.pendingWorkItem = nil
-            self?.execute(request, prepare: prepare, deliver: deliver)
+            self?.execute(request, trackHistory: trackHistory, prepare: prepare, deliver: deliver)
         }
         pendingWorkItem = item
         scheduler.mainAfter(Self.debounceInterval, item)
     }
 
-    func run(_ request: Request, debounce: Bool = false, deliver: @escaping (FfiSearchResponse) -> Void) {
-        run(request, debounce: debounce, prepare: { response, _ in response }, deliver: deliver)
+    func run(
+        _ request: Request,
+        debounce: Bool = false,
+        trackHistory: Bool = true,
+        deliver: @escaping (FfiSearchResponse) -> Void
+    ) {
+        run(request, debounce: debounce, trackHistory: trackHistory, prepare: { response, _ in response }, deliver: deliver)
     }
 
     private func execute<Payload>(
         _ request: Request,
+        trackHistory: Bool,
         prepare: @escaping (FfiSearchResponse, _ isCurrent: () -> Bool) -> Payload?,
         deliver: @escaping (Payload) -> Void
     ) {
@@ -585,6 +627,13 @@ final class SearchSession {
             guard isCurrent(), let payload = prepare(response, isCurrent), isCurrent() else { return }
             scheduler.main { [weak self] in
                 guard let self, self.isCurrent(generation) else { return }
+                if trackHistory {
+                    self.noteSearchOutcome(
+                        query: request.query,
+                        hasResults: !response.results.isEmpty,
+                        hasError: response.error != nil
+                    )
+                }
                 deliver(payload)
             }
         }
@@ -601,6 +650,125 @@ final class SearchSession {
         generationLock.lock()
         defer { generationLock.unlock() }
         return latestGeneration == generation
+    }
+
+    // MARK: - Recent History Lifecycle
+
+    private static func isSameQueryLineage(_ lhs: String, _ rhs: String) -> Bool {
+        let a = lhs.lowercased()
+        let b = rhs.lowercased()
+        if a.isEmpty || b.isEmpty { return false }
+        if a.hasPrefix(b) || b.hasPrefix(a) { return true }
+        return min(a.count, b.count) >= 3 && (a.contains(b) || b.contains(a))
+    }
+
+    /// 记录一次真实搜索结果交付，仅在内存维护最近有效候选词；
+    /// 当用户在同一会话内切换至无关查询且旧词已展示超过最小驻留时长时，自动归档旧词并通知 UI 同步。
+    private func noteSearchOutcome(query: String, hasResults: Bool, hasError: Bool) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidMatch = hasResults && !hasError && trimmed.count >= 2
+        let timestamp = now()
+
+        if let previous = matchedCandidate {
+            if Self.isSameQueryLineage(previous.query, trimmed) {
+                if isValidMatch {
+                    if previous.query.caseInsensitiveCompare(trimmed) != .orderedSame {
+                        matchedCandidate = MatchedQueryCandidate(
+                            query: trimmed,
+                            matchedAt: timestamp,
+                            isCommitted: false
+                        )
+                    }
+                } else {
+                    matchedCandidate = nil
+                }
+                return
+            } else {
+                if !previous.isCommitted,
+                   timestamp - previous.matchedAt >= Self.topicPivotMinDwellSeconds,
+                   history.record(previous.query, hasResults: true) {
+                    onHistoryDidChange?()
+                }
+                matchedCandidate = nil
+            }
+        }
+
+        if isValidMatch {
+            matchedCandidate = MatchedQueryCandidate(
+                query: trimmed,
+                matchedAt: timestamp,
+                isCommitted: false
+            )
+        }
+    }
+
+    private func commitCandidateOnClear(previousQuery: String) {
+        guard let candidate = matchedCandidate else { return }
+        matchedCandidate = nil
+        guard !candidate.isCommitted else { return }
+        let trimmedPrevious = previousQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPrevious.isEmpty && trimmedPrevious.caseInsensitiveCompare(candidate.query) != .orderedSame {
+            return
+        }
+        if history.record(candidate.query, hasResults: true) {
+            onHistoryDidChange?()
+        }
+    }
+
+    /// 结束当前查看周期：窗口收起/退出时提交未归档候选（不触发 UI 重建以免干扰淡出动画），
+    /// 模式移交时仅丢弃本地候选避免半成品提前入库。
+    @discardableResult
+    func endViewing(reason: ViewingEndReason) -> Bool {
+        switch reason {
+        case .modeHandoff:
+            matchedCandidate = nil
+            return false
+        case .dismissed:
+            guard var candidate = matchedCandidate, !candidate.isCommitted else { return false }
+            let trimmedCurrent = lastQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCurrent.isEmpty && trimmedCurrent.caseInsensitiveCompare(candidate.query) != .orderedSame {
+                matchedCandidate = nil
+                return false
+            }
+            candidate.isCommitted = true
+            matchedCandidate = candidate
+            return history.record(candidate.query, hasResults: true)
+        }
+    }
+
+    /// 在打开/预览/复制/拖拽等显式消费结果动作时归档当前有效候选词；
+    /// 已提交过或无已确认匹配结果时直接跳过，杜绝未确认查询误写历史。
+    @discardableResult
+    func noteResultConsumed() -> Bool {
+        guard var candidate = matchedCandidate, !candidate.isCommitted else { return false }
+        candidate.isCommitted = true
+        matchedCandidate = candidate
+        let changed = history.record(candidate.query, hasResults: true)
+        if changed {
+            onHistoryDidChange?()
+        }
+        return changed
+    }
+
+    /// 删除单条历史记录；若与当前候选同词则标记为已提交，防止随后的关窗动作把刚删条目写回历史。
+    func removeHistoryEntry(_ query: String) {
+        history.remove(query)
+        if var candidate = matchedCandidate,
+           candidate.query.caseInsensitiveCompare(query) == .orderedSame {
+            candidate.isCommitted = true
+            matchedCandidate = candidate
+        }
+        onHistoryDidChange?()
+    }
+
+    /// 清空全部历史记录，并将当前候选标记为已提交，防止随后关窗复活已清空条目。
+    func clearHistory() {
+        history.clear()
+        if var candidate = matchedCandidate {
+            candidate.isCommitted = true
+            matchedCandidate = candidate
+        }
+        onHistoryDidChange?()
     }
 
     // MARK: - Inline Pill Indicators

@@ -13,6 +13,12 @@ enum SearchFieldFocusBehavior: Equatable {
     case cursorAtEnd
 }
 
+/// 视窗收起原因，显式跨越 `PresentationSurface` 接缝以区分用户主动关闭/失焦与跨形态移交。
+enum SurfaceDismissReason: Equatable {
+    case userDismiss
+    case modeHandoff
+}
+
 /// 可被呈现控制器调度的检索视窗（标准视窗或悬浮搜索条）。
 /// 视窗自身只负责淡入淡出与布局，显示、收起、切换的决策全部集中在 `PresentationController`。
 protocol PresentationSurface: AnyObject {
@@ -25,7 +31,8 @@ protocol PresentationSurface: AnyObject {
     /// 失焦时是否应当自动收起（钉住、关闭失焦隐藏或正在拖出文件时保持显示）
     var hidesOnResign: Bool { get }
     func present(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior)
-    func dismiss()
+    func dismiss(reason: SurfaceDismissReason)
+    func prepareForTermination()
     func handoffState() -> SearchHandoffState
     func apply(_ state: SearchHandoffState)
     func applyExternalSearch(_ request: ExternalSearchRequest)
@@ -36,6 +43,12 @@ extension PresentationSurface {
     func present(anchorRect: NSRect?) {
         present(anchorRect: anchorRect, focusBehavior: .selectAll)
     }
+
+    func dismiss() {
+        dismiss(reason: .userDismiss)
+    }
+
+    func prepareForTermination() {}
 
     func releaseIdleBuffers() {}
 }
@@ -205,7 +218,7 @@ final class PresentationController {
         isSwitchingMode = false
         let source = surface(for: target == .floatingBar ? .standardWindow : .floatingBar)
         let destination = surface(for: target)
-        source.dismiss()
+        source.dismiss(reason: .modeHandoff)
         source.releaseIdleBuffers()
         destination.apply(handoff)
         destination.present(anchorRect: nil)
@@ -219,10 +232,17 @@ final class PresentationController {
         guard source.isOnScreen else { return }
         clearTransientResignState()
         let handoff = source.handoffState()
-        source.dismiss()
+        source.dismiss(reason: .modeHandoff)
         source.releaseIdleBuffers()
         destination.apply(handoff)
         destination.present(anchorRect: nil)
+    }
+
+    /// 应用退出前归档仍在屏幕上的检索视窗待保存历史。
+    func prepareForTermination() {
+        for surface in [floating, standard] where surface.isOnScreen {
+            surface.prepareForTermination()
+        }
     }
 
     /// 外部深链接接力：按一次性目标形态呈现（未指定时跟随当前配置），不改写用户持久化的默认形态偏好。
@@ -280,7 +300,14 @@ extension SearchWindow: PresentationSurface {
         showWindow(nil, focusBehavior: focusBehavior)
     }
 
-    func dismiss() { hideWindow(animated: false) }
+    func dismiss(reason: SurfaceDismissReason) {
+        hideWindow(animated: false, endReason: reason == .modeHandoff ? .modeHandoff : .dismissed)
+    }
+
+    func prepareForTermination() {
+        guard window?.isVisible == true else { return }
+        session.endViewing(reason: .dismissed)
+    }
 
     func handoffState() -> SearchHandoffState { currentHandoffState() }
 
@@ -313,7 +340,14 @@ extension FloatingSearchWindowController: PresentationSurface {
         showWindow(anchorRect: anchorRect, focusBehavior: focusBehavior)
     }
 
-    func dismiss() { hideWindow(animated: false) }
+    func dismiss(reason: SurfaceDismissReason) {
+        hideWindow(animated: false, endReason: reason == .modeHandoff ? .modeHandoff : .dismissed)
+    }
+
+    func prepareForTermination() {
+        guard window?.isVisible == true else { return }
+        session.endViewing(reason: .dismissed)
+    }
 
     func handoffState() -> SearchHandoffState { currentHandoffState() }
 

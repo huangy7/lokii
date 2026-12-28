@@ -12,6 +12,7 @@ final class PresentationControllerTests: XCTestCase {
         var handoff = SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto)
         private(set) var applied: [SearchHandoffState] = []
         private(set) var appliedExternalRequests: [ExternalSearchRequest] = []
+        private(set) var dismissReasons: [SurfaceDismissReason] = []
         private(set) var log: [String] = []
 
         func present(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior) {
@@ -25,11 +26,16 @@ final class PresentationControllerTests: XCTestCase {
             }
         }
 
-        func dismiss() {
+        func dismiss(reason: SurfaceDismissReason) {
+            dismissReasons.append(reason)
             isPresented = false
             isForeground = false
             isOnScreen = false
             log.append("dismiss")
+        }
+
+        func prepareForTermination() {
+            log.append("prepareForTermination")
         }
 
         func handoffState() -> SearchHandoffState { handoff }
@@ -498,5 +504,41 @@ final class PresentationControllerTests: XCTestCase {
         XCTAssertEqual(store.currentMode, .standardWindow)
         XCTAssertEqual(standard.applied.last, floatingState)
         XCTAssertEqual(standard.applied.last?.scope, narrowedLocalScope)
+    }
+
+    func testModeSwitchDismissesWithoutRecordingHistoryWhileToggleAndBlurRecordHistory() {
+        let controller = makeController()
+        controller.toggle()
+        XCTAssertTrue(standard.isPresented)
+
+        // 显式模式切换不得提前归档旧窗口历史
+        standard.handoff = SearchHandoffState(query: "pdf", mode: .auto, caseSensitivity: .auto)
+        controller.togglePresentationMode()
+        XCTAssertEqual(standard.dismissReasons, [.modeHandoff])
+        XCTAssertTrue(floating.isPresented)
+
+        // 外部配置改写触发模式切换同样不得提前归档
+        store.currentMode = .standardWindow
+        controller.modeStoreDidChange()
+        XCTAssertEqual(floating.dismissReasons, [.modeHandoff])
+        XCTAssertTrue(standard.isPresented)
+
+        // 主动快捷键收起与失焦收起应走 .userDismiss
+        controller.toggle()
+        XCTAssertFalse(standard.isPresented)
+        XCTAssertEqual(standard.dismissReasons, [.modeHandoff, .userDismiss])
+
+        controller.toggle()
+        standard.isForeground = false
+        controller.resignActive()
+        XCTAssertFalse(standard.isPresented)
+        XCTAssertEqual(standard.dismissReasons, [.modeHandoff, .userDismiss, .userDismiss])
+
+        // 退出应用前仅通知仍在屏幕上的视窗归档待保存历史
+        controller.toggle()
+        let floatingLogBeforeTerm = floating.log.count
+        controller.prepareForTermination()
+        XCTAssertEqual(standard.log.last, "prepareForTermination")
+        XCTAssertEqual(floating.log.count, floatingLogBeforeTerm)
     }
 }

@@ -406,7 +406,7 @@ extension SearchWindow {
         let request = session.defaultResultsRequest()
         let volumeStatusesSnapshot = engine.volumeStatuses
 
-        session.run(request, prepare: { response, isCurrent -> (items: [FfiSearchResult], tree: ResultDirectoryTree?, hasMore: Bool)? in
+        session.run(request, trackHistory: false, prepare: { response, isCurrent -> (items: [FfiSearchResult], tree: ResultDirectoryTree?, hasMore: Bool)? in
             let sorted: [FfiSearchResult]
             if sort == .relevance {
                 // 默认未检索状态下按修改时间倒序排列（最近活跃优先），时间相同时按文件名自然字母顺序排列
