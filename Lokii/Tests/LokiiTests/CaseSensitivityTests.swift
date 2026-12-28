@@ -94,7 +94,8 @@ final class CaseSensitivityTests: XCTestCase {
         XCTAssertTrue(fbSrc.contains("matchPathButton = MatchPathButton()"))
         XCTAssertTrue(fbSrc.contains("matchPathButtonClicked"))
         XCTAssertTrue(fbSrc.contains("updateMatchPathButtonState"))
-        XCTAssertTrue(btnSrc.contains("func pulse()"))
+        XCTAssertFalse(btnSrc.contains("func pulse()"))
+        XCTAssertTrue(btnSrc.contains("alternateSelectedControlTextColor"))
 
         for key in [
             "search.fuzzy.inactive",

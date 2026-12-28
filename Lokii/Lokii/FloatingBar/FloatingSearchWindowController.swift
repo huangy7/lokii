@@ -681,7 +681,7 @@ final class FloatingSearchWindowController: NSWindowController {
             matchPathButton.heightAnchor.constraint(equalToConstant: 20),
             modeDivider.widthAnchor.constraint(equalToConstant: 1),
             modeDivider.heightAnchor.constraint(equalToConstant: 14),
-            filterButton.widthAnchor.constraint(equalToConstant: 36),
+            filterButton.widthAnchor.constraint(equalToConstant: 32),
             filterButton.heightAnchor.constraint(equalToConstant: 22),
             expandWindowButton.widthAnchor.constraint(equalToConstant: 24),
             expandWindowButton.heightAnchor.constraint(equalToConstant: 22),

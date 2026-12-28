@@ -286,7 +286,7 @@ final class FilterTriggerButton: NSButton {
     private var trackingAreaRef: NSTrackingArea?
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: 38, height: 22)
+        NSSize(width: 32, height: 22)
     }
 
     override init(frame frameRect: NSRect) {
@@ -306,7 +306,7 @@ final class FilterTriggerButton: NSButton {
         contentStack.spacing = 3
 
         iconView.imageScaling = .scaleNone
-        countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        countLabel.font = SonomaStyle.monospacedDigit(11, weight: .medium)
         countLabel.isEditable = false
         countLabel.isSelectable = false
         countLabel.isBezeled = false
@@ -357,7 +357,7 @@ final class FilterTriggerButton: NSButton {
     private func updateContentAppearance() {
         let isActive = activeCount > 0
         let fgColor: NSColor = isActive ? .controlAccentColor : (isHovered ? .labelColor : .secondaryLabelColor)
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11.5, weight: isActive ? .semibold : .medium)
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
         iconView.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: nil)?
             .withSymbolConfiguration(symbolConfig)
         iconView.contentTintColor = fgColor
@@ -373,17 +373,13 @@ final class FilterTriggerButton: NSButton {
 
         // 仅自绘轻量级悬停或激活态圆角微胶囊底衬，图标与计数由原生子视图渲染
         let pillRect = bounds.insetBy(dx: 1, dy: 1)
-        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 6, yRadius: 6)
+        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: SonomaStyle.Radius.control, yRadius: SonomaStyle.Radius.control)
 
         if isActive {
-            let alpha: CGFloat = isPressed ? 0.22 : (isHovered ? 0.17 : 0.12)
-            NSColor.controlAccentColor.withAlphaComponent(alpha).setFill()
+            SonomaStyle.accentSoftFill.setFill()
             pillPath.fill()
-        } else if isPressed {
-            NSColor.labelColor.withAlphaComponent(0.10).setFill()
-            pillPath.fill()
-        } else if isHovered {
-            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        } else if isPressed || isHovered {
+            SonomaStyle.hoverFill.setFill()
             pillPath.fill()
         }
     }

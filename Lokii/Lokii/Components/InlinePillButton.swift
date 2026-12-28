@@ -52,9 +52,6 @@ class InlinePillButton: NSButton {
         didSet {
             guard oldValue != visualState else { return }
             updateTooltipAndAccessibility()
-            if visualState == .autoActive {
-                pulse()
-            }
             updateVisualAppearance()
         }
     }
@@ -63,7 +60,7 @@ class InlinePillButton: NSButton {
     var buttonText: String { "" }
 
     /// 胶囊内文本字型。
-    var labelFont: NSFont { .systemFont(ofSize: 11, weight: .semibold) }
+    var labelFont: NSFont { SonomaStyle.small(.medium) }
 
     /// 禁用态斜杠是否反转方向（供 `/` 字形按钮绘制交叉 `\`）。
     var slashReversed: Bool { false }
@@ -73,7 +70,7 @@ class InlinePillButton: NSButton {
     override var needsPanelToBecomeKey: Bool { false }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: 28, height: 20)
+        NSSize(width: 26, height: 20)
     }
 
     override var isHighlighted: Bool {
@@ -177,34 +174,6 @@ class InlinePillButton: NSButton {
     }
 
     /// 120ms 弹性微动效，提示状态已由本地推导激活。
-    func pulse() {
-        guard let layer = layer else { return }
-        layer.removeAnimation(forKey: "capsulePulse")
-        let anim = CAKeyframeAnimation(keyPath: "transform")
-        let w = bounds.width > 0 ? bounds.width : 28.0
-        let h = bounds.height > 0 ? bounds.height : 20.0
-        let cx = w * (0.5 - layer.anchorPoint.x)
-        let cy = h * (0.5 - layer.anchorPoint.y)
-
-        func makeTransform(scale: CGFloat) -> CATransform3D {
-            var t = CATransform3DMakeTranslation(cx, cy, 0)
-            t = CATransform3DScale(t, scale, scale, 1.0)
-            t = CATransform3DTranslate(t, -cx, -cy, 0)
-            return t
-        }
-
-        anim.values = [
-            NSValue(caTransform3D: makeTransform(scale: 0.90)),
-            NSValue(caTransform3D: makeTransform(scale: 1.08)),
-            NSValue(caTransform3D: makeTransform(scale: 0.98)),
-            NSValue(caTransform3D: makeTransform(scale: 1.0))
-        ]
-        anim.keyTimes = [0.0, 0.4, 0.75, 1.0]
-        anim.duration = 0.12
-        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer.add(anim, forKey: "capsulePulse")
-    }
-
     /// 子类覆写以提供各状态的工具提示与无障碍标签。
     func tooltipText(for state: VisualState) -> String {
         ""
@@ -220,35 +189,22 @@ class InlinePillButton: NSButton {
         let isPressed = isHighlighted
         switch visualState {
         case .inactive, .inactiveSlashed:
-            let bg: NSColor
-            if isPressed {
-                bg = NSColor.labelColor.withAlphaComponent(0.10)
+            let bg: NSColor = (isPressed || isHovered) ? SonomaStyle.hoverFill : .clear
+            let fg: NSColor
+            if visualState == .inactiveSlashed {
+                fg = .tertiaryLabelColor
             } else if isHovered {
-                bg = NSColor.labelColor.withAlphaComponent(0.06)
+                fg = .labelColor
             } else {
-                bg = .clear
+                fg = .secondaryLabelColor
             }
-            let fg: NSColor = (visualState == .inactiveSlashed)
-                ? .tertiaryLabelColor
-                : (isHovered ? .secondaryLabelColor : .tertiaryLabelColor)
             return (bg, fg)
 
         case .autoActive:
-            let bg: NSColor
-            if isPressed {
-                bg = NSColor.controlAccentColor.withAlphaComponent(0.22)
-            } else if isHovered {
-                bg = NSColor.controlAccentColor.withAlphaComponent(0.18)
-            } else {
-                bg = NSColor.controlAccentColor.withAlphaComponent(0.12)
-            }
-            return (bg, .controlAccentColor)
+            return (SonomaStyle.accentSoftFill, .controlAccentColor)
 
         case .locked:
-            let bg = isPressed
-                ? NSColor.controlAccentColor.withAlphaComponent(0.85)
-                : NSColor.controlAccentColor
-            return (bg, .white)
+            return (.controlAccentColor, .alternateSelectedControlTextColor)
         }
     }
 
@@ -265,7 +221,7 @@ class InlinePillButton: NSButton {
         let (bgColor, _) = resolvedColors()
         if bgColor != .clear {
             let pillRect = bounds.insetBy(dx: 1, dy: 1)
-            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 4.5, yRadius: 4.5)
+            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: SonomaStyle.Radius.control, yRadius: SonomaStyle.Radius.control)
             bgColor.setFill()
             pillPath.fill()
         }

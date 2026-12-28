@@ -800,7 +800,7 @@ final class SearchWindow: NSWindowController {
 
             filterButton.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor, constant: -4),
             filterButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            filterButton.widthAnchor.constraint(equalToConstant: 38),
+            filterButton.widthAnchor.constraint(equalToConstant: 32),
             filterButton.heightAnchor.constraint(equalToConstant: 22),
         ])
 

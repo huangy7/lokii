@@ -45,4 +45,23 @@ final class SonomaConvergenceTests: XCTestCase {
         let backing = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift")
         XCTAssertFalse(backing.contains("FloatingBarSpecularRimView"))
     }
+
+    func testInlinePillAndFilterTriggerUseSonomaPaletteWithoutPulse() throws {
+        let pill = InlinePillButton()
+        XCTAssertEqual(pill.intrinsicContentSize, NSSize(width: 26, height: 20))
+        XCTAssertFalse(pill.acceptsFirstResponder)
+
+        let trigger = FilterTriggerButton()
+        XCTAssertEqual(trigger.intrinsicContentSize, NSSize(width: 32, height: 22))
+
+        let src = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
+        XCTAssertFalse(src.contains("func pulse()"))
+        XCTAssertFalse(src.contains(".white"))
+        XCTAssertTrue(src.contains("alternateSelectedControlTextColor"))
+        XCTAssertTrue(src.contains("SonomaStyle.Radius.control"))
+
+        let toolbarSrc = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift")
+        XCTAssertFalse(toolbarSrc.contains("xRadius: 6"))
+        XCTAssertTrue(toolbarSrc.contains("SonomaStyle.Radius.control"))
+    }
 }

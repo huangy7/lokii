@@ -4,7 +4,7 @@ import AppKit
 /// 三态视觉：幽灵浅灰（未开启）/ 柔和微光（查询显式含 `/` 或 `in:`）/ 强调色实心（锁定开启匹配完整路径）。
 final class MatchPathButton: InlinePillButton {
     override var buttonText: String { "/" }
-    override var labelFont: NSFont { .monospacedSystemFont(ofSize: 11, weight: .semibold) }
+    override var labelFont: NSFont { .monospacedSystemFont(ofSize: 11, weight: .medium) }
     override var slashReversed: Bool { true }
 
     override func tooltipText(for state: VisualState) -> String {
