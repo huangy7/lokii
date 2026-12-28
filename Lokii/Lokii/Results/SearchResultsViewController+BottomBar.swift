@@ -128,7 +128,7 @@ extension SearchResultsViewController {
         pathBar.pathStyle = .standard
         pathBar.isEditable = false
         pathBar.actionDelegate = self
-        pathBar.font = .systemFont(ofSize: 12)
+        pathBar.font = SonomaStyle.small()
         pathBar.backgroundColor = .clear
         pathBar.focusRingType = .none
         pathBar.refusesFirstResponder = true
@@ -143,8 +143,6 @@ extension SearchResultsViewController {
         fdaHintButton.isBordered = false
         fdaHintButton.bezelStyle = .inline
         fdaHintButton.setButtonType(.momentaryPushIn)
-        fdaHintButton.focusRingType = .none
-        fdaHintButton.refusesFirstResponder = true
         fdaHintButton.target = self
         fdaHintButton.action = #selector(fdaHintButtonClicked)
         fdaHintButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -154,7 +152,7 @@ extension SearchResultsViewController {
         bottomBar.addSubview(fdaHintButton)
 
         multiSelectionSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
-        multiSelectionSummaryLabel.font = .systemFont(ofSize: 12)
+        multiSelectionSummaryLabel.font = SonomaStyle.small()
         multiSelectionSummaryLabel.textColor = .secondaryLabelColor
         multiSelectionSummaryLabel.lineBreakMode = .byTruncatingTail
         multiSelectionSummaryLabel.maximumNumberOfLines = 1
@@ -166,7 +164,7 @@ extension SearchResultsViewController {
         bottomBar.addSubview(inlineProgressIndicator)
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.font = SonomaStyle.small()
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .right
         statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -190,9 +188,8 @@ extension SearchResultsViewController {
         rebuildButton.wantsLayer = true
         rebuildButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Rebuild Index")
         rebuildButton.bezelStyle = .toolbar
-        rebuildButton.isBordered = false
+        rebuildButton.isBordered = true
         rebuildButton.toolTip = L("search.rebuildIndex.tooltip")
-        rebuildButton.contentTintColor = .secondaryLabelColor
         rebuildButton.target = self
         rebuildButton.action = #selector(rebuildButtonClicked)
         rebuildButton.isEnabled = false
@@ -236,7 +233,7 @@ extension SearchResultsViewController {
 
             loadMoreLeading,
             loadMoreWidth,
-            loadMoreButton.heightAnchor.constraint(equalToConstant: 19),
+            loadMoreButton.heightAnchor.constraint(equalToConstant: 22),
             loadMoreButton.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
             loadMoreTrailing,
 
@@ -481,12 +478,14 @@ extension SearchResultsViewController {
 
         let formattedCap = NumberFormatter.localizedString(from: NSNumber(value: loadMoreCap), number: .decimal)
         let title: String
-        let style: LoadMorePillButton.VisualStyle
+        let isAction: Bool
+        let isLoading: Bool
         let tip: String?
 
         if loadMoreIsLoading {
             title = L("search.loadMore.title")
-            style = .loading
+            isAction = false
+            isLoading = true
             tip = loadMoreNextStepDelta.flatMap { delta -> String? in
                 guard delta > 0 else { return nil }
                 let formattedDelta = NumberFormatter.localizedString(from: NSNumber(value: delta), number: .decimal)
@@ -494,23 +493,30 @@ extension SearchResultsViewController {
             }
         } else if let delta = loadMoreNextStepDelta, delta > 0 {
             title = L("search.loadMore.title")
-            style = .action
+            isAction = true
+            isLoading = false
             let formattedDelta = NumberFormatter.localizedString(from: NSNumber(value: delta), number: .decimal)
             tip = String(format: L("search.loadMore.tooltip"), formattedDelta, formattedCap)
         } else {
             title = L("search.loadMore.capReached")
-            style = .capReached
+            isAction = false
+            isLoading = false
             tip = String(format: L("search.loadMore.capReached.tooltip"), formattedCap)
         }
 
-        if let pill = loadMoreButton as? LoadMorePillButton {
-            pill.applyContent(title: title, style: style, toolTip: tip)
-        } else {
-            loadMoreButton.title = title
-            loadMoreButton.toolTip = tip
-            loadMoreButton.isEnabled = (style == .action)
-            loadMoreButton.alphaValue = style == .loading ? 0.65 : 1.0
-        }
+        let buttonColor: NSColor = isAction || isLoading ? .controlAccentColor : .secondaryLabelColor
+        loadMoreButton.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: SonomaStyle.small(.medium),
+                .foregroundColor: buttonColor,
+            ]
+        )
+        loadMoreButton.title = title
+        loadMoreButton.toolTip = tip
+        loadMoreButton.setAccessibilityLabel(title)
+        loadMoreButton.isEnabled = isAction
+        loadMoreButton.alphaValue = isLoading ? 0.65 : 1.0
         loadMoreButton.isHidden = false
         loadMoreLeadingConstraint?.constant = 6
         loadMoreWidthConstraint?.constant = ceil(loadMoreButton.fittingSize.width)
@@ -683,7 +689,7 @@ extension SearchResultsViewController {
     }
 
     func updateFDAButtonContent() {
-        let font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        let font = SonomaStyle.small()
         let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
             .applying(.init(paletteColors: [.systemOrange]))
         let image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
@@ -738,4 +744,86 @@ extension SearchResultsViewController {
         rebuildButton.contentTintColor = .secondaryLabelColor
     }
 
+}
+
+/// 底栏状态反馈按钮：标准小号圆角按钮承载后台扫描提示与原生进度指示器。
+final class StatusFeedbackCapsuleView: NSButton {
+    let label = NSTextField(labelWithString: "")
+    private let spinner = NSProgressIndicator()
+    var onClick: (() -> Void)?
+    var isInteractive: Bool = true {
+        didSet { isEnabled = isInteractive }
+    }
+    private(set) var isSpinning = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupView()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let labelWidth = ceil(label.intrinsicContentSize.width)
+        return NSSize(width: labelWidth + 8 + 4 + 12 + 6, height: 22)
+    }
+
+    private func setupView() {
+        translatesAutoresizingMaskIntoConstraints = false
+        isBordered = true
+        bezelStyle = .rounded
+        controlSize = .small
+        setButtonType(.momentaryPushIn)
+        refusesFirstResponder = true
+        title = ""
+        target = self
+        action = #selector(clicked)
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = SonomaStyle.small(.medium)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .right
+        label.isEditable = false
+        label.isBezeled = false
+        label.drawsBackground = false
+        addSubview(label)
+
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.isDisplayedWhenStopped = false
+        addSubview(spinner)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            spinner.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 4),
+            spinner.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            spinner.centerYAnchor.constraint(equalTo: centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 12),
+            spinner.heightAnchor.constraint(equalToConstant: 12),
+        ])
+    }
+
+    @objc private func clicked() {
+        guard isInteractive else { return }
+        onClick?()
+    }
+
+    func startSpin() {
+        spinner.startAnimation(nil)
+        isSpinning = true
+    }
+
+    func stopSpin() {
+        spinner.stopAnimation(nil)
+        isSpinning = false
+    }
+
+    func pulse() {
+        // Sonoma：移除弹簧缩放装饰动效，状态由原生进度指示器与按钮状态表达。
+    }
 }

@@ -157,7 +157,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: dateText(for: TimeInterval(result.modified)),
                 font: fontCache.regular,
-                color: offline ? NSColor.labelColor.withAlphaComponent(0.55) : .labelColor,
+                color: offline ? .disabledControlTextColor : .labelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -167,7 +167,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: createdStr,
                 font: fontCache.monospacedDigit,
-                color: offline ? NSColor.labelColor.withAlphaComponent(0.55) : .labelColor,
+                color: offline ? .disabledControlTextColor : .labelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -177,7 +177,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: extStr,
                 font: fontCache.regular,
-                color: offline ? NSColor.secondaryLabelColor.withAlphaComponent(0.55) : .secondaryLabelColor,
+                color: offline ? .tertiaryLabelColor : .secondaryLabelColor,
                 alignment: .left,
                 identifier: colID,
                 in: tableView
@@ -187,7 +187,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: str,
                 font: fontCache.monospacedDigit,
-                color: offline ? NSColor.secondaryLabelColor.withAlphaComponent(0.55) : .secondaryLabelColor,
+                color: offline ? .tertiaryLabelColor : .secondaryLabelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView

@@ -67,7 +67,14 @@ final class SearchResultsViewController: NSViewController {
     let pathBar = BreadcrumbPathControl()
     let multiSelectionSummaryLabel = NSTextField(labelWithString: "")
     let statusLabel = NSTextField(labelWithString: "")
-    let loadMoreButton: NSButton = LoadMorePillButton()
+    let loadMoreButton: NSButton = {
+        let button = NSButton()
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.setButtonType(.momentaryPushIn)
+        button.font = SonomaStyle.small(.medium)
+        return button
+    }()
     var loadMoreLeadingConstraint: NSLayoutConstraint?
     var loadMoreTrailingConstraint: NSLayoutConstraint?
     var loadMoreWidthConstraint: NSLayoutConstraint?
@@ -438,7 +445,8 @@ final class SearchResultsViewController: NSViewController {
 
     static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy/M/d, HH:mm"
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
         return formatter
     }()
 

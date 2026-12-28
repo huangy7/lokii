@@ -3,13 +3,6 @@ import AppKit
 /// 点击时不抢占搜索输入框焦点的辅助条按钮，确保用户调整范围或加载更多后仍可连续键入。
 final class NonActivatingBarButton: NSButton {
     override var acceptsFirstResponder: Bool { false }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if isEnabled {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
 }
 
 /// 范围条内可点击层级片段按钮，直接携带点击目标以区分位置根与已聚焦子树根。
@@ -26,108 +19,47 @@ private final class ScopeSegmentButton: NSButton {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var acceptsFirstResponder: Bool { false }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if isEnabled {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-}
-
-/// 底栏内联「加载更多」胶囊按钮：在 28 pt 底栏内以紧凑胶囊呈现增量探测状态与上限提示。
-final class LoadMorePillButton: NSButton {
-    enum VisualStyle: Equatable {
-        case action
-        case loading
-        case capReached
+    override var focusRingType: NSFocusRingType {
+        get { .exterior }
+        set {}
     }
 
-    var visualStyle: VisualStyle = .action {
-        didSet {
-            if oldValue != visualStyle {
-                needsDisplay = true
-                window?.invalidateCursorRects(for: self)
-            }
-        }
+    private var isHovered = false {
+        didSet { needsDisplay = true }
     }
+    private var trackingAreaRef: NSTrackingArea?
 
-    override var acceptsFirstResponder: Bool { false }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        isBordered = false
-        focusRingType = .none
-        refusesFirstResponder = true
-        setButtonType(.momentaryChange)
-        font = .systemFont(ofSize: 11, weight: .medium)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        guard let layer else { return }
-        layer.cornerRadius = 9.5
-        layer.borderWidth = 1.0
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            switch visualStyle {
-            case .action, .loading:
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.36).cgColor
-            case .capReached:
-                layer.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
-                layer.borderColor = NSColor.separatorColor.withAlphaComponent(0.50).cgColor
-            }
-        }
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if isEnabled && visualStyle == .action {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-
-    override var fittingSize: NSSize {
-        let measuredTitle = (attributedTitle.length > 0 ? attributedTitle.size().width : (title as NSString).size(withAttributes: [.font: font ?? .systemFont(ofSize: 11, weight: .medium)]).width)
-        return NSSize(width: ceil(measuredTitle) + 16, height: 19)
-    }
-
-    func applyContent(title: String, style: VisualStyle, toolTip: String?) {
-        self.visualStyle = style
-        self.title = title
-        self.toolTip = toolTip
-        self.setAccessibilityLabel(title)
-        let color: NSColor
-        switch style {
-        case .action:
-            color = .controlAccentColor
-            isEnabled = true
-            alphaValue = 1.0
-        case .loading:
-            color = .controlAccentColor
-            isEnabled = false
-            alphaValue = 0.65
-        case .capReached:
-            color = .secondaryLabelColor
-            isEnabled = false
-            alphaValue = 0.90
-        }
-        attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [
-                .font: font ?? .systemFont(ofSize: 11, weight: .medium),
-                .foregroundColor: color,
-            ]
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
         )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isHovered || isHighlighted {
+            let rect = bounds.insetBy(dx: 2, dy: 2)
+            let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
+            SonomaStyle.hoverFill.setFill()
+            path.fill()
+        }
+        super.draw(dirtyRect)
     }
 }
 
@@ -161,9 +93,9 @@ final class SearchScopeBarView: NSView {
     let breadcrumbStack = NSStackView()
     let offlineBadgeContainer = NSView()
     let offlineBadgeLabel = NSTextField(labelWithString: "")
-    let expandSubtreeButton: NSButton = NonActivatingBarButton()
-    let convertToQueryButton: NSButton = NonActivatingBarButton()
-    let clearButton: NSButton = NonActivatingBarButton()
+    let expandSubtreeButton = NSButton()
+    let convertToQueryButton = NSButton()
+    let clearButton = NSButton()
     private let separator = NSBox()
 
     private(set) var segmentButtons: [(target: ClickTarget, button: NSButton)] = []
@@ -183,11 +115,7 @@ final class SearchScopeBarView: NSView {
 
     override func updateLayer() {
         super.updateLayer()
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-            offlineBadgeContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.065).cgColor
-            offlineBadgeContainer.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-        }
+        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
     }
 
     func update(scope: SearchScope, isOffline: Bool, canExpandSubtree: Bool) {
@@ -212,7 +140,7 @@ final class SearchScopeBarView: NSView {
         contentStack.spacing = 6
         addSubview(contentStack)
 
-        prefixLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        prefixLabel.font = SonomaStyle.small()
         prefixLabel.textColor = .secondaryLabelColor
         prefixLabel.setContentHuggingPriority(.required, for: .horizontal)
         prefixLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -228,21 +156,29 @@ final class SearchScopeBarView: NSView {
         breadcrumbStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
         breadcrumbStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        offlineBadgeContainer.wantsLayer = true
-        offlineBadgeContainer.layer?.cornerRadius = 4
-        offlineBadgeContainer.layer?.borderWidth = 0.5
         offlineBadgeContainer.setContentHuggingPriority(.required, for: .horizontal)
         offlineBadgeContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        let offlineBadgeIconView = NSImageView()
+        offlineBadgeIconView.translatesAutoresizingMaskIntoConstraints = false
+        offlineBadgeIconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
+        offlineBadgeIconView.contentTintColor = .secondaryLabelColor
+        offlineBadgeIconView.setAccessibilityElement(false)
+        offlineBadgeContainer.addSubview(offlineBadgeIconView)
+
         offlineBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        offlineBadgeLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        offlineBadgeLabel.font = SonomaStyle.small()
         offlineBadgeLabel.textColor = .secondaryLabelColor
         offlineBadgeContainer.addSubview(offlineBadgeLabel)
         NSLayoutConstraint.activate([
-            offlineBadgeLabel.leadingAnchor.constraint(equalTo: offlineBadgeContainer.leadingAnchor, constant: 5),
-            offlineBadgeLabel.trailingAnchor.constraint(equalTo: offlineBadgeContainer.trailingAnchor, constant: -5),
-            offlineBadgeLabel.topAnchor.constraint(equalTo: offlineBadgeContainer.topAnchor, constant: 1.5),
-            offlineBadgeLabel.bottomAnchor.constraint(equalTo: offlineBadgeContainer.bottomAnchor, constant: -1.5),
+            offlineBadgeIconView.leadingAnchor.constraint(equalTo: offlineBadgeContainer.leadingAnchor),
+            offlineBadgeIconView.centerYAnchor.constraint(equalTo: offlineBadgeContainer.centerYAnchor),
+            offlineBadgeIconView.widthAnchor.constraint(equalToConstant: 12),
+            offlineBadgeIconView.heightAnchor.constraint(equalToConstant: 12),
+            offlineBadgeLabel.leadingAnchor.constraint(equalTo: offlineBadgeIconView.trailingAnchor, constant: 3),
+            offlineBadgeLabel.trailingAnchor.constraint(equalTo: offlineBadgeContainer.trailingAnchor),
+            offlineBadgeLabel.centerYAnchor.constraint(equalTo: offlineBadgeContainer.centerYAnchor),
         ])
 
         let spacer = NSView()
@@ -253,8 +189,6 @@ final class SearchScopeBarView: NSView {
         configureActionButton(convertToQueryButton, tint: .secondaryLabelColor, action: #selector(convertToQueryClicked))
 
         clearButton.isBordered = false
-        clearButton.refusesFirstResponder = true
-        clearButton.focusRingType = .none
         clearButton.imagePosition = .imageOnly
         clearButton.contentTintColor = .secondaryLabelColor
         clearButton.target = self
@@ -301,9 +235,7 @@ final class SearchScopeBarView: NSView {
 
     private func configureActionButton(_ button: NSButton, tint: NSColor, action: Selector) {
         button.isBordered = false
-        button.refusesFirstResponder = true
-        button.focusRingType = .none
-        button.font = .systemFont(ofSize: 11.5, weight: .medium)
+        button.font = SonomaStyle.small(.medium)
         button.contentTintColor = tint
         button.target = self
         button.action = action
@@ -334,7 +266,7 @@ final class SearchScopeBarView: NSView {
 
         let clearTitle = L("search.scopeBar.clear")
         clearButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: clearTitle)?
-            .withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
         clearButton.toolTip = clearTitle
         clearButton.setAccessibilityLabel(clearTitle)
 
@@ -373,7 +305,7 @@ final class SearchScopeBarView: NSView {
         if let dir = dirNormalized, hasDeeperDirAfterFocus {
             appendChevron()
             let label = NSTextField(labelWithString: SearchScope.displayName(forPath: dir))
-            label.font = .systemFont(ofSize: 11.5, weight: .medium)
+            label.font = SonomaStyle.small(.medium)
             label.textColor = .labelColor
             label.lineBreakMode = .byTruncatingMiddle
             label.maximumNumberOfLines = 1
@@ -391,10 +323,8 @@ final class SearchScopeBarView: NSView {
     private func appendSegmentButton(title: String, target: ClickTarget, isLeaf: Bool, toolTip: String) {
         let button = ScopeSegmentButton(target: target)
         button.isBordered = false
-        button.refusesFirstResponder = true
-        button.focusRingType = .none
         button.lineBreakMode = .byTruncatingMiddle
-        let font = NSFont.systemFont(ofSize: 11.5, weight: isLeaf ? .medium : .regular)
+        let font = SonomaStyle.small(isLeaf ? .medium : .regular)
         button.font = font
         button.title = title
         button.attributedTitle = NSAttributedString(
@@ -416,7 +346,7 @@ final class SearchScopeBarView: NSView {
     private func appendChevron() {
         let chevron = NSImageView()
         chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 8.5, weight: .semibold))
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
         chevron.contentTintColor = .tertiaryLabelColor
         chevron.setContentHuggingPriority(.required, for: .horizontal)
         chevron.setContentCompressionResistancePriority(.required, for: .horizontal)

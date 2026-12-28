@@ -143,4 +143,22 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(sidebarSrc.contains("textColor = .white"))
         XCTAssertTrue(sidebarSrc.contains("rowSizeStyle = .default"))
     }
+
+    func testResultTableUsesNativeZebraAndSemanticSelection() throws {
+        let tableSrc = try TestFixture.readRepoFile("Lokii/Lokii/Results/SearchResultsTableViews.swift")
+        XCTAssertFalse(tableSrc.contains("override func drawBackground(inClipRect"))
+        XCTAssertFalse(tableSrc.contains("textColor = .white"))
+        XCTAssertFalse(tableSrc.contains("bestMatch(from: [.darkAqua, .aqua])"))
+        XCTAssertTrue(tableSrc.contains("SonomaStyle.selectionTextColor"))
+        XCTAssertTrue(tableSrc.contains("SonomaStyle.secondarySelectionTextColor"))
+
+        let bottomSrc = try TestFixture.readRepoFile("Lokii/Lokii/Results/SearchResultsViewController+BottomBar.swift")
+        XCTAssertFalse(bottomSrc.contains("LoadMorePillButton"))
+        XCTAssertFalse(bottomSrc.contains("StatusFeedbackCapsuleView()"))
+        XCTAssertTrue(bottomSrc.contains("SonomaStyle.small()"))
+
+        let scopeSrc = try TestFixture.readRepoFile("Lokii/Lokii/Results/SearchScopeBarView.swift")
+        XCTAssertFalse(scopeSrc.contains("pointingHand"))
+        XCTAssertFalse(scopeSrc.contains("class LoadMorePillButton"))
+    }
 }

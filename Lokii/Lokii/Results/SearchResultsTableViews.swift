@@ -5,56 +5,6 @@ import Quartz
 
 /// 原生 AppKit 高信息密度虚拟列表，封装右键智能选区联动与前台即时响应机制。
 final class SearchTableView: NSTableView {
-    // 仅在真实数据行有效区域内绘制交替斑马纹，末尾空白区域填充统一纯色背景
-    override func drawBackground(inClipRect clipRect: NSRect) {
-        guard usesAlternatingRowBackgroundColors else {
-            super.drawBackground(inClipRect: clipRect)
-            return
-        }
-
-        let totalRows = numberOfRows
-        guard totalRows > 0 else {
-            backgroundColor.setFill()
-            clipRect.fill()
-            return
-        }
-
-        let lastRowRect = rect(ofRow: totalRows - 1)
-        let contentBottom = lastRowRect.maxY
-
-        let contentRect = clipRect.intersection(NSRect(
-            x: bounds.minX,
-            y: bounds.minY,
-            width: bounds.width,
-            height: contentBottom
-        ))
-        if !contentRect.isEmpty {
-            super.drawBackground(inClipRect: contentRect)
-        }
-
-        if clipRect.minY < bounds.minY {
-            let topOverhang = NSRect(
-                x: clipRect.minX,
-                y: clipRect.minY,
-                width: clipRect.width,
-                height: bounds.minY - clipRect.minY
-            )
-            backgroundColor.setFill()
-            topOverhang.fill()
-        }
-
-        if clipRect.maxY > contentBottom {
-            let bottomOverhang = NSRect(
-                x: clipRect.minX,
-                y: max(clipRect.minY, contentBottom),
-                width: clipRect.width,
-                height: clipRect.maxY - max(clipRect.minY, contentBottom)
-            )
-            backgroundColor.setFill()
-            bottomOverhang.fill()
-        }
-    }
-
     /// 列表焦点位于首行（或无选区）时继续向上移动的接力回调
     var onMoveUpAtTop: (() -> Void)?
 
@@ -455,6 +405,9 @@ class SearchHighlightCellView: NSTableCellView {
 // MARK: - Search Name Table Cell View
 
 final class SearchNameTableCellView: SearchHighlightCellView {
+    private var isOfflineItem = false
+
+    override var baseColor: NSColor { isOfflineItem ? .secondaryLabelColor : .labelColor }
     /// 选中态下普通字符用微透明白保持层级，命中字符用纯白加粗突出。
     override var selectedAlpha: CGFloat { 0.82 }
 
@@ -497,6 +450,7 @@ final class SearchNameTableCellView: SearchHighlightCellView {
             displayName: displayName,
             displayMatchPositions: displayMatchPositions
         )
+        isOfflineItem = isOffline
         setDisplay(title)
         let tip = SearchResultTitleFormatter.toolTip(
             diskName: name,
@@ -504,9 +458,8 @@ final class SearchNameTableCellView: SearchHighlightCellView {
         )
         toolTip = tip
         textField?.toolTip = tip
-        let alpha: CGFloat = isOffline ? 0.55 : 1.0
-        imageView?.alphaValue = alpha
-        textField?.alphaValue = alpha
+        imageView?.alphaValue = isOffline ? 0.55 : 1.0
+        textField?.alphaValue = 1.0
     }
 }
 
@@ -514,7 +467,9 @@ final class SearchNameTableCellView: SearchHighlightCellView {
 
 /// 路径列单元格：父目录高亮 + 家目录缩写重映射。
 final class SearchPathTableCellView: SearchHighlightCellView {
-    override var baseColor: NSColor { .secondaryLabelColor }
+    private var isOfflineItem = false
+
+    override var baseColor: NSColor { isOfflineItem ? .tertiaryLabelColor : .secondaryLabelColor }
     override var selectedAlpha: CGFloat { 0.75 }
 
     private static let middleTruncateStyle: NSParagraphStyle = {
@@ -531,8 +486,9 @@ final class SearchPathTableCellView: SearchHighlightCellView {
         let parent = (fullPath as NSString).deletingLastPathComponent
         guard !parent.isEmpty else {
             let fallback = isOffline ? L("search.result.offline") : ""
+            isOfflineItem = isOffline
             setDisplay(fallback, ranges: [])
-            textField?.alphaValue = isOffline ? 0.55 : 1.0
+            textField?.alphaValue = 1.0
             toolTip = fallback.isEmpty ? nil : fullPath
             textField?.toolTip = fallback.isEmpty ? nil : fullPath
             return
@@ -542,9 +498,10 @@ final class SearchPathTableCellView: SearchHighlightCellView {
         let display = isOffline
             ? "\(abbreviated.display) · \(L("search.result.offline"))"
             : abbreviated.display
+        isOfflineItem = isOffline
         setDisplay(display,
                    ranges: parentMatchPositions.compactMap { abbreviated.displayRange(for: $0) })
-        textField?.alphaValue = isOffline ? 0.55 : 1.0
+        textField?.alphaValue = 1.0
         toolTip = fullPath
         textField?.toolTip = fullPath
     }

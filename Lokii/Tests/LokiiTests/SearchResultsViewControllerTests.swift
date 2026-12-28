@@ -725,7 +725,8 @@ final class SearchResultsViewControllerTests: XCTestCase {
         let offlineNameCell = controller.tableView(controller.tableView, viewFor: testNameCol, row: 0) as? SearchNameTableCellView
         let offlinePathCell = controller.tableView(controller.tableView, viewFor: testPathCol, row: 0) as? SearchPathTableCellView
         XCTAssertFalse(workspaceIconCalls.contains(offlineItem.path))
-        XCTAssertLessThan(offlineNameCell?.textField?.alphaValue ?? 1.0, 0.9)
+        XCTAssertEqual(offlineNameCell?.textField?.alphaValue, 1.0)
+        XCTAssertNotEqual(offlineNameCell?.textField?.textColor, .labelColor)
         XCTAssertTrue(offlinePathCell?.textField?.stringValue.contains(L("search.result.offline")) == true)
 
         let onlineNameCell = controller.tableView(controller.tableView, viewFor: testNameCol, row: 1) as? SearchNameTableCellView
