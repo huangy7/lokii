@@ -1037,6 +1037,41 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exclude_localized_app_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = create_mock_app(tmp.path(), "WeChat.app", "微信", Some("WeChat"));
+        let store = IndexStore::new();
+        store.replace(vec![dir_entry("WeChat.app", &app, true)]);
+        store.warm_localized_aliases();
+        for q in ["微信", "WeChat"] {
+            assert_eq!(search_store(&store, &SearchRequest::new(q, 20)).results.len(), 1);
+        }
+        for q in ["WeChat !WeChat", "微信 !WeChat", "微信 !微信", "WeChat !微信", "微信 !微"] {
+            let res = search_store(&store, &SearchRequest::new(q, 20));
+            assert!(res.results.is_empty(), "query={q}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exclude_alias_only_for_the_matching_bundle_and_clause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = create_mock_app(&tmp.path().join("A"), "Demo.app", "笔记", None);
+        let second = create_mock_app(&tmp.path().join("B"), "Demo.app", "日历", None);
+        let store = IndexStore::new();
+        store.replace(vec![
+            dir_entry("Demo.app", &first, true),
+            dir_entry("Demo.app", &second, true),
+        ]);
+        let res = search_store(&store, &SearchRequest::new("Demo !筆記", 20));
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].entry.path, second);
+        let union = search_store(&store, &SearchRequest::new("Demo !笔记 | 笔记", 20));
+        assert_eq!(union.results.len(), 2);
+    }
+
     #[test]
     fn localized_app_aliases_cover_pinyin_disjunction_wildcard_regex_fuzzy_and_scopes() {
         let tmp = tempfile::tempdir().unwrap();
