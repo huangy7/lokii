@@ -177,4 +177,18 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(bannerSrc.contains("bezelColor = .controlAccentColor"))
         XCTAssertTrue(bannerSrc.contains("SonomaStyle.body()"))
     }
+
+    func testPreferencesUseNativeControls() throws {
+        let pwc = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/PreferencesWindowController.swift")
+        XCTAssertTrue(pwc.contains("toolbarStyle = .preference"))
+
+        let general = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/PreferencesGeneralPane.swift")
+        XCTAssertFalse(general.contains("SettingsSegmentedControl"))
+        XCTAssertFalse(general.contains("SettingsNumberStepper"))
+        XCTAssertTrue(general.contains("pickerStyle(.segmented)"))
+
+        let components = try TestFixture.readRepoFile("Lokii/Lokii/Components/SettingsComponents.swift")
+        XCTAssertFalse(components.contains("struct SettingsSegmentedControl"))
+        XCTAssertFalse(components.contains("struct SettingsNumberStepper"))
+    }
 }

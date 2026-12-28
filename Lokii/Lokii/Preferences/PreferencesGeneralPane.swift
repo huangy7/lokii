@@ -51,13 +51,13 @@ struct PreferencesGeneralPane: View {
                             : L("prefs.windowMode.description.standard")
                     )
                     Spacer(minLength: 12)
-                    SettingsSegmentedControl(
-                        options: [
-                            .init(value: WindowPresentationMode.standardWindow, title: L("prefs.windowMode.standard")),
-                            .init(value: WindowPresentationMode.floatingBar, title: L("prefs.windowMode.floatingBar")),
-                        ],
-                        selection: $viewModel.windowPresentationMode
-                    )
+                    Picker("", selection: $viewModel.windowPresentationMode) {
+                        Text(L("prefs.windowMode.standard")).tag(WindowPresentationMode.standardWindow)
+                        Text(L("prefs.windowMode.floatingBar")).tag(WindowPresentationMode.floatingBar)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
                 }
                 .padding(.vertical, 2)
                 HStack(alignment: .center, spacing: 14) {
@@ -156,12 +156,18 @@ struct PreferencesGeneralPane: View {
                         description: L("prefs.maxResults.description")
                     )
                     Spacer(minLength: 12)
-                    SettingsNumberStepper(
-                        value: $viewModel.maxResults,
-                        range: 50...5000,
-                        step: 50,
-                        width: 100
-                    )
+                    HStack(spacing: 4) {
+                        TextField("", value: Binding(
+                            get: { viewModel.maxResults },
+                            set: { viewModel.maxResults = min(max($0, 50), 5000) }
+                        ), format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 64)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityLabel(L("prefs.maxResults"))
+                        Stepper("", value: $viewModel.maxResults, in: 50...5000, step: 50)
+                            .labelsHidden()
+                    }
                 }
                 .padding(.vertical, 2)
 
@@ -184,14 +190,14 @@ struct PreferencesGeneralPane: View {
                         description: L("prefs.appearance.description")
                     )
                     Spacer(minLength: 12)
-                    SettingsSegmentedControl(
-                        options: [
-                            .init(value: AppTheme.system, title: L("prefs.appearance.system")),
-                            .init(value: AppTheme.light, title: L("prefs.appearance.light")),
-                            .init(value: AppTheme.dark, title: L("prefs.appearance.dark")),
-                        ],
-                        selection: $viewModel.theme
-                    )
+                    Picker("", selection: $viewModel.theme) {
+                        Text(L("prefs.appearance.system")).tag(AppTheme.system)
+                        Text(L("prefs.appearance.light")).tag(AppTheme.light)
+                        Text(L("prefs.appearance.dark")).tag(AppTheme.dark)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
                 }
                 .padding(.vertical, 2)
 
@@ -201,13 +207,13 @@ struct PreferencesGeneralPane: View {
                         description: L("prefs.language.description")
                     )
                     Spacer(minLength: 12)
-                    SettingsSegmentedControl(
-                        options: [
-                            .init(value: "zh-Hans", title: L("prefs.language.zh-Hans")),
-                            .init(value: "en", title: L("prefs.language.en")),
-                        ],
-                        selection: $viewModel.language
-                    )
+                    Picker("", selection: $viewModel.language) {
+                        Text(L("prefs.language.zh-Hans")).tag("zh-Hans")
+                        Text(L("prefs.language.en")).tag("en")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
                 }
                 .padding(.vertical, 2)
             }
@@ -295,44 +301,25 @@ struct CliSettingRow: View {
     private var statusBadge: some View {
         switch viewModel.cliState {
         case .notInstalled:
-            Text(L("prefs.cli.status.notInstalled"))
-                .font(.system(size: 10, weight: .medium))
+            Label(L("prefs.cli.status.notInstalled"), systemImage: "circle")
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Color.primary.opacity(0.06))
-                .clipShape(Capsule())
-
         case .installing:
             HStack(spacing: 4) {
                 ProgressView()
                     .controlSize(.mini)
                 Text(L("prefs.cli.status.installing"))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Color.accentColor.opacity(0.10))
-            .clipShape(Capsule())
-
         case .installed:
-            Text(L("prefs.cli.status.installed"))
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Color.green)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Color.green.opacity(0.12))
-                .clipShape(Capsule())
-
+            Label(L("prefs.cli.status.installed"), systemImage: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
         case .failed:
-            Text(L("prefs.cli.status.failed"))
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(Color.red)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Color.red.opacity(0.10))
-                .clipShape(Capsule())
+            Label(L("prefs.cli.status.failed"), systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -382,18 +369,18 @@ struct CliErrorDetailSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label(L("prefs.cli.error.detailTitle"), systemImage: "terminal.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.headline)
                 Spacer()
                 Button(action: { isPresented = false }) {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                         .font(.system(size: 14))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
             }
 
             Text(message)
-                .font(.system(size: 12))
+                .font(.callout)
                 .foregroundStyle(.secondary)
 
             ScrollView {
@@ -401,7 +388,7 @@ struct CliErrorDetailSheet: View {
                     .font(.system(size: 11, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(Color(nsColor: .textBackgroundColor).opacity(0.6))
+                    .background(Color(nsColor: .textBackgroundColor))
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
             .frame(maxHeight: 180)

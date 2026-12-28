@@ -9,14 +9,12 @@ struct PreferencesPrivacyPane: View {
         Form {
             Section(L("prefs.privacy.fullDiskAccess")) {
                 LabeledContent {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(viewModel.hasFullDiskAccess ? Color.green : Color.orange)
-                            .frame(width: 8, height: 8)
-                        Text(viewModel.hasFullDiskAccess ? L("prefs.privacy.badge.granted") : L("prefs.privacy.badge.missing"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(viewModel.hasFullDiskAccess ? .green : .orange)
-                    }
+                    Label(
+                        viewModel.hasFullDiskAccess ? L("prefs.privacy.badge.granted") : L("prefs.privacy.badge.missing"),
+                        systemImage: viewModel.hasFullDiskAccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
                 } label: {
                     SettingsRowLabel(
                         viewModel.hasFullDiskAccess ? L("prefs.privacy.status.granted") : L("prefs.privacy.status.missing")
@@ -89,14 +87,9 @@ struct PreferencesPrivacyPane: View {
         LabeledContent {
             switch entry.status {
             case .granted:
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 8, height: 8)
-                    Text(L("prefs.privacy.badge.granted"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.green)
-                }
+                Label(L("prefs.privacy.badge.granted"), systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             case .notDetermined:
                 Button {
                     viewModel.requestFolderAccess(entry.kind)
@@ -110,23 +103,16 @@ struct PreferencesPrivacyPane: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
                 .disabled(isRequesting)
             case .denied:
                 HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 8, height: 8)
-                        Text(L("prefs.privacy.folders.denied"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.orange)
-                    }
+                    Label(L("prefs.privacy.folders.denied"), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                     Button(L("prefs.privacy.openSettings")) {
                         FDAGuideWindowController.openFilesAndFoldersSettingsPage()
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
         } label: {
@@ -139,7 +125,7 @@ struct PreferencesPrivacyPane: View {
                     Text(folderTitle(entry.kind))
                         .font(.system(size: 13))
                     Text(folderDisplayPath(entry.kind))
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -201,7 +187,7 @@ struct PreferencesAboutPane: View {
                     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
                     if !version.isEmpty {
                         Text("v\(version)")
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
 
@@ -267,13 +253,13 @@ struct PreferencesAboutPane: View {
             Section {
                 LabeledContent(L("prefs.about.architecture")) {
                     Text(L("prefs.about.architecture.value"))
-                        .font(.system(size: 12))
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
 
                 LabeledContent(L("prefs.about.license")) {
                     Text(L("prefs.about.license.value"))
-                        .font(.system(size: 12))
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
 

@@ -22,15 +22,6 @@ struct SidebarItemIcon: View {
     }
 }
 
-struct UpdateBadge: View {
-    var body: some View {
-        Circle()
-            .fill(Color.red)
-            .frame(width: 7, height: 7)
-            .accessibilityHidden(true)
-    }
-}
-
 // MARK: - Native Sidebar List
 struct SidebarList: View {
     let items: [SidebarItem]
@@ -40,16 +31,12 @@ struct SidebarList: View {
         List(selection: $selection) {
             ForEach(items) { item in
                 Label {
-                    HStack(spacing: 4) {
-                        Text(item.title)
-                            .lineLimit(1)
-                        if item.hasBadge {
-                            UpdateBadge()
-                        }
-                    }
+                    Text(item.title)
+                        .lineLimit(1)
                 } icon: {
                     SidebarItemIcon(item: item)
                 }
+                .badge(item.hasBadge ? 1 : 0)
                 .tag(item.id)
             }
         }
@@ -182,243 +169,7 @@ struct SettingsToggleRow: View {
             Toggle("", isOn: $isOn)
                 .toggleStyle(.switch)
                 .labelsHidden()
-                .controlSize(.small)
                 .accessibilityLabel(title)
-        }
-    }
-}
-
-/// 紧凑克制的系统风格分段控件
-///
-/// 相比 macOS 27 默认大药丸样式，高度锁定为 30pt、圆角适度、使用系统强调色高亮选中项，
-/// 并依赖系统语义背景与前景色自动适配浅色与深色模式。
-struct SettingsSegmentedControl<SelectionValue: Hashable>: View {
-    struct Option: Identifiable {
-        let value: SelectionValue
-        let title: String
-
-        var id: SelectionValue { value }
-    }
-
-    let options: [Option]
-    @Binding var selection: SelectionValue
-
-    @Namespace private var highlightNamespace
-    @State private var hoveredValue: SelectionValue?
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options) { option in
-                let isSelected = selection == option.value
-                let isHovered = hoveredValue == option.value && !isSelected
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        selection = option.value
-                    }
-                } label: {
-                    Text(option.title)
-                        .font(.system(size: 12, weight: isSelected ? .medium : .regular))
-                        .foregroundStyle(isSelected ? Color.white : Color.primary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 11)
-                        .frame(height: 25)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(Color.accentColor)
-                                    .matchedGeometryEffect(id: "activeSegment", in: highlightNamespace)
-                            } else if isHovered {
-                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(Color.primary.opacity(0.05))
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    hoveredValue = hovering ? option.value : (hoveredValue == option.value ? nil : hoveredValue)
-                }
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-            }
-        }
-        .padding(2.5)
-        .frame(height: 30)
-        .background(Color.primary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-    }
-}
-
-/// 一体化紧凑数字步进控件（数字输入与上下 Chevron 步进整合于同一容器）
-///
-/// 仅在回车或失焦时解析并钳制至合法区间，避免用户输入中间态反复触发配置保存或出现千分位格式干扰。
-/// 默认使用系统控件背景与分割线描边，仅在获得焦点时呈现 macOS 焦点环。
-struct SettingsNumberStepper: View {
-    @Binding var value: Int
-    let range: ClosedRange<Int>
-    let step: Int
-    var width: CGFloat = 100
-    var unit: String? = nil
-
-    @State private var text: String = ""
-    @State private var isEditing = false
-    @State private var hoveredStep: StepDirection?
-    @FocusState private var isFocused: Bool
-
-    private enum StepDirection {
-        case up, down
-    }
-
-    private var canIncrement: Bool { value < range.upperBound }
-    private var canDecrement: Bool { value > range.lowerBound }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 4) {
-                // 非编辑态使用纯文本渲染，避免 macOS 窗口打开或切页时自动将首焦点落入输入框
-                if isEditing {
-                    TextField("", text: $text)
-                        .textFieldStyle(.plain)
-                        .labelsHidden()
-                        .multilineTextAlignment(.leading)
-                        .font(.system(size: 13, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .focused($isFocused)
-                        .onSubmit {
-                            finishEditing(commit: true)
-                        }
-                        .onExitCommand {
-                            finishEditing(commit: false)
-                        }
-                        .onChange(of: isFocused) { focused in
-                            if !focused && isEditing {
-                                finishEditing(commit: true)
-                            }
-                        }
-                } else {
-                    Text("\(value)")
-                        .font(.system(size: 13, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                VStack(spacing: 1) {
-                    stepButton(direction: .up, symbol: "chevron.up", enabled: canIncrement) {
-                        stepBy(step)
-                    }
-                    stepButton(direction: .down, symbol: "chevron.down", enabled: canDecrement) {
-                        stepBy(-step)
-                    }
-                }
-                .fixedSize()
-            }
-            .padding(.leading, 10)
-            .padding(.trailing, 7)
-            .frame(width: width, height: 32)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        isEditing ? Color.accentColor.opacity(0.85) : Color(nsColor: .separatorColor),
-                        lineWidth: 1
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .stroke(Color.accentColor.opacity(isEditing ? 0.30 : 0), lineWidth: 2.5)
-                    .padding(-1.5)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .onTapGesture {
-                beginEditing()
-            }
-
-            if let unit, !unit.isEmpty {
-                Text(unit)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-            }
-        }
-        .onAppear {
-            text = "\(value)"
-        }
-        .onChange(of: value) { newValue in
-            let formatted = "\(newValue)"
-            if !isEditing && text != formatted {
-                text = formatted
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func stepButton(
-        direction: StepDirection,
-        symbol: String,
-        enabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        let isHovered = hoveredStep == direction && enabled
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(
-                    !enabled
-                        ? Color.secondary.opacity(0.30)
-                        : (isHovered ? Color.primary : Color.secondary)
-                )
-                .frame(width: 18, height: 12)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .onHover { hovering in
-            hoveredStep = hovering ? direction : (hoveredStep == direction ? nil : hoveredStep)
-        }
-    }
-
-    private func beginEditing() {
-        guard !isEditing else { return }
-        text = "\(value)"
-        isEditing = true
-        DispatchQueue.main.async {
-            isFocused = true
-        }
-    }
-
-    private func finishEditing(commit: Bool) {
-        if commit {
-            commitText()
-        } else {
-            text = "\(value)"
-        }
-        isFocused = false
-        isEditing = false
-    }
-
-    private func stepBy(_ delta: Int) {
-        if isEditing {
-            finishEditing(commit: true)
-        }
-        let next = min(max(value + delta, range.lowerBound), range.upperBound)
-        if value != next {
-            value = next
-        }
-        text = "\(next)"
-    }
-
-    private func commitText() {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let parsed = Int(trimmed) {
-            let clamped = min(max(parsed, range.lowerBound), range.upperBound)
-            if value != clamped {
-                value = clamped
-            }
-            text = "\(clamped)"
-        } else {
-            text = "\(value)"
         }
     }
 }

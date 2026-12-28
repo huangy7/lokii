@@ -38,7 +38,7 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         let window = PreferencesWindow(contentViewController: host)
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.title = L("prefs.windowTitle")
-        window.toolbarStyle = .unified
+        window.toolbarStyle = .preference
         window.minSize = NSSize(width: 580, height: 480)
         window.setFrameAutosaveName("LokiiPreferencesWindow")
         window.isReleasedWhenClosed = false
