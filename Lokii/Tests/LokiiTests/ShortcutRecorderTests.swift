@@ -7,10 +7,9 @@ final class ShortcutRecorderTests: XCTestCase {
         let recorderSource = try TestFixture.readRepoFile("Lokii/Lokii/KeyboardShortcuts/RecorderCocoa.swift")
 
         XCTAssertFalse(recorderSource.contains("class RecorderCocoa: NSSearchField"))
-        XCTAssertTrue(
-            recorderSource.contains("class RecorderCocoa: NSControl")
-                || recorderSource.contains("class RecorderCocoa: NSView")
-        )
+        XCTAssertTrue(recorderSource.contains("class RecorderCocoa: NSButton"))
+        XCTAssertTrue(recorderSource.contains("bezelStyle = .rounded"))
+        XCTAssertFalse(recorderSource.contains("focusRingType = .none"))
         XCTAssertFalse(recorderSource.contains("NSSearchFieldCell"))
         XCTAssertFalse(recorderSource.contains("searchButtonCell"))
         XCTAssertFalse(recorderSource.contains("cancelButtonCell"))

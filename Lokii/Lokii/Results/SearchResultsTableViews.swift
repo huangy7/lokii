@@ -412,6 +412,31 @@ class SearchHighlightCellView: NSTableCellView {
     }
 }
 
+/// 结果表中日期/大小/扩展名等纯文本单元格：随系统选中背景在强调态切换为选中文字色。
+final class SearchTextTableCellView: NSTableCellView {
+    private var normalColor: NSColor = .labelColor
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColor() }
+    }
+
+    func applyContent(string: String, font: NSFont, color: NSColor, alignment: NSTextAlignment) {
+        normalColor = color
+        textField?.stringValue = string
+        textField?.font = font
+        textField?.alignment = alignment
+        applyColor()
+    }
+
+    private func applyColor() {
+        if backgroundStyle == .emphasized {
+            textField?.textColor = SonomaStyle.selectionTextColor(emphasized: true)
+        } else {
+            textField?.textColor = normalColor
+        }
+    }
+}
+
 // MARK: - Search Name Table Cell View
 
 final class SearchNameTableCellView: SearchHighlightCellView {
@@ -479,7 +504,7 @@ final class SearchNameTableCellView: SearchHighlightCellView {
 final class SearchPathTableCellView: SearchHighlightCellView {
     private var isOfflineItem = false
 
-    override var baseColor: NSColor { isOfflineItem ? .tertiaryLabelColor : .secondaryLabelColor }
+    override var baseColor: NSColor { .secondaryLabelColor }
     override var selectedAlpha: CGFloat { 0.75 }
 
     private static let middleTruncateStyle: NSParagraphStyle = {

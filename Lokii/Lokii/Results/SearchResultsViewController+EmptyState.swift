@@ -499,18 +499,14 @@ extension SearchResultsViewController {
         emptyScopedButtonsRow.alignment = .centerY
         emptyScopedButtonsRow.spacing = 10
 
-        emptyScopedBrowseRecentButton.bezelStyle = .push
+        emptyScopedBrowseRecentButton.bezelStyle = .rounded
         emptyScopedBrowseRecentButton.controlSize = .regular
-        emptyScopedBrowseRecentButton.bezelColor = .controlAccentColor
-        emptyScopedBrowseRecentButton.refusesFirstResponder = true
-        emptyScopedBrowseRecentButton.focusRingType = .none
+        emptyScopedBrowseRecentButton.contentTintColor = .controlAccentColor
         emptyScopedBrowseRecentButton.target = self
         emptyScopedBrowseRecentButton.action = #selector(browseScopedRecentClicked)
 
-        emptyScopedAllLocationsButton.bezelStyle = .push
+        emptyScopedAllLocationsButton.bezelStyle = .rounded
         emptyScopedAllLocationsButton.controlSize = .regular
-        emptyScopedAllLocationsButton.refusesFirstResponder = true
-        emptyScopedAllLocationsButton.focusRingType = .none
         emptyScopedAllLocationsButton.target = self
         emptyScopedAllLocationsButton.action = #selector(switchToAllLocationsClicked)
 
@@ -521,11 +517,9 @@ extension SearchResultsViewController {
         emptyNoMatchScopeRow.alignment = .centerY
         emptyNoMatchScopeRow.spacing = 8
 
-        emptyNoMatchAllLocationsButton.bezelStyle = .push
+        emptyNoMatchAllLocationsButton.bezelStyle = .rounded
         emptyNoMatchAllLocationsButton.controlSize = .regular
-        emptyNoMatchAllLocationsButton.bezelColor = .controlAccentColor
-        emptyNoMatchAllLocationsButton.refusesFirstResponder = true
-        emptyNoMatchAllLocationsButton.focusRingType = .none
+        emptyNoMatchAllLocationsButton.contentTintColor = .controlAccentColor
         emptyNoMatchAllLocationsButton.target = self
         emptyNoMatchAllLocationsButton.action = #selector(switchToAllLocationsClicked)
 

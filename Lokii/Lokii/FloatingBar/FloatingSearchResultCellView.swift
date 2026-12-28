@@ -14,6 +14,14 @@ final class FloatingGlassRowView: NSTableRowView {
         }
     }
 
+    override var isEmphasized: Bool {
+        didSet {
+            guard oldValue != isEmphasized else { return }
+            propagateSelectionState()
+            needsDisplay = true
+        }
+    }
+
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
         if let cell = subview as? FloatingSearchResultCellView {
@@ -382,9 +390,12 @@ final class FloatingSearchResultCellView: NSTableCellView {
         if emphasized {
             nameBaseColor = SonomaStyle.selectionTextColor(emphasized: true)
             pathBaseColor = SonomaStyle.secondarySelectionTextColor(emphasized: true)
+        } else if isRowSelected {
+            nameBaseColor = SonomaStyle.selectionTextColor(emphasized: false)
+            pathBaseColor = SonomaStyle.secondarySelectionTextColor(emphasized: false)
         } else if isOfflineItem {
-            nameBaseColor = .tertiaryLabelColor
-            pathBaseColor = .tertiaryLabelColor
+            nameBaseColor = .secondaryLabelColor
+            pathBaseColor = .secondaryLabelColor
         } else {
             nameBaseColor = .labelColor
             pathBaseColor = .secondaryLabelColor

@@ -660,7 +660,8 @@ final class FloatingSearchWindowController: NSWindowController {
 
             searchFieldLeadingCollapsedConstraint,
             searchField.trailingAnchor.constraint(equalTo: controlsStack.leadingAnchor, constant: -8),
-            searchField.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
+            // 无边框 NSSearchField 的文字按顶部绘制；下移 4.5pt 让 17pt 文本光学居中于 48pt 输入栏
+            searchField.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor, constant: 4.5),
             searchField.heightAnchor.constraint(equalToConstant: 28),
 
             controlsStack.trailingAnchor.constraint(equalTo: inputBarContainer.trailingAnchor, constant: -16),

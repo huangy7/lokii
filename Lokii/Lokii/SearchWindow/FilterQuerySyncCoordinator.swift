@@ -351,12 +351,7 @@ public final class FilterQuerySyncCoordinator {
 
         guard !spans.isEmpty else { return result }
 
-        let pillBackground = NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return isDark
-                ? NSColor.controlAccentColor.withAlphaComponent(0.24)
-                : NSColor.controlAccentColor.withAlphaComponent(0.14)
-        }
+        let pillBackground = SonomaStyle.accentSoftFill
 
         for span in spans {
             let keyStart = Int(span.keyStartUtf16)

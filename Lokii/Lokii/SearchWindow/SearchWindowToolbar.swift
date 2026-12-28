@@ -255,6 +255,10 @@ final class FilterTriggerContentStack: NSStackView {
 }
 
 final class FilterTriggerButton: NSButton {
+    override var acceptsFirstResponder: Bool { false }
+    override var canBecomeKeyView: Bool { false }
+    override var needsPanelToBecomeKey: Bool { false }
+
     var activeCount: Int = 0 {
         didSet {
             if oldValue != activeCount {
@@ -299,6 +303,7 @@ final class FilterTriggerButton: NSButton {
     }
 
     private func setupContentViews() {
+        refusesFirstResponder = true
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         contentStack.orientation = .horizontal
         contentStack.alignment = .centerY

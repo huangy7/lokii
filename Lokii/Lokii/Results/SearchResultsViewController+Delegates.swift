@@ -157,7 +157,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: dateText(for: TimeInterval(result.modified)),
                 font: fontCache.regular,
-                color: offline ? .disabledControlTextColor : .labelColor,
+                color: offline ? .secondaryLabelColor : .labelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -167,7 +167,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: createdStr,
                 font: fontCache.monospacedDigit,
-                color: offline ? .disabledControlTextColor : .labelColor,
+                color: offline ? .secondaryLabelColor : .labelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -177,7 +177,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: extStr,
                 font: fontCache.regular,
-                color: offline ? .tertiaryLabelColor : .secondaryLabelColor,
+                color: offline ? .secondaryLabelColor : .secondaryLabelColor,
                 alignment: .left,
                 identifier: colID,
                 in: tableView
@@ -187,7 +187,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: str,
                 font: fontCache.monospacedDigit,
-                color: offline ? .tertiaryLabelColor : .secondaryLabelColor,
+                color: offline ? .secondaryLabelColor : .secondaryLabelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -338,15 +338,12 @@ extension SearchResultsViewController: NSTableViewDelegate {
         in tableView: NSTableView
     ) -> NSView {
         let cellID = NSUserInterfaceItemIdentifier(identifier.rawValue + "Cell")
-        if let reused = tableView.makeView(withIdentifier: cellID, owner: nil) as? NSTableCellView {
-            reused.textField?.stringValue = string
-            reused.textField?.font = font
-            reused.textField?.textColor = color
-            reused.textField?.alignment = alignment
+        if let reused = tableView.makeView(withIdentifier: cellID, owner: nil) as? SearchTextTableCellView {
+            reused.applyContent(string: string, font: font, color: color, alignment: alignment)
             return reused
         }
 
-        let cell = NSTableCellView()
+        let cell = SearchTextTableCellView()
         cell.identifier = cellID
 
         let textField = NSTextField(labelWithString: string)
@@ -366,6 +363,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             textField.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
             textField.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
+        cell.applyContent(string: string, font: font, color: color, alignment: alignment)
 
         return cell
     }

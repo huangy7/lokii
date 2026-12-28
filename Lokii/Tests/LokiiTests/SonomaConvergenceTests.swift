@@ -53,6 +53,8 @@ final class SonomaConvergenceTests: XCTestCase {
 
         let trigger = FilterTriggerButton()
         XCTAssertEqual(trigger.intrinsicContentSize, NSSize(width: 32, height: 22))
+        XCTAssertFalse(trigger.acceptsFirstResponder)
+        XCTAssertFalse(trigger.canBecomeKeyView)
 
         let src = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
         XCTAssertFalse(src.contains("func pulse()"))
@@ -247,5 +249,68 @@ final class SonomaConvergenceTests: XCTestCase {
         let fda = try TestFixture.readRepoFile("Lokii/Lokii/Components/FDAGuideView.swift")
         XCTAssertFalse(fda.contains("NSCursor.pointingHand"))
         XCTAssertFalse(fda.contains("shimmer"))
+    }
+
+    func testRecentSearchChipRemoveButtonReceivesHitTest() {
+        _ = NSApplication.shared
+        let chip = RecentSearchChipView(query: "report")
+        chip.frame = NSRect(x: 0, y: 0, width: 220, height: 28)
+        chip.setHoveredForTesting(true)
+        chip.layoutSubtreeIfNeeded()
+        let removeButton = chip.subviews.compactMap { $0 as? RecentSearchRemoveButton }.first
+        XCTAssertNotNil(removeButton)
+        guard let removeButton else { return }
+        XCTAssertFalse(removeButton.isHidden)
+        let point = chip.convert(NSPoint(x: removeButton.bounds.midX, y: removeButton.bounds.midY), from: removeButton)
+        let hit = chip.hitTest(point)
+        XCTAssertTrue(hit === removeButton || hit?.isDescendant(of: removeButton) == true, "点击移除按钮应命中内部按钮而不是外层搜索胶囊")
+    }
+
+    func testFloatingResultCellUnemphasizedSelectedOfflineColors() {
+        let cell = FloatingSearchResultCellView(frame: NSRect(x: 0, y: 0, width: 540, height: 44))
+        let offline = TestFixture.searchResult(
+            name: "Archive",
+            path: "/Volumes/NAS/Archive",
+            isDir: true,
+            size: 0,
+            isOffline: true
+        )
+        cell.configure(result: offline, icon: nil, isOffline: true)
+        cell.setRowSelection(selected: false, emphasized: false)
+        XCTAssertEqual(cell.nameLabel.textColor, .secondaryLabelColor)
+        cell.setRowSelection(selected: true, emphasized: false)
+        XCTAssertEqual(cell.nameLabel.textColor, .labelColor)
+        XCTAssertEqual(cell.pathLabel.textColor, .secondaryLabelColor)
+        cell.setRowSelection(selected: true, emphasized: true)
+        XCTAssertEqual(cell.nameLabel.textColor, .alternateSelectedControlTextColor)
+    }
+
+    func testSearchTextTableCellViewSelectionColors() {
+        let cell = SearchTextTableCellView()
+        let field = NSTextField(labelWithString: "2026")
+        cell.addSubview(field)
+        cell.textField = field
+        cell.applyContent(string: "2026", font: .systemFont(ofSize: 13), color: .secondaryLabelColor, alignment: .right)
+        XCTAssertEqual(field.textColor, .secondaryLabelColor)
+        cell.backgroundStyle = .emphasized
+        XCTAssertEqual(field.textColor, .alternateSelectedControlTextColor)
+        cell.backgroundStyle = .normal
+        XCTAssertEqual(field.textColor, .secondaryLabelColor)
+    }
+
+    func testFloatingFilterPillDoesNotStealFocus() {
+        _ = NSApplication.shared
+        let pill = FloatingGlassPillButton()
+        XCTAssertFalse(pill.acceptsFirstResponder)
+        XCTAssertFalse(pill.canBecomeKeyView)
+    }
+
+    func testNoHandMixedAppearanceSwitchesRemain() throws {
+        let files = try TestFixture.repoSwiftFilePaths(inDirectory: "Lokii/Lokii")
+        for file in files {
+            let src = try TestFixture.readRepoFile(file)
+            XCTAssertFalse(src.contains("bestMatch(from:"), "\(file) 仍手算深浅外观")
+            XCTAssertFalse(src.contains("colorScheme == .dark"), "\(file) 仍手算深浅外观")
+        }
     }
 }

@@ -770,13 +770,16 @@ final class StatusFeedbackCapsuleView: NSButton {
         return NSSize(width: labelWidth + 8 + 4 + 12 + 6, height: 22)
     }
 
+    override func accessibilityLabel() -> String? {
+        label.stringValue.isEmpty ? super.accessibilityLabel() : label.stringValue
+    }
+
     private func setupView() {
         translatesAutoresizingMaskIntoConstraints = false
         isBordered = true
         bezelStyle = .rounded
         controlSize = .small
         setButtonType(.momentaryPushIn)
-        refusesFirstResponder = true
         title = ""
         target = self
         action = #selector(clicked)

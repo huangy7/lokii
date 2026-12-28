@@ -27,6 +27,10 @@ final class FloatingBarHairlineDividerView: NSView {
 
 /// 悬浮搜索条专属全圆角玻璃胶囊按钮：承载内联筛选标签与横向空态快捷动作，随深浅外观与激活状态自适应渲染
 final class FloatingGlassPillButton: NSButton {
+    override var acceptsFirstResponder: Bool { false }
+    override var canBecomeKeyView: Bool { false }
+    override var needsPanelToBecomeKey: Bool { false }
+
     enum VisualStyle: Equatable {
         case inactive
         case neutralActive
@@ -100,6 +104,7 @@ final class FloatingGlassPillButton: NSButton {
     }
 
     private func setupViews() {
+        refusesFirstResponder = true
         isBordered = false
         focusRingType = .none
         wantsLayer = true

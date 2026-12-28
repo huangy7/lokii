@@ -110,7 +110,7 @@ struct VolumeScopePicker: View {
                     .padding(.vertical, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isHovered ? Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05) : .clear)
+                            .fill(isHovered ? Color(nsColor: .quaternaryLabelColor) : .clear)
                     )
                     .contentShape(Rectangle())
                 }

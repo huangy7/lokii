@@ -275,6 +275,16 @@ final class RecentSearchChipView: NSButton {
         return true
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if !removeButton.isHidden {
+            let pointInRemove = removeButton.convert(point, from: self)
+            if removeButton.bounds.contains(pointInRemove) {
+                return removeButton.hitTest(pointInRemove) ?? removeButton
+            }
+        }
+        return super.hitTest(point)
+    }
+
     private func setupView() {
         wantsLayer = true
         // 由父容器 FlowWrapView 直接基于 frame 执行自动换行排布，保留 autoresizing 转换避免约束冲突

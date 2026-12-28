@@ -8,8 +8,8 @@ extension KeyboardShortcuts {
 	彻底消除多层卡片小方块嵌套，回归纯正 macOS 原生胶囊质感。
 	支持全域点击（空白区域或自身 Toggle）安全失焦退出与按键实时监听，彻底屏蔽系统输入法上下文。
 	*/
-	public final class RecorderCocoa: NSControl {
-		private let controlHeight = 24.0
+	public final class RecorderCocoa: NSButton {
+		private let controlHeight = 28.0
 		private let onChange: ((_ shortcut: Shortcut?) -> Void)?
 		private var canBecomeKey = false
 		private var isHovered = false
@@ -41,10 +41,6 @@ extension KeyboardShortcuts {
 
 		override public var acceptsFirstResponder: Bool { canBecomeKey }
 		override public var canBecomeKeyView: Bool { canBecomeKey }
-		override public var focusRingType: NSFocusRingType {
-			get { .none }
-			set { /* 强制禁用粗糙默认外环，统一采用单体内建强调色微光边框 */ }
-		}
 
 		private var hasShortcut: Bool {
 			getShortcut(for: shortcutName) != nil
@@ -112,10 +108,11 @@ extension KeyboardShortcuts {
 		}
 
 		private func setupUI() {
-			wantsLayer = true
-			layer?.cornerRadius = SonomaStyle.Radius.button
-			layer?.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner, .layerMaxXMinYCorner]
-			layer?.masksToBounds = true
+			title = ""
+			isBordered = true
+			bezelStyle = .rounded
+			controlSize = .regular
+			focusRingType = .default
 
 			setContentHuggingPriority(.required, for: .horizontal)
 			setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -152,7 +149,7 @@ extension KeyboardShortcuts {
 			let labelSize = displayLabel.intrinsicContentSize
 			let clearWidth: CGFloat = (hasShortcut && !isRecording) ? 19 : 0
 			// 宽度至少容纳录制提示语，进出录制与按住修饰键时控件不伸缩，右对齐布局下左边缘不跳动
-			let promptWidth = ("press_shortcut".localized as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width
+			let promptWidth = ("press_shortcut".localized as NSString).size(withAttributes: [.font: SonomaStyle.body(.medium)]).width
 			let width = ceil(max(76, labelSize.width + 16 + clearWidth, promptWidth + 16))
 			return NSSize(width: width, height: controlHeight)
 		}
@@ -176,8 +173,6 @@ extension KeyboardShortcuts {
 		}
 
 		private func updateUI() {
-			guard let layer else { return }
-
 			let shouldShowClear = hasShortcut && !isRecording
 
 			if shouldShowClear {
@@ -190,27 +185,15 @@ extension KeyboardShortcuts {
 				clearButton.isHidden = true
 			}
 
-			effectiveAppearance.performAsCurrentDrawingAppearance {
-				if isRecording {
-					layer.borderColor = NSColor.controlAccentColor.cgColor
-					layer.borderWidth = 1
-					layer.backgroundColor = SonomaStyle.accentSoftFill.cgColor
-				} else {
-					layer.borderColor = NSColor.separatorColor.cgColor
-					layer.borderWidth = 1
-					layer.backgroundColor = (isHovered
-						? NSColor.unemphasizedSelectedContentBackgroundColor
-						: NSColor.controlBackgroundColor).cgColor
-				}
-			}
+			contentTintColor = isRecording ? .controlAccentColor : nil
 
 			// 单体文本格式化与排版渲染
 			if let notice = temporaryNotice {
 				displayLabel.stringValue = notice
-				displayLabel.font = SonomaStyle.small(.medium)
+				displayLabel.font = SonomaStyle.body(.medium)
 				displayLabel.textColor = .systemOrange
 			} else if isRecording {
-				displayLabel.font = SonomaStyle.small(.medium)
+				displayLabel.font = SonomaStyle.body(.medium)
 				if currentModifiers.isEmpty {
 					displayLabel.textColor = .secondaryLabelColor
 					displayLabel.stringValue = "press_shortcut".localized
@@ -220,11 +203,11 @@ extension KeyboardShortcuts {
 					displayLabel.stringValue = symbols.joined(separator: " ") + " …"
 				}
 			} else if let shortcut = getShortcut(for: shortcutName) {
-				displayLabel.font = SonomaStyle.small(.medium)
+				displayLabel.font = SonomaStyle.body(.medium)
 				displayLabel.textColor = .labelColor
 				displayLabel.stringValue = formattedShortcutString(for: shortcut)
 			} else {
-				displayLabel.font = SonomaStyle.small()
+				displayLabel.font = SonomaStyle.body()
 				displayLabel.textColor = .secondaryLabelColor
 				displayLabel.stringValue = "record_shortcut".localized
 			}
@@ -234,11 +217,6 @@ extension KeyboardShortcuts {
 
 		override public func viewDidChangeBackingProperties() {
 			super.viewDidChangeBackingProperties()
-			updateUI()
-		}
-
-		override public func updateLayer() {
-			super.updateLayer()
 			updateUI()
 		}
 
