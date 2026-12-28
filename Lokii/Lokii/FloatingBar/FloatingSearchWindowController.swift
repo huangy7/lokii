@@ -96,7 +96,7 @@ final class FloatingSearchWindowController: NSWindowController {
     var bodyTopConstraint: NSLayoutConstraint!
     var bodyBottomConstraint: NSLayoutConstraint!
 
-    let transientToastView = NSView()
+    let transientToastView = NSVisualEffectView()
     let transientToastLabel = NSTextField(labelWithString: "")
 
     // MARK: - Icon Cache (shared with main results list)
@@ -804,15 +804,18 @@ final class FloatingSearchWindowController: NSWindowController {
 
     func setupTransientToast() {
         transientToastView.translatesAutoresizingMaskIntoConstraints = false
+        transientToastView.material = .hudWindow
+        transientToastView.blendingMode = .withinWindow
+        transientToastView.state = .active
         transientToastView.wantsLayer = true
-        transientToastView.layer?.cornerRadius = 11
-        transientToastView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
+        transientToastView.layer?.cornerRadius = SonomaStyle.Radius.hud
+        transientToastView.layer?.masksToBounds = true
         transientToastView.isHidden = true
         transientToastView.alphaValue = 0.0
 
         transientToastLabel.translatesAutoresizingMaskIntoConstraints = false
-        transientToastLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        transientToastLabel.textColor = .white
+        transientToastLabel.font = SonomaStyle.body()
+        transientToastLabel.textColor = .labelColor
         transientToastLabel.alignment = .center
         transientToastLabel.lineBreakMode = .byTruncatingTail
 
@@ -822,8 +825,8 @@ final class FloatingSearchWindowController: NSWindowController {
         NSLayoutConstraint.activate([
             transientToastLabel.leadingAnchor.constraint(equalTo: transientToastView.leadingAnchor, constant: 12),
             transientToastLabel.trailingAnchor.constraint(equalTo: transientToastView.trailingAnchor, constant: -12),
-            transientToastLabel.topAnchor.constraint(equalTo: transientToastView.topAnchor, constant: 5),
-            transientToastLabel.bottomAnchor.constraint(equalTo: transientToastView.bottomAnchor, constant: -5),
+            transientToastLabel.topAnchor.constraint(equalTo: transientToastView.topAnchor, constant: 7),
+            transientToastLabel.bottomAnchor.constraint(equalTo: transientToastView.bottomAnchor, constant: -7),
 
             transientToastView.centerXAnchor.constraint(equalTo: contentContainer.centerXAnchor),
             transientToastView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -10),

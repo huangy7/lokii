@@ -33,11 +33,6 @@ final class RecentSearchRemoveButton: NSButton {
         ))
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
     override func mouseEntered(with event: NSEvent) {
         contentTintColor = .secondaryLabelColor
     }
@@ -56,7 +51,7 @@ private final class RecentSearchDropdownPanel: NSPanel {
 
 /// 主搜索窗与悬浮搜索条共用的玻璃历史面板控制器
 final class RecentSearchDropdownController: NSObject {
-    private static let cornerRadius: CGFloat = 16
+    private static let cornerRadius: CGFloat = SonomaStyle.Radius.panel
 
     private let panel: RecentSearchDropdownPanel
     private let contentController = RecentSearchDropdownContentViewController()
@@ -142,10 +137,6 @@ final class RecentSearchDropdownController: NSObject {
         let effectView: NSView = blurView
         effectView.autoresizingMask = [.width, .height]
         hostView.addSubview(effectView)
-        let rimView = RecentSearchDropdownRimView(frame: hostView.bounds, cornerRadius: Self.cornerRadius)
-        rimView.autoresizingMask = [.width, .height]
-        hostView.addSubview(rimView)
-
         NSLayoutConstraint.activate([
             contentView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
             contentView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
@@ -359,55 +350,6 @@ final class RecentSearchDropdownController: NSObject {
 
 // MARK: - 下拉列表内容视图控制器
 
-private final class RecentSearchDropdownRimView: NSView {
-    private let gradient = CAGradientLayer()
-    private let rimMask = CALayer()
-
-    init(frame: NSRect, cornerRadius: CGFloat) {
-        super.init(frame: frame)
-        // 描边遮罩使用与面板相同的连续圆角，缩放时高光始终贴着玻璃边缘。
-        rimMask.frame = bounds
-        rimMask.cornerCurve = .continuous
-        rimMask.cornerRadius = cornerRadius
-        rimMask.borderWidth = 1
-        rimMask.borderColor = NSColor.black.cgColor
-        rimMask.actions = ["bounds": NSNull(), "position": NSNull()]
-        gradient.mask = rimMask
-        gradient.startPoint = CGPoint(x: 0.1, y: 1)
-        gradient.endPoint = CGPoint(x: 0.9, y: 0)
-        gradient.locations = [0, 0.48, 1]
-        // 直接托管渐变图层，避免视图重绘时丢失描边遮罩。
-        layer = gradient
-        wantsLayer = true
-        updateRimColors()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func layout() {
-        super.layout()
-        rimMask.frame = bounds
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateRimColors()
-    }
-
-    private func updateRimColors() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        gradient.colors = [
-            NSColor.white.withAlphaComponent(isDark ? 0.46 : 0.98).cgColor,
-            NSColor.white.withAlphaComponent(isDark ? 0.15 : 0.48).cgColor,
-            (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.12)).cgColor,
-        ]
-    }
-}
-
 private final class RecentSearchClearButton: NSButton {
     private var isHovered = false {
         didSet {
@@ -432,11 +374,8 @@ private final class RecentSearchClearButton: NSButton {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer.cornerRadius = 6
-        layer.backgroundColor = isHovered
-            ? NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.055).cgColor
-            : NSColor.clear.cgColor
+        layer.cornerRadius = SonomaStyle.Radius.control
+        layer.backgroundColor = isHovered ? SonomaStyle.hoverFill.cgColor : NSColor.clear.cgColor
     }
 
     override func updateTrackingAreas() {
@@ -452,28 +391,12 @@ private final class RecentSearchClearButton: NSButton {
         ))
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-    }
-}
-
-private final class RecentSearchDropdownContentView: NSView {
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        // 半透明白色底衬提亮浅色菜单，同时保留可见的背景色。
-        layer?.backgroundColor = (isDark ? NSColor.clear : NSColor.white.withAlphaComponent(0.46)).cgColor
     }
 }
 
@@ -488,8 +411,8 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
     private static let listHorizontalPadding: CGFloat = 4
     private static let rowHeight: CGFloat = 24
     private static let emptyHeight: CGFloat = 24
-    private static let captionFont = NSFont.systemFont(ofSize: 12)
-    private static let captionColor = NSColor.labelColor.withAlphaComponent(0.72)
+    private static let captionFont = SonomaStyle.small(.semibold)
+    private static let captionColor = NSColor.secondaryLabelColor
 
     private(set) var entries: [String] = []
     private(set) var selectedIndex: Int?
@@ -507,8 +430,7 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
     private let clearButton = RecentSearchClearButton()
 
     override func loadView() {
-        let rootView = RecentSearchDropdownContentView()
-        rootView.wantsLayer = true
+        let rootView = NSView()
 
         let mainStack = NSStackView()
         mainStack.translatesAutoresizingMaskIntoConstraints = false
@@ -649,7 +571,7 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
         let clearTitle = L("search.history.clear")
         clearButton.attributedTitle = NSAttributedString(
             string: L("search.history.clear.short"),
-            attributes: [.font: Self.captionFont, .foregroundColor: Self.captionColor]
+            attributes: [.font: SonomaStyle.small(), .foregroundColor: NSColor.secondaryLabelColor]
         )
         clearButton.toolTip = clearTitle
         clearButton.setAccessibilityLabel(clearTitle)
@@ -749,14 +671,15 @@ final class RecentSearchDropdownRowView: NSView {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        layer.cornerRadius = 6
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if isKeyboardSelected {
-            layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.26 : 0.14).cgColor
-        } else if isMouseHovered {
-            layer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.055).cgColor
-        } else {
-            layer.backgroundColor = NSColor.clear.cgColor
+        layer.cornerRadius = SonomaStyle.Radius.control
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if isKeyboardSelected {
+                layer.backgroundColor = NSColor.selectedContentBackgroundColor.cgColor
+            } else if isMouseHovered {
+                layer.backgroundColor = NSColor.unemphasizedSelectedContentBackgroundColor.cgColor
+            } else {
+                layer.backgroundColor = NSColor.clear.cgColor
+            }
         }
     }
 
@@ -771,11 +694,6 @@ final class RecentSearchDropdownRowView: NSView {
             owner: self,
             userInfo: nil
         ))
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -830,6 +748,10 @@ final class RecentSearchDropdownRowView: NSView {
 
     private func syncVisualState() {
         removeButton.isHidden = !(isKeyboardSelected || isMouseHovered)
+        titleLabel.textColor = isKeyboardSelected ? .alternateSelectedControlTextColor : .labelColor
+        iconView.contentTintColor = isKeyboardSelected
+            ? SonomaStyle.secondarySelectionTextColor(emphasized: true)
+            : .secondaryLabelColor
         needsDisplay = true
     }
 

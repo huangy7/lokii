@@ -38,8 +38,8 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(layout.contains("expandedCornerRadius"))
 
         let controller = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift")
-        XCTAssertTrue(controller.contains("material = .popover"))
-        XCTAssertFalse(controller.contains("material = .hudWindow"))
+        XCTAssertTrue(controller.contains("visualView.material = .popover"))
+        XCTAssertFalse(controller.contains("visualView.material = .hudWindow"))
         XCTAssertFalse(controller.contains("FloatingBarSpecularRimView"))
 
         let backing = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingBarBackingViews.swift")
@@ -97,5 +97,21 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertTrue(src.contains("unemphasizedSelectedContentBackgroundColor"))
         XCTAssertTrue(src.contains("insetBy(dx: 8, dy: 1)"))
         XCTAssertTrue(src.contains("SonomaStyle.Radius.button"))
+    }
+
+    func testHistoryDropdownAndToastAreSonomaNative() throws {
+        let dropdown = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/RecentSearchDropdownController.swift")
+        XCTAssertTrue(dropdown.contains("SonomaStyle.Radius.panel"))
+        XCTAssertFalse(dropdown.contains("RecentSearchDropdownRimView"))
+        XCTAssertFalse(dropdown.contains("addCursorRect(bounds, cursor: .pointingHand)"))
+        XCTAssertTrue(dropdown.contains("selectedContentBackgroundColor"))
+
+        let toastSources = try TestFixture.readRepoFiles([
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
+            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
+        ])
+        XCTAssertTrue(toastSources.contains("material = .hudWindow"))
+        XCTAssertTrue(toastSources.contains("blendingMode = .withinWindow"))
+        XCTAssertFalse(toastSources.contains("NSColor.black.withAlphaComponent(0.72)"))
     }
 }
