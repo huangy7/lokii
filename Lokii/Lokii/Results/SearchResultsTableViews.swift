@@ -5,6 +5,16 @@ import Quartz
 
 /// 原生 AppKit 高信息密度虚拟列表，封装右键智能选区联动与前台即时响应机制。
 final class SearchTableView: NSTableView {
+    // 空结果时用统一底色填充视口，避免系统隔行底色在空态背后画出条纹；有数据时交还原生隔行绘制。
+    override func drawBackground(inClipRect clipRect: NSRect) {
+        if numberOfRows == 0 {
+            backgroundColor.setFill()
+            clipRect.fill()
+            return
+        }
+        super.drawBackground(inClipRect: clipRect)
+    }
+
     /// 列表焦点位于首行（或无选区）时继续向上移动的接力回调
     var onMoveUpAtTop: (() -> Void)?
 

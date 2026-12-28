@@ -84,7 +84,8 @@ final class FloatingSearchResultCellView: NSTableCellView {
     }()
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy/M/d HH:mm"
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
         return formatter
     }()
 

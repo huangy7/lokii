@@ -69,6 +69,7 @@ final class SyntaxTipCardView: NSButton {
         self.syntaxExample = syntaxExample
         self.descriptionKey = descriptionKey
         super.init(frame: .zero)
+        title = ""
         isBordered = false
         focusRingType = .default
         target = self
@@ -199,6 +200,7 @@ final class RecentSearchChipView: NSButton {
     init(query: String) {
         self.query = query
         super.init(frame: .zero)
+        title = ""
         isBordered = false
         focusRingType = .default
         target = self
@@ -450,6 +452,7 @@ final class EmptyActionCardView: NSButton {
         self.subtitleKey = subtitleKey
         self.disabledSubtitleKey = disabledSubtitleKey
         super.init(frame: .zero)
+        title = ""
         isBordered = false
         focusRingType = .default
         target = self
@@ -731,6 +734,7 @@ final class IdleVolumeChipView: NSButton {
     init(item: IdleVolumeChipItem) {
         self.item = item
         super.init(frame: .zero)
+        title = ""
         isBordered = false
         focusRingType = .default
         target = self

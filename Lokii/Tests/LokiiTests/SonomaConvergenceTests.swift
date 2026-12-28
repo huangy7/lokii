@@ -146,7 +146,7 @@ final class SonomaConvergenceTests: XCTestCase {
 
     func testResultTableUsesNativeZebraAndSemanticSelection() throws {
         let tableSrc = try TestFixture.readRepoFile("Lokii/Lokii/Results/SearchResultsTableViews.swift")
-        XCTAssertFalse(tableSrc.contains("override func drawBackground(inClipRect"))
+        XCTAssertFalse(tableSrc.contains("lastRowRect"))
         XCTAssertFalse(tableSrc.contains("textColor = .white"))
         XCTAssertFalse(tableSrc.contains("bestMatch(from: [.darkAqua, .aqua])"))
         XCTAssertTrue(tableSrc.contains("SonomaStyle.selectionTextColor"))
