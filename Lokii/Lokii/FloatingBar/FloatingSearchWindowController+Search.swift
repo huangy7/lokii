@@ -57,14 +57,20 @@ extension FloatingSearchWindowController {
     // MARK: - Search Execution
 
     @objc func searchChanged() {
+        searchChanged(precomputedFilterState: nil)
+    }
+
+    func searchChanged(precomputedFilterState: FilterState?) {
         let fieldEditor = searchField.currentEditor() as? NSTextView
         if fieldEditor?.hasMarkedText() != true,
            filterCoordinator.flushPendingStateIfNeeded(searchField: searchField, performSearch: { [weak self] newQuery in
                guard let self else { return }
                self.session.adoptQuery(newQuery)
                self.clearButton.isHidden = newQuery.isEmpty
-               self.updateFilterButtonState(forQuery: newQuery)
-               self.applyQuerySyntaxHighlighting()
+               let state = self.syncInputChrome(for: newQuery)
+               if self.isFilterBarExpanded {
+                   self.inlineFilterBar.update(state: state)
+               }
                self.evaluateQueryAndSearch(query: newQuery)
            }) {
             return
@@ -72,15 +78,40 @@ extension FloatingSearchWindowController {
         let query = searchField.stringValue
         clearButton.isHidden = query.isEmpty
         if fieldEditor?.hasMarkedText() != true && filterCoordinator.pendingState == nil {
-            filterCoordinator.updateUIFromQuery(query: query) { [weak self] state in
-                self?.inlineFilterBar.update(state: state)
-                self?.updateFilterButton(state: state)
+            if let precomputedFilterState {
+                inlineFilterBar.update(state: precomputedFilterState)
+                updateFilterButton(state: precomputedFilterState)
+            } else {
+                filterCoordinator.updateUIFromQuery(query: query) { [weak self] state in
+                    self?.inlineFilterBar.update(state: state)
+                    self?.updateFilterButton(state: state)
+                }
             }
+        } else if let precomputedFilterState {
+            updateFilterButton(state: precomputedFilterState)
         } else {
             updateFilterButtonState(forQuery: query)
         }
         guard session.noteQuery(query) else { return }
         evaluateQueryAndSearch(query: query)
+    }
+
+    @discardableResult
+    func syncInputChrome(for query: String) -> FilterState {
+        let state = SearchBarChromeHelper.analyzeAndSyncInputChrome(
+            query: query,
+            searchField: searchField,
+            defaultFontSize: 20,
+            hasAppliedHighlighting: &hasAppliedFilterSyntaxHighlighting,
+            session: session,
+            caseButton: caseSensitivityButton,
+            fuzzyButton: fuzzyModeButton,
+            regexButton: regexModeButton,
+            matchPathButton: matchPathButton,
+            filterButton: filterButton
+        ).filterState
+        updateControlVisualOpacity()
+        return state
     }
 
     func evaluateQueryAndSearch(query: String) {
@@ -433,60 +464,30 @@ extension FloatingSearchWindowController {
     }
 
     func handleOfflineAction(_ item: FfiSearchResult, action: OfflineReconnectAction) {
-        let descriptor = engine.offlineReconnectDescriptor(forPath: item.path)
-        guard let descriptor, descriptor.canAutoReconnect else {
-            let message = engine.offlineUnavailableMessage(
-                for: descriptor,
-                fallbackVolumeName: item.volumeName
-            )
-            showTransientNotice(message)
-            return
-        }
-        guard !isReconnectingOrConfirming else { return }
-
-        isReconnectingOrConfirming = true
-        confirmOfflineReconnectHandler(descriptor, item.name, action, window) { [weak self] confirmed in
-            guard let self else { return }
-            guard confirmed else {
-                self.isReconnectingOrConfirming = false
-                return
-            }
-
-            let progressText = String(format: L("search.offline.reconnecting"), descriptor.displayName)
-            self.showTransientNotice(progressText, autoDismiss: false)
-            self.volumeReconnectService.reconnect(
-                descriptor: descriptor,
-                targetPath: item.path
-            ) { [weak self] result in
-                guard let self else { return }
-                self.isReconnectingOrConfirming = false
-                switch result {
-                case .mounted(let mountPoint, let resolvedPath):
-                    self.engine.notifyVolumeMounted(mountPath: mountPoint)
-                    switch action {
-                    case .open:
-                        self.engine.openFileAsync(path: resolvedPath) { [weak self] outcome in
-                            guard let self else { return }
-                            if outcome.succeeded {
-                                self.hideTransientNotice()
-                                self.dismissAfterAction()
-                            } else {
-                                let message = outcome.errorMessage ?? L("search.offline.actionBlocked")
-                                self.showTransientNotice(message)
-                            }
-                        }
-                    case .reveal:
-                        self.hideTransientNotice()
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: resolvedPath)])
-                        self.dismissAfterAction()
-                    }
-                case .cancelled:
-                    self.hideTransientNotice()
-                case .failed(let message):
-                    self.showTransientNotice(message)
+        offlineActionCoordinator.handle(
+            item: item,
+            action: action,
+            engine: engine,
+            presentation: .init(
+                window: { [weak self] in self?.window },
+                onShowBlocked: { [weak self] message in
+                    self?.showTransientNotice(message)
+                },
+                onShowProgress: { [weak self] progressText, _ in
+                    self?.showTransientNotice(progressText, autoDismiss: false)
+                },
+                onCancelProgress: { [weak self] in
+                    self?.hideTransientNotice()
+                },
+                onOpenSucceeded: { [weak self] in
+                    self?.dismissAfterAction()
+                },
+                onRevealResolved: { [weak self] resolvedPath in
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: resolvedPath)])
+                    self?.dismissAfterAction()
                 }
-            }
-        }
+            )
+        )
     }
 
     func copySelectedPathAndDismiss() {
@@ -698,10 +699,10 @@ extension FloatingSearchWindowController {
         searchField.stringValue = query
         session.adoptQuery(query)
         clearButton.isHidden = query.isEmpty
-        applyQuerySyntaxHighlighting()
-        updateCaseSensitivityButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
+        let filterState = syncInputChrome(for: query)
+        if isFilterBarExpanded {
+            inlineFilterBar.update(state: filterState)
+        }
         focusSearchField()
         evaluateQueryAndSearch(query: query)
     }

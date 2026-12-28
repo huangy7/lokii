@@ -45,17 +45,17 @@ final class SidebarLocationItem: NSObject {
         case volume(FfiVolumeStatus)
     }
 
-    let kind: Kind
+    var kind: Kind
     let id: String
     var title: String
-    let iconName: String
-    let count: UInt64?
+    var iconName: String
+    var count: UInt64?
     var badgeText: String?
-    let isOffline: Bool
-    let isSyncing: Bool
-    let needsConfirmationWithoutCache: Bool
+    var isOffline: Bool
+    var isSyncing: Bool
+    var needsConfirmationWithoutCache: Bool
     let location: FfiSearchLocation
-    let targetPath: String?
+    var targetPath: String?
     var children: [SidebarLocationItem]
 
     init(
@@ -102,6 +102,30 @@ final class SidebarLocationItem: NSObject {
             && children == other.children
     }
 
+    /// 比较节点拓扑结构（标识、作用域语义与子节点顺序），不含可变展示文案/计数/徽标。
+    func hasSameStructure(as other: SidebarLocationItem) -> Bool {
+        id == other.id
+            && location == other.location
+            && children.count == other.children.count
+            && zip(children, other.children).allSatisfy { $0.hasSameStructure(as: $1) }
+    }
+
+    /// 在节点结构一致的前提下就地同步全部展示与状态字段，保留对象引用以规避整树 `reloadData()`。
+    func updateDisplayFields(from other: SidebarLocationItem) {
+        kind = other.kind
+        title = other.title
+        iconName = other.iconName
+        count = other.count
+        badgeText = other.badgeText
+        isOffline = other.isOffline
+        isSyncing = other.isSyncing
+        needsConfirmationWithoutCache = other.needsConfirmationWithoutCache
+        targetPath = other.targetPath
+        for (existing, incoming) in zip(children, other.children) {
+            existing.updateDisplayFields(from: incoming)
+        }
+    }
+
     override var hash: Int {
         var hasher = Hasher()
         hasher.combine(id)
@@ -118,6 +142,13 @@ final class SidebarLocationItem: NSObject {
 struct SidebarLocationsSnapshot: Equatable {
     let items: [SidebarLocationItem]
     let localRoots: [String]
+
+    /// 比较两组快照的根目录集合与树形拓扑是否完全一致（仅展示字段变化时可走就地更新）。
+    func hasSameStructure(as other: SidebarLocationsSnapshot) -> Bool {
+        localRoots == other.localRoots
+            && items.count == other.items.count
+            && zip(items, other.items).allSatisfy { $0.hasSameStructure(as: $1) }
+    }
 
     static func build(
         stats: FfiIndexStats,

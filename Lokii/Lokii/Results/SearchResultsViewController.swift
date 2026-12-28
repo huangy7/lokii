@@ -115,7 +115,11 @@ final class SearchResultsViewController: NSViewController {
     /// 共享的文件类型图标与自定义应用包图标缓存（与浮窗复用同一实例）
     let iconResolver = FileIconResolver.shared
     var openWithAppNameCache: [String: String] = [:]
-    var openWithAppIconCache: [String: NSImage] = [:]
+    let openWithAppIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
     let openWithMenuDelegate = OpenWithMenuDelegate()
     /// 表头右键列显隐菜单代理（展开时动态刷新勾选态与当前语言标题）
     let columnHeaderMenuDelegate = OpenWithMenuDelegate()
@@ -350,8 +354,6 @@ final class SearchResultsViewController: NSViewController {
     var onRequestLoadMore: (() -> Void)?
     var onBrowseScopedRecent: (() -> Void)?
     var onSwitchToAllLocations: (() -> Void)?
-    var onFocusDirectory: ((String) -> Void)?
-    var onFocusSearchField: (() -> Void)?
     var onEnableMatchPath: (() -> Void)?
     var onEnableFuzzyMode: (() -> Void)?
     var onOpenFilterPopover: (() -> Void)?

@@ -66,7 +66,11 @@ final class FloatingSearchResultCellView: NSTableCellView {
     private static let pathBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     private static let badgeFont = NSFont.systemFont(ofSize: 11, weight: .medium)
 
-    private static var kindDescriptionCache: [String: String] = [:]
+    private static let kindDescriptionCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 512
+        return cache
+    }()
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy/M/d HH:mm"
@@ -80,7 +84,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
     }()
 
     static func clearLocalizationCaches() {
-        kindDescriptionCache.removeAll()
+        kindDescriptionCache.removeAllObjects()
     }
 
     override init(frame frameRect: NSRect) {
@@ -246,21 +250,21 @@ final class FloatingSearchResultCellView: NSTableCellView {
             && (SearchResultsViewController.needsCustomBundleIcon(path: result.path)
                 || SearchResultsViewController.isPackageBundle(path: result.path))
         if result.isDir && !isBundleDir {
-            let key = "__dir__"
-            if let cached = Self.kindDescriptionCache[key] { return cached }
+            let key = "__dir__" as NSString
+            if let cached = Self.kindDescriptionCache.object(forKey: key) { return cached as String }
             let desc = UTType.folder.localizedDescription ?? ""
-            Self.kindDescriptionCache[key] = desc
+            Self.kindDescriptionCache.setObject(desc as NSString, forKey: key)
             return desc
         }
 
         let ext = !result.extension.isEmpty
             ? result.extension.lowercased()
             : (result.path as NSString).pathExtension.lowercased()
-        let key = isBundleDir ? "__pkg_\(ext)" : "__ext_\(ext)"
-        if let cached = Self.kindDescriptionCache[key] { return cached }
+        let key = (isBundleDir ? "__pkg_\(ext)" : "__ext_\(ext)") as NSString
+        if let cached = Self.kindDescriptionCache.object(forKey: key) { return cached as String }
         let utType = SearchResultsViewController.resolvedUTType(forExtension: ext, isBundleDir: isBundleDir)
         let desc = utType.localizedDescription ?? ""
-        Self.kindDescriptionCache[key] = desc
+        Self.kindDescriptionCache.setObject(desc as NSString, forKey: key)
         return desc
     }
 

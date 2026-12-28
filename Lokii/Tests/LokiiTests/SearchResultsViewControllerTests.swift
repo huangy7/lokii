@@ -16,6 +16,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
         var trashCallCount = 0
         var serverSortCalls: [FfiSearchSort] = []
         var clientSortSwitchCount = 0
+        var focusedDirectoryPaths: [String] = []
 
         func searchResultsDidSelect(result: FfiSearchResult?) {
             selectedResult = result
@@ -46,6 +47,10 @@ final class SearchResultsViewControllerTests: XCTestCase {
 
         func searchResultsDidSwitchToClientSort() {
             clientSortSwitchCount += 1
+        }
+
+        func searchResultsDidRequestFocusDirectory(path: String) {
+            focusedDirectoryPaths.append(path)
         }
     }
 
@@ -2486,7 +2491,7 @@ final class SearchResultsViewControllerTests: XCTestCase {
     }
 
     @MainActor
-    func testFocusDirectoryContextMenuTriggersDelegateAndClosure() throws {
+    func testFocusDirectoryContextMenuTriggersDelegate() throws {
         let controller = SearchResultsViewController()
         _ = controller.view
         let delegate = MockDelegate()
@@ -2496,10 +2501,8 @@ final class SearchResultsViewControllerTests: XCTestCase {
         controller.displayResults([fileItem], preserveSelection: false)
         controller.selectFirstRow()
 
-        var focusedViaClosure: [String] = []
-        controller.onFocusDirectory = { focusedViaClosure.append($0) }
         controller.focusDirectorySelected()
-        XCTAssertEqual(focusedViaClosure, ["/Volumes/Home2/docs"])
+        XCTAssertEqual(delegate.focusedDirectoryPaths, ["/Volumes/Home2/docs"])
 
         // 验证面包屑右键菜单包含聚焦此目录项
         let url = URL(fileURLWithPath: "/Volumes/Home2/docs")
@@ -2507,6 +2510,6 @@ final class SearchResultsViewControllerTests: XCTestCase {
         let focusItem = try XCTUnwrap(breadcrumbMenu.items.first { $0.title == L("search.ctx.focusDirectory") })
         XCTAssertTrue(controller.validateMenuItem(focusItem))
         _ = controller.perform(focusItem.action, with: focusItem)
-        XCTAssertEqual(focusedViaClosure, ["/Volumes/Home2/docs", "/Volumes/Home2/docs"])
+        XCTAssertEqual(delegate.focusedDirectoryPaths, ["/Volumes/Home2/docs", "/Volumes/Home2/docs"])
     }
 }

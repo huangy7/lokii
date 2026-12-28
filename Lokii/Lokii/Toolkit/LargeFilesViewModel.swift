@@ -620,7 +620,7 @@ final class LargeFilesViewModel: ObservableObject {
         displayedItems = sorted
         displayedRows = sorted.map { item in
             let isExternal = item.volumeId != nil
-                || SearchResultsViewController.isUnderVolumesNamespace(item.path)
+                || SafeTrashService.isUnderVolumesNamespace(item.path)
             return LargeFileDisplayRow(
                 item: item,
                 displayParent: Self.abbreviateHomePath(item.parent),

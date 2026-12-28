@@ -260,4 +260,23 @@ final class FilterPopoverViewTests: XCTestCase {
         XCTAssertNil(state.modifiedTime)
         XCTAssertTrue(state.isUnconstrained)
     }
+
+    func testNoOpMutationsDoNotLeaveStickyInternalUpdateFlag() {
+        var state = FilterState()
+        let binding = Binding(get: { state }, set: { state = $0 })
+        let view = FilterPopoverView(state: binding)
+
+        view.clearAll()
+        XCTAssertFalse(view.localBox.isInternalUpdate)
+
+        view.toggleAllTypes()
+        XCTAssertFalse(view.localBox.isInternalUpdate)
+
+        view.selectModifiedTimePreset(nil)
+        XCTAssertFalse(view.localBox.isInternalUpdate)
+
+        view.toggleFileType(.code)
+        XCTAssertTrue(view.localBox.isInternalUpdate)
+        XCTAssertEqual(state.selectedTypes, [.code])
+    }
 }

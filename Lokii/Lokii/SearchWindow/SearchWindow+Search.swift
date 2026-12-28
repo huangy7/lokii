@@ -22,13 +22,22 @@ extension SearchWindow {
 
     func refreshSidebarLocations(statuses: [FfiVolumeStatus]? = nil) {
         let currentStatuses = statuses ?? engine.volumeStatuses
-        let localPaths = engine.getConfig()?.index.indexPaths ?? []
+        let localPaths: [String]
+        if let cached = cachedLocalIndexPaths {
+            localPaths = cached
+        } else {
+            let fetched = engine.getConfig()?.index.indexPaths ?? []
+            cachedLocalIndexPaths = fetched
+            localPaths = fetched
+        }
         let snapshot = SidebarLocationsSnapshot.build(
             stats: engine.stats,
             localIndexPaths: localPaths,
             volumeStatuses: currentStatuses
         )
-        let showCounts = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // 编辑态优先读 field editor，避免读取 NSCell.stringValue 触发同步排版与 TouchBar 刷新。
+        let currentQueryText = searchField.currentEditor()?.string ?? searchField.stringValue
+        let showCounts = currentQueryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !isBrowsingScopedRecent
         splitViewController.updateLocations(snapshot, activeScope: session.scope, showCounts: showCounts)
     }
@@ -257,6 +266,10 @@ extension SearchWindow {
     // MARK: - Search
 
     @objc func searchChanged() {
+        searchChanged(precomputedFilterState: nil)
+    }
+
+    func searchChanged(precomputedFilterState: FilterState?) {
         guard indexingState != .failed else { return }
 
         // 优先检查并释放因输入法组字而暂存的过滤变更，避免后续陈旧短词覆盖已应用过滤的即时检索
@@ -267,7 +280,11 @@ extension SearchWindow {
         let query = searchField.stringValue
         let wasEmpty = session.lastQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isNowEmpty = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        updateFilterButtonState(forQuery: query)
+        if let precomputedFilterState {
+            updateFilterButton(state: precomputedFilterState)
+        } else {
+            updateFilterButtonState(forQuery: query)
+        }
         if filterPopoverController.isShown {
             filterPopoverController.syncStateFromQuery(query)
         }
@@ -624,58 +641,47 @@ extension SearchWindow {
         }
     }
 
+    @discardableResult
+    func syncInputChrome(for query: String) -> FilterState {
+        SearchBarChromeHelper.analyzeAndSyncInputChrome(
+            query: query,
+            searchField: searchField,
+            defaultFontSize: 14,
+            hasAppliedHighlighting: &hasAppliedFilterSyntaxHighlighting,
+            session: session,
+            caseButton: caseSensitivityButton,
+            fuzzyButton: fuzzyModeButton,
+            regexButton: regexModeButton,
+            matchPathButton: matchPathButton,
+            filterButton: filterButton
+        ).filterState
+    }
+
     func handleOfflineResultAction(_ item: FfiSearchResult, action: OfflineReconnectAction) {
-        let descriptor = engine.offlineReconnectDescriptor(forPath: item.path)
-        guard let descriptor, descriptor.canAutoReconnect else {
-            let message = engine.offlineUnavailableMessage(
-                for: descriptor,
-                fallbackVolumeName: item.volumeName
-            )
-            searchResultsViewController.showBlockedActionFeedback(message)
-            return
-        }
-        guard !isReconnectingOrConfirming else { return }
-
-        isReconnectingOrConfirming = true
-        confirmOfflineReconnectHandler(descriptor, item.name, action, window) { [weak self] confirmed in
-            guard let self else { return }
-            guard confirmed else {
-                self.isReconnectingOrConfirming = false
-                return
-            }
-
-            let progressText = String(format: L("search.offline.reconnecting"), descriptor.displayName)
-            self.searchResultsViewController.showProgressActionFeedback(
-                progressText,
-                volumeName: descriptor.displayName
-            )
-            self.volumeReconnectService.reconnect(
-                descriptor: descriptor,
-                targetPath: item.path
-            ) { [weak self] result in
-                guard let self else { return }
-                self.isReconnectingOrConfirming = false
-                switch result {
-                case .mounted(let mountPoint, let resolvedPath):
-                    self.engine.notifyVolumeMounted(mountPath: mountPoint)
-                    self.searchResultsViewController.cancelTemporaryStatus()
-                    switch action {
-                    case .open:
-                        self.engine.openFileAsync(path: resolvedPath) { [weak self] outcome in
-                            guard let self, !outcome.succeeded else { return }
-                            let message = outcome.errorMessage ?? L("search.offline.actionBlocked")
-                            self.searchResultsViewController.showBlockedActionFeedback(message)
-                        }
-                    case .reveal:
-                        self.searchResultsViewController.revealFilesHandler([URL(fileURLWithPath: resolvedPath)])
-                    }
-                case .cancelled:
-                    self.searchResultsViewController.cancelTemporaryStatus()
-                case .failed(let message):
-                    self.searchResultsViewController.showBlockedActionFeedback(message)
+        offlineActionCoordinator.handle(
+            item: item,
+            action: action,
+            engine: engine,
+            presentation: .init(
+                window: { [weak self] in self?.window },
+                onShowBlocked: { [weak self] message in
+                    self?.searchResultsViewController.showBlockedActionFeedback(message)
+                },
+                onShowProgress: { [weak self] progressText, volumeName in
+                    self?.searchResultsViewController.showProgressActionFeedback(
+                        progressText,
+                        volumeName: volumeName
+                    )
+                },
+                onCancelProgress: { [weak self] in
+                    self?.searchResultsViewController.cancelTemporaryStatus()
+                },
+                onOpenSucceeded: {},
+                onRevealResolved: { [weak self] resolvedPath in
+                    self?.searchResultsViewController.revealFilesHandler([URL(fileURLWithPath: resolvedPath)])
                 }
-            }
-        }
+            )
+        )
     }
 
     func handleVolumeStatusUpdate(_ update: SearchEngine.VolumeStatusUpdate) {

@@ -45,6 +45,16 @@ extension FilterPopoverView {
         }
     }
 
+    /// 仅在状态实际发生变更时才置位 `isInternalUpdate`，避免无变化操作（如空态清空/重置）留下粘滞标志吞掉下次外部同步。
+    private func updateStateInternally(_ mutate: (inout FilterState) -> Void) {
+        let previous = state
+        mutate(&state)
+        if state != previous {
+            localBox.isInternalUpdate = true
+        }
+        onStateChanged?(state)
+    }
+
     /// 立即同步下限大小至 FilterState
     public func flushMinSize() {
         localBox.minDebounceTask?.cancel()
@@ -52,18 +62,14 @@ extension FilterPopoverView {
         localBox.isUserEditingMin = false
         guard isMinEnabled else {
             if state.minSizeBytes != nil {
-                localBox.isInternalUpdate = true
-                state.minSizeBytes = nil
-                onStateChanged?(state)
+                updateStateInternally { $0.minSizeBytes = nil }
             }
             return
         }
         let bytes = Self.calculateBytes(text: minText, unit: minUnit)
         if state.minSizeBytes != bytes {
-            localBox.isInternalUpdate = true
-            state.minSizeBytes = bytes
             localBox.lastSyncedMinBytes = bytes
-            onStateChanged?(state)
+            updateStateInternally { $0.minSizeBytes = bytes }
         }
     }
 
@@ -73,23 +79,23 @@ extension FilterPopoverView {
         localBox.minDebounceTask = nil
         localBox.isUserEditingMin = false
         isMinEnabled = enabled
-        localBox.isInternalUpdate = true
-        if enabled {
-            if let bytes = Self.calculateBytes(text: minText, unit: minUnit) {
-                state.minSizeBytes = bytes
-                localBox.lastSyncedMinBytes = bytes
+        updateStateInternally { next in
+            if enabled {
+                if let bytes = Self.calculateBytes(text: minText, unit: minUnit) {
+                    next.minSizeBytes = bytes
+                    localBox.lastSyncedMinBytes = bytes
+                } else {
+                    minText = "10"
+                    minUnit = .mb
+                    let defaultBytes = Self.calculateBytes(text: "10", unit: .mb)
+                    next.minSizeBytes = defaultBytes
+                    localBox.lastSyncedMinBytes = defaultBytes
+                }
             } else {
-                minText = "10"
-                minUnit = .mb
-                let defaultBytes = Self.calculateBytes(text: "10", unit: .mb)
-                state.minSizeBytes = defaultBytes
-                localBox.lastSyncedMinBytes = defaultBytes
+                next.minSizeBytes = nil
+                localBox.lastSyncedMinBytes = nil
             }
-        } else {
-            state.minSizeBytes = nil
-            localBox.lastSyncedMinBytes = nil
         }
-        onStateChanged?(state)
     }
 
     /// 切换下限单位（立即生效）
@@ -125,18 +131,14 @@ extension FilterPopoverView {
         localBox.isUserEditingMax = false
         guard isMaxEnabled else {
             if state.maxSizeBytes != nil {
-                localBox.isInternalUpdate = true
-                state.maxSizeBytes = nil
-                onStateChanged?(state)
+                updateStateInternally { $0.maxSizeBytes = nil }
             }
             return
         }
         let bytes = Self.calculateBytes(text: maxSizeText, unit: maxSizeUnit)
         if state.maxSizeBytes != bytes {
-            localBox.isInternalUpdate = true
-            state.maxSizeBytes = bytes
             localBox.lastSyncedMaxBytes = bytes
-            onStateChanged?(state)
+            updateStateInternally { $0.maxSizeBytes = bytes }
         }
     }
 
@@ -146,23 +148,23 @@ extension FilterPopoverView {
         localBox.maxDebounceTask = nil
         localBox.isUserEditingMax = false
         isMaxEnabled = enabled
-        localBox.isInternalUpdate = true
-        if enabled {
-            if let bytes = Self.calculateBytes(text: maxSizeText, unit: maxSizeUnit) {
-                state.maxSizeBytes = bytes
-                localBox.lastSyncedMaxBytes = bytes
+        updateStateInternally { next in
+            if enabled {
+                if let bytes = Self.calculateBytes(text: maxSizeText, unit: maxSizeUnit) {
+                    next.maxSizeBytes = bytes
+                    localBox.lastSyncedMaxBytes = bytes
+                } else {
+                    maxSizeText = "500"
+                    maxSizeUnit = .kb
+                    let defaultBytes = Self.calculateBytes(text: "500", unit: .kb)
+                    next.maxSizeBytes = defaultBytes
+                    localBox.lastSyncedMaxBytes = defaultBytes
+                }
             } else {
-                maxSizeText = "500"
-                maxSizeUnit = .kb
-                let defaultBytes = Self.calculateBytes(text: "500", unit: .kb)
-                state.maxSizeBytes = defaultBytes
-                localBox.lastSyncedMaxBytes = defaultBytes
+                next.maxSizeBytes = nil
+                localBox.lastSyncedMaxBytes = nil
             }
-        } else {
-            state.maxSizeBytes = nil
-            localBox.lastSyncedMaxBytes = nil
         }
-        onStateChanged?(state)
     }
 
     /// 切换上限单位（立即生效）
@@ -181,36 +183,34 @@ extension FilterPopoverView {
 
     /// 切换具体文件类型的选择状态
     public func toggleFileType(_ type: FfiFileType) {
-        localBox.isInternalUpdate = true
-        if state.selectedTypes.contains(type) {
-            state.selectedTypes.remove(type)
-        } else {
-            state.selectedTypes.insert(type)
+        updateStateInternally { next in
+            if next.selectedTypes.contains(type) {
+                next.selectedTypes.remove(type)
+            } else {
+                next.selectedTypes.insert(type)
+            }
         }
-        onStateChanged?(state)
     }
 
     /// 切换全部文件类型总控开关
     public func toggleAllTypes() {
-        localBox.isInternalUpdate = true
         // 无论当前是完全放行还是局部选定，点击「全部」均重置为无类型约束
-        state.selectedTypes.removeAll()
-        onStateChanged?(state)
+        updateStateInternally { $0.selectedTypes.removeAll() }
     }
 
     /// 切换或清除修改时间预设条件；传入 `nil` 表示恢复「不限」，再次点击已选预设时取消选中。
     public func selectModifiedTimePreset(_ preset: ModifiedTimePreset?) {
-        localBox.isInternalUpdate = true
-        if let preset {
-            if state.modifiedTime == .preset(preset) {
-                state.modifiedTime = nil
+        updateStateInternally { next in
+            if let preset {
+                if next.modifiedTime == .preset(preset) {
+                    next.modifiedTime = nil
+                } else {
+                    next.modifiedTime = .preset(preset)
+                }
             } else {
-                state.modifiedTime = .preset(preset)
+                next.modifiedTime = nil
             }
-        } else {
-            state.modifiedTime = nil
         }
-        onStateChanged?(state)
     }
 
     /// 清空所有激活的过滤条件
@@ -221,13 +221,11 @@ extension FilterPopoverView {
         localBox.maxDebounceTask = nil
         localBox.isUserEditingMin = false
         localBox.isUserEditingMax = false
-        localBox.isInternalUpdate = true
-        state.clearAll()
         isMinEnabled = false
         isMaxEnabled = false
         localBox.lastSyncedMinBytes = nil
         localBox.lastSyncedMaxBytes = nil
-        onStateChanged?(state)
+        updateStateInternally { $0.clearAll() }
     }
 
     /// 从外部 state 同步本地编辑状态

@@ -2,9 +2,30 @@
 import AppKit
 
 extension NSMenuItem {
+	private final class WeakMenuItemBox: @unchecked Sendable {
+		@MainActor weak var value: NSMenuItem?
+
+		@MainActor
+		init(_ value: NSMenuItem) {
+			self.value = value
+		}
+	}
+
+	private final class ObserverToken {
+		private let observer: NSObjectProtocol
+
+		init(_ observer: NSObjectProtocol) {
+			self.observer = observer
+		}
+
+		deinit {
+			NotificationCenter.default.removeObserver(observer)
+		}
+	}
+
 	private enum AssociatedKeys {
 		@MainActor
-		static let observer = ObjectAssociation<NSObjectProtocol>()
+		static let observer = ObjectAssociation<ObserverToken>()
 	}
 
 	@MainActor
@@ -50,20 +71,16 @@ extension NSMenuItem {
 	public func setShortcut(for name: KeyboardShortcuts.Name?) {
 		guard let name else {
 			clearShortcut()
-			NotificationCenter.default.removeObserver(AssociatedKeys.observer[self] as Any)
 			AssociatedKeys.observer[self] = nil
 			return
 		}
 
-		func set() {
-			let shortcut = KeyboardShortcuts.Shortcut(name: name)
-			setShortcut(shortcut)
-		}
+		// Replace any previously registered observer before adding a new one.
+		AssociatedKeys.observer[self] = nil
+		setShortcut(KeyboardShortcuts.Shortcut(name: name))
 
-		set()
-
-		// TODO: Use AsyncStream when targeting macOS 15.
-		AssociatedKeys.observer[self] = NotificationCenter.default.addObserver(forName: .shortcutByNameDidChange, object: nil, queue: nil) { notification in
+		let itemBox = WeakMenuItemBox(self)
+		let observer = NotificationCenter.default.addObserver(forName: .shortcutByNameDidChange, object: nil, queue: nil) { notification in
 			guard
 				let nameInNotification = notification.userInfo?["name"] as? KeyboardShortcuts.Name,
 				nameInNotification == name
@@ -71,10 +88,11 @@ extension NSMenuItem {
 				return
 			}
 
-			DispatchQueue.main.async { // TODO: Use `Task { @MainActor`
-				set()
+			Task { @MainActor in
+				itemBox.value?.setShortcut(KeyboardShortcuts.Shortcut(name: name))
 			}
 		}
+		AssociatedKeys.observer[self] = ObserverToken(observer)
 	}
 
 	/**

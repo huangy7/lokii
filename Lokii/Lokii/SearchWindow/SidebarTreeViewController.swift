@@ -214,13 +214,62 @@ final class SidebarTreeViewController: NSViewController {
         isUpdatingTree = true
         defer { isUpdatingTree = false }
 
+        let newLocation = activeScope.location
+        let newDirRoot = activeScope.focusedDirectoryRoot.flatMap { Self.normalizedOrNil($0) }
+        let newSelectedPath = activeScope.directoryPath.flatMap { Self.normalizedOrNil($0) }
+        let outlineReady = outlineView.numberOfRows > 0 && outlineView.isItemExpanded(locationsSectionItem)
+        let scopeUnchanged = newLocation == activeLocation
+            && newDirRoot == activeLocationDirectoryRoot
+            && newSelectedPath == selectedPath
+        // 用户主动停留在下区「全部目录」且作用域未变更时，被动的位置刷新不应把选区拉回上区位置行。
+        let preserveAllResultsSelection = scopeUnchanged
+            && hasDirectorySection
+            && currentFocusedRoot == nil
+            && newSelectedPath == nil
+            && isAllResultsItemSelected
+
+        // 快照、作用域与计数开关均无变化且大纲已展开时直接早退，避免无谓的视图重建。
+        if outlineReady
+            && snapshot == locationsSnapshot
+            && showCounts == showLocationCounts
+            && scopeUnchanged {
+            return
+        }
+
+        // 仅计数/徽标/文案或选区变化且节点拓扑一致时，保留现有模型引用就地更新可见行，避免整树 reloadData()。
+        if outlineReady
+            && !locationsSnapshot.items.isEmpty
+            && locationsSnapshot.hasSameStructure(as: snapshot) {
+            for (existing, incoming) in zip(locationsSnapshot.items, snapshot.items) {
+                existing.updateDisplayFields(from: incoming)
+            }
+            showLocationCounts = showCounts
+            activeLocation = newLocation
+            activeLocationDirectoryRoot = newDirRoot
+            selectedPath = reconcileSelectedPath(preferredDirectoryPath: newSelectedPath)
+
+            restoreLocationExpansion()
+            let targetRow = targetSelectionRow(
+                matchingDirectoryPath: selectedPath,
+                preserveAllResultsSelection: preserveAllResultsSelection
+            )
+            if let targetRow, targetRow != outlineView.selectedRow {
+                outlineView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+            }
+            updateVisibleLocationCellsInPlace()
+            return
+        }
+
         locationsSnapshot = snapshot
         showLocationCounts = showCounts
-        activeLocation = activeScope.location
-        activeLocationDirectoryRoot = activeScope.focusedDirectoryRoot.flatMap { Self.normalizedOrNil($0) }
-        selectedPath = activeScope.directoryPath.flatMap { Self.normalizedOrNil($0) }
+        activeLocation = newLocation
+        activeLocationDirectoryRoot = newDirRoot
+        selectedPath = newSelectedPath
 
-        reloadAndRestoreOutline(preferredDirectoryPath: selectedPath)
+        reloadAndRestoreOutline(
+            preferredDirectoryPath: selectedPath,
+            preserveAllResultsSelection: preserveAllResultsSelection
+        )
     }
 
     /// 更新下区「目录分布」聚合树；树为空时仅隐藏下区，上区「位置」保持可交互
@@ -237,13 +286,23 @@ final class SidebarTreeViewController: NSViewController {
         let normalizedActive = activeDirectoryPath.flatMap { Self.normalizedOrNil($0) }
 
         guard let tree = tree, !tree.rootNodes.isEmpty else {
+            let defaultTitle = L("search.sidebar.allDirectories")
+            if currentTree == nil
+                && currentFocusedRoot == nil
+                && selectedPath == normalizedActive
+                && allResultsItem.count == 0
+                && !allResultsItem.hasMore
+                && allResultsTitle == defaultTitle
+                && outlineView.numberOfRows > 0 {
+                return
+            }
             currentTree = nil
             currentHasMore = false
             currentFocusedRoot = nil
             selectedPath = normalizedActive
             allResultsItem.count = 0
             allResultsItem.hasMore = false
-            allResultsTitle = L("search.sidebar.allDirectories")
+            allResultsTitle = defaultTitle
             reloadAndRestoreOutline(preferredDirectoryPath: normalizedActive)
             return
         }
@@ -403,7 +462,39 @@ final class SidebarTreeViewController: NSViewController {
         let wasUpdating = isUpdatingTree
         isUpdatingTree = true
         defer { isUpdatingTree = wasUpdating }
-        reloadAndRestoreOutline(preferredDirectoryPath: selectedPath)
+        if !locationsSnapshot.items.isEmpty
+            && outlineView.numberOfRows > 0
+            && outlineView.isItemExpanded(locationsSectionItem) {
+            for r in 0..<outlineView.numberOfRows {
+                guard let item = outlineView.item(atRow: r) else { continue }
+                if let header = item as? SidebarSectionHeaderItem,
+                   let cell = outlineView.view(atColumn: 0, row: r, makeIfNecessary: false) as? SidebarSectionHeaderCellView {
+                    cell.configure(title: header.title)
+                } else if let locItem = item as? SidebarLocationItem,
+                          let cell = outlineView.view(atColumn: 0, row: r, makeIfNecessary: false) as? SidebarTreeCellView {
+                    configureLocationCell(cell, with: locItem)
+                } else if let allResults = item as? SidebarAllResultsItem,
+                          let cell = outlineView.view(atColumn: 0, row: r, makeIfNecessary: false) as? SidebarTreeCellView {
+                    let formatted = formatFileCount(UInt64(max(0, allResults.count)))
+                    let countText = allResults.hasMore ? "\(formatted)+" : formatted
+                    cell.configure(
+                        title: allResultsTitle,
+                        countText: countText,
+                        icon: Self.allResultsIcon
+                    )
+                    cell.toolTip = currentFocusedRoot
+                    cell.textField?.toolTip = currentFocusedRoot
+                }
+            }
+            return
+        }
+        reloadAndRestoreOutline(
+            preferredDirectoryPath: selectedPath,
+            preserveAllResultsSelection: hasDirectorySection
+                && currentFocusedRoot == nil
+                && selectedPath == nil
+                && isAllResultsItemSelected
+        )
     }
 
     // MARK: - Context Menu Actions
@@ -432,7 +523,27 @@ final class SidebarTreeViewController: NSViewController {
         return selectedItem is SidebarAllResultsItem || selectedItem is DirectoryTreeNode
     }
 
-    private func reloadAndRestoreOutline(preferredDirectoryPath: String?) {
+    private var isAllResultsItemSelected: Bool {
+        let row = outlineView.selectedRow
+        guard row >= 0, row < outlineView.numberOfRows else { return false }
+        return outlineView.item(atRow: row) is SidebarAllResultsItem
+    }
+
+    private func targetSelectionRow(
+        matchingDirectoryPath path: String?,
+        preserveAllResultsSelection: Bool
+    ) -> Int? {
+        if preserveAllResultsSelection && hasDirectorySection {
+            let row = outlineView.row(forItem: allResultsItem)
+            if row >= 0 { return row }
+        }
+        return preferredSelectionRow(matchingDirectoryPath: path)
+    }
+
+    private func reloadAndRestoreOutline(
+        preferredDirectoryPath: String?,
+        preserveAllResultsSelection: Bool = false
+    ) {
         outlineView.reloadData()
 
         outlineView.beginUpdates()
@@ -444,25 +555,62 @@ final class SidebarTreeViewController: NSViewController {
         }
         outlineView.endUpdates()
 
-        if let dirPath = preferredDirectoryPath, hasDirectorySection {
-            if let focused = currentFocusedRoot,
-               dirPath.caseInsensitiveCompare(focused) == .orderedSame {
-                selectedPath = focused
-            } else if row(matchingScopePath: dirPath) != nil {
-                selectedPath = dirPath
-            } else {
-                selectedPath = currentFocusedRoot
-            }
-        } else if !hasDirectorySection {
-            selectedPath = preferredDirectoryPath
-        } else {
-            selectedPath = currentFocusedRoot
-        }
+        selectedPath = reconcileSelectedPath(preferredDirectoryPath: preferredDirectoryPath)
 
-        if let targetRow = preferredSelectionRow(matchingDirectoryPath: selectedPath) {
+        if let targetRow = targetSelectionRow(
+            matchingDirectoryPath: selectedPath,
+            preserveAllResultsSelection: preserveAllResultsSelection
+        ) {
             outlineView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
         }
         syncAnchorAppearance()
+    }
+
+    private func reconcileSelectedPath(preferredDirectoryPath: String?) -> String? {
+        if let dirPath = preferredDirectoryPath, hasDirectorySection {
+            if let focused = currentFocusedRoot,
+               dirPath.caseInsensitiveCompare(focused) == .orderedSame {
+                return focused
+            } else if row(matchingScopePath: dirPath) != nil {
+                return dirPath
+            } else {
+                return currentFocusedRoot
+            }
+        } else if !hasDirectorySection {
+            return preferredDirectoryPath
+        } else {
+            return currentFocusedRoot
+        }
+    }
+
+    private func updateVisibleLocationCellsInPlace() {
+        for r in 0..<outlineView.numberOfRows {
+            guard let locItem = outlineView.item(atRow: r) as? SidebarLocationItem,
+                  let cell = outlineView.view(atColumn: 0, row: r, makeIfNecessary: false) as? SidebarTreeCellView else {
+                continue
+            }
+            configureLocationCell(cell, with: locItem)
+        }
+    }
+
+    private func configureLocationCell(_ cell: SidebarTreeCellView, with locItem: SidebarLocationItem) {
+        let countText: String
+        if showLocationCounts, let count = locItem.count {
+            countText = formatFileCount(count)
+        } else {
+            countText = ""
+        }
+        cell.configure(
+            title: locItem.title,
+            countText: countText,
+            icon: Self.cachedSymbol(named: locItem.iconName, description: locItem.title),
+            badgeText: locItem.badgeText,
+            isOffline: locItem.isOffline,
+            isSyncing: locItem.isSyncing,
+            isActiveAnchor: isActiveLocationAnchor(for: locItem)
+        )
+        cell.toolTip = locItem.targetPath
+        cell.textField?.toolTip = locItem.targetPath
     }
 
     private func preferredSelectionRow(matchingDirectoryPath path: String?) -> Int? {
@@ -828,23 +976,7 @@ extension SidebarTreeViewController: NSOutlineViewDelegate {
         cell.identifier = .sidebarCell
 
         if let locItem = item as? SidebarLocationItem {
-            let countText: String
-            if showLocationCounts, let count = locItem.count {
-                countText = formatFileCount(count)
-            } else {
-                countText = ""
-            }
-            cell.configure(
-                title: locItem.title,
-                countText: countText,
-                icon: Self.cachedSymbol(named: locItem.iconName, description: locItem.title),
-                badgeText: locItem.badgeText,
-                isOffline: locItem.isOffline,
-                isSyncing: locItem.isSyncing,
-                isActiveAnchor: isActiveLocationAnchor(for: locItem)
-            )
-            cell.toolTip = locItem.targetPath
-            cell.textField?.toolTip = locItem.targetPath
+            configureLocationCell(cell, with: locItem)
             return cell
         }
 
@@ -917,8 +1049,18 @@ extension SidebarTreeViewController: NSOutlineViewDelegate {
 
 // MARK: - SidebarOutlineView
 
-/// 原生 AppKit 侧边栏树视图，支持前台即时单次点击响应
+/// 原生 AppKit 侧边栏树视图，支持前台即时单次点击响应与披露按钮复用池。
+///
+/// 在 macOS 27.x 上 AppKit 内部 `_makeOutlineControl` 会向默认通知中心注册强捕获披露按钮的观察者，
+/// 若每次 `reloadData()` 或折叠行后丢弃披露按钮，会迫使系统反复新建并永久驻留按钮及其约束/手势开销。
+/// 通过拦截 `disclosureButtonIdentifier` 的回收与复用，将披露按钮数量严格封顶在单屏可见可展开行数内。
 final class SidebarOutlineView: NSOutlineView {
+    /// 故意不设上限淘汰：被系统通知中心强持有的披露按钮丢弃后也无法释放，只会触发新的永久分配。
+    private var disclosureButtonPool: [NSView] = []
+    private var disclosureButtonPoolIds: Set<ObjectIdentifier> = []
+    private(set) var disclosureButtonCreationCount = 0
+    private(set) var reloadDataCallCount = 0
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
@@ -929,6 +1071,54 @@ final class SidebarOutlineView: NSOutlineView {
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func reloadData() {
+        reloadDataCallCount += 1
+        reclaimVisibleDisclosureButtons()
+        super.reloadData()
+    }
+
+    override func didRemove(_ rowView: NSTableRowView, forRow row: Int) {
+        super.didRemove(rowView, forRow: row)
+        reclaimDisclosureButton(from: rowView)
+    }
+
+    override func makeView(withIdentifier identifier: NSUserInterfaceItemIdentifier, owner: Any?) -> NSView? {
+        if identifier == NSOutlineView.disclosureButtonIdentifier {
+            while let recycled = disclosureButtonPool.popLast() {
+                disclosureButtonPoolIds.remove(ObjectIdentifier(recycled))
+                if recycled.superview == nil {
+                    recycled.isHidden = false
+                    recycled.alphaValue = 1.0
+                    return recycled
+                }
+            }
+            let created = super.makeView(withIdentifier: identifier, owner: owner)
+            if let created {
+                if created.identifier == nil {
+                    created.identifier = identifier
+                }
+                disclosureButtonCreationCount += 1
+            }
+            return created
+        }
+        return super.makeView(withIdentifier: identifier, owner: owner)
+    }
+
+    private func reclaimVisibleDisclosureButtons() {
+        enumerateAvailableRowViews { [weak self] rowView, _ in
+            self?.reclaimDisclosureButton(from: rowView)
+        }
+    }
+
+    private func reclaimDisclosureButton(from rowView: NSTableRowView) {
+        for subview in Array(rowView.subviews) where subview.identifier == NSOutlineView.disclosureButtonIdentifier {
+            subview.removeFromSuperview()
+            if disclosureButtonPoolIds.insert(ObjectIdentifier(subview)).inserted {
+                disclosureButtonPool.append(subview)
+            }
+        }
     }
 }
 

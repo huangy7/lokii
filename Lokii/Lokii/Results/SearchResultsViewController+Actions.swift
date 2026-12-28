@@ -226,12 +226,13 @@ extension SearchResultsViewController {
             item.representedObject = appURL
 
             let icon: NSImage
-            if let cachedIcon = openWithAppIconCache[appPath] {
+            let iconKey = appPath as NSString
+            if let cachedIcon = openWithAppIconCache.object(forKey: iconKey) {
                 icon = cachedIcon
             } else {
                 let loaded = NSWorkspace.shared.icon(forFile: appPath)
                 loaded.size = NSSize(width: 16, height: 16)
-                openWithAppIconCache[appPath] = loaded
+                openWithAppIconCache.setObject(loaded, forKey: iconKey)
                 icon = loaded
             }
             item.image = icon
@@ -303,11 +304,7 @@ extension SearchResultsViewController {
             return
         }
         delegate?.searchResultsDidConsumeResult()
-        if let onFocusDirectory {
-            onFocusDirectory(targetDir)
-        } else {
-            delegate?.searchResultsDidRequestFocusDirectory(path: targetDir)
-        }
+        delegate?.searchResultsDidRequestFocusDirectory(path: targetDir)
     }
 
     func scopeFilterDirectory(for result: FfiSearchResult) -> String? {
