@@ -23,6 +23,7 @@ struct PreparedDisjunctionClause<'a> {
     extension: Option<&'a str>,
     ext_matcher: Option<ExtMatcher>,
     ext_ascii: bool,
+    exact_suffix: Option<String>,
     keywords: Vec<String>,
     raw_keywords: Vec<String>,
     all_ascii: bool,
@@ -32,6 +33,14 @@ struct PreparedDisjunctionClause<'a> {
     col_plan: Option<crate::compact_index::ColumnarQueryPlan>,
     kw_prepared: Vec<(&'a str, String)>,
     scope_candidates: &'a [PathCandidate],
+}
+
+impl PreparedDisjunctionClause<'_> {
+    fn matches_suffix_case(&self, name: &str) -> bool {
+        self.exact_suffix.as_ref().is_none_or(|suffix| {
+            crate::cjk::normalize_and_simplify_cow(name).ends_with(suffix.as_str())
+        })
+    }
 }
 
 /// 并集检索执行引擎：支持带管道符多子句的单趟签名位运算预筛、上界剪枝与双层复合打分。
@@ -146,7 +155,9 @@ fn eval_disjunction_name<'idx, 'q>(
             ));
         } else if clause.is_extension {
             if let (Some(ext), Some(ref matcher)) = (clause.extension, &clause.ext_matcher) {
-                if extension_matches(name, folded, ext, clause.ext_ascii) {
+                if extension_matches(name, folded, ext, clause.ext_ascii)
+                    && clause.matches_suffix_case(name)
+                {
                     matched_clauses.push((prep_idx, None, Some(matcher)));
                 }
             }
@@ -572,6 +583,16 @@ fn prepare_disjunction_clauses<'q>(
         let ext_str = clause.extension.as_deref();
         let ext_matcher = ext_str.and_then(|ext| ExtMatcher::compile(read, ext));
         let ext_ascii = ext_str.is_none_or(|ext| ext.is_ascii());
+        // 扩展名索引已折叠大小写，区分大小写时还需核对原始通配符后缀。
+        let exact_suffix = if is_extension && case_sensitive {
+            clause.positive_tokens.iter().find_map(|token| {
+                token.text.strip_prefix("*.").filter(|ext| !ext.is_empty()).map(|ext| {
+                    format!(".{}", crate::cjk::normalize_and_simplify_cow(ext))
+                })
+            })
+        } else {
+            None
+        };
 
         let keywords = clause.keywords.clone();
         let raw_keywords = clause.raw_keywords.clone();
@@ -612,6 +633,7 @@ fn prepare_disjunction_clauses<'q>(
             extension: ext_str,
             ext_matcher,
             ext_ascii,
+            exact_suffix,
             keywords,
             raw_keywords,
             all_ascii,
@@ -667,7 +689,8 @@ fn materialize_disjunction_results(
             let matched = if clause.is_filter_only {
                 true
             } else if clause.is_extension {
-                clause.ext_matcher.as_ref().is_some_and(|m| !hot.is_dir && m.matches(hot.extension))
+                clause.matches_suffix_case(name)
+                    && clause.ext_matcher.as_ref().is_some_and(|m| !hot.is_dir && m.matches(hot.extension))
             } else if clause.is_wildcard {
                 super::super::pool::with_ascii_buf(|ascii_buf| {
                     super::super::wildcard::matches_wildcard_terms(

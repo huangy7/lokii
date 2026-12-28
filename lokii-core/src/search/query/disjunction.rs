@@ -63,7 +63,10 @@ impl DisjunctionQuery {
         let (is_extension, extension) = if content_tokens.len() == 1 && !content_tokens[0].quoted {
             let token = content_tokens[0].text.trim();
             let (is_extension, extension) = parse_clause_extension(token);
-            if token.starts_with('.') && extension.as_deref().is_some_and(|ext| !has_extension(ext))
+            // 应用包通常是无扩展名记录的目录，*.app 需按文件名匹配。
+            if token.eq_ignore_ascii_case("*.app")
+                || (token.starts_with('.')
+                    && extension.as_deref().is_some_and(|ext| !has_extension(ext)))
             {
                 (false, None)
             } else {
