@@ -114,4 +114,14 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertTrue(toastSources.contains("blendingMode = .withinWindow"))
         XCTAssertFalse(toastSources.contains("NSColor.black.withAlphaComponent(0.72)"))
     }
+
+    func testFilterPopoverUsesNativeControlsAndNoHandPickedBackground() throws {
+        let src = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/FilterPopoverView.swift")
+        XCTAssertFalse(src.contains("Color(red: 0.14, green: 0.145, blue: 0.165)"))
+        XCTAssertFalse(src.contains("Color(red: 0.965, green: 0.968, blue: 0.978)"))
+        XCTAssertTrue(src.contains("toggleStyle(.checkbox)"))
+        XCTAssertTrue(src.contains("Picker("))
+        XCTAssertFalse(src.contains("RoundedRectangle(cornerRadius: 14"))
+        XCTAssertFalse(src.contains("checkboxIndicator"))
+    }
 }
