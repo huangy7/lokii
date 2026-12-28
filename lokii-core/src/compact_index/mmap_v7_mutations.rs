@@ -525,7 +525,7 @@ impl MmapV7State {
         renames: &[(String, String)],
         excluded: &[String],
         removes: &[String],
-        creates: Vec<FileEntry>,
+        creates: &[FileEntry],
     ) -> Result<Option<(usize, usize)>, IndexError> {
         if creates.len() + self.delta_records.len() + self.tombstone_count >= MMAP_DELTA_MAX_RECORDS
         {
@@ -624,7 +624,7 @@ impl MmapV7State {
             for p in removes {
                 collision_exact.insert(p.as_str());
             }
-            for entry in &creates {
+            for entry in creates {
                 collision_exact.insert(entry.path.as_str());
             }
             if rename_entries.iter().any(|(_, renamed)| {
@@ -759,7 +759,7 @@ impl MmapV7State {
                 }
             }
         }
-        for entry in &creates {
+        for entry in creates {
             match self.acquire_delta_borrowed(&BorrowedFileEntry::from(entry), &mut hints) {
                 Ok(rec) => staged_creates.push(rec),
                 Err(err) => {

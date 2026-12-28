@@ -827,6 +827,22 @@ impl<'a> ShardContext<'a> {
         let groups = self.scope_groups(inline_scopes, root_scopes);
         self.compile_filter_with_groups(filter, case_sensitive, &groups)
     }
+
+    /// 使用已完成漂移改写的行内作用域候选编译过滤掩码，同时继续对根作用域应用 `self.drift` 与 `localized_aliases`。
+    pub(crate) fn compile_filter_with_drifted_scope(
+        &self,
+        filter: &QueryFilter,
+        case_sensitive: bool,
+        drifted_inline_scope: &[path_query::PathCandidate],
+        raw_root_scope: &[path_query::PathCandidate],
+    ) -> CompiledRecordFilter {
+        let mut groups = Vec::new();
+        if !drifted_inline_scope.is_empty() {
+            groups.push(drifted_inline_scope.to_vec());
+        }
+        groups.extend(self.scope_groups(&[], raw_root_scope));
+        self.compile_filter_with_groups(filter, case_sensitive, &groups)
+    }
 }
 
 /// 携带来源分片元信息的高级检索结果。

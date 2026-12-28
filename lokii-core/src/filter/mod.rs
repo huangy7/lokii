@@ -656,18 +656,52 @@ pub fn exclusion_hint_for_path(path: &str, config: &AppConfig) -> Option<String>
     match_excluded_path(trimmed, &filter)
 }
 
+/// 检索零命中时结合查询文本与可选作用域目录解释「为什么搜不到」，供 GUI 与 CLI 共用同一实现。
+pub fn empty_results_hint_with_scope(
+    result_count: usize,
+    query: &str,
+    scope: Option<&str>,
+    config: &AppConfig,
+) -> Option<String> {
+    if result_count != 0 {
+        return None;
+    }
+    exclusion_hint(query, config).or_else(|| {
+        scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| exclusion_hint_for_path(s, config))
+    })
+}
+
 pub fn exclusion_hint(query: &str, config: &AppConfig) -> Option<String> {
-    let mut path_words = query
-        .split_whitespace()
-        .map(|word| word.strip_prefix("in:").unwrap_or(word))
-        .filter(|word| word.contains('/'));
+    let path_words: Vec<String> = crate::search::filter::tokenize_query(query)
+        .into_iter()
+        .filter(|tok| !tok.negated)
+        .filter_map(|tok| {
+            let text = tok.text.as_str();
+            let candidate = if text
+                .as_bytes()
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"in:"))
+            {
+                &text[3..]
+            } else {
+                text
+            };
+            let trimmed = candidate.trim();
+            (trimmed.contains('/')).then(|| trimmed.to_string())
+        })
+        .collect();
     // 没有带 '/' 的词元就不可能命中排除规则，先免掉纯词法策略构建的开销
-    let first = path_words.next()?;
+    if path_words.is_empty() {
+        return None;
+    }
 
     // 采用纯词法路径展开，确保搜索热路径 100% 零磁盘系统调用
     let filter = CompiledFilter::from_config_lexical(config);
-    std::iter::once(first)
-        .chain(path_words)
+    path_words
+        .iter()
         .find_map(|word| match_excluded_path(word, &filter))
 }
 
@@ -736,33 +770,9 @@ pub(crate) fn collapse_home_tilde_with(path: &Path, home: Option<&Path>) -> Stri
     normalized.to_string_lossy().into_owned()
 }
 
-/// 诊断输入宽容解码：非法 UTF-8 以替换字符呈现，保证用户粘贴的任何 URL 都能得到诊断结果
-fn decode_percent_bytes(input: &str) -> String {
-    String::from_utf8_lossy(&crate::path_utils::percent_decode_bytes(input)).into_owned()
-}
-
-/// 清洗诊断输入：去除首尾空白、成对引号、shell 转义空格 `\ `，并将 `file://` URL 解码为本地路径。
+/// 清洗诊断输入：复用单源 `sanitize_diagnostic_input`，统一处理双重引号、大小写混合 `file://localhost` 与 shell 转义字符。
 pub fn clean_diagnostic_path_input(raw: &str) -> String {
-    let mut s = raw.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s = s[1..s.len() - 1].trim();
-    }
-    if let Some(rest) = s
-        .strip_prefix("file://")
-        .or_else(|| s.strip_prefix("FILE://"))
-    {
-        let without_host = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
-            format!("/{after_localhost}")
-        } else if rest.starts_with('/') {
-            rest.to_string()
-        } else {
-            format!("/{rest}")
-        };
-        return decode_percent_bytes(&without_host);
-    }
-    s.replace("\\ ", " ")
+    crate::search::filter::sanitize_diagnostic_input(raw)
 }
 
 /// 在满足穿透深度（严格大于 `min_depth_exclusive`）且未被显式排除在自身或更深前缀的前提下，
@@ -2682,5 +2692,45 @@ mod tests {
             Some(&home),
         );
         assert_eq!(d_desktop.status, PathDiagnosisStatus::ProtectedByFda);
+    }
+
+    #[test]
+    fn empty_results_hint_with_scope_handles_spaces_and_quoted_in_clause() {
+        let mut config = AppConfig::default();
+        config.index.index_paths = vec!["/Volumes/My Disk".to_string()];
+        config.index.exclude_paths = vec!["/Volumes/My Disk/private".to_string()];
+
+        assert!(
+            empty_results_hint_with_scope(0, "report", Some("/Volumes/My Disk/private/sub"), &config)
+                .is_some()
+        );
+        assert!(
+            empty_results_hint_with_scope(
+                0,
+                r#"in:"/Volumes/My Disk/private/sub" report"#,
+                None,
+                &config
+            )
+            .is_some()
+        );
+        assert!(empty_results_hint_with_scope(
+            1,
+            r#"in:"/Volumes/My Disk/private/sub" report"#,
+            Some("/Volumes/My Disk/private/sub"),
+            &config
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn clean_diagnostic_path_input_unifies_uri_quotes_and_shell_escapes() {
+        assert_eq!(
+            clean_diagnostic_path_input("File://localhost/Users/dev/My%20Docs/a.txt"),
+            "/Users/dev/My Docs/a.txt"
+        );
+        assert_eq!(
+            clean_diagnostic_path_input(r#""'/Users/dev/dir\(1\)/a b.txt'""#),
+            "/Users/dev/dir(1)/a b.txt"
+        );
     }
 }

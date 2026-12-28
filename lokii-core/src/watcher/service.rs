@@ -415,13 +415,12 @@ where
                 self.dirty = true;
                 return;
             }
-            self.dirty = false;
-            self.unpersisted_events = 0;
+            let prev_unpersisted = self.unpersisted_events;
             self.last_persist = Instant::now();
             if let Some((checkpoint, snapshot)) = payload {
                 let pending_none = self.pending_snapshot.is_none();
                 let state = &self.state;
-                if let Err(error) = crate::store_persist::persist_with_guard(
+                match crate::store_persist::persist_with_guard(
                     &self.store,
                     Some(checkpoint),
                     Some(&snapshot),
@@ -429,11 +428,23 @@ where
                     remmap_min_entries,
                     || pending_none && !state.is_scope_dirty().1,
                 ) {
-                    eprintln!("[Lokii] index cache save failed: {error}");
+                    Ok(()) => {
+                        self.dirty = false;
+                        self.unpersisted_events = 0;
+                    }
+                    Err(error) => {
+                        eprintln!("[Lokii] index cache save failed: {error}");
+                        // 落盘失败必须保留 dirty 与未落盘事件计数，防止静默丢弃增量变更。
+                        self.dirty = true;
+                        self.unpersisted_events = prev_unpersisted;
+                    }
                 }
                 if !self.can_persist() {
                     self.dirty = true;
                 }
+            } else {
+                self.dirty = false;
+                self.unpersisted_events = 0;
             }
             return;
         }

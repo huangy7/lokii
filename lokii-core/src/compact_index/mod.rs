@@ -889,7 +889,7 @@ impl CompactIndex {
         let counts = match &mut self.backing {
             IndexBacking::Heap(h) => h.apply_event_batch(renames, excluded, removes, creates)?,
             IndexBacking::MmapV7(s) => {
-                match s.apply_event_batch(renames, excluded, removes, creates.clone())? {
+                match s.apply_event_batch(renames, excluded, removes, &creates)? {
                     Some(counts) => {
                         self.maybe_materialize_delta();
                         counts

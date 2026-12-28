@@ -65,30 +65,6 @@ struct ScannedToken<'a> {
     is_protected: bool,
 }
 
-fn find_closing_double_quote_from(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            // 跳过被反斜杠转义的下一个完整 UTF-8 字符
-            let mut chars = s[i..].char_indices();
-            let _ = chars.next();
-            if let Some((next_off, next_ch)) = chars.next() {
-                i += next_off + next_ch.len_utf8();
-            } else {
-                break;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            return Some(i);
-        }
-        let ch = s[i..].chars().next()?;
-        i += ch.len_utf8();
-    }
-    None
-}
-
 fn scan_ui_tokens(query: &str) -> Vec<ScannedToken<'_>> {
     let mut out = Vec::new();
     let bytes = query.as_bytes();
@@ -132,7 +108,7 @@ fn scan_ui_tokens(query: &str) -> Vec<ScannedToken<'_>> {
             }
             if ch == '"' {
                 let after_open = i + 1;
-                if let Some(close) = find_closing_double_quote_from(query, after_open) {
+                if let Some(close) = super::find_closing_quote(query, after_open) {
                     has_paired_quote = true;
                     utf16_pos += query[i..=close].encode_utf16().count();
                     i = close + 1;
@@ -241,39 +217,20 @@ fn extract_diagnostic_path_candidate(query: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for ch in trimmed.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            current.push(ch);
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if ch.is_whitespace() && !in_quotes {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(ch);
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
+    tokenize_query(trimmed)
         .into_iter()
-        .map(|t| t.strip_prefix("in:").map(str::to_owned).unwrap_or(t))
+        .map(|tok| {
+            let text = tok.text.as_str();
+            if let Some(rest) = text.get(3..).filter(|_| {
+                text.as_bytes()
+                    .get(..3)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"in:"))
+            }) {
+                rest.to_string()
+            } else {
+                tok.text
+            }
+        })
         .find(|t| t.contains('/'))
 }
 

@@ -643,6 +643,7 @@ pub(super) fn execute_plan_on_shard(
         );
         alias_overlay.apply_path_query(
             &mut results,
+            &shard_ctx,
             plan,
             &path_query,
             &compiled_filter,

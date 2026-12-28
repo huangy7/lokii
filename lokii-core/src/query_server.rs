@@ -333,15 +333,7 @@ fn compute_empty_hint(
     scope: Option<&str>,
     config: &AppConfig,
 ) -> Option<String> {
-    if result_count != 0 {
-        return None;
-    }
-    crate::filter::empty_results_hint(0, query, config).or_else(|| {
-        scope
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| crate::filter::exclusion_hint(s, config))
-    })
+    crate::filter::empty_results_hint_with_scope(result_count, query, scope, config)
 }
 
 fn handle_connection(

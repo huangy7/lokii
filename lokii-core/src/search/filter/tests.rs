@@ -1867,3 +1867,17 @@ fn scope_dir_intersects_inline_in_scope_disjunctions_and_hidden_directories() {
     assert!(hidden_filter.targets_hidden_scope());
     assert!(hidden_filter.has_positive_filter());
 }
+
+#[test]
+fn analyze_query_for_ui_matches_tokenize_query_backslash_parity_quotes() {
+    let query = r#""foo\\" type:code"#;
+    let tokens = tokenize_query(query);
+    let analysis = analyze_query_for_ui(query, crate::search::SearchMode::Auto, 1_700_000_000);
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(analysis.selected_types, vec![FileType::Code]);
+    assert_eq!(analysis.highlight_spans.len(), 1);
+    assert_eq!(
+        analysis.highlight_spans[0].key_start_utf16 as usize,
+        query.find("type:code").unwrap()
+    );
+}
