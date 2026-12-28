@@ -152,8 +152,11 @@ pub struct CompiledRecordFilter {
     exclude_slash_paths: Vec<String>,
     exclude_ext_mask: Vec<bool>,
     exclude_name_mask: Vec<bool>,
-    // 按记录区分同名应用，保留完整路径供实时目录视图匹配。
-    excluded_aliases: std::collections::HashMap<(u32, u32, bool), String>,
+    localized_aliases_enabled: bool,
+    // 64 位名称槽位位图作为热路径初筛，命中后再经有序键集合与路径列表精确核对同名应用。
+    excluded_alias_name_bloom: u64,
+    excluded_alias_keys: Vec<(u32, u32, bool)>,
+    excluded_alias_paths: Vec<String>,
     exclude_parent_mask: Vec<bool>,
     exclude_raw_path_mask: Vec<bool>,
     exclude_path_leaf_mask: Vec<bool>,
@@ -193,7 +196,10 @@ impl Default for CompiledRecordFilter {
             exclude_slash_paths: Vec::new(),
             exclude_ext_mask: Vec::new(),
             exclude_name_mask: Vec::new(),
-            excluded_aliases: Default::default(),
+            localized_aliases_enabled: false,
+            excluded_alias_name_bloom: 0,
+            excluded_alias_keys: Vec::new(),
+            excluded_alias_paths: Vec::new(),
             exclude_parent_mask: Vec::new(),
             exclude_raw_path_mask: Vec::new(),
             exclude_path_leaf_mask: Vec::new(),
@@ -229,6 +235,11 @@ impl CompiledRecordFilter {
     #[inline]
     pub fn has_negative_filter(&self) -> bool {
         self.has_negative_filter
+    }
+
+    #[inline]
+    pub(crate) fn localized_aliases_enabled(&self) -> bool {
+        self.localized_aliases_enabled
     }
 
     /// 判断当前过滤器是否为全放行的直通模式（既无正向约束也无否定排除）。
@@ -382,7 +393,7 @@ impl CompiledRecordFilter {
                 groups.push(root_group);
             }
         }
-        Self::compile_with_case_and_scope_groups(index, filter, case_sensitive, &groups)
+        Self::compile_with_options(index, filter, case_sensitive, &groups, true)
     }
 
     fn compile_single_scope_masks(
@@ -409,14 +420,15 @@ impl CompiledRecordFilter {
         (parent_mask, raw_mask)
     }
 
-    /// 针对特定紧凑索引、大小写敏感状态与多组作用域候选编译记录过滤器。
+    /// 携带显式本地化别名开关的多组作用域记录过滤器编译入口，供非主分片或离线分片跳过别名表初始化。
     /// 每组内部候选按别名/漂移取并集，多组之间（如 `--in <dir>` 与行内 `in:`）严格取交集，
     /// 并将结果预投影为 `parents` / `raw_paths` 位掩码，使各检索模式均以 O(1) 查表正交复用作用域过滤。
-    pub(crate) fn compile_with_case_and_scope_groups(
+    pub(crate) fn compile_with_options(
         index: &CompactIndex,
         filter: &QueryFilter,
         case_sensitive: bool,
         scope_groups: &[Vec<crate::search::path_query::PathCandidate>],
+        enable_localized_aliases: bool,
     ) -> Self {
         let empty_ext_id = index.extension_id("");
 
@@ -557,8 +569,10 @@ impl CompiledRecordFilter {
             })
         };
 
-        let mut excluded_aliases = std::collections::HashMap::new();
-        if !exclude_terms.is_empty() {
+        let mut excluded_alias_name_bloom = 0u64;
+        let mut excluded_alias_keys = Vec::new();
+        let mut excluded_alias_paths = Vec::new();
+        if enable_localized_aliases && !exclude_terms.is_empty() {
             let aliases = crate::search::query::alias_index::localized_aliases_for(index);
             let store = index.record_store();
             for entry in &aliases.entries {
@@ -568,10 +582,14 @@ impl CompiledRecordFilter {
                     })
                 }) {
                     if let Some(hot) = store.get_hot(entry.ordinal) {
-                        excluded_aliases.insert((hot.name, hot.path, hot.raw_path), entry.path.clone());
+                        excluded_alias_name_bloom |= 1u64 << (hot.name & 63);
+                        excluded_alias_keys.push((hot.name, hot.path, hot.raw_path));
+                        excluded_alias_paths.push(entry.path.clone());
                     }
                 }
             }
+            excluded_alias_keys.sort_unstable();
+            excluded_alias_keys.dedup();
         }
 
         let exclude_path_leaf_mask = if exclude_rel_single_paths.is_empty() {
@@ -698,7 +716,10 @@ impl CompiledRecordFilter {
             exclude_slash_paths,
             exclude_ext_mask,
             exclude_name_mask,
-            excluded_aliases,
+            localized_aliases_enabled: enable_localized_aliases,
+            excluded_alias_name_bloom,
+            excluded_alias_keys,
+            excluded_alias_paths,
             exclude_parent_mask,
             exclude_raw_path_mask,
             exclude_path_leaf_mask,
@@ -730,7 +751,13 @@ impl CompiledRecordFilter {
 
         // 1. 否定排除优先拦截（必须先于正向直通或目录放行执行）
         if self.has_negative_filter {
-            if view.is_dir && self.excluded_aliases.values().any(|path| view.path_equals(path)) {
+            if view.is_dir
+                && !self.excluded_alias_paths.is_empty()
+                && self
+                    .excluded_alias_paths
+                    .iter()
+                    .any(|path| view.path_equals(path))
+            {
                 return false;
             }
             if !self.exclude_exts.is_empty()
@@ -925,7 +952,11 @@ impl CompiledRecordFilter {
         // 0b. 否定排除优先拦截（必须先于仅大小放行、目录放行与无正向约束放行）
         if self.has_negative_filter {
             if record.is_dir
-                && self.excluded_aliases.contains_key(&(record.name, record.path, record.raw_path))
+                && (self.excluded_alias_name_bloom & (1u64 << (record.name & 63))) != 0
+                && self
+                    .excluded_alias_keys
+                    .binary_search(&(record.name, record.path, record.raw_path))
+                    .is_ok()
             {
                 return false;
             }

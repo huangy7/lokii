@@ -313,6 +313,16 @@ pub(crate) fn routes_to_disjunction(query: &str, tokens: &[QueryToken], mode: Se
     mode == SearchMode::Auto && !is_top_level_regex(tokens, mode) && has_unescaped_pipe(query)
 }
 
+/// 单子句模式裁决与 Smart Case 联合判定，供并集子句构建与预览共用。
+pub(crate) fn resolve_clause_mode_and_case(
+    content_tokens: &[QueryToken],
+    case_setting: CaseSensitivity,
+) -> (SearchMode, bool) {
+    let mode = detect_mode_from_tokens(content_tokens);
+    let case_sensitive = resolve_case_sensitive_tokens(content_tokens, case_setting, mode);
+    (mode, case_sensitive)
+}
+
 /// 单子句路径的权威生效模式：显式锁定直接生效；自动模式下语法糖或 `regex:` 前缀派发正则，
 /// 否则按词元形态识别（单个词元的语法糖、通配符等）。
 pub(super) fn resolve_effective_mode(tokens: &[QueryToken], mode: SearchMode) -> SearchMode {
@@ -591,11 +601,12 @@ pub fn preview_query_flags(query: &str, mode: SearchMode) -> QueryPreview {
         } else {
             split_query_pipes(query).into_iter().any(|raw| {
                 let clause = parse_query_structured(&raw);
-                resolve_case_sensitive_tokens(
-                    &clause.positive_tokens,
-                    CaseSensitivity::Auto,
-                    SearchMode::Auto,
-                )
+                let content_tokens: Vec<_> = clause
+                    .positive_tokens
+                    .into_iter()
+                    .filter(|t| t.quoted || !t.text.starts_with("in:"))
+                    .collect();
+                resolve_clause_mode_and_case(&content_tokens, CaseSensitivity::Auto).1
             })
         }
     } else {
@@ -706,6 +717,116 @@ pub struct SearchShard<'a> {
     pub active_path: Option<&'a str>,
     pub volume_name: Option<&'a str>,
     pub is_offline: bool,
+}
+
+impl SearchShard<'_> {
+    #[inline]
+    pub(crate) fn supports_localized_aliases(&self) -> bool {
+        self.volume_name.is_none() && !self.is_offline
+    }
+}
+
+/// 单分片执行上下文：收敛挂载漂移改写、本地化别名能力判定与记录过滤器编译。
+pub(crate) struct ShardContext<'a> {
+    index: &'a CompactIndex,
+    drift: Option<path_query::DriftRewrite>,
+    localized_aliases: bool,
+}
+
+impl<'a> ShardContext<'a> {
+    pub(crate) fn from_search_shard(
+        index: &'a CompactIndex,
+        shard: Option<&SearchShard<'_>>,
+    ) -> Self {
+        match shard {
+            Some(s) => Self::from_parts(
+                index,
+                s.configured_path,
+                s.active_path,
+                s.supports_localized_aliases(),
+            ),
+            None => Self {
+                index,
+                drift: None,
+                localized_aliases: true,
+            },
+        }
+    }
+
+    pub(crate) fn from_parts(
+        index: &'a CompactIndex,
+        configured_path: Option<&str>,
+        active_path: Option<&str>,
+        localized_aliases: bool,
+    ) -> Self {
+        let drift = configured_path
+            .zip(active_path)
+            .and_then(|(configured, active)| path_query::DriftRewrite::new(configured, active));
+        Self {
+            index,
+            drift,
+            localized_aliases,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn index(&self) -> &'a CompactIndex {
+        self.index
+    }
+
+    #[inline]
+    pub(crate) fn drift(&self) -> Option<&path_query::DriftRewrite> {
+        self.drift.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn supports_localized_aliases(&self) -> bool {
+        self.localized_aliases
+    }
+
+    pub(crate) fn scope_candidates(
+        &self,
+        raw: &[path_query::PathCandidate],
+    ) -> Vec<path_query::PathCandidate> {
+        match self.drift.as_ref() {
+            Some(drift) => drift.rewrite_candidates(raw),
+            None => raw.to_vec(),
+        }
+    }
+
+    pub(crate) fn scope_groups(
+        &self,
+        inline: &[path_query::PathCandidate],
+        root: &[path_query::PathCandidate],
+    ) -> Vec<Vec<path_query::PathCandidate>> {
+        path_query::build_shard_scope_groups(inline, root, self.drift.as_ref())
+    }
+
+    pub(crate) fn compile_filter_with_groups(
+        &self,
+        filter: &QueryFilter,
+        case_sensitive: bool,
+        scope_groups: &[Vec<path_query::PathCandidate>],
+    ) -> CompiledRecordFilter {
+        CompiledRecordFilter::compile_with_options(
+            self.index,
+            filter,
+            case_sensitive,
+            scope_groups,
+            self.localized_aliases,
+        )
+    }
+
+    pub(crate) fn compile_filter(
+        &self,
+        filter: &QueryFilter,
+        case_sensitive: bool,
+        inline_scopes: &[path_query::PathCandidate],
+        root_scopes: &[path_query::PathCandidate],
+    ) -> CompiledRecordFilter {
+        let groups = self.scope_groups(inline_scopes, root_scopes);
+        self.compile_filter_with_groups(filter, case_sensitive, &groups)
+    }
 }
 
 /// 携带来源分片元信息的高级检索结果。

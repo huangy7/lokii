@@ -139,23 +139,7 @@ mod macos_cf {
         ) -> cf::CFRef;
     }
 
-    struct OwnedCfRef(cf::CFRef);
-
-    impl OwnedCfRef {
-        unsafe fn from_owned(ptr: cf::CFRef) -> Option<Self> {
-            (!ptr.is_null()).then(|| Self(ptr))
-        }
-
-        fn as_ptr(&self) -> cf::CFRef {
-            self.0
-        }
-    }
-
-    impl Drop for OwnedCfRef {
-        fn drop(&mut self) {
-            unsafe { cf::CFRelease(self.0) };
-        }
-    }
+    use crate::platform::cf_guard::OwnedCfRef;
 
     unsafe fn make_cf_string(s: &str) -> Option<OwnedCfRef> {
         let ptr = CFStringCreateWithBytes(

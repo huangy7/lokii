@@ -23,7 +23,7 @@ struct PreparedDisjunctionClause<'a> {
     extension: Option<&'a str>,
     ext_matcher: Option<ExtMatcher>,
     ext_ascii: bool,
-    exact_suffix: Option<String>,
+    exact_suffix: Option<&'a str>,
     keywords: Vec<String>,
     raw_keywords: Vec<String>,
     all_ascii: bool,
@@ -37,8 +37,8 @@ struct PreparedDisjunctionClause<'a> {
 
 impl PreparedDisjunctionClause<'_> {
     fn matches_suffix_case(&self, name: &str) -> bool {
-        self.exact_suffix.as_ref().is_none_or(|suffix| {
-            crate::cjk::normalize_and_simplify_cow(name).ends_with(suffix.as_str())
+        self.exact_suffix.is_none_or(|suffix| {
+            crate::cjk::normalize_and_simplify_cow(name).ends_with(suffix)
         })
     }
 }
@@ -583,16 +583,7 @@ fn prepare_disjunction_clauses<'q>(
         let ext_str = clause.extension.as_deref();
         let ext_matcher = ext_str.and_then(|ext| ExtMatcher::compile(read, ext));
         let ext_ascii = ext_str.is_none_or(|ext| ext.is_ascii());
-        // 扩展名索引已折叠大小写，区分大小写时还需核对原始通配符后缀。
-        let exact_suffix = if is_extension && case_sensitive {
-            clause.positive_tokens.iter().find_map(|token| {
-                token.text.strip_prefix("*.").filter(|ext| !ext.is_empty()).map(|ext| {
-                    format!(".{}", crate::cjk::normalize_and_simplify_cow(ext))
-                })
-            })
-        } else {
-            None
-        };
+        let exact_suffix = clause.exact_suffix.as_deref();
 
         let keywords = clause.keywords.clone();
         let raw_keywords = clause.raw_keywords.clone();

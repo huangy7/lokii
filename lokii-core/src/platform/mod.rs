@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub(crate) mod cf_guard;
 pub(crate) mod event_session;
 pub(crate) mod fsevents;
 pub(crate) mod localized_names;
