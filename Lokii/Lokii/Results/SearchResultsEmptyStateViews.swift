@@ -38,7 +38,7 @@ final class EmptyIconBadgeView: NSView {
         setAccessibilityElement(false)
 
         imageView.translatesAutoresizingMaskIntoConstraints = false
-        imageView.contentTintColor = .tertiaryLabelColor
+        imageView.contentTintColor = .secondaryLabelColor
         imageView.imageScaling = .scaleProportionallyDown
         imageView.setAccessibilityElement(false)
         addSubview(imageView)
@@ -88,17 +88,14 @@ final class SyntaxTipCardView: NSButton {
         super.updateLayer()
         guard let layer else { return }
         layer.cornerRadius = SonomaStyle.Radius.card
-        layer.borderWidth = 1
+        layer.borderWidth = 0
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isHighlighted {
-                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
             } else if isHovered {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
             } else {
-                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer.borderColor = NSColor.separatorColor.cgColor
+                layer.backgroundColor = NSColor.quaternaryLabelColor.cgColor
             }
         }
     }
@@ -218,17 +215,14 @@ final class RecentSearchChipView: NSButton {
         super.updateLayer()
         guard let layer else { return }
         layer.cornerRadius = SonomaStyle.Radius.button
-        layer.borderWidth = 1
+        layer.borderWidth = 0
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isHighlighted {
-                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
             } else if isHovered {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
             } else {
-                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer.borderColor = NSColor.separatorColor.cgColor
+                layer.backgroundColor = NSColor.quaternaryLabelColor.cgColor
             }
         }
     }
@@ -485,28 +479,24 @@ final class EmptyActionCardView: NSButton {
     private func updateAppearance() {
         guard let layer else { return }
         layer.cornerRadius = SonomaStyle.Radius.card
-        layer.borderWidth = 1
+        layer.borderWidth = 0
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if !isCardEnabled {
-                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer.borderColor = NSColor.separatorColor.cgColor
+                layer.backgroundColor = NSColor.quaternaryLabelColor.cgColor
                 iconView.contentTintColor = .tertiaryLabelColor
             } else if isHighlighted {
-                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
                 iconView.contentTintColor = .controlAccentColor
             } else if isHovered {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
                 iconView.contentTintColor = .controlAccentColor
             } else {
-                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer.borderColor = NSColor.separatorColor.cgColor
+                layer.backgroundColor = NSColor.quaternaryLabelColor.cgColor
                 iconView.contentTintColor = .secondaryLabelColor
             }
         }
         iconWell.layer?.cornerRadius = SonomaStyle.Radius.button
-        iconWell.layer?.backgroundColor = SonomaStyle.hoverFill.cgColor
+        iconWell.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
     }
 
     override func updateTrackingAreas() {
@@ -762,20 +752,15 @@ final class IdleVolumeChipView: NSButton {
         super.updateLayer()
         guard let layer else { return }
         layer.cornerRadius = SonomaStyle.Radius.button
-        layer.borderWidth = 1
+        layer.borderWidth = 0
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isHighlighted {
-                layer.backgroundColor = SonomaStyle.hoverFill.cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
             } else if isHovered {
-                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
-                layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+                layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
             } else {
-                layer.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                layer.borderColor = isUnindexed
-                    ? NSColor.controlAccentColor.withAlphaComponent(0.32).cgColor
-                    : NSColor.separatorColor.cgColor
+                layer.backgroundColor = NSColor.quaternaryLabelColor.cgColor
             }
 
             dotView.layer?.cornerRadius = 3
@@ -863,7 +848,7 @@ final class IdleVolumeChipView: NSButton {
             plusIconView.translatesAutoresizingMaskIntoConstraints = false
             plusIconView.image = NSImage(systemSymbolName: "plus.circle", accessibilityDescription: nil)?
                 .withSymbolConfiguration(plusConfig)
-            plusIconView.contentTintColor = .controlAccentColor
+            plusIconView.contentTintColor = .secondaryLabelColor
             plusIconView.setAccessibilityElement(false)
             indicatorView = plusIconView
         } else {
@@ -880,7 +865,7 @@ final class IdleVolumeChipView: NSButton {
         driveIconView.translatesAutoresizingMaskIntoConstraints = false
         driveIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
             .withSymbolConfiguration(driveConfig)
-        driveIconView.contentTintColor = isUnindexed ? .controlAccentColor : .secondaryLabelColor
+        driveIconView.contentTintColor = .secondaryLabelColor
         driveIconView.setAccessibilityElement(false)
 
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
