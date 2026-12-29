@@ -6,14 +6,6 @@ import UniformTypeIdentifiers
 
 /// 降低透明度无障碍模式下的不透明底衬视图，确保禁用半透明效果时文字对比度稳定可读
 final class FloatingBarReduceTransparencyBackingView: NSView {
-    var cornerRadius: CGFloat = SonomaStyle.Radius.panel {
-        didSet {
-            if oldValue != cornerRadius {
-                needsDisplay = true
-            }
-        }
-    }
-
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -29,9 +21,6 @@ final class FloatingBarReduceTransparencyBackingView: NSView {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        layer.cornerCurve = .continuous
-        layer.cornerRadius = cornerRadius
-        layer.masksToBounds = true
         if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
             layer.backgroundColor = NSColor.windowBackgroundColor.cgColor
         } else {

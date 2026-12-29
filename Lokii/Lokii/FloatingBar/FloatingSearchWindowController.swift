@@ -461,14 +461,13 @@ final class FloatingSearchWindowController: NSWindowController {
         glassHostView.layer?.cornerCurve = .continuous
         glassHostView.layer?.cornerRadius = FloatingSearchBarLayout.panelCornerRadius
         glassHostView.layer?.masksToBounds = true
+        // 只在这一层做圆角裁剪，避免多层 masksToBounds 叠加在毛玻璃边缘产生锯齿毛刺
+        glassHostView.layer?.allowsEdgeAntialiasing = true
         panel.contentView = glassHostView
 
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.wantsLayer = true
         contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
-        contentContainer.layer?.cornerCurve = .continuous
-        contentContainer.layer?.cornerRadius = FloatingSearchBarLayout.panelCornerRadius
-        contentContainer.layer?.masksToBounds = true
 
         reduceTransparencyBackingView.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(reduceTransparencyBackingView)
@@ -478,11 +477,6 @@ final class FloatingSearchWindowController: NSWindowController {
         visualView.material = .popover
         visualView.blendingMode = .behindWindow
         visualView.state = .active
-        visualView.wantsLayer = true
-        visualView.layer?.backgroundColor = NSColor.clear.cgColor
-        visualView.layer?.cornerCurve = .continuous
-        visualView.layer?.cornerRadius = FloatingSearchBarLayout.panelCornerRadius
-        visualView.layer?.masksToBounds = true
         glassHostView.addSubview(visualView)
         fallbackEffectView = visualView
 
@@ -868,11 +862,7 @@ final class FloatingSearchWindowController: NSWindowController {
     // MARK: - Expansion, Glass Morphing & Frame Transitions
 
     func updateGlassCornerRadius(for state: FloatingSearchBarLayout.ExpansionState) {
-        let radius = FloatingSearchBarLayout.panelCornerRadius
-        glassHostView.layer?.cornerRadius = radius
-        contentContainer.layer?.cornerRadius = radius
-        reduceTransparencyBackingView.cornerRadius = radius
-        fallbackEffectView?.layer?.cornerRadius = radius
+        glassHostView.layer?.cornerRadius = FloatingSearchBarLayout.panelCornerRadius
     }
 
     func applyExpansionState(_ newState: FloatingSearchBarLayout.ExpansionState, animate: Bool) {
