@@ -367,12 +367,19 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertTrue(cell.isRowSelected)
         XCTAssertEqual(
             cell.nameLabel.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
-            .white
+            AppearanceTokens.selectedForegroundColor()
         )
-        XCTAssertEqual(
-            cell.nameLabel.attributedStringValue.attribute(.foregroundColor, at: 7, effectiveRange: nil) as? NSColor,
-            NSColor.white.withAlphaComponent(0.94)
-        )
+        var actualNameColor: NSColor?
+        var expectedNameColor: NSColor?
+        cell.effectiveAppearance.performAsCurrentDrawingAppearance {
+            actualNameColor = (cell.nameLabel.attributedStringValue.attribute(.foregroundColor, at: 7, effectiveRange: nil) as? NSColor)?
+                .usingColorSpace(.sRGB)
+            expectedNameColor = AppearanceTokens.selectedForegroundColor(alpha: 0.94).usingColorSpace(.sRGB)
+        }
+        XCTAssertEqual(actualNameColor?.redComponent ?? -1, expectedNameColor?.redComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(actualNameColor?.greenComponent ?? -1, expectedNameColor?.greenComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(actualNameColor?.blueComponent ?? -1, expectedNameColor?.blueComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(actualNameColor?.alphaComponent ?? -1, expectedNameColor?.alphaComponent ?? -2, accuracy: 0.01)
 
         // 在线外置盘与网络卷在右侧显示轻量卷标胶囊，次行保持原版紧凑格式
         let ssdOnline = TestFixture.searchResult(
@@ -420,7 +427,16 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(cell.nameLabel.stringValue, "Archive")
         XCTAssertFalse(cell.volumeBadgeView.isHidden)
         XCTAssertEqual(cell.volumeBadgeLabel.stringValue, "\(L("search.result.offline")) · NAS")
-        XCTAssertEqual(cell.volumeBadgeLabel.textColor, NSColor.white.withAlphaComponent(0.92))
+        var actualBadgeTextColor: NSColor?
+        var expectedBadgeTextColor: NSColor?
+        cell.effectiveAppearance.performAsCurrentDrawingAppearance {
+            actualBadgeTextColor = cell.volumeBadgeLabel.textColor?.usingColorSpace(.sRGB)
+            expectedBadgeTextColor = AppearanceTokens.selectedForegroundColor(alpha: 0.92).usingColorSpace(.sRGB)
+        }
+        XCTAssertEqual(actualBadgeTextColor?.redComponent ?? -1, expectedBadgeTextColor?.redComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(actualBadgeTextColor?.greenComponent ?? -1, expectedBadgeTextColor?.greenComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(actualBadgeTextColor?.blueComponent ?? -1, expectedBadgeTextColor?.blueComponent ?? -2, accuracy: 0.01)
+        XCTAssertEqual(actualBadgeTextColor?.alphaComponent ?? -1, expectedBadgeTextColor?.alphaComponent ?? -2, accuracy: 0.01)
         XCTAssertEqual(cell.iconView.alphaValue, 0.55, accuracy: 0.001)
         XCTAssertGreaterThanOrEqual(cell.volumeBadgeView.alphaValue, 0.9)
 
@@ -656,12 +672,12 @@ final class FloatingSearchBarTests: XCTestCase {
         controller.emptyStateViewForTesting.triggerActionForTesting()
         XCTAssertTrue(controller.session.matchPath)
 
-        // 隐藏窗口时外部菜单切换应同步状态与有效状态属性
+        // 切换完整路径匹配应同步更新会话与有效状态属性
         XCTAssertTrue(controller.isMatchPathEffectivelyActive)
-        controller.toggleMatchPathFromExternalMenu()
+        controller.searchInput.toggleMatchPath()
         XCTAssertFalse(controller.session.matchPath)
         XCTAssertFalse(controller.isMatchPathEffectivelyActive)
-        controller.toggleMatchPathFromExternalMenu()
+        controller.searchInput.toggleMatchPath()
         XCTAssertTrue(controller.session.matchPath)
         XCTAssertTrue(controller.isMatchPathEffectivelyActive)
 
@@ -763,9 +779,13 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertFalse(controllerSource.contains("\"search.ctx.reveal\""))
         XCTAssertFalse(controllerSource.contains("\"search.empty.excludedTitle\""))
         XCTAssertFalse(controllerSource.contains("FilterPopoverController"))
-        XCTAssertTrue(controllerSource.contains("glassHostView.layer?.cornerCurve = .continuous"))
-        XCTAssertTrue(controllerSource.contains("glassHostView.layer?.masksToBounds = true"))
         XCTAssertFalse(controllerSource.contains("\"line.3.horizontal.decrease\",\n                title: L(\"floatingBar.noMatches\")"))
+
+        let hostController = FloatingSearchWindowController(engine: SearchEngine())
+        hostController.shouldReduceMotion = { true }
+        defer { hostController.window?.orderOut(nil) }
+        XCTAssertEqual(hostController.glassHostView.layer?.cornerCurve, .continuous)
+        XCTAssertEqual(hostController.glassHostView.layer?.masksToBounds, true)
     }
 
     func testFloatingSearchQuickLookArrowNavigation() {
@@ -927,7 +947,8 @@ final class FloatingSearchBarTests: XCTestCase {
 
     func testFloatingScopePillVisibilityHandoffAndVolumeRemovalFallback() throws {
         _ = NSApplication.shared
-        let engine = SearchEngine()
+        let core = InMemoryCoreAdapter()
+        let engine = SearchEngine.makeInMemoryForTesting(core: core)
         let controller = FloatingSearchWindowController(engine: engine)
         controller.shouldReduceMotion = { true }
         let panel = try XCTUnwrap(controller.window)
@@ -947,7 +968,8 @@ final class FloatingSearchBarTests: XCTestCase {
             state: .online,
             entryCount: 120
         )
-        engine.setVolumeStatusesForTesting([onlineVolume])
+        core.volumeStatuses = [onlineVolume]
+        engine.refreshVolumeStatusesSync()
         waitForCondition { engine.getVolumeStatuses().count == 1 }
 
         let dirScope = SearchScope(
@@ -980,7 +1002,8 @@ final class FloatingSearchBarTests: XCTestCase {
             entryCount: 120,
             hasCache: true
         )
-        engine.setVolumeStatusesForTesting([offlineVolume])
+        core.volumeStatuses = [offlineVolume]
+        engine.refreshVolumeStatusesSync()
         waitForCondition { controller.scopePillView.isOffline }
         XCTAssertTrue(controller.scopePillView.toolTip?.contains(L("search.scopeBar.offlineCache")) ?? false)
         XCTAssertEqual(controller.session.scope, dirScope)
@@ -1013,7 +1036,8 @@ final class FloatingSearchBarTests: XCTestCase {
             SearchHandoffState(query: "", mode: .auto, caseSensitivity: .auto, scope: dirScope)
         )
         XCTAssertEqual(controller.session.scope, dirScope)
-        engine.setVolumeStatusesForTesting([])
+        core.volumeStatuses = []
+        engine.refreshVolumeStatusesSync()
         waitForCondition { controller.session.scope == .all }
         XCTAssertEqual(controller.session.scope, .all)
         XCTAssertTrue(controller.scopePillView.isHidden)
@@ -1051,8 +1075,9 @@ final class FloatingSearchBarTests: XCTestCase {
         textView.string = ""
 
         // 1. IME 组字态下空框 Backspace 不得退栈作用域
+        XCTAssertTrue(controller.searchField.delegate === controller.searchInput)
         textView.stubHasMarkedText = true
-        let consumedByIME = controller.control(
+        let consumedByIME = controller.searchInput.control(
             controller.searchField,
             textView: textView,
             doCommandBy: #selector(NSResponder.deleteBackward(_:))
@@ -1063,7 +1088,7 @@ final class FloatingSearchBarTests: XCTestCase {
         // 2. 非 IME 空框 Backspace 按「子目录 -> 聚焦根 -> 位置 -> 全部位置」逐级退栈
         textView.stubHasMarkedText = false
         XCTAssertTrue(
-            controller.control(
+            controller.searchInput.control(
                 controller.searchField,
                 textView: textView,
                 doCommandBy: #selector(NSResponder.deleteBackward(_:))
@@ -1074,7 +1099,7 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(controller.session.scope.location, .volume(volumeId: "vol-home2"))
 
         XCTAssertTrue(
-            controller.control(
+            controller.searchInput.control(
                 controller.searchField,
                 textView: textView,
                 doCommandBy: #selector(NSResponder.deleteBackward(_:))
@@ -1085,7 +1110,7 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(controller.session.scope.location, .volume(volumeId: "vol-home2"))
 
         XCTAssertTrue(
-            controller.control(
+            controller.searchInput.control(
                 controller.searchField,
                 textView: textView,
                 doCommandBy: #selector(NSResponder.deleteBackward(_:))
@@ -1196,7 +1221,8 @@ final class FloatingSearchBarTests: XCTestCase {
 
     func testFloatingBarInitialVolumeStatusesReplayDoesNotClearHandedOffVolumeScope() throws {
         _ = NSApplication.shared
-        let engine = SearchEngine()
+        let core = InMemoryCoreAdapter(volumeStatuses: [])
+        let engine = SearchEngine(core: core)
         XCTAssertTrue(engine.volumeStatuses.isEmpty)
 
         let controller = FloatingSearchWindowController(engine: engine)
@@ -1220,8 +1246,18 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(controller.session.scope, volumeScope)
         XCTAssertFalse(controller.scopePillView.isHidden)
 
-        // 后续真实发布的卷状态移除事件仍应正常触发回落
-        engine.setVolumeStatusesForTesting([])
+        // 后续真实发布的卷状态移除事件（不含 vol-home2）仍应正常触发回落
+        let otherVol = TestFixture.volumeStatus(
+            volumeId: "vol-other",
+            configuredPath: "/Volumes/Other",
+            displayName: "Other",
+            kind: "external",
+            state: .online,
+            entryCount: 1,
+            hasCache: true
+        )
+        core.volumeStatuses = [otherVol]
+        engine.refreshVolumeStatusesSync()
         waitForCondition { controller.session.scope == .all }
         XCTAssertEqual(controller.session.scope, .all)
         XCTAssertTrue(controller.scopePillView.isHidden)
@@ -1236,7 +1272,7 @@ final class FloatingSearchBarTests: XCTestCase {
         controller.isFilterBarExpanded = true
         controller.selectRecentSearch("type:code notes")
 
-        XCTAssertEqual(controller.filterButton.activeCount, 1)
+        XCTAssertEqual(controller.searchInput.controlsView.filterButton.activeCount, 1)
         XCTAssertEqual(controller.inlineFilterBar.state.selectedTypes, [.code])
     }
 

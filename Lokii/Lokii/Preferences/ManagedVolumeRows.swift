@@ -67,7 +67,7 @@ struct ManagedVolumeRow: View {
     @State private var isCustomRescanSheetPresented = false
 
     private var iconName: String {
-        item.kind == "network" ? "externaldrive.connected.to.line.below" : "externaldrive"
+        VolumeKind.symbolName(forRawKind: item.kind)
     }
 
     private var iconColor: Color {
@@ -81,7 +81,7 @@ struct ManagedVolumeRow: View {
     }
 
     private var kindTooltip: String {
-        item.kind == "network" ? L("prefs.volume.kind.network") : L("prefs.volume.kind.localExternal")
+        VolumeKind.localizedTitle(forRawKind: item.kind)
     }
 
     var body: some View {

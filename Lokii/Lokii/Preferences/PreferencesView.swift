@@ -16,6 +16,7 @@ private extension View {
 // MARK: - Main Preferences View
 struct PreferencesView: View {
     @ObservedObject var viewModel: PreferencesViewModel
+    var onShowFDAGuide: () -> Void = { FDAGuideWindowController.show() }
     @ObservedObject private var updater = AppUpdater.shared
 
     private var sidebarItems: [SidebarItem] {
@@ -73,7 +74,7 @@ struct PreferencesView: View {
         case "index":
             PreferencesIndexPane(viewModel: viewModel)
         case "privacy":
-            PreferencesPrivacyPane(viewModel: viewModel)
+            PreferencesPrivacyPane(viewModel: viewModel, onShowFDAGuide: onShowFDAGuide)
         case "about":
             PreferencesAboutPane()
         default:

@@ -84,7 +84,7 @@ struct ToolkitMinSizePicker: View {
                     .padding(.vertical, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isHovered ? Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05) : .clear)
+                            .fill(isHovered ? AppearanceTokens.SwiftUISurface(colorScheme: colorScheme).controlHoverFill : .clear)
                     )
                     .contentShape(Rectangle())
                 }

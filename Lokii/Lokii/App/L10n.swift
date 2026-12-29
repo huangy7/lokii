@@ -65,3 +65,18 @@ private let fileCountFormatter: NumberFormatter = {
 func formatFileCount(_ count: UInt64) -> String {
     fileCountFormatter.string(from: NSNumber(value: count)) ?? "\(count)"
 }
+
+private let compactFileSizeFormatter: ByteCountFormatter = {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    return formatter
+}()
+
+func formatCompactFileSize(_ size: UInt64) -> String {
+    let clamped = size > UInt64(Int64.max) ? Int64.max : Int64(size)
+    return compactFileSizeFormatter.string(fromByteCount: clamped)
+}
+
+func formatCompactFileSize(_ size: Int64) -> String {
+    compactFileSizeFormatter.string(fromByteCount: max(0, size))
+}

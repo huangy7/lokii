@@ -407,12 +407,13 @@ struct SlimShimmerProgressBar: View {
 // MARK: - Bottom Trailing FDA Pill
 struct BottomTrailingFDAPill: View {
     @ObservedObject var state: IndexingOverlayState
+    var onOpenGuide: () -> Void = { FDAGuideWindowController.show() }
     @State private var isHovered = false
 
     var body: some View {
         if !state.hasFDA && !state.promptDismissed {
             Button {
-                FDAGuideWindowController.show()
+                onOpenGuide()
             } label: {
                 HStack(spacing: 6) {
                     Circle()
@@ -453,6 +454,7 @@ struct BottomTrailingFDAPill: View {
 // MARK: - Fullscreen Indexing Overlay View
 struct IndexingFullScreenOverlayView: View {
     @ObservedObject var state: IndexingOverlayState
+    var onOpenFDAGuide: () -> Void = { FDAGuideWindowController.show() }
 
     var body: some View {
         ZStack {
@@ -501,7 +503,7 @@ struct IndexingFullScreenOverlayView: View {
                 Spacer()
                 HStack {
                     Spacer()
-                    BottomTrailingFDAPill(state: state)
+                    BottomTrailingFDAPill(state: state, onOpenGuide: onOpenFDAGuide)
                         .padding(.trailing, 20)
                         .padding(.bottom, 16)
                 }

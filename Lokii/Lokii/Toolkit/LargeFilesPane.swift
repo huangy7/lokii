@@ -170,7 +170,7 @@ struct LargeFilesPane: View {
             guard !isTrashing, (hostWindowProvider()?.isVisible ?? true) else { return }
             triggerRefresh(animate: false)
         }
-        .onReceive(NotificationCenter.default.publisher(for: SearchEngine.volumeStatusesChangedNotification)) { _ in
+        .onReceive(viewModel.volumeStatusLifecycleUpdates) { _ in
             guard !isTrashing, (hostWindowProvider()?.isVisible ?? true) else { return }
             triggerRefresh(animate: false)
         }
@@ -217,7 +217,7 @@ struct LargeFilesPane: View {
         .padding(.vertical, 12)
         .frame(width: 200)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color.primary.opacity(colorScheme == .dark ? 0.03 : 0.018))
+        .background(AppearanceTokens.SwiftUISurface(colorScheme: colorScheme).subtlePaneFill)
     }
 
     // MARK: - 右栏：标题与文件主工作区
@@ -395,7 +395,7 @@ struct LargeFilesPane: View {
             }
             .padding(.horizontal, 16)
             .frame(height: 32)
-            .background(Color.primary.opacity(colorScheme == .dark ? 0.025 : 0.015))
+            .background(AppearanceTokens.SwiftUISurface(colorScheme: colorScheme).tableHeaderFill)
         }
     }
 

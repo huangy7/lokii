@@ -1,49 +1,105 @@
 import Cocoa
-import UniformTypeIdentifiers
 import Quartz
-import SwiftUI
-
 
 // MARK: - NSServicesMenuRequestor
 
 extension SearchResultsViewController: NSServicesMenuRequestor {
+    override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? {
+        if actionCoordinator.canHandleService(sendType: sendType, returnType: returnType) {
+            return self
+        }
+        return super.validRequestor(forSendType: sendType, returnType: returnType)
+    }
+
     @objc(writeSelectionToPasteboard:types:)
     func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
-        let targetURLs = contextualURLs
-        guard !targetURLs.isEmpty else { return false }
-        let allowFileObjects = areAllContextualTargetsOnline
+        actionCoordinator.writeSelection(to: pboard, types: types)
+    }
+}
 
-        var didWrite = false
-        pboard.clearContents()
+// MARK: - ResultsActionHost
 
-        let paths = targetURLs.map(\.path)
-        let pathString = paths.joined(separator: "\n")
+extension SearchResultsViewController: ResultsActionHost {
+    var actionWindow: NSWindow? { view.window }
+    var actionResults: [FfiSearchResult] { results }
+    var actionSelectedResults: [FfiSearchResult] { selectedResults }
+    var actionSelectedResult: FfiSearchResult? { selectedResult }
+    var isPathBarOfflineMode: Bool { bottomBarController.pathBar.isOfflinePathMode }
 
-        if allowFileObjects && types.contains(where: { ServicesPasteboard.fileObjectTypes.contains($0) }) {
-            pboard.writeObjects(targetURLs as [NSURL])
-            didWrite = true
+    func actionDidConsumeResult() {
+        surfaceDelegate?.searchResultsDidConsumeResult()
+    }
+
+    func actionDidOpenItems(_ items: [FfiSearchResult]) {
+        for item in items {
+            surfaceDelegate?.searchResultsDidDoubleClick(result: item)
         }
+    }
 
-        if allowFileObjects && types.contains(ServicesPasteboard.filenamesType) {
-            pboard.setPropertyList(paths, forType: ServicesPasteboard.filenamesType)
-            didWrite = true
-        }
+    func actionDidRequestOfflineReconnect(item: FfiSearchResult, action: OfflineReconnectAction) {
+        surfaceDelegate?.searchResultsDidRequestOfflineReconnect(item: item, action: action)
+    }
 
-        if types.contains(.string) {
-            pboard.setString(pathString, forType: .string)
-            didWrite = true
+    func actionDidRequestQuickLook() {
+        if view.window?.firstResponder !== tableView {
+            view.window?.makeFirstResponder(tableView)
         }
+        let panel = QLPreviewPanel.shared()
+        panel?.makeKeyAndOrderFront(nil)
+        panel?.reloadData()
+    }
 
-        let plainTextType = NSPasteboard.PasteboardType("public.plain-text")
-        if types.contains(plainTextType) {
-            pboard.setString(pathString, forType: plainTextType)
-            didWrite = true
-        }
+    func actionDidRequestScopeFilter(directory: String) {
+        splitDelegate?.searchResultsDidRequestScopeFilter(path: directory)
+    }
 
-        if didWrite {
-            delegate?.searchResultsDidConsumeResult()
-        }
-        return didWrite
+    func actionDidRequestFocusDirectory(directory: String) {
+        surfaceDelegate?.searchResultsDidRequestFocusDirectory(path: directory)
+    }
+
+    func actionDidRequestExcludeDirectory(directory: String) {
+        surfaceDelegate?.searchResultsDidRequestExcludeDirectory(path: directory)
+    }
+
+    func actionDidRequestFindLargeFiles(directory: String) {
+        surfaceDelegate?.searchResultsDidRequestFindLargeFiles(directory: directory)
+    }
+
+    func actionDidTrashPaths(_ paths: Set<String>) {
+        applyTrashedItems(paths)
+    }
+
+    func actionShowBlockedFeedback(_ message: String?) {
+        bottomBarController.showBlockedActionFeedback(message)
+    }
+}
+
+// MARK: - ResultsBottomBarDelegate
+
+extension SearchResultsViewController: ResultsBottomBarDelegate {
+    func bottomBarDidRequestRebuild() {
+        surfaceDelegate?.searchResultsDidRequestRebuild()
+    }
+
+    func bottomBarDidRequestLoadMore() {
+        surfaceDelegate?.searchResultsDidRequestLoadMore()
+    }
+
+    func bottomBarDidRequestOpenFDAGuide() {
+        surfaceDelegate?.searchResultsDidRequestOpenFDAGuide()
+    }
+
+    func bottomBarDidRequestCancelVolumeScan(_ status: FfiVolumeStatus) {
+        surfaceDelegate?.searchResultsDidRequestCancelVolumeScan(status)
+    }
+
+    func bottomBarDidClickOnlinePath(_ url: URL) {
+        surfaceDelegate?.searchResultsDidConsumeResult()
+        actionCoordinator.environment.revealFiles([url])
+    }
+
+    func bottomBar(_ controller: ResultsBottomBarController, breadcrumbMenuFor url: URL) -> NSMenu? {
+        actionCoordinator.makeBreadcrumbMenu(for: url, control: controller.pathBar)
     }
 }
 
@@ -57,17 +113,16 @@ extension SearchResultsViewController: NSTableViewDataSource {
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
         guard row >= 0, row < results.count else { return nil }
         let result = results[row]
-        if isResultOffline(result) {
+        if actionCoordinator.isResultOffline(result) {
             return nil
         }
         return NSURL(fileURLWithPath: result.path)
     }
 
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
-        delegate?.searchResultsDidConsumeResult()
+        surfaceDelegate?.searchResultsDidConsumeResult()
     }
 
-    /// 将列排序键映射为全量索引服务端排序枚举（仅大小、修改时间、创建时间触发跨全量索引 Top-K 重排）
     static func serverSort(forKey key: String, ascending: Bool) -> FfiSearchSort? {
         switch key {
         case "size":
@@ -81,7 +136,6 @@ extension SearchResultsViewController: NSTableViewDataSource {
         }
     }
 
-    /// 将服务端全量排序枚举映射为列排序描述符；`.relevance` 返回 `nil`（不显示列排序箭头）。
     static func sortDescriptor(for serverSort: FfiSearchSort) -> NSSortDescriptor? {
         switch serverSort {
         case .relevance:
@@ -101,38 +155,31 @@ extension SearchResultsViewController: NSTableViewDataSource {
         }
     }
 
-    /// 通过 `lstat(2)` 只读标志位检测云端未下载占位文件（`SF_DATALESS = 0x4000_0000`），避免触发系统按需下载
-    static func isCloudDatalessFile(atPath path: String) -> Bool {
-        SafeTrashService.isCloudDatalessFile(atPath: path)
-    }
-
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
         guard !isApplyingProgrammaticSort else { return }
         guard let descriptor = tableView.sortDescriptors.first,
               let key = descriptor.key else { return }
 
         if let serverSort = Self.serverSort(forKey: key, ascending: descriptor.ascending) {
-            appliedServerSort = serverSort
-            if handlesServerSortRemotely, let delegate = delegate {
+            setAppliedServerSort(serverSort)
+            if handlesServerSortRemotely, let splitDelegate {
                 tableView.deselectAll(nil)
                 notifySelectionChanged()
-                delegate.searchResultsDidChangeServerSort(serverSort)
+                splitDelegate.searchResultsDidChangeServerSort(serverSort)
                 return
             }
             sortResults(by: key, ascending: descriptor.ascending)
             tableView.deselectAll(nil)
             reloadWithFade()
             notifySelectionChanged()
-            delegate?.searchResultsDidChangeServerSort(serverSort)
+            splitDelegate?.searchResultsDidChangeServerSort(serverSort)
             return
         }
 
-        appliedServerSort = .relevance
-        delegate?.searchResultsDidSwitchToClientSort()
+        setAppliedServerSort(.relevance)
+        splitDelegate?.searchResultsDidSwitchToClientSort()
         sortResults(by: key, ascending: descriptor.ascending)
-
         tableView.deselectAll(nil)
-
         reloadWithFade()
         notifySelectionChanged()
     }
@@ -144,7 +191,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row < results.count, let column = tableColumn else { return nil }
         let result = results[row]
-        let offline = isResultOffline(result)
+        let offline = actionCoordinator.isResultOffline(result)
         let colID = column.identifier
         let isLastVisibleColumn = tableView.tableColumns.last(where: { !$0.isHidden })?.identifier == colID
 
@@ -157,7 +204,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: dateText(for: TimeInterval(result.modified)),
                 font: fontCache.regular,
-                color: offline ? NSColor.labelColor.withAlphaComponent(0.55) : .labelColor,
+                color: offline ? AppearanceTokens.dynamic(.labelColor, alpha: 0.55) : .labelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -167,7 +214,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: createdStr,
                 font: fontCache.monospacedDigit,
-                color: offline ? NSColor.labelColor.withAlphaComponent(0.55) : .labelColor,
+                color: offline ? AppearanceTokens.dynamic(.labelColor, alpha: 0.55) : .labelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -177,7 +224,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: extStr,
                 font: fontCache.regular,
-                color: offline ? NSColor.secondaryLabelColor.withAlphaComponent(0.55) : .secondaryLabelColor,
+                color: offline ? AppearanceTokens.dynamic(.secondaryLabelColor, alpha: 0.55) : .secondaryLabelColor,
                 alignment: .left,
                 identifier: colID,
                 in: tableView
@@ -187,7 +234,7 @@ extension SearchResultsViewController: NSTableViewDelegate {
             return textCell(
                 string: str,
                 font: fontCache.monospacedDigit,
-                color: offline ? NSColor.secondaryLabelColor.withAlphaComponent(0.55) : .secondaryLabelColor,
+                color: offline ? AppearanceTokens.dynamic(.secondaryLabelColor, alpha: 0.55) : .secondaryLabelColor,
                 alignment: isLastVisibleColumn ? .right : .left,
                 identifier: colID,
                 in: tableView
@@ -197,7 +244,6 @@ extension SearchResultsViewController: NSTableViewDelegate {
         }
     }
 
-    /// 用户拖拽调整列顺序回调：动态计算末列并刷新表头及单元格对齐方式
     public func tableViewColumnDidMove(_ notification: Notification) {
         updateColumnAlignments()
         tableView.reloadData()
@@ -210,7 +256,6 @@ extension SearchResultsViewController: NSTableViewDelegate {
         }
     }
 
-    /// 修改时间展示串；按原始时间戳命中缓存，避免滚动时逐行重复格式化
     private func dateText(for modified: TimeInterval) -> String {
         if let cached = dateTextCache[modified] { return cached }
         let text = Self.dateFormatter.string(from: Date(timeIntervalSince1970: modified))
@@ -218,10 +263,9 @@ extension SearchResultsViewController: NSTableViewDelegate {
         return text
     }
 
-    /// 文件体积展示串；按原始字节数命中缓存，避免滚动时逐行重复格式化
     private func sizeText(for size: UInt64) -> String {
         if let cached = sizeTextCache[size] { return cached }
-        let text = Self.sizeFormatter.string(fromByteCount: Int64(size))
+        let text = formatCompactFileSize(size)
         sizeTextCache[size] = text
         return text
     }
@@ -371,91 +415,6 @@ extension SearchResultsViewController: NSTableViewDelegate {
     }
 }
 
-// MARK: - NSMenuItemValidation
-
-extension SearchResultsViewController: NSMenuItemValidation {
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.representedObject as? String == "search.ctx.services" || menuItem.hasSubmenu {
-            return areAllContextualTargetsOnline
-        }
-        switch menuItem.action {
-        case #selector(openSelected):
-            if !areAllContextualTargetsOnline {
-                if selectedResults.count == 1,
-                   let item = selectedResults.first,
-                   canReconnectOfflinePathHandler?(item.path) == true {
-                    menuItem.title = L("search.ctx.reconnectAndOpen")
-                    return true
-                }
-                menuItem.title = L("search.ctx.open")
-                return false
-            }
-            menuItem.title = L("search.ctx.open")
-            return true
-        case #selector(revealSelected):
-            if !areAllContextualTargetsOnline {
-                if selectedResults.count == 1,
-                   let item = selectedResults.first,
-                   canReconnectOfflinePathHandler?(item.path) == true {
-                    menuItem.title = L("search.ctx.reconnectAndReveal")
-                    return true
-                }
-                menuItem.title = L("search.ctx.revealInFinder")
-                return false
-            }
-            menuItem.title = L("search.ctx.revealInFinder")
-            return true
-        case #selector(quickLookSelected),
-             #selector(openInTerminalSelected),
-             #selector(showInfoSelected),
-             #selector(copyFile),
-             #selector(moveToTrashSelected),
-             #selector(deleteImmediatelySelected),
-             #selector(openWithApp(_:)),
-             #selector(chooseOtherAppToOpen(_:)):
-            return areAllContextualTargetsOnline
-        case #selector(copyPath),
-             #selector(copyName),
-             #selector(excludeDirectorySelected(_:)):
-            return !contextualURLs.isEmpty
-        case #selector(filterByDirectorySelected),
-             #selector(focusDirectorySelected):
-            guard selectedResults.count == 1, let item = selectedResults.first else { return false }
-            return scopeFilterDirectory(for: item) != nil
-        case #selector(findLargeFilesInDirectorySelected):
-            guard selectedResults.count == 1,
-                  let item = selectedResults.first,
-                  !isResultOffline(item) else {
-                return false
-            }
-            return scopeFilterDirectory(for: item) != nil
-        case #selector(breadcrumbRevealInFinder(_:)),
-             #selector(breadcrumbOpenItem(_:)),
-             #selector(breadcrumbOpenInTerminal(_:)),
-             #selector(breadcrumbShowInfo(_:)):
-            guard let url = menuItem.representedObject as? URL else { return false }
-            guard !pathBar.isOfflinePathMode, !isPathOffline(url.path) else { return false }
-            if Self.isUnderVolumesNamespace(url.path) {
-                return true
-            }
-            return FileManager.default.fileExists(atPath: url.path)
-        case #selector(breadcrumbFilterByDirectory(_:)),
-             #selector(breadcrumbFocusDirectory(_:)):
-            guard let url = menuItem.representedObject as? URL else { return false }
-            if pathBar.isOfflinePathMode || isPathOffline(url.path) || Self.isUnderVolumesNamespace(url.path) {
-                return selectedResult?.path != url.path || selectedResult?.isDir == true
-            }
-            var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
-        case #selector(breadcrumbCopyPath(_:)),
-             #selector(breadcrumbCopyName(_:)):
-            return menuItem.representedObject is URL
-        default:
-            return true
-        }
-    }
-}
-
 // MARK: - Quick Look Keyboard Navigation
 
 enum QuickLookKeyAction: Equatable {
@@ -463,8 +422,6 @@ enum QuickLookKeyAction: Equatable {
 }
 
 enum QuickLookNavigation {
-    /// 解析快速查看面板收到的键盘事件：仅拦截无修饰键（忽略方向键自带的 `.numericPad`/`.function`）
-    /// 的上下方向键用于切换条目，空格、Esc、左右键与 Command+C 等均交由 Quick Look 原生处理。
     static func action(for event: NSEvent) -> QuickLookKeyAction? {
         guard event.type == .keyDown else { return nil }
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -476,7 +433,6 @@ enum QuickLookNavigation {
         }
     }
 
-    /// 沿指定方向寻找下一个可预览（在线）条目的索引；跳过离线项，到达边界或该方向无在线项时返回 `nil`。
     static func nextPreviewableIndex(
         from currentIndex: Int,
         delta: Int,
@@ -500,7 +456,7 @@ enum QuickLookNavigation {
 extension SearchResultsViewController: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private var previewableResults: [FfiSearchResult] {
         let selected = selectedResults
-        guard !selected.isEmpty, !selected.contains(where: { isResultOffline($0) }) else {
+        guard !selected.isEmpty, !selected.contains(where: { actionCoordinator.isResultOffline($0) }) else {
             return []
         }
         return selected
@@ -555,9 +511,8 @@ extension SearchResultsViewController: QLPreviewPanelDataSource, QLPreviewPanelD
                 from: anchorRow,
                 delta: delta,
                 count: results.count,
-                isPreviewable: { !isResultOffline(results[$0]) }
+                isPreviewable: { !actionCoordinator.isResultOffline(results[$0]) }
             ) {
-                // `selectRowIndexes` 同步触发 `tableViewSelectionDidChange`，由其刷新预览面板避免重复 reloadData。
                 tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
                 tableView.scrollRowToVisible(targetRow)
             }
@@ -565,7 +520,6 @@ extension SearchResultsViewController: QLPreviewPanelDataSource, QLPreviewPanelD
         }
     }
 
-    /// 当前选中项对应的文件图标视图，用作快速预览等比缩放动画的屏幕锚点与过渡位图
     private var selectedIconImageView: NSImageView? {
         let row = tableView.selectedRow
         guard row >= 0, row < tableView.numberOfRows else { return nil }
@@ -593,98 +547,3 @@ extension SearchResultsViewController: QLPreviewPanelDataSource, QLPreviewPanelD
         return image
     }
 }
-
-// MARK: - BreadcrumbPathControlDelegate
-
-extension SearchResultsViewController: BreadcrumbPathControlDelegate {
-    func breadcrumbPathControl(_ control: BreadcrumbPathControl, menuFor url: URL) -> NSMenu? {
-        activeContextMenuPayload = [url]
-        control.menuDelegate.onClose = { [weak self] in
-            self?.activeContextMenuPayload = nil
-        }
-
-        let menu = NSMenu()
-        menu.addLocalizedItem("search.ctx.open", action: #selector(breadcrumbOpenItem(_:)), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.revealInFinder", action: #selector(breadcrumbRevealInFinder(_:)), keyEquivalent: "")
-        menu.addItem(NSMenuItem.separator())
-        menu.addLocalizedItem("search.ctx.copyPath", action: #selector(breadcrumbCopyPath(_:)), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.copyName", action: #selector(breadcrumbCopyName(_:)), keyEquivalent: "")
-        menu.addItem(NSMenuItem.separator())
-        menu.addLocalizedItem("search.ctx.openInTerminal", action: #selector(breadcrumbOpenInTerminal(_:)), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.filterByDirectory", action: #selector(breadcrumbFilterByDirectory(_:)), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.focusDirectory", action: #selector(breadcrumbFocusDirectory(_:)), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.getInfo", action: #selector(breadcrumbShowInfo(_:)), keyEquivalent: "")
-
-        for item in menu.items where !item.isSeparatorItem {
-            item.target = self
-            item.representedObject = url
-        }
-
-        menu.allowsContextMenuPlugIns = true
-        return menu
-    }
-
-    // MARK: - Breadcrumb Actions
-
-    @objc private func breadcrumbRevealInFinder(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        guard !pathBar.isOfflinePathMode, !isPathOffline(url.path) else {
-            showBlockedActionFeedback()
-            return
-        }
-        delegate?.searchResultsDidConsumeResult()
-        revealFilesHandler([url])
-    }
-
-    @objc private func breadcrumbOpenItem(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        guard !pathBar.isOfflinePathMode, !isPathOffline(url.path) else {
-            showBlockedActionFeedback()
-            return
-        }
-        delegate?.searchResultsDidConsumeResult()
-        NSWorkspace.shared.open(url)
-    }
-
-    @objc private func breadcrumbCopyPath(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        writeStringToPasteboard(url.path)
-    }
-
-    @objc private func breadcrumbCopyName(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        writeStringToPasteboard(url.lastPathComponent)
-    }
-
-    @objc private func breadcrumbOpenInTerminal(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        guard !pathBar.isOfflinePathMode, !isPathOffline(url.path) else {
-            showBlockedActionFeedback()
-            return
-        }
-        delegate?.searchResultsDidConsumeResult()
-        openInTerminalHandler([url])
-    }
-
-    @objc private func breadcrumbFilterByDirectory(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        delegate?.searchResultsDidConsumeResult()
-        delegate?.searchResultsDidRequestScopeFilter(path: url.path)
-    }
-
-    @objc private func breadcrumbFocusDirectory(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        delegate?.searchResultsDidConsumeResult()
-        delegate?.searchResultsDidRequestFocusDirectory(path: url.path)
-    }
-
-    @objc private func breadcrumbShowInfo(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        guard !pathBar.isOfflinePathMode, !isPathOffline(url.path) else {
-            showBlockedActionFeedback()
-            return
-        }
-        openFinderInfoWindow(for: [url.path])
-    }
-}
-

@@ -261,11 +261,12 @@ struct LargeFileCategoryRow: View {
     }
 
     private var rowBackground: Color {
+        let palette = AppearanceTokens.SwiftUISurface(colorScheme: colorScheme)
         if isSelected {
-            return Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.12)
+            return palette.accentSelectionFill(strong: true)
         }
         if isHovered {
-            return Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04)
+            return palette.rowHoverFill(subtle: false)
         }
         return .clear
     }
@@ -483,11 +484,12 @@ struct LargeFileRow: View, Equatable {
     }
 
     private var rowBackground: Color {
+        let palette = AppearanceTokens.SwiftUISurface(colorScheme: colorScheme)
         if isFocused {
-            return Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.085)
+            return palette.accentSelectionFill(strong: false)
         }
         if isHovered {
-            return Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.03)
+            return palette.rowHoverFill(subtle: true)
         }
         return .clear
     }
@@ -550,7 +552,7 @@ struct TableSortHeaderButton: View {
             .padding(.vertical, 3)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(isHovered && !isDisabled ? Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05) : .clear)
+                    .fill(isHovered && !isDisabled ? AppearanceTokens.SwiftUISurface(colorScheme: colorScheme).controlHoverFill : .clear)
             )
             .contentShape(Rectangle())
         }

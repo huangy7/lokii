@@ -1,8 +1,6 @@
 import SwiftUI
 import AppKit
 import Combine
-import DiskArbitration
-import IOKit
 import ServiceManagement
 
 
@@ -42,28 +40,18 @@ enum SettingsPathAvailabilityState: Equatable {
 
 /// Pure status resolver mapping a path against cached volume statuses and background local probes.
 enum SettingsPathStatusResolver {
+    typealias VolumeStatusMatcher = VolumePath.VolumeStatusMatcher
+
     static func normalizePath(_ path: String) -> String {
-        let expanded = path.hasPrefix("~") ? (path as NSString).expandingTildeInPath : path
-        guard expanded.count > 1 else { return expanded }
-        var trimmed = expanded
-        while trimmed.count > 1 && trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        return trimmed
+        VolumePath.normalize(path)
     }
 
-    /// 规范化后大小写无关地判断 `paths` 中是否有与 `path` 相同的路径（祖先/子孙不算）。
     static func containsSamePath(_ paths: [String], _ path: String) -> Bool {
-        let key = normalizePath(path).lowercased()
-        return paths.contains { normalizePath($0).lowercased() == key }
+        VolumePath.containsSamePath(paths, path)
     }
 
     static func isUnderVolumesNamespace(_ path: String) -> Bool {
-        let normalized = normalizePath(path)
-        let prefix = "/volumes/"
-        guard normalized.lowercased().hasPrefix(prefix) else { return false }
-        let remainder = normalized.dropFirst(prefix.count)
-        return !remainder.isEmpty && !remainder.allSatisfy { $0 == "/" }
+        VolumePath.isUnderVolumesNamespace(path)
     }
 
     static func resolve(
@@ -121,192 +109,38 @@ enum SettingsPathStatusResolver {
         forPath path: String,
         in volumeStatuses: [FfiVolumeStatus]
     ) -> FfiVolumeStatus? {
-        guard !volumeStatuses.isEmpty else { return nil }
-        return matchVolumeStatus(
-            normalizedTarget: normalizePath(path),
-            volumeStatuses: volumeStatuses
-        )
+        VolumePath.matchVolumeStatus(forPath: path, in: volumeStatuses)
     }
 
     static func matchVolumeStatus(
         normalizedTarget: String,
         volumeStatuses: [FfiVolumeStatus]
     ) -> FfiVolumeStatus? {
-        var bestMatch: (length: Int, status: FfiVolumeStatus)?
-        for status in volumeStatuses {
-            var roots = [normalizePath(status.configuredPath)]
-            if let activePath = status.activePath, !activePath.isEmpty {
-                roots.append(normalizePath(activePath))
-            }
-            for root in roots where !root.isEmpty {
-                if isPath(normalizedTarget, insideOrEqual: root) {
-                    if bestMatch == nil || root.count > bestMatch!.length {
-                        bestMatch = (root.count, status)
-                    }
-                }
-            }
-        }
-        return bestMatch?.status
-    }
-
-    /// 预归一化卷状态匹配器：在高频批处理循环外一次性完成卷路径规范化与小写化，消除逐条结果重复展开开销
-    struct VolumeStatusMatcher {
-        private struct Entry {
-            let rootLower: String
-            let rootWithSlashLower: String
-            let length: Int
-            let status: FfiVolumeStatus
-        }
-
-        private let entries: [Entry]
-
-        init(volumeStatuses: [FfiVolumeStatus]) {
-            var built: [Entry] = []
-            built.reserveCapacity(volumeStatuses.count * 2)
-            for status in volumeStatuses {
-                var roots = [SettingsPathStatusResolver.normalizePath(status.configuredPath)]
-                if let activePath = status.activePath, !activePath.isEmpty {
-                    roots.append(SettingsPathStatusResolver.normalizePath(activePath))
-                }
-                for root in roots where !root.isEmpty {
-                    let lower = root.lowercased()
-                    let withSlash = lower == "/" ? "/" : lower + "/"
-                    built.append(Entry(
-                        rootLower: lower,
-                        rootWithSlashLower: withSlash,
-                        length: root.count,
-                        status: status
-                    ))
-                }
-            }
-            self.entries = built
-        }
-
-        var isEmpty: Bool { entries.isEmpty }
-
-        func match(path: String) -> FfiVolumeStatus? {
-            guard !entries.isEmpty else { return nil }
-            let normalized = SettingsPathStatusResolver.normalizePath(path)
-            let targetLower = normalized.lowercased()
-            var bestMatch: (length: Int, status: FfiVolumeStatus)?
-            for entry in entries {
-                let matched: Bool
-                if entry.rootLower == "/" {
-                    matched = targetLower.hasPrefix("/")
-                } else {
-                    matched = targetLower == entry.rootLower || targetLower.hasPrefix(entry.rootWithSlashLower)
-                }
-                if matched, bestMatch == nil || entry.length > bestMatch!.length {
-                    bestMatch = (entry.length, entry.status)
-                }
-            }
-            return bestMatch?.status
-        }
+        VolumePath.matchVolumeStatus(normalizedTarget: normalizedTarget, volumeStatuses: volumeStatuses)
     }
 
     static func isPath(_ target: String, insideOrEqual root: String) -> Bool {
-        if root == "/" {
-            return target.hasPrefix("/")
-        }
-        if target.caseInsensitiveCompare(root) == .orderedSame {
-            return true
-        }
-        return target.lowercased().hasPrefix(root.lowercased() + "/")
+        VolumePath.isPath(target, insideOrEqual: root)
     }
 
-    /// 判定路径是否为 `/Volumes/<卷名>` 形式的整卷根挂载点（不含更深层子目录）
     static func isVolumeRootPath(_ path: String) -> Bool {
-        let normalized = normalizePath(path)
-        let components = (normalized as NSString).pathComponents
-        return components.count == 3
-            && components[0] == "/"
-            && components[1].caseInsensitiveCompare("Volumes") == .orderedSame
-            && !components[2].isEmpty
+        VolumePath.isVolumeRootPath(path)
     }
 
-    /// 若 `path` 严格位于某条排除路径前缀之下（不含同路径冲突），返回最深被穿透的排除路径原串。
     static func piercedExcludePath(for path: String, excludePaths: [String]) -> String? {
-        if containsSamePath(excludePaths, path) {
-            return nil
-        }
-        let normalizedTarget = normalizePath(path)
-        var bestMatch: (length: Int, raw: String)?
-        for rawEx in excludePaths {
-            let normalizedEx = normalizePath(rawEx)
-            guard !normalizedEx.isEmpty,
-                  normalizedTarget.caseInsensitiveCompare(normalizedEx) != .orderedSame,
-                  isPath(normalizedTarget, insideOrEqual: normalizedEx) else {
-                continue
-            }
-            if bestMatch == nil || normalizedEx.count > bestMatch!.length {
-                bestMatch = (normalizedEx.count, rawEx)
-            }
-        }
-        return bestMatch?.raw
+        VolumePath.piercedExcludePath(for: path, excludePaths: excludePaths)
     }
 
-    /// 根据内核 IOKit 驱动祖先链与 DiskArbitration 设备元数据，精确判定挂载卷是否为磁盘映像（DMG / ISO / SparseImage）。
-    ///
-    /// 判定优先级：
-    /// 1. 祖先链命中磁盘映像内核驱动（DiskImages2 的 AppleDiskImageDevice/AppleDiskImagesController
-    ///    或传统 IOHDIXHDDrive/IOHDIXController）直接判为 true；
-    /// 2. 祖先链命中真实物理总线（USB / Thunderbolt / NVMe / SATA / SCSI / SD / FireWire）直接判为 false，
-    ///    杜绝外接 APFS 硬盘盒固件误报 Virtual Interface 时被误杀；
-    /// 3. 仅在 IOKit 祖先链为空时保守回退至 DiskArbitration 显式声明的 `Disk Image` 型号或协议。
     static func isDiskImageVolume(
         ancestorIOKitClasses: [String],
         deviceModel: String?,
         deviceProtocol: String?
     ) -> Bool {
-        let diskImageClassMarkers = [
-            "AppleDiskImageDevice",
-            "AppleDiskImagesController",
-            "IOHDIXHDDrive",
-            "IOHDIXController",
-        ]
-        if ancestorIOKitClasses.contains(where: { cls in
-            diskImageClassMarkers.contains { cls == $0 || cls.hasPrefix($0) }
-        }) {
-            return true
-        }
-
-        let physicalBusClassMarkers = [
-            "IOUSB",
-            "AppleUSB",
-            "IOThunderbolt",
-            "AppleThunderbolt",
-            "IONVMe",
-            "IOEmbeddedNVMe",
-            "IOAHCI",
-            "IOSCSI",
-            "AppleSDXC",
-            "IOSDHost",
-            "IOFireWire",
-        ]
-        if ancestorIOKitClasses.contains(where: { cls in
-            physicalBusClassMarkers.contains { cls.hasPrefix($0) }
-        }) {
-            return false
-        }
-
-        let model = deviceModel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let proto = deviceProtocol?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        return model == "disk image" || proto == "disk image"
-    }
-}
-
-/// 后台从内核挂载表探测到的当前在线外部卷或网络卷摘要
-struct MountedVolumeEntry: Equatable {
-    let path: String
-    let displayName: String
-    let kind: String
-    let isDiskImage: Bool
-
-    init(path: String, displayName: String, kind: String, isDiskImage: Bool = false) {
-        self.path = path
-        self.displayName = displayName
-        self.kind = kind
-        self.isDiskImage = isDiskImage
+        SystemVolumeDiscovery.isDiskImageVolume(
+            ancestorIOKitClasses: ancestorIOKitClasses,
+            deviceModel: deviceModel,
+            deviceProtocol: deviceProtocol
+        )
     }
 }
 

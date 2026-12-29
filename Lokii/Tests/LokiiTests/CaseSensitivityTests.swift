@@ -54,47 +54,53 @@ final class CaseSensitivityTests: XCTestCase {
     }
 
     func testModePillButtonsAndLocalizationInvariants() throws {
-        let pillButton = InlinePillButton()
+        _ = NSApplication.shared
+        let pillButton = InlinePillButton(kind: .caseSensitivity)
         XCTAssertFalse(pillButton.acceptsFirstResponder)
         XCTAssertFalse(pillButton.canBecomeKeyView)
         XCTAssertFalse(pillButton.needsPanelToBecomeKey)
 
-        let regexButton: InlinePillButton = RegexModeButton()
+        let regexButton = InlinePillButton(kind: .regex)
         XCTAssertFalse(regexButton.acceptsFirstResponder)
+        XCTAssertEqual(regexButton.buttonText, ".*")
 
-        let matchPathButton = MatchPathButton()
+        let matchPathButton = InlinePillButton(kind: .matchPath)
         XCTAssertFalse(matchPathButton.acceptsFirstResponder)
         XCTAssertEqual(matchPathButton.buttonText, "/")
+        XCTAssertTrue(matchPathButton.slashReversed)
         XCTAssertEqual(matchPathButton.tooltipText(for: .inactiveSlashed), L("search.matchPath.pausedInFuzzy"))
 
-        let swSrc = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/SearchWindow/SearchWindow.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindow+Search.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
-        ])
-        let fbSrc = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController.swift",
-            "Lokii/Lokii/FloatingBar/FloatingSearchWindowController+Search.swift",
-        ])
-        let btnSrc = try TestFixture.readRepoFile("Lokii/Lokii/Components/InlinePillButton.swift")
+        let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { true }
+        defer { searchWindow.window?.orderOut(nil) }
+        XCTAssertTrue(searchWindow.searchField.delegate === searchWindow.searchInput)
+        searchWindow.searchInput.controlsView.fuzzyModeButton.performClick(nil)
+        XCTAssertEqual(searchWindow.session.mode, .fuzzy)
+        XCTAssertEqual(searchWindow.searchInput.controlsView.fuzzyModeButton.visualState, .locked)
+        searchWindow.searchInput.controlsView.regexModeButton.performClick(nil)
+        XCTAssertEqual(searchWindow.session.mode, .regex)
+        XCTAssertEqual(searchWindow.searchInput.controlsView.regexModeButton.visualState, .locked)
+        searchWindow.searchInput.controlsView.regexModeButton.performClick(nil)
+        XCTAssertEqual(searchWindow.session.mode, .auto)
+
+        let initialMatchPath = searchWindow.session.matchPath
+        searchWindow.searchInput.controlsView.matchPathButton.performClick(nil)
+        XCTAssertEqual(searchWindow.session.matchPath, !initialMatchPath)
+        searchWindow.searchInput.controlsView.matchPathButton.performClick(nil)
+        XCTAssertEqual(searchWindow.session.matchPath, initialMatchPath)
+
+        let floating = FloatingSearchWindowController(engine: SearchEngine())
+        floating.shouldReduceMotion = { true }
+        defer { floating.window?.orderOut(nil) }
+        XCTAssertTrue(floating.searchField.delegate === floating.searchInput)
+        let floatingInitialMatchPath = floating.session.matchPath
+        floating.searchInput.controlsView.matchPathButton.performClick(nil)
+        XCTAssertEqual(floating.session.matchPath, !floatingInitialMatchPath)
+        floating.searchInput.controlsView.matchPathButton.performClick(nil)
+        XCTAssertEqual(floating.session.matchPath, floatingInitialMatchPath)
+
         let zhSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings")
         let enSrc = try TestFixture.readRepoFile("Lokii/Lokii/Resources/en.lproj/Localizable.strings")
-
-        XCTAssertTrue(swSrc.contains("fuzzyModeButton = FuzzyModeButton()"))
-        XCTAssertTrue(swSrc.contains("fuzzyModeButtonClicked"))
-        XCTAssertTrue(swSrc.contains("updateFuzzyModeButtonState"))
-        XCTAssertTrue(swSrc.contains("regexModeButton = RegexModeButton()"))
-        XCTAssertTrue(swSrc.contains("regexModeButtonClicked"))
-        XCTAssertTrue(swSrc.contains("updateRegexModeButtonState"))
-        XCTAssertTrue(swSrc.contains("session.regexIndicator"))
-        XCTAssertTrue(swSrc.contains("matchPathButton = MatchPathButton()"))
-        XCTAssertTrue(swSrc.contains("matchPathButtonClicked"))
-        XCTAssertTrue(swSrc.contains("updateMatchPathButtonState"))
-        XCTAssertTrue(swSrc.contains("session.matchPathIndicator"))
-        XCTAssertTrue(fbSrc.contains("matchPathButton = MatchPathButton()"))
-        XCTAssertTrue(fbSrc.contains("matchPathButtonClicked"))
-        XCTAssertTrue(fbSrc.contains("updateMatchPathButtonState"))
-        XCTAssertTrue(btnSrc.contains("func pulse()"))
 
         for key in [
             "search.fuzzy.inactive",
@@ -177,7 +183,6 @@ final class CaseSensitivityTests: XCTestCase {
         XCTAssertTrue(panelOptionFCalled)
         XCTAssertEqual(panelField.stringValue, "")
 
-        XCTAssertTrue(MatchPathButton().slashReversed)
         XCTAssertNotNil(NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil))
     }
 

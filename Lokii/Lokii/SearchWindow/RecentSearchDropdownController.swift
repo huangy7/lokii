@@ -122,45 +122,24 @@ final class RecentSearchDropdownController: NSObject {
     }
 
     private func setupPanelSurface() {
-        let hostView = NSView(frame: panel.contentLayoutRect)
+        let hostView = GlassMaterialHostView(
+            frame: panel.contentLayoutRect,
+            configuration: .init(
+                cornerRadius: Self.cornerRadius,
+                fallbackMaterial: .popover,
+                addsFallbackSpecularRim: false
+            )
+        )
         hostView.autoresizingMask = [.width, .height]
-        hostView.wantsLayer = true
-        // 裁去玻璃在圆角外的溢色，保留面板的窗口阴影。
-        hostView.layer?.cornerCurve = .continuous
-        hostView.layer?.cornerRadius = Self.cornerRadius
-        hostView.layer?.masksToBounds = true
         panel.contentView = hostView
 
         let contentView = contentController.view
         contentView.translatesAutoresizingMaskIntoConstraints = false
+        hostView.installContentView(contentView)
 
-        let effectView: NSView
-        if #available(macOS 26.0, *) {
-            let glassView = NSGlassEffectView(frame: hostView.bounds)
-            glassView.style = .regular
-            glassView.cornerRadius = Self.cornerRadius
-            glassView.contentView = contentView
-            effectView = glassView
-        } else {
-            let blurView = NSVisualEffectView(frame: hostView.bounds)
-            blurView.material = .popover
-            blurView.blendingMode = .behindWindow
-            blurView.state = .active
-            blurView.addSubview(contentView)
-            effectView = blurView
-        }
-        effectView.autoresizingMask = [.width, .height]
-        hostView.addSubview(effectView)
         let rimView = RecentSearchDropdownRimView(frame: hostView.bounds, cornerRadius: Self.cornerRadius)
         rimView.autoresizingMask = [.width, .height]
         hostView.addSubview(rimView)
-
-        NSLayoutConstraint.activate([
-            contentView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            contentView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            contentView.topAnchor.constraint(equalTo: effectView.topAnchor),
-            contentView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
-        ])
     }
 
     func toggle(
@@ -408,12 +387,9 @@ private final class RecentSearchDropdownRimView: NSView {
     }
 
     private func updateRimColors() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        gradient.colors = [
-            NSColor.white.withAlphaComponent(isDark ? 0.46 : 0.98).cgColor,
-            NSColor.white.withAlphaComponent(isDark ? 0.15 : 0.48).cgColor,
-            (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.12)).cgColor,
-        ]
+        withEffectiveDrawingAppearance { tone in
+            gradient.colors = AppearanceTokens.dropdownRimGradientColors(tone: tone).map(\.cgColor)
+        }
     }
 }
 
@@ -441,11 +417,10 @@ private final class RecentSearchClearButton: NSButton {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         layer.cornerRadius = 6
-        layer.backgroundColor = isHovered
-            ? NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.055).cgColor
-            : NSColor.clear.cgColor
+        withEffectiveDrawingAppearance { tone in
+            layer.backgroundColor = (isHovered ? AppearanceTokens.neutralHoverFill(tone: tone) : .clear).cgColor
+        }
     }
 
     override func updateTrackingAreas() {
@@ -480,9 +455,10 @@ private final class RecentSearchDropdownContentView: NSView {
 
     override func updateLayer() {
         super.updateLayer()
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        // 半透明白色底衬提亮浅色菜单，同时保留可见的背景色。
-        layer?.backgroundColor = (isDark ? NSColor.clear : NSColor.white.withAlphaComponent(0.46)).cgColor
+        withEffectiveDrawingAppearance { tone in
+            // 半透明白色底衬提亮浅色菜单，同时保留可见的背景色。
+            layer?.backgroundColor = AppearanceTokens.dropdownContentTint(tone: tone).cgColor
+        }
     }
 }
 
@@ -498,7 +474,7 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
     private static let rowHeight: CGFloat = 24
     private static let emptyHeight: CGFloat = 24
     private static let captionFont = NSFont.systemFont(ofSize: 12)
-    private static let captionColor = NSColor.labelColor.withAlphaComponent(0.72)
+    private static let captionColor = AppearanceTokens.dynamic(.labelColor, alpha: 0.72)
 
     private(set) var entries: [String] = []
     private(set) var selectedIndex: Int?
@@ -759,13 +735,12 @@ final class RecentSearchDropdownRowView: NSView {
         super.updateLayer()
         guard let layer else { return }
         layer.cornerRadius = 6
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if isKeyboardSelected {
-            layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.26 : 0.14).cgColor
-        } else if isMouseHovered {
-            layer.backgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.055).cgColor
-        } else {
-            layer.backgroundColor = NSColor.clear.cgColor
+        withEffectiveDrawingAppearance { tone in
+            layer.backgroundColor = AppearanceTokens.dropdownRowFill(
+                isSelected: isKeyboardSelected,
+                isHovered: isMouseHovered,
+                tone: tone
+            ).cgColor
         }
     }
 

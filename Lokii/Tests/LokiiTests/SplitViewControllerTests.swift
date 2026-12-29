@@ -5,42 +5,16 @@ import XCTest
 
 final class SplitViewControllerTests: XCTestCase {
     private final class MockSplitDelegate: SearchMainSplitViewControllerDelegate {
-        var lastSelectedResult: FfiSearchResult?
-        var selectCallCount = 0
-        var lastDoubleClickedResult: FfiSearchResult?
-        var doubleClickCallCount = 0
-        var rebuildCallCount = 0
-        var focusSearchFieldCallCount = 0
         var trashedPaths: Set<String> = []
         var trashedRemainingCount = 0
         var trashCallCount = 0
+        var filterCallCount = 0
         var lastFilteredCount: Int?
         var lastFilteredDirectory: String?
         var scopedDirectoryQueries: [String] = []
         var exitSubdirectoryToBaseCount = 0
-        var selectedLocations: [(location: FfiSearchLocation, displayName: String?, preferredDirectoryPath: String?)] = []
-        var focusedDirectories: [String] = []
-        var insertedInScopePaths: [String] = []
-        var revealedInFinderPaths: [String] = []
-        var manageIndexRulesCount = 0
-
-        func searchMainSplitViewDidSelect(result: FfiSearchResult?) {
-            lastSelectedResult = result
-            selectCallCount += 1
-        }
-
-        func searchMainSplitViewDidDoubleClick(result: FfiSearchResult) {
-            lastDoubleClickedResult = result
-            doubleClickCallCount += 1
-        }
-
-        func searchMainSplitViewDidRequestRebuild() {
-            rebuildCallCount += 1
-        }
-
-        func searchMainSplitViewDidRequestFocusSearchField() {
-            focusSearchFieldCallCount += 1
-        }
+        var serverSortChanges: [FfiSearchSort] = []
+        var clientSortSwitchCount = 0
 
         func searchMainSplitViewDidTrashItems(paths: Set<String>, remainingCount: Int) {
             trashedPaths = paths
@@ -49,12 +23,9 @@ final class SplitViewControllerTests: XCTestCase {
         }
 
         func searchMainSplitViewDidFilterResults(filteredCount: Int, totalCount: Int, activeDirectory: String?) {
+            filterCallCount += 1
             lastFilteredCount = filteredCount
             lastFilteredDirectory = activeDirectory
-        }
-
-        func searchMainSplitViewDidSelectLocation(_ location: FfiSearchLocation, displayName: String?, preferredDirectoryPath: String?) {
-            selectedLocations.append((location, displayName, preferredDirectoryPath))
         }
 
         func searchMainSplitViewDidRequestScopedDirectoryQuery(directory: String) {
@@ -65,42 +36,31 @@ final class SplitViewControllerTests: XCTestCase {
             exitSubdirectoryToBaseCount += 1
         }
 
-        func searchMainSplitViewDidRequestFocusDirectory(path: String) {
-            focusedDirectories.append(path)
+        func searchMainSplitViewDidChangeServerSort(_ sort: FfiSearchSort) {
+            serverSortChanges.append(sort)
         }
 
-        func searchMainSplitViewDidRequestInsertInScope(path: String) {
-            insertedInScopePaths.append(path)
-        }
-
-        func searchMainSplitViewDidRequestRevealInFinder(path: String) {
-            revealedInFinderPaths.append(path)
-        }
-
-        func searchMainSplitViewDidRequestManageIndexRules() {
-            manageIndexRulesCount += 1
+        func searchMainSplitViewDidSwitchToClientSort() {
+            clientSortSwitchCount += 1
         }
     }
 
     private final class IdleEmptyRecursionGuardDelegate: SearchMainSplitViewControllerDelegate {
         weak var splitVC: SearchMainSplitViewController?
-        var observedUpdatingFlags: [Bool] = []
+        var filterCallCount = 0
         var enterIdleCallCount = 0
 
         func enterIdleEmpty() {
             enterIdleCallCount += 1
-            XCTAssertLessThanOrEqual(enterIdleCallCount, 2, "禁止在 applyResults 同步回调中无限递归重入 enterIdleEmpty")
+            XCTAssertLessThanOrEqual(enterIdleCallCount, 1, "applyResults(.clear) 不得再次回吐 didFilterResults 引发重入")
             guard let splitVC else { return }
             splitVC.searchResultsViewController.emptyState = .idleEmpty
             splitVC.applyResults([], kind: .clear(scope: .all))
         }
 
-        func searchMainSplitViewDidSelect(result: FfiSearchResult?) {}
-        func searchMainSplitViewDidDoubleClick(result: FfiSearchResult) {}
         func searchMainSplitViewDidFilterResults(filteredCount: Int, totalCount: Int, activeDirectory: String?) {
-            guard let splitVC else { return }
-            observedUpdatingFlags.append(splitVC.isUpdatingSearchResults)
-            if !splitVC.isUpdatingSearchResults && activeDirectory == nil {
+            filterCallCount += 1
+            if activeDirectory == nil {
                 enterIdleEmpty()
             }
         }
@@ -171,23 +131,13 @@ final class SplitViewControllerTests: XCTestCase {
         let mockDelegate = MockSplitDelegate()
         splitVC.delegate = mockDelegate
 
-        splitVC.searchResultsDidSelect(result: itemA)
-        XCTAssertEqual(mockDelegate.lastSelectedResult, itemA)
-        XCTAssertEqual(mockDelegate.selectCallCount, 1)
-        XCTAssertNil(splitVC.sidebarTreeViewController.selectedPath)
+        splitVC.sidebarDidSelectDirectory(path: "/workspace/src")
+        XCTAssertEqual(mockDelegate.filterCallCount, 1)
+        XCTAssertEqual(mockDelegate.lastFilteredCount, 2)
+        XCTAssertEqual(mockDelegate.lastFilteredDirectory, "/workspace/src")
 
         splitVC.searchResultsViewController.selectFirstRow()
         XCTAssertEqual(splitVC.searchResultsViewController.selectedResult, itemA)
-
-        splitVC.searchResultsDidDoubleClick(result: itemA)
-        XCTAssertEqual(mockDelegate.lastDoubleClickedResult, itemA)
-        XCTAssertEqual(mockDelegate.doubleClickCallCount, 1)
-
-        splitVC.searchResultsDidRequestRebuild()
-        XCTAssertEqual(mockDelegate.rebuildCallCount, 1)
-
-        splitVC.searchResultsDidRequestFocusSearchField()
-        XCTAssertEqual(mockDelegate.focusSearchFieldCallCount, 1)
 
         splitVC.searchResultsDidTrashItems(paths: [itemA.path])
         XCTAssertEqual(splitVC.rawResults.count, 2)
@@ -204,7 +154,7 @@ final class SplitViewControllerTests: XCTestCase {
         XCTAssertTrue(splitVC.searchResultsViewController.results.isEmpty)
         splitVC.onLanguageChanged()
 
-        // 侧边栏折叠时的惰性目录树构建、展开补建与自动首行预选
+        // 侧边栏折叠时的惰性目录树构建、展开补建与自动首行预选（applyResults 不产生 didFilterResults 回声）
         let lazySplitVC = SearchMainSplitViewController()
         _ = lazySplitVC.view
         let lazyDelegate = MockSplitDelegate()
@@ -225,7 +175,7 @@ final class SplitViewControllerTests: XCTestCase {
         )
         XCTAssertNil(lazySplitVC.sidebarTreeViewController.currentTree)
         XCTAssertEqual(lazySplitVC.searchResultsViewController.selectedResult, itemA)
-        XCTAssertEqual(lazyDelegate.lastFilteredCount, 3)
+        XCTAssertEqual(lazyDelegate.filterCallCount, 0)
 
         lazySplitVC.toggleSidebar()
         XCTAssertFalse(lazySplitVC.isSidebarCollapsed)
@@ -247,17 +197,17 @@ final class SplitViewControllerTests: XCTestCase {
 
         recursionDelegate.enterIdleEmpty()
         XCTAssertEqual(recursionDelegate.enterIdleCallCount, 1)
-        XCTAssertEqual(recursionDelegate.observedUpdatingFlags, [true])
+        XCTAssertEqual(recursionDelegate.filterCallCount, 0)
         XCTAssertEqual(recursionSplitVC.searchResultsViewController.emptyState, .idleEmpty)
 
         recursionSplitVC.applyResults(testRawResults, kind: .base(scope: .all, tree: testTree, treeRootPrefix: nil))
         recursionSplitVC.searchResultsViewController.emptyState = .noMatches
         recursionSplitVC.sidebarDidSelectDirectory(path: "/workspace/src")
         recursionDelegate.enterIdleCallCount = 0
-        recursionDelegate.observedUpdatingFlags.removeAll()
+        recursionDelegate.filterCallCount = 0
         recursionSplitVC.sidebarDidSelectDirectory(path: nil)
         XCTAssertEqual(recursionDelegate.enterIdleCallCount, 1)
-        XCTAssertEqual(recursionDelegate.observedUpdatingFlags, [false, true])
+        XCTAssertEqual(recursionDelegate.filterCallCount, 1)
         XCTAssertEqual(recursionSplitVC.searchResultsViewController.emptyState, .idleEmpty)
     }
 
@@ -677,15 +627,15 @@ final class SplitViewControllerTests: XCTestCase {
             .scopedReady(scopeName: expectedLocalTitle, entryCount: 0, isOffline: false)
         )
         XCTAssertEqual(
-            searchWindow.searchResultsViewController.emptyTitleLabel.stringValue,
+            searchWindow.searchResultsViewController.emptyStateController.titleLabel.stringValue,
             String(format: L("search.empty.scopedReady.title"), expectedLocalTitle)
         )
 
         searchWindow.searchField.stringValue = "report"
         searchWindow.searchResultsViewController.emptyState = .noMatches
         searchWindow.onLanguageChanged()
-        XCTAssertEqual(searchWindow.searchResultsViewController.emptyScopeName, expectedLocalTitle)
-        XCTAssertNotEqual(searchWindow.searchResultsViewController.emptyScopeName, "本机")
+        XCTAssertEqual(searchWindow.searchResultsViewController.emptyStateController.scopeName, expectedLocalTitle)
+        XCTAssertNotEqual(searchWindow.searchResultsViewController.emptyStateController.scopeName, "本机")
 
         let staleAllScope = SearchScope(
             location: .all,
@@ -766,28 +716,31 @@ final class SplitViewControllerTests: XCTestCase {
 
         // SearchWindow 集成：保留离线卷选区，移除已清空卷回退 .all
         _ = NSApplication.shared
-        let engine = SearchEngine()
-        engine.setVolumeStatusesForTesting([removedVol, offlineVol])
+        let core = InMemoryCoreAdapter(volumeStatuses: [removedVol, offlineVol])
+        let engine = SearchEngine.makeInMemoryForTesting(core: core)
+        engine.refreshVolumeStatusesSync()
         let searchWindow = SearchWindow(engine: engine)
         searchWindow.shouldReduceMotion = { true }
 
         searchWindow.selectSidebarLocation(.volume(volumeId: "vol-offline"), displayName: "OfflineDisk")
-        engine.setVolumeStatusesForTesting([offlineVol])
-        searchWindow.onVolumeStatusesChanged()
+        core.volumeStatuses = [offlineVol]
+        engine.refreshVolumeStatusesSync()
         XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-offline"))
 
-        engine.setVolumeStatusesForTesting([removedVol, offlineVol])
+        core.volumeStatuses = [removedVol, offlineVol]
+        engine.refreshVolumeStatusesSync()
         searchWindow.selectSidebarLocation(.volume(volumeId: "vol-removed"), displayName: "RemovedDisk")
         XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-removed"))
 
-        engine.setVolumeStatusesForTesting([offlineVol])
-        searchWindow.onVolumeStatusesChanged()
+        core.volumeStatuses = [offlineVol]
+        engine.refreshVolumeStatusesSync()
         XCTAssertEqual(searchWindow.session.scope, .all)
     }
 
     func testSearchWindowInitialVolumeStatusesReplayDoesNotClearHandedOffVolumeScope() {
         _ = NSApplication.shared
-        let engine = SearchEngine()
+        let core = InMemoryCoreAdapter(volumeStatuses: [])
+        let engine = SearchEngine(core: core)
         XCTAssertTrue(engine.volumeStatuses.isEmpty)
 
         let searchWindow = SearchWindow(engine: engine)
@@ -810,8 +763,18 @@ final class SplitViewControllerTests: XCTestCase {
         XCTAssertEqual(searchWindow.session.scope, volumeScope)
         XCTAssertFalse(searchWindow.searchResultsViewController.scopeBarView.isHidden)
 
-        // 后续真实发布的卷状态移除事件仍应正常触发回落
-        engine.setVolumeStatusesForTesting([])
+        // 后续真实发布的卷状态移除事件（不包含 vol-home2）仍应正常触发回落
+        let otherVol = TestFixture.volumeStatus(
+            volumeId: "vol-other",
+            configuredPath: "/Volumes/Other",
+            displayName: "Other",
+            kind: "external",
+            state: .online,
+            entryCount: 1,
+            hasCache: true
+        )
+        core.volumeStatuses = [otherVol]
+        engine.refreshVolumeStatusesSync()
         let deadline = Date().addingTimeInterval(1.0)
         while searchWindow.session.scope != .all && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -1073,8 +1036,9 @@ final class SplitViewControllerTests: XCTestCase {
             scheduler: syncScheduler
         )
 
-        let engine = SearchEngine()
-        engine.setVolumeStatusesForTesting([volA])
+        let core = InMemoryCoreAdapter(volumeStatuses: [volA])
+        let engine = SearchEngine.makeInMemoryForTesting(core: core)
+        engine.refreshVolumeStatusesSync()
         let searchWindow = SearchWindow(engine: engine, session: mockSession)
         searchWindow.shouldReduceMotion = { true }
         searchWindow.isIndexReady = { true }
@@ -1091,8 +1055,8 @@ final class SplitViewControllerTests: XCTestCase {
 
         // 仅含空白字符的输入框在无关卷变更时应走默认空查询路径，且保持冻结树不被塌缩
         searchWindow.searchField.stringValue = "   "
-        engine.setVolumeStatusesForTesting([volA, volB])
-        searchWindow.onVolumeStatusesChanged()
+        core.volumeStatuses = [volA, volB]
+        engine.refreshVolumeStatusesSync()
         XCTAssertTrue(searchWindow.splitViewController.isTreeFrozen)
         XCTAssertEqual(searchWindow.splitViewController.baseResults.count, 2)
         XCTAssertEqual(searchWindow.searchResultsViewController.results.map(\.name), ["a.txt"])
@@ -1101,8 +1065,11 @@ final class SplitViewControllerTests: XCTestCase {
         XCTAssertEqual(recordedRequests.last?.scopeDir, "/Volumes/VolA/subA")
 
         // 非空查询在无关卷变更时同样保持冻结树不被塌缩
+        var volBOffline = volB
+        volBOffline.state = .offline
         searchWindow.searchField.stringValue = "report"
-        searchWindow.onVolumeStatusesChanged()
+        core.volumeStatuses = [volA, volBOffline]
+        engine.refreshVolumeStatusesSync()
         XCTAssertTrue(searchWindow.splitViewController.isTreeFrozen)
         XCTAssertEqual(searchWindow.splitViewController.baseResults.count, 2)
         XCTAssertEqual(searchWindow.searchResultsViewController.results.map(\.name), ["a.txt"])
@@ -1117,16 +1084,22 @@ final class SplitViewControllerTests: XCTestCase {
             main: { $0() },
             mainAfter: { _, item in item.perform() }
         )
-        let volA = TestFixture.volumeStatus(
+        let volASyncing = TestFixture.volumeStatus(
             volumeId: "vol-a",
             configuredPath: "/Volumes/VolA",
             activePath: "/Volumes/VolA",
             displayName: "VolA",
             kind: "external",
-            state: .online,
+            state: .syncing,
             entryCount: 10,
-            hasCache: true
+            hasCache: true,
+            scannedCount: 10
         )
+        var volAProgressed = volASyncing
+        volAProgressed.scannedCount = 250
+        var volAOffline = volASyncing
+        volAOffline.state = .offline
+
         var searchCallCount = 0
         let mockSession = SearchSession(
             search: { _ in
@@ -1142,8 +1115,9 @@ final class SplitViewControllerTests: XCTestCase {
             },
             scheduler: syncScheduler
         )
-        let engine = SearchEngine()
-        engine.setVolumeStatusesForTesting([volA])
+        let core = InMemoryCoreAdapter(volumeStatuses: [volASyncing])
+        let engine = SearchEngine.makeInMemoryForTesting(core: core)
+        engine.refreshVolumeStatusesSync()
 
         let searchWindow = SearchWindow(engine: engine, session: mockSession)
         searchWindow.shouldReduceMotion = { true }
@@ -1153,17 +1127,18 @@ final class SplitViewControllerTests: XCTestCase {
 
         // 仅扫描计数变化（lifecycleChanged == false）不应触发额外重搜；生命周期变化（offline）只触发一次
         searchCallCount = 0
-        engine.setVolumeStatusesForTesting([volA], lifecycleChanged: false)
+        core.volumeStatuses = [volAProgressed]
+        engine.refreshVolumeStatusesSync()
         XCTAssertEqual(searchCallCount, 0)
 
-        var volAOffline = volA
-        volAOffline.state = .offline
-        engine.setVolumeStatusesForTesting([volAOffline], lifecycleChanged: true)
+        core.volumeStatuses = [volAOffline]
+        engine.refreshVolumeStatusesSync()
         XCTAssertEqual(searchCallCount, 1)
 
         // 悬浮搜索条同样只触发单次重搜，无 NotificationCenter + Combine 双重触发
-        let floatingEngine = SearchEngine()
-        floatingEngine.setVolumeStatusesForTesting([volAOffline])
+        let floatingCore = InMemoryCoreAdapter(volumeStatuses: [volASyncing])
+        let floatingEngine = SearchEngine.makeInMemoryForTesting(core: floatingCore)
+        floatingEngine.refreshVolumeStatusesSync()
         var floatingSearchCount = 0
         let floatingSession = SearchSession(
             search: { _ in
@@ -1188,10 +1163,12 @@ final class SplitViewControllerTests: XCTestCase {
         }
 
         floatingSearchCount = 0
-        floatingEngine.setVolumeStatusesForTesting([volAOffline], lifecycleChanged: false)
+        floatingCore.volumeStatuses = [volAProgressed]
+        floatingEngine.refreshVolumeStatusesSync()
         XCTAssertEqual(floatingSearchCount, 0)
 
-        floatingEngine.setVolumeStatusesForTesting([volA], lifecycleChanged: true)
+        floatingCore.volumeStatuses = [volAOffline]
+        floatingEngine.refreshVolumeStatusesSync()
         XCTAssertEqual(floatingSearchCount, 1)
     }
 
@@ -1284,7 +1261,7 @@ final class SplitViewControllerTests: XCTestCase {
         searchWindow.performSearch(query: "*.pdf")
         searchWindow.handleEscape()
         XCTAssertEqual(session.history.entries, ["*.pdf"])
-        XCTAssertEqual(searchWindow.searchResultsViewController.recentSearchQueries, ["*.pdf"])
+        XCTAssertEqual(searchWindow.searchResultsViewController.emptyStateController.recentSearchQueries, ["*.pdf"])
 
         // 2. 通过清空文本并触发 searchChanged（覆盖原生 × 按钮与 Cmd+A 删除）归档
         searchWindow.searchField.stringValue = "strongSwan"
@@ -1293,7 +1270,7 @@ final class SplitViewControllerTests: XCTestCase {
         searchWindow.searchField.stringValue = ""
         searchWindow.searchChanged()
         XCTAssertEqual(session.history.entries, ["strongSwan", "*.pdf"])
-        XCTAssertEqual(searchWindow.searchResultsViewController.recentSearchQueries, ["strongSwan", "*.pdf"])
+        XCTAssertEqual(searchWindow.searchResultsViewController.emptyStateController.recentSearchQueries, ["strongSwan", "*.pdf"])
 
         // 3. 窗口可见时收起（红叉/失焦/快捷键）归档
         window.orderFront(nil)
@@ -1328,6 +1305,6 @@ final class SplitViewControllerTests: XCTestCase {
         searchWindow.performSearch(query: "type:code")
         session.adoptQuery("")
         XCTAssertEqual(session.history.entries.first, "type:code")
-        XCTAssertEqual(searchWindow.searchResultsViewController.recentSearchQueries.first, "type:code")
+        XCTAssertEqual(searchWindow.searchResultsViewController.emptyStateController.recentSearchQueries.first, "type:code")
     }
 }

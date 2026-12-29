@@ -151,7 +151,7 @@ final class BreadcrumbAndServicesTests: XCTestCase {
 
         // Contextual Scope Lease 临时上下文载荷优先消费与防污染
         let dirB = URL(fileURLWithPath: "/workspace/src")
-        let breadcrumbMenu = searchVC.breadcrumbPathControl(searchVC.pathBar, menuFor: dirB)
+        let breadcrumbMenu = searchVC.bottomBarController.breadcrumbPathControl(searchVC.bottomBarController.pathBar, menuFor: dirB)
         XCTAssertNotNil(breadcrumbMenu)
         XCTAssertEqual(breadcrumbMenu?.allowsContextMenuPlugIns, true)
         XCTAssertNil(breadcrumbMenu?.items.first {
@@ -161,20 +161,20 @@ final class BreadcrumbAndServicesTests: XCTestCase {
         XCTAssertEqual(breadcrumbMenu?.items[1].action, NSSelectorFromString("breadcrumbRevealInFinder:"))
 
         var breadcrumbRevealedURLs: [URL] = []
-        searchVC.revealFilesHandler = { breadcrumbRevealedURLs = $0 }
+        searchVC.actionCoordinator.environment.revealFiles = { breadcrumbRevealedURLs = $0 }
         let revealMenuItem = breadcrumbMenu?.items.first { $0.action == NSSelectorFromString("breadcrumbRevealInFinder:") }
         XCTAssertNotNil(revealMenuItem)
-        if let revealItem = revealMenuItem {
-            _ = searchVC.perform(revealItem.action, with: revealItem)
+        if let revealItem = revealMenuItem, let target = revealItem.target as? NSObject {
+            _ = target.perform(revealItem.action, with: revealItem)
         }
         XCTAssertEqual(breadcrumbRevealedURLs.map(\.path), ["/workspace/src"])
 
         var breadcrumbTerminalURLs: [URL] = []
-        searchVC.openInTerminalHandler = { breadcrumbTerminalURLs = $0 }
+        searchVC.actionCoordinator.environment.openInTerminal = { breadcrumbTerminalURLs = $0 }
         let terminalMenuItem = breadcrumbMenu?.items.first { $0.action == NSSelectorFromString("breadcrumbOpenInTerminal:") }
         XCTAssertNotNil(terminalMenuItem)
-        if let terminalItem = terminalMenuItem {
-            _ = searchVC.perform(terminalItem.action, with: terminalItem)
+        if let terminalItem = terminalMenuItem, let target = terminalItem.target as? NSObject {
+            _ = target.perform(terminalItem.action, with: terminalItem)
         }
         XCTAssertEqual(breadcrumbTerminalURLs.map(\.path), ["/workspace/src"])
 
@@ -190,7 +190,7 @@ final class BreadcrumbAndServicesTests: XCTestCase {
         if let menu = breadcrumbMenu, let menuDelegate = menu.delegate {
             menuDelegate.menuDidClose?(menu)
         } else {
-            searchVC.pathBar.menuDelegate.menuDidClose(breadcrumbMenu ?? NSMenu())
+            searchVC.bottomBarController.pathBar.menuDelegate.menuDidClose(breadcrumbMenu ?? NSMenu())
         }
 
         testPboard4.clearContents()

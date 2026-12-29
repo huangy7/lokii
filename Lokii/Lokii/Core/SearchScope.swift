@@ -173,7 +173,7 @@ struct SearchScope: Equatable {
         for raw in rawPaths {
             let normalized = normalizePath(raw)
             guard !normalized.isEmpty else { continue }
-            if volumeRoots.contains(where: { SettingsPathStatusResolver.isPath(normalized, insideOrEqual: $0) }) {
+            if volumeRoots.contains(where: { VolumePath.isPath(normalized, insideOrEqual: $0) }) {
                 continue
             }
             let lowerKey = normalized.lowercased()
@@ -192,19 +192,12 @@ struct SearchScope: Equatable {
     }
 
     static func displayName(forPath path: String) -> String {
-        let normalized = normalizePath(path)
-        if normalized == "/" {
-            return "/"
-        }
-        let component = (normalized as NSString).lastPathComponent
-        return component.isEmpty ? normalized : component
+        VolumePath.displayName(forPath: path)
     }
 
-    /// 归一化路径：展开波浪号并移除尾部多余斜杠（保留根目录 `/`），复用设置页共享规则。
+    /// 归一化路径：展开波浪号并移除尾部多余斜杠（保留根目录 `/`），委托至 `VolumePath`。
     static func normalizePath(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        return SettingsPathStatusResolver.normalizePath(trimmed)
+        VolumePath.normalizeTrimmed(raw)
     }
 }
 

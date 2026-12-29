@@ -32,10 +32,12 @@ final class FloatingBarReduceTransparencyBackingView: NSView {
         layer.cornerCurve = .continuous
         layer.cornerRadius = cornerRadius
         layer.masksToBounds = true
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-            layer.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        } else {
-            layer.backgroundColor = NSColor.clear.cgColor
+        withEffectiveDrawingAppearance { _ in
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                layer.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            } else {
+                layer.backgroundColor = NSColor.clear.cgColor
+            }
         }
     }
 }
@@ -65,14 +67,13 @@ final class FloatingBarSpecularRimView: NSView {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         layer.cornerCurve = .continuous
         layer.cornerRadius = cornerRadius
         layer.borderWidth = 1.0
-        layer.backgroundColor = NSColor.clear.cgColor
-        layer.borderColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.20)
-            : NSColor.white.withAlphaComponent(0.55)).cgColor
+        withEffectiveDrawingAppearance { tone in
+            layer.backgroundColor = NSColor.clear.cgColor
+            layer.borderColor = AppearanceTokens.specularRimBorderColor(tone: tone).cgColor
+        }
     }
 }
 

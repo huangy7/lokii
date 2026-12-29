@@ -1,7 +1,4 @@
 import Cocoa
-import UniformTypeIdentifiers
-import Quartz
-import SwiftUI
 
 /// 检索结果列表排版密度与尺寸联动模型
 public enum TableDensity: Int, CaseIterable {
@@ -38,7 +35,7 @@ public enum TableDensity: Int, CaseIterable {
         }
     }
 
-    /// 行高、图标与日期列宽随字号连续缩放，三者共享同一套分档边界，故边界只在此定义一次
+    /// 行高、图标与日期列宽随字号连续缩放，三者共享同一套分档边界
     static func tier(for fontSize: CGFloat) -> Int {
         switch Int(fontSize) {
         case ...11: return 0
@@ -79,14 +76,12 @@ struct TableFontCache {
     }
 }
 
-
 extension SearchResultsViewController {
     func setupTableView() {
         tableView.style = .fullWidth
         let initialFontSize = TableDensity.savedFontSize
-        currentFontSize = initialFontSize
         fontCache = TableFontCache(fontSize: initialFontSize)
-        currentIconSize = TableDensity.calculateIconSize(for: initialFontSize)
+        setFontMetrics(fontSize: initialFontSize, iconSize: TableDensity.calculateIconSize(for: initialFontSize))
         tableView.rowHeight = TableDensity.calculateRowHeight(for: initialFontSize)
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
@@ -105,7 +100,16 @@ extension SearchResultsViewController {
         tableView.doubleAction = #selector(tableDoubleClicked)
         tableView.target = self
         tableView.onMoveUpAtTop = { [weak self] in
-            self?.delegate?.searchResultsDidRequestFocusSearchField()
+            self?.surfaceDelegate?.searchResultsDidRequestFocusSearchField()
+        }
+        tableView.onQuickLook = { [weak self] in
+            self?.actionCoordinator.quickLookSelected()
+        }
+        tableView.onMoveToTrash = { [weak self] in
+            self?.actionCoordinator.moveToTrashSelected()
+        }
+        tableView.onDeleteImmediately = { [weak self] in
+            self?.actionCoordinator.deleteImmediatelySelected()
         }
     }
 
@@ -170,12 +174,13 @@ extension SearchResultsViewController {
         if tableView.headerView == nil {
             tableView.headerView = headerView
         }
-        savedHeaderView = headerView
+        setSavedHeaderView(headerView)
 
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.delegate = columnHeaderMenuDelegate
-        columnHeaderMenuDelegate.onNeedsUpdate = { [weak self] targetMenu in
+        let headerMenuDelegate = getColumnHeaderMenuDelegate()
+        menu.delegate = headerMenuDelegate
+        headerMenuDelegate.onNeedsUpdate = { [weak self] targetMenu in
             self?.populateColumnHeaderMenu(targetMenu)
         }
         headerView.menu = menu
@@ -193,7 +198,6 @@ extension SearchResultsViewController {
             item.representedObject = def.id.rawValue
             let isHidden = tableView.tableColumn(withIdentifier: def.id)?.isHidden ?? false
             item.state = isHidden ? .off : .on
-            // 名称列锁定不可隐藏，确保结果列表始终具备可辨识主列
             item.isEnabled = (def.id != .columnName)
             menu.addItem(item)
         }
@@ -248,6 +252,15 @@ extension SearchResultsViewController {
         isApplyingProgrammaticSort = false
     }
 
+    func reloadWithFade() {
+        let transition = CATransition()
+        transition.type = .fade
+        transition.duration = 0.15
+        transition.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        tableView.layer?.add(transition, forKey: "fade")
+        tableView.reloadData()
+    }
+
     func reloadDataPreservingSelection(_ selection: IndexSet) {
         tableView.reloadData()
         guard !selection.isEmpty else { return }
@@ -258,7 +271,7 @@ extension SearchResultsViewController {
     }
 
     func applyProgrammaticSort(_ sort: FfiSearchSort) {
-        appliedServerSort = sort
+        setAppliedServerSort(sort)
         let targetDescriptors: [NSSortDescriptor]
         if let descriptor = Self.sortDescriptor(for: sort),
            let key = descriptor.key,
@@ -274,7 +287,6 @@ extension SearchResultsViewController {
         }
     }
 
-    /// 切换指定结果列表列的可见性，并同步持久化、清理失效排序与刷新末列对齐
     func setColumnHidden(_ hidden: Bool, for identifier: NSUserInterfaceItemIdentifier) {
         guard identifier != .columnName,
               let col = tableView.tableColumn(withIdentifier: identifier) else { return }
@@ -299,13 +311,12 @@ extension SearchResultsViewController {
         updateColumnAlignments()
         if shouldNotifySortReset {
             tableView.reloadData()
-            delegate?.searchResultsDidChangeServerSort(defaultServerSort)
+            splitDelegate?.searchResultsDidChangeServerSort(defaultServerSort)
         } else {
             reloadDataPreservingSelection(previousSelection)
         }
     }
 
-    /// 恢复结果列表默认列序、默认宽度与默认可见状态（显示名称/路径/修改日期/大小，隐藏创建日期/扩展名）
     func resetColumnsToDefault() {
         let previousSelection = tableView.selectedRowIndexes
         UserDefaults.standard.removeObject(forKey: Self.hiddenColumnsDefaultsKey)
@@ -335,15 +346,12 @@ extension SearchResultsViewController {
         updateColumnAlignments()
         if shouldNotifySortReset {
             tableView.reloadData()
-            delegate?.searchResultsDidChangeServerSort(defaultServerSort)
+            splitDelegate?.searchResultsDidChangeServerSort(defaultServerSort)
         } else {
             reloadDataPreservingSelection(previousSelection)
         }
     }
 
-    /// 动态刷新列头与单元格文本对齐方式：
-    /// 仅大小、修改日期与创建日期列在处于当前可见末列时采用右对齐以贴合视窗边界，处于非末列时统一左对齐保持纵向对齐线整洁；
-    /// 名称、路径与扩展名列始终保持左对齐。
     public func updateColumnAlignments() {
         guard let lastVisibleCol = tableView.tableColumns.last(where: { !$0.isHidden }) else { return }
         for col in tableView.tableColumns {
@@ -362,15 +370,59 @@ extension SearchResultsViewController {
         tableView.headerView?.needsDisplay = true
     }
 
+    func sortResults(by key: String, ascending: Bool) {
+        var sorted = results
+        sorted.sort { a, b in
+            let cmp: ComparisonResult
+            switch key {
+            case "name":
+                cmp = a.name.localizedStandardCompare(b.name)
+            case "path":
+                let pathA = (a.path as NSString).deletingLastPathComponent
+                let pathB = (b.path as NSString).deletingLastPathComponent
+                cmp = pathA.localizedStandardCompare(pathB)
+            case "modified":
+                if a.modified < b.modified { cmp = .orderedAscending }
+                else if a.modified > b.modified { cmp = .orderedDescending }
+                else { cmp = .orderedSame }
+            case "created":
+                if a.created < b.created { cmp = .orderedAscending }
+                else if a.created > b.created { cmp = .orderedDescending }
+                else { cmp = .orderedSame }
+            case "extension":
+                let extA = a.isDir ? "" : a.extension
+                let extB = b.isDir ? "" : b.extension
+                if extA.isEmpty != extB.isEmpty {
+                    return !extA.isEmpty
+                }
+                if extA.isEmpty {
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                }
+                let extCmp = extA.localizedCaseInsensitiveCompare(extB)
+                if extCmp == .orderedSame {
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                }
+                return ascending ? extCmp == .orderedAscending : extCmp == .orderedDescending
+            case "size":
+                if a.size < b.size { cmp = .orderedAscending }
+                else if a.size > b.size { cmp = .orderedDescending }
+                else { cmp = .orderedSame }
+            default:
+                cmp = .orderedSame
+            }
+            return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+        }
+        displaySortedBuffer(sorted)
+    }
+
     @objc func onTableDensityChanged(_ notification: Notification) {
         let newSize = notification.userInfo?["fontSize"] as? CGFloat ?? TableDensity.savedFontSize
         applyFontSize(newSize)
     }
 
     func applyFontSize(_ fontSize: CGFloat) {
-        currentFontSize = fontSize
         fontCache = TableFontCache(fontSize: fontSize)
-        currentIconSize = TableDensity.calculateIconSize(for: fontSize)
+        setFontMetrics(fontSize: fontSize, iconSize: TableDensity.calculateIconSize(for: fontSize))
         tableView.rowHeight = TableDensity.calculateRowHeight(for: fontSize)
 
         let dateMinWidth = TableDensity.calculateDateMinWidth(for: fontSize)
@@ -381,57 +433,4 @@ extension SearchResultsViewController {
         }
         tableView.reloadData()
     }
-
-    func setupContextMenu() {
-        let menu = NSMenu()
-        menu.addLocalizedItem("search.ctx.open", action: #selector(openSelected), keyEquivalent: "\r")
-
-        let openWithItem = NSMenuItem(title: L("search.ctx.openWith"), action: nil, keyEquivalent: "")
-        let openWithSubmenu = NSMenu(title: L("search.ctx.openWith"))
-        openWithSubmenu.delegate = openWithMenuDelegate
-        openWithMenuDelegate.onNeedsUpdate = { [weak self] submenu in
-            self?.populateOpenWithSubmenu(submenu)
-        }
-        openWithItem.submenu = openWithSubmenu
-        menu.addItem(openWithItem)
-
-        let qlItem = menu.addLocalizedItem("search.ctx.quickLook", action: #selector(quickLookSelected), keyEquivalent: " ")
-        qlItem.keyEquivalentModifierMask = []
-        let revealItem = menu.addLocalizedItem("search.ctx.revealInFinder", action: #selector(revealSelected), keyEquivalent: "r")
-        revealItem.keyEquivalentModifierMask = [.command]
-        menu.addLocalizedItem("search.ctx.filterByDirectory", action: #selector(filterByDirectorySelected), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.focusDirectory", action: #selector(focusDirectorySelected), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.openInTerminal", action: #selector(openInTerminalSelected), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.getInfo", action: #selector(showInfoSelected), keyEquivalent: "i")
-        menu.addItem(NSMenuItem.separator())
-        menu.addLocalizedItem("search.ctx.copyFile", action: #selector(copyFile), keyEquivalent: "c")
-        let copyPathItem = menu.addLocalizedItem("search.ctx.copyPath", action: #selector(copyPath), keyEquivalent: "C")
-        copyPathItem.keyEquivalentModifierMask = [.command, .option]
-        let copyNameItem = menu.addLocalizedItem("search.ctx.copyName", action: #selector(copyName), keyEquivalent: "C")
-        copyNameItem.keyEquivalentModifierMask = [.command, .shift]
-        menu.addItem(NSMenuItem.separator())
-        menu.addLocalizedItem("search.ctx.excludeDirectory", action: #selector(excludeDirectorySelected), keyEquivalent: "")
-        menu.addLocalizedItem("search.ctx.findLargeFilesInDirectory", action: #selector(findLargeFilesInDirectorySelected), keyEquivalent: "")
-        menu.addItem(NSMenuItem.separator())
-        let trashItem = menu.addLocalizedItem(
-            "search.ctx.moveToTrash",
-            action: #selector(moveToTrashSelected),
-            keyEquivalent: String(format: "%c", NSDeleteCharacter)
-        )
-        trashItem.keyEquivalentModifierMask = [.command]
-
-        let deleteImmediatelyItem = menu.addLocalizedItem(
-            "search.ctx.deleteImmediately",
-            action: #selector(deleteImmediatelySelected),
-            keyEquivalent: String(format: "%c", NSDeleteCharacter)
-        )
-        deleteImmediatelyItem.keyEquivalentModifierMask = [.command, .option]
-        menu.allowsContextMenuPlugIns = true
-        menu.delegate = tableMenuDelegate
-        tableMenuDelegate.onMenuWillOpen = { [weak self] m in
-            self?.updateOpenWithItemAvailability(in: m)
-        }
-        tableView.menu = menu
-    }
-
 }

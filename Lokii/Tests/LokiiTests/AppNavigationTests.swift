@@ -1,0 +1,286 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import LokiiAppLib
+
+private final class MockAppNavigation: AppNavigation {
+    var openedPreferences: [(tab: PreferencesTab?, diagnosticPath: String?)] = []
+    var showFDAGuideCount = 0
+    var checkAndPromptFDACount = 0
+    var openedToolkits: [(section: ToolkitSection, scopePath: String?)] = []
+
+    func openPreferences(tab: PreferencesTab?, diagnosticPath: String?) {
+        openedPreferences.append((tab: tab, diagnosticPath: diagnosticPath))
+    }
+
+    func showFDAGuide() {
+        showFDAGuideCount += 1
+    }
+
+    func checkAndPromptFDA() {
+        checkAndPromptFDACount += 1
+    }
+
+    @MainActor
+    func openToolkit(section: ToolkitSection, scopePath: String?) {
+        openedToolkits.append((section: section, scopePath: scopePath))
+    }
+}
+
+final class AppNavigationTests: XCTestCase {
+    private func makeIsolatedEngine(
+        core: InMemoryCoreAdapter = InMemoryCoreAdapter()
+    ) -> (SearchEngine, UserDefaults, String) {
+        let suiteName = "com.lokii.tests.appnav.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let engine = SearchEngine(
+            core: core,
+            defaults: defaults,
+            deliverOnMain: { $0() }
+        )
+        return (engine, defaults, suiteName)
+    }
+
+    private func cleanupDefaults(_ suiteName: String) {
+        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+    }
+
+    func testSearchWindowDispatchesNavigationThroughAppNavigationSeam() throws {
+        let (engine, _, suiteName) = makeIsolatedEngine()
+        defer { cleanupDefaults(suiteName) }
+
+        let mockNav = MockAppNavigation()
+        let windowController = SearchWindow(engine: engine, navigation: mockNav)
+        defer { windowController.close() }
+
+        windowController.sidebarDidRequestManageIndexRules()
+        windowController.searchResultsDidRequestConfigureVolumes()
+        windowController.searchResultsDidRequestOpenFDAGuide()
+        windowController.searchResultsDidRequestFindLargeFiles(directory: "/tmp/big")
+
+        windowController.lastExclusionHint = nil
+        windowController.searchField.stringValue = ""
+        windowController.emptyStateDidRequestManageIndexRules()
+
+        windowController.lastExclusionHint = "node_modules"
+        windowController.searchField.stringValue = "in:/tmp/excluded-dir report"
+        windowController.emptyStateDidRequestManageIndexRules()
+
+        windowController.emptyStateDidSelectVolumeScope(IdleVolumeChipItem(
+            id: "unindexed-usb",
+            displayName: "USB",
+            targetPath: "/Volumes/USB",
+            kind: "local_external",
+            status: .unindexed,
+            volumeId: nil
+        ))
+
+        let menu = windowController.buildViewOptionsMenu()
+        let prefsItem = try XCTUnwrap(menu.items.first { $0.action == NSSelectorFromString("openPreferencesAction:") })
+        _ = prefsItem.target?.perform(prefsItem.action, with: prefsItem)
+
+        XCTAssertEqual(mockNav.showFDAGuideCount, 1)
+        XCTAssertEqual(mockNav.openedToolkits.count, 1)
+        XCTAssertEqual(mockNav.openedToolkits[0].section, .largeFiles)
+        XCTAssertEqual(mockNav.openedToolkits[0].scopePath, "/tmp/big")
+
+        XCTAssertEqual(mockNav.openedPreferences.count, 6)
+        XCTAssertEqual(mockNav.openedPreferences[0].tab, .index)
+        XCTAssertNil(mockNav.openedPreferences[0].diagnosticPath)
+        XCTAssertEqual(mockNav.openedPreferences[1].tab, .index)
+        XCTAssertNil(mockNav.openedPreferences[1].diagnosticPath)
+        XCTAssertEqual(mockNav.openedPreferences[2].tab, .index)
+        XCTAssertNil(mockNav.openedPreferences[2].diagnosticPath)
+        XCTAssertEqual(mockNav.openedPreferences[3].tab, .index)
+        XCTAssertEqual(mockNav.openedPreferences[3].diagnosticPath, "/tmp/excluded-dir")
+        XCTAssertEqual(mockNav.openedPreferences[4].tab, .index)
+        XCTAssertNil(mockNav.openedPreferences[4].diagnosticPath)
+        XCTAssertNil(mockNav.openedPreferences[5].tab)
+        XCTAssertNil(mockNav.openedPreferences[5].diagnosticPath)
+    }
+
+    func testSearchWindowOverlayDismissChecksFDAThroughAppNavigation() {
+        let (engine, _, suiteName) = makeIsolatedEngine()
+        defer { cleanupDefaults(suiteName) }
+
+        let mockNav = MockAppNavigation()
+        let windowController = SearchWindow(engine: engine, navigation: mockNav)
+        defer { windowController.close() }
+
+        windowController.showLoadingOverlay(heading: "Indexing")
+        XCTAssertTrue(windowController.isOverlayVisible)
+        windowController.overlayShownAt = Date(timeIntervalSinceNow: -2.0)
+        windowController.hideLoadingOverlay()
+
+        let deadline = Date().addingTimeInterval(1.5)
+        while mockNav.checkAndPromptFDACount == 0 && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+
+        XCTAssertEqual(mockNav.checkAndPromptFDACount, 1)
+        XCTAssertFalse(windowController.isOverlayVisible)
+    }
+
+    @MainActor
+    func testToolkitAndPreferencesRouteThroughAppNavigation() throws {
+        let (engine, _, suiteName) = makeIsolatedEngine()
+        defer { cleanupDefaults(suiteName) }
+
+        let mockNav = MockAppNavigation()
+        let toolkit = ToolkitWindowController(engine: engine, navigation: mockNav)
+        defer { toolkit.close() }
+        let toolkitHost = try XCTUnwrap(toolkit.window?.contentViewController as? NSHostingController<ToolkitView>)
+        toolkitHost.rootView.onOpenPreferences()
+
+        XCTAssertEqual(mockNav.openedPreferences.count, 1)
+        XCTAssertEqual(mockNav.openedPreferences[0].tab, .index)
+        XCTAssertNil(mockNav.openedPreferences[0].diagnosticPath)
+
+        let prefs = PreferencesWindowController(engine: engine, navigation: mockNav)
+        defer { prefs.close() }
+        let prefsHost = try XCTUnwrap(prefs.window?.contentViewController as? NSHostingController<PreferencesView>)
+        prefsHost.rootView.onShowFDAGuide()
+
+        XCTAssertEqual(mockNav.showFDAGuideCount, 1)
+    }
+
+    func testFloatingSearchWindowExcludedActionDispatchesThroughAppNavigation() {
+        let (engine, _, suiteName) = makeIsolatedEngine()
+        defer { cleanupDefaults(suiteName) }
+
+        let mockNav = MockAppNavigation()
+        let floating = FloatingSearchWindowController(engine: engine, navigation: mockNav)
+        defer { floating.close() }
+
+        floating.searchField.stringValue = "in:/tmp/hidden-project notes"
+        let excludedResponse = FfiSearchResponse(
+            results: [],
+            error: nil,
+            isCaseSensitive: false,
+            effectiveMode: .substring,
+            hint: "hidden-project",
+            hasMore: false
+        )
+        floating.configureMessageView(for: excludedResponse)
+        floating.emptyStateViewForTesting.triggerActionForTesting()
+
+        XCTAssertEqual(mockNav.openedPreferences.count, 1)
+        XCTAssertEqual(mockNav.openedPreferences[0].tab, .index)
+        XCTAssertEqual(mockNav.openedPreferences[0].diagnosticPath, "/tmp/hidden-project")
+    }
+
+    func testPreferencesWindowControllerOpenIsAtomicAcrossLoadConfig() throws {
+        var config = LokiiConfig.defaultConfig.ffi
+        config.index.excludePaths = ["/tmp/blocked-folder"]
+        final class RecordedPaths: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String] = []
+
+            var isEmpty: Bool { lock.withLock { values.isEmpty } }
+
+            func append(_ path: String) {
+                lock.withLock { values.append(path) }
+            }
+
+            func contains(_ path: String) -> Bool {
+                lock.withLock { values.contains(path) }
+            }
+        }
+
+        let diagnosedPaths = RecordedPaths()
+        let core = InMemoryCoreAdapter(
+            config: config,
+            diagnosisProvider: { path, _ in
+                diagnosedPaths.append(path)
+                return FfiPathDiagnosis(
+                    normalizedPath: path,
+                    status: .excludedByPathPrefix,
+                    matchedRoot: "~",
+                    matchedRule: "/tmp/blocked-folder",
+                    isPresetRule: false,
+                    piercedExcludePath: nil,
+                    symlinkTarget: nil,
+                    suggestedIndexPath: nil,
+                    alsoRequiresFda: false,
+                    existsOnDisk: true
+                )
+            }
+        )
+        let (engine, _, suiteName) = makeIsolatedEngine(core: core)
+        defer { cleanupDefaults(suiteName) }
+
+        let mockNav = MockAppNavigation()
+        let controller = PreferencesWindowController(engine: engine, navigation: mockNav)
+        defer {
+            controller.viewModel?.discardIndexChanges()
+            controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: controller.window))
+        }
+
+        controller.open(tab: .index, diagnosticPath: "/tmp/blocked-folder/file.txt")
+        XCTAssertEqual(controller.viewModel?.selectedTab, PreferencesTab.index.rawValue)
+        XCTAssertEqual(controller.viewModel?.diagnosticInput, "/tmp/blocked-folder/file.txt")
+
+        let deadline = Date().addingTimeInterval(1.0)
+        while diagnosedPaths.isEmpty && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertTrue(diagnosedPaths.contains("/tmp/blocked-folder/file.txt"))
+
+        controller.open(tab: .privacy, diagnosticPath: "")
+        XCTAssertEqual(controller.viewModel?.selectedTab, PreferencesTab.privacy.rawValue)
+        XCTAssertEqual(controller.viewModel?.diagnosticInput, "/tmp/blocked-folder/file.txt")
+    }
+
+    func testIndexRebuildMenuControllerSingleLanguageRefreshOwnership() {
+        let center = NotificationCenter()
+        var refreshCount = 0
+        let controller = IndexRebuildMenuController(
+            modelProvider: { baseKey in
+                IndexRebuildMenuModel.make(
+                    indexPhase: .idle,
+                    primaryScannedCount: 0,
+                    isPrimaryBackgroundScanning: false,
+                    volumeStatuses: [],
+                    baseTitleKey: baseKey
+                )
+            },
+            executeTarget: { _ in .started },
+            notificationCenter: center
+        )
+        controller.onStatusToolTipChanged = { _ in
+            refreshCount += 1
+        }
+
+        center.post(name: L10n.languageChangedNotification, object: nil)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertEqual(refreshCount, 1)
+    }
+
+    func testNoAppDelegateDowncastsAndSingleInstanceGuardExtracted() throws {
+        let fm = FileManager.default
+        let sourceRoot = TestFixture.repoFileURL("Lokii/Lokii")
+        let enumerator = try XCTUnwrap(fm.enumerator(at: sourceRoot, includingPropertiesForKeys: [.isRegularFileKey]))
+        var violations: [String] = []
+
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            if content.contains("as? AppDelegate") || content.contains("as! AppDelegate") {
+                violations.append(fileURL.lastPathComponent)
+            }
+        }
+        XCTAssertTrue(violations.isEmpty, "Found forbidden AppDelegate downcasts in: \(violations.joined(separator: ", "))")
+
+        let guardSource = try TestFixture.readRepoFile("Lokii/Lokii/App/SingleInstanceGuard.swift")
+        XCTAssertTrue(guardSource.contains("final class SingleInstanceGuard"))
+
+        let appDelegateSource = try TestFixture.readRepoFile("Lokii/Lokii/App/AppDelegate.swift")
+        XCTAssertFalse(appDelegateSource.contains("class SingleInstanceGuard"))
+        XCTAssertFalse(appDelegateSource.contains("FDAGuideWindowController.onWillShow"))
+
+        let langHandlerRange = try XCTUnwrap(appDelegateSource.range(of: "func onLanguageChanged()"))
+        let langHandlerTail = appDelegateSource[langHandlerRange.lowerBound...].prefix(220)
+        XCTAssertFalse(langHandlerTail.contains("rebuildMenuController?.refreshAll()"))
+    }
+}

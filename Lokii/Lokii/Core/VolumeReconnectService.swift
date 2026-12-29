@@ -95,7 +95,7 @@ final class VolumeReconnectService: ObservableObject {
         }
     }
 
-    /// 当前正在执行重连的卷路径集合（经 `SettingsPathStatusResolver.normalizePath` 小写归一化），
+    /// 当前正在执行重连的卷路径集合（经 `VolumePath.canonicalKey` 小写归一化），
     /// 作为主视窗、悬浮条与设置页共享的单一真相源；仅在主线程更新。
     @Published private(set) var activeVolumePaths: Set<String> = []
 
@@ -106,7 +106,7 @@ final class VolumeReconnectService: ObservableObject {
     private var activeKeysToVolumePaths: [String: Set<String>] = [:]
 
     func isReconnecting(configuredPath: String) -> Bool {
-        let normalized = SettingsPathStatusResolver.normalizePath(configuredPath).lowercased()
+        let normalized = VolumePath.canonicalKey(configuredPath)
         lock.lock()
         let active = activeKeysToVolumePaths.values.contains { $0.contains(normalized) }
         lock.unlock()
@@ -145,13 +145,7 @@ final class VolumeReconnectService: ObservableObject {
 
     /// 从配置路径提取 `/Volumes/<share>` 挂载根前缀，避免子目录配置在重映射时丢失子路径。
     static func volumeMountRootPrefix(from configuredVolumePath: String) -> String {
-        let trimmed = configuredVolumePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmed.isEmpty else { return "" }
-        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: true)
-        if parts.count >= 2 && parts[0].caseInsensitiveCompare("Volumes") == .orderedSame {
-            return "/\(parts[0])/\(parts[1])"
-        }
-        return "/\(trimmed)"
+        VolumePath.volumeMountRootPrefix(from: configuredVolumePath)
     }
 
     /// 挂载成功后把原缓存路径重映射到真实挂载点（兼容 `-1` / `-2` 等系统挂载漂移后缀与 NAS 子目录配置）。
@@ -161,9 +155,7 @@ final class VolumeReconnectService: ObservableObject {
         mountedPoint: String
     ) -> String {
         let mountRootPrefix = volumeMountRootPrefix(from: configuredVolumePath)
-        let cleanMount = mountedPoint == "/"
-            ? "/"
-            : mountedPoint.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let cleanMount = VolumePath.normalize(mountedPoint)
 
         guard !mountRootPrefix.isEmpty,
               let range = originalPath.range(of: mountRootPrefix, options: [.anchored, .caseInsensitive]) else {
@@ -200,7 +192,7 @@ final class VolumeReconnectService: ObservableObject {
         }
 
         let key = rawURL.lowercased()
-        let normalizedPath = SettingsPathStatusResolver.normalizePath(descriptor.configuredPath).lowercased()
+        let normalizedPath = VolumePath.canonicalKey(descriptor.configuredPath)
         var shouldStart = false
         lock.lock()
         if inFlightWaiters[key] != nil {

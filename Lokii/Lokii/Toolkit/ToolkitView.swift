@@ -206,7 +206,7 @@ struct ToolkitView: View {
             }
             .buttonStyle(.plain)
         }
-        .background(colorScheme == .dark ? Color.black.opacity(0.08) : Color.white.opacity(0.12))
+        .background(AppearanceTokens.SwiftUISurface(colorScheme: colorScheme).sidebarBackdrop)
     }
 
     @ViewBuilder
@@ -261,7 +261,7 @@ private struct ToolkitComingSoonPane: View {
             .padding(28)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035))
+                    .fill(AppearanceTokens.SwiftUISurface(colorScheme: colorScheme).comingSoonCardFill)
             )
 
             Spacer()

@@ -64,10 +64,8 @@ struct SettingsPathRow: View {
              let .volumeSyncing(kind, _),
              let .volumeNeedsConfirmation(_, _, _, kind, _),
              let .volumeOffline(_, kind):
-            if kind == "network" {
-                return "externaldrive.connected.to.line.below"
-            } else if kind == "local_external" {
-                return "externaldrive"
+            if kind == VolumeKind.network.rawValue || kind == VolumeKind.localExternal.rawValue {
+                return VolumeKind.symbolName(forRawKind: kind)
             }
             return icon
         case .volumeUncachedOffline:
@@ -94,10 +92,8 @@ struct SettingsPathRow: View {
              let .volumeSyncing(kind, _),
              let .volumeNeedsConfirmation(_, _, _, kind, _),
              let .volumeOffline(_, kind):
-            if kind == "network" {
-                return L("prefs.volume.kind.network")
-            } else if kind == "local_external" {
-                return L("prefs.volume.kind.localExternal")
+            if kind == VolumeKind.network.rawValue || kind == VolumeKind.localExternal.rawValue {
+                return VolumeKind.localizedTitle(forRawKind: kind)
             }
             return nil
         case .volumeUncachedOffline, .localAvailable, .localChecking, .localMissing:

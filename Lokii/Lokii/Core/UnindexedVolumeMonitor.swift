@@ -58,14 +58,14 @@ final class UnindexedVolumeMonitor {
         trackedVolumePaths: [String]
     ) -> [MountedVolumeEntry] {
         let indexedRoots = (configuredIndexPaths + trackedVolumePaths)
-            .map { SettingsPathStatusResolver.normalizePath($0).lowercased() }
-            .filter { SettingsPathStatusResolver.isVolumeRootPath($0) }
+            .map { VolumePath.normalize($0) }
+            .filter { VolumePath.isVolumeRootPath($0) }
 
         return mounted.filter { entry in
             guard !entry.isDiskImage else { return false }
-            let normalized = SettingsPathStatusResolver.normalizePath(entry.path).lowercased()
+            let normalized = VolumePath.normalize(entry.path)
             return !indexedRoots.contains { root in
-                normalized == root || normalized.hasPrefix(root + "/")
+                VolumePath.isPath(normalized, insideOrEqual: root)
             }
         }
     }

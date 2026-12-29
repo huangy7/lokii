@@ -102,7 +102,7 @@ struct IndexRebuildMenuModel: Equatable {
             isEnabled: !isPhaseBlocked && !isBlockedByUnsavedChanges && !isPrimaryBusy
         )
 
-        let rawNames = mounted.map { VolumeBannerResolver.displayName(for: $0) }
+        let rawNames = mounted.map { $0.resolvedDisplayName }
         var nameCounts: [String: Int] = [:]
         for name in rawNames {
             nameCounts[name.lowercased(), default: 0] += 1
@@ -112,9 +112,7 @@ struct IndexRebuildMenuModel: Equatable {
             let label = (nameCounts[rawName.lowercased(), default: 0] > 1)
                 ? "\(rawName) (\(status.configuredPath))"
                 : rawName
-            let symbolName = status.kind == "network"
-                ? "externaldrive.connected.to.line.below"
-                : "externaldrive"
+            let symbolName = status.symbolName
 
             let title: String
             let isEnabled: Bool

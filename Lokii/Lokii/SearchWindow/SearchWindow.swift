@@ -54,22 +54,19 @@ final class SearchWindow: NSWindowController {
     var screenOverflowDebounceWorkItem: DispatchWorkItem?
     var screenOverflowButtonPollTimer: Timer?
     static let screenOverflowSettleDelay: TimeInterval = 0.16
-    /// 进入空搜索隐藏态期间的重入守卫，防止同步派发空结果回调再次触发 `loadDefaultResults()`
-    var isApplyingIdleEmptyState = false
     /// 是否处于受限位置下的「浏览最近修改文件」列表态（开启后即使输入为空也展示该位置结果与目录树）
     var isBrowsingScopedRecent = false
     /// 渐进式「加载更多」请求在途标记，防止重复连击并同步底栏按钮加载态
     var isLoadingMore = false
     /// 最近一次活跃检索中是否包含未引号、未否定的行内 `in:` 作用域条件
     var lastHasInlineScope = false
-    let splitViewController = SearchMainSplitViewController()
+    let splitViewController: SearchMainSplitViewController
     var searchResultsViewController: SearchResultsViewController { splitViewController.searchResultsViewController }
     var sidebarTreeViewController: SidebarTreeViewController { splitViewController.sidebarTreeViewController }
 
     var lastSearchError: String? = nil
     /// 最近一次空结果检索命中的排除规则；索引状态变化后重算空态时沿用它，避免退回普通无结果
     var lastExclusionHint: String?
-    var hasAppliedFilterSyntaxHighlighting: Bool = false
 
     // MARK: - Pin State & Window Level
     private(set) var isPinned: Bool = false
@@ -82,8 +79,8 @@ final class SearchWindow: NSWindowController {
     var onDidHide: (() -> Void)?
     /// 请求切换至悬浮搜索条形态时回调，并携带当前查询上下文。
     var onRequestSwitchToFloatingBar: ((SearchHandoffState) -> Void)?
-    /// 请求在指定目录查看大文件排行时回调。
-    var onFindLargeFilesInDirectory: ((String) -> Void)?
+    /// 应用级跨窗口导航接缝，避免视窗直接强转 `AppDelegate` 或依赖全局窗口控制器单例。
+    weak var navigation: AppNavigation?
     /// 淡出隐藏动画世代令牌：快速重新唤起时递增，取消尚未落地的旧淡出回调防止误收起。
     var hideAnimationToken: UInt64 = 0
     /// 读取系统「减弱动态效果」无障碍设置；默认查询 NSWorkspace，单测可覆写以稳定覆盖动画与零动画路径。
@@ -135,16 +132,10 @@ final class SearchWindow: NSWindowController {
         pinButton.toolTip = L("search.toolbar.pin")
     }
 
-    var searchField: NSSearchField!
+    let searchField = NSSearchField()
     let searchContainer = NSView()
-    let searchDivider = NSBox()
-    let caseSensitivityButton = CaseSensitivityButton()
-    let fuzzyModeButton = FuzzyModeButton()
-    let regexModeButton = RegexModeButton()
-    let matchPathButton = MatchPathButton()
-    let filterButton = FilterTriggerButton()
     let filterPopoverController = FilterPopoverController()
-    let recentSearchDropdownController = RecentSearchDropdownController()
+    let searchInput: SearchInputController
     /// 检索意图、防抖与代际淘汰统一由检索会话持有，本视窗只负责渲染
     let session: SearchSession
     var needsSearchRefreshOnShow = false
@@ -182,9 +173,19 @@ final class SearchWindow: NSWindowController {
     /// 本次运行中用户收起的横幅记录；有新卷进入对应状态或重启后自动重新展示。
     var bannerDismissals = VolumeBannerDismissals()
 
-    init(engine: SearchEngine, session: SearchSession? = nil) {
+    init(engine: SearchEngine, session: SearchSession? = nil, navigation: AppNavigation? = nil) {
         self.engine = engine
-        self.session = session ?? SearchSession(engine: engine)
+        self.navigation = navigation
+        let resolvedSession = session ?? SearchSession(engine: engine)
+        self.session = resolvedSession
+        self.splitViewController = SearchMainSplitViewController(scopeAuthority: resolvedSession)
+        self.searchInput = SearchInputController(
+            session: resolvedSession,
+            searchField: searchField,
+            defaultFontSize: 14,
+            controlsStyle: .standardToolbar,
+            filterPresentation: filterPopoverController
+        )
         self.isIndexReady = { [weak engine] in engine?.stats.isReady ?? false }
 
         let window = LokiiWindow(
@@ -203,11 +204,13 @@ final class SearchWindow: NSWindowController {
 
         super.init(window: window)
 
-        self.session.onHistoryDidChange = { [weak self] in
-            self?.syncRecentSearchesUI()
-        }
+        searchInput.host = self
+        filterPopoverController.attachFocusRestoreTarget(searchField)
 
         splitViewController.delegate = self
+        sidebarTreeViewController.navigationDelegate = self
+        searchResultsViewController.surfaceDelegate = self
+        searchResultsViewController.emptyStateController.delegate = self
         window.contentViewController = splitViewController
 
         window.onEscape = { [weak self] in
@@ -220,11 +223,7 @@ final class SearchWindow: NSWindowController {
             self?.focusSearchField()
         }
         window.onOptionF = { [weak self] in
-            guard let self = self else { return }
-            if self.recentSearchDropdownController.isShown {
-                self.recentSearchDropdownController.close()
-            }
-            self.filterPopoverController.toggle(relativeTo: self.filterButton)
+            self?.searchInput.toggleFilterPresentation()
         }
         window.onCommandP = { [weak self] in
             self?.togglePin()
@@ -244,145 +243,29 @@ final class SearchWindow: NSWindowController {
         onLanguageChanged()
         updateEmptyState()
         unindexedVolumeMonitor = UnindexedVolumeMonitor(engine: engine) { [weak self] volumes in
-            self?.searchResultsViewController.updateUnindexedExternalVolumes(volumes)
+            self?.searchResultsViewController.emptyStateController.updateUnindexedExternalVolumes(volumes)
         }
 
-        searchResultsViewController.onManageIndexRules = { [weak self] in
-            let pathHint: String?
-            if let self, self.lastExclusionHint != nil {
-                pathHint = SearchSession.diagnosticPathCandidate(from: self.searchField?.stringValue ?? "")
-            } else {
-                pathHint = nil
-            }
-            (NSApp.delegate as? AppDelegate)?.openIndexPreferences(diagnosticPath: pathHint)
-        }
-        searchResultsViewController.onVolumeBannerConfirmAll = { [weak engine] in
-            engine?.confirmAllPendingVolumeScans()
-        }
-        searchResultsViewController.onCancelVolumeScan = { [weak engine] status in
-            engine?.cancelVolumeScan(pathOrId: status.volumeId)
-        }
-        searchResultsViewController.onVolumeBannerChooseRescan = { [weak engine] volumes, setting in
-            guard let engine else { return }
-            for status in volumes {
-                engine.setVolumeRescan(configuredPath: status.configuredPath, setting: setting)
-            }
-        }
-        searchResultsViewController.onVolumeBannerDismiss = { [weak self, weak engine] state in
-            guard let self, let engine else { return }
-            self.bannerDismissals.dismiss(state)
-            _ = self.refreshVolumeBanner(with: engine.volumeStatuses)
-        }
-        searchResultsViewController.onVolumeBannerConfigure = {
-            (NSApp.delegate as? AppDelegate)?.openIndexPreferences()
-        }
         // 订阅核心卷状态增量流（已消除冷启动空快照重放及重复广播），避免移交期间误重置 .volume 作用域。
         volumeStatusCancellable = engine.volumeStatusUpdates
             .sink { [weak self] update in
                 self?.handleVolumeStatusUpdate(update)
             }
         _ = refreshVolumeBanner(with: engine.volumeStatuses)
-        searchResultsViewController.canReconnectOfflinePathHandler = { [weak engine] path in
-            engine?.offlineReconnectDescriptor(forPath: path)?.canAutoReconnect == true
-        }
-        searchResultsViewController.onRequestReconnectOfflineAction = { [weak self] item, action in
-            self?.handleOfflineResultAction(item, action: action)
-        }
-        searchResultsViewController.onSelectVolumeScope = { [weak self] item in
-            guard let self else { return }
-            if let volumeId = item.volumeId {
-                self.selectSidebarLocation(.volume(volumeId: volumeId), displayName: item.displayName)
-                self.focusSearchField()
-            } else {
-                (NSApp.delegate as? AppDelegate)?.openIndexPreferences()
-            }
-        }
-        searchResultsViewController.onRequestLoadMore = { [weak self] in
-            self?.performLoadMore()
-        }
-        searchResultsViewController.onBrowseScopedRecent = { [weak self] in
-            self?.browseScopedRecent()
-        }
-        searchResultsViewController.onSwitchToAllLocations = { [weak self] in
-            self?.clearScopeAndRefresh()
-        }
-        searchResultsViewController.scopeBarView.onSelectSegment = { [weak self] target in
-            guard let self else { return }
-            switch target {
-            case .locationRoot:
-                self.exitDirectoryFocusAndRefresh()
-            case .focusedRoot:
-                self.returnToFocusedRootAndRefresh()
-            }
-        }
-        searchResultsViewController.scopeBarView.onExpandSubtree = { [weak self] in
-            guard let self, let path = self.session.scope.activePathForInsertIn else { return }
-            self.focusDirectoryAndRefresh(path)
-        }
-        searchResultsViewController.scopeBarView.onConvertToQuery = { [weak self] in
-            guard let self, let path = self.resolvedPathForInsertIn() else { return }
-            self.insertScopeInQuery(path)
-        }
-        searchResultsViewController.scopeBarView.onClearScope = { [weak self] in
-            self?.clearScopeAndRefresh()
-        }
-        searchResultsViewController.onSelectSyntaxExample = { [weak self] example in
-            self?.applySyntaxExample(example)
-        }
-        searchResultsViewController.onSelectRecentSearch = { [weak self] query in
-            self?.applySyntaxExample(query)
-        }
-        searchResultsViewController.onRemoveRecentSearch = { [weak self] query in
-            self?.removeRecentSearch(query)
-        }
-        searchResultsViewController.onClearRecentSearches = { [weak self] in
-            self?.clearRecentSearches()
-        }
-        searchResultsViewController.onEnableMatchPath = { [weak self] in
-            self?.enableMatchPathFromEmptyState()
-        }
-        searchResultsViewController.onEnableFuzzyMode = { [weak self] in
-            guard let self, self.session.mode != .fuzzy else { return }
-            self.toggleMode(.fuzzy)
-        }
-        searchResultsViewController.onOpenFilterPopover = { [weak self] in
-            guard let self else { return }
-            if self.recentSearchDropdownController.isShown {
-                self.recentSearchDropdownController.close()
-            }
-            self.filterPopoverController.toggle(relativeTo: self.filterButton)
-        }
-        searchResultsViewController.onOpenFDAGuide = {
-            FDAGuideWindowController.show()
-        }
-        searchResultsViewController.isPathOfflineHandler = { [weak engine] path in
+        searchResultsViewController.actionCoordinator.environment.isPathOffline = { [weak engine] path in
             engine?.isPathOffline(path) ?? false
         }
-        searchResultsViewController.onExcludeDirectory = { [weak self, weak engine] dirPath in
-            guard let self = self, let engine = engine else { return }
-            guard var config = engine.getConfig() else { return }
-            if !config.index.excludePaths.contains(dirPath) {
-                config.index.excludePaths.append(dirPath)
-                _ = engine.updateConfig(config)
-                let currentQuery = self.searchField.stringValue
-                if currentQuery.isEmpty {
-                    self.loadDefaultResults()
-                } else {
-                    self.performSearch(query: currentQuery)
-                }
-            }
-        }
-        searchResultsViewController.onFindLargeFilesInDirectory = { [weak self] dirPath in
-            self?.onFindLargeFilesInDirectory?(dirPath)
+        searchResultsViewController.actionCoordinator.environment.canReconnectOfflinePath = { [weak engine] path in
+            engine?.offlineReconnectDescriptor(forPath: path)?.canAutoReconnect == true
         }
         // 终端唤起按当前配置派发，闭包在装配点注入而非依赖进程级全局状态
-        searchResultsViewController.openInTerminalHandler = { [weak engine] urls in
+        searchResultsViewController.actionCoordinator.environment.openInTerminal = { [weak engine] urls in
             TerminalLauncher.openBatch(
                 at: urls,
                 preferredIdentifier: engine?.getConfig()?.general.terminalBundleId
             )
         }
-        searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
+        searchResultsViewController.bottomBarController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
         if engine.stats.isReady {
             loadDefaultResults()
         }
@@ -399,7 +282,7 @@ final class SearchWindow: NSWindowController {
     }
 
     func currentHandoffState() -> SearchHandoffState {
-        session.handoffState(query: searchField?.stringValue ?? "")
+        session.handoffState(query: searchField.stringValue)
     }
 
     private func applyQueryAndScopeToUI(
@@ -416,13 +299,7 @@ final class SearchWindow: NSWindowController {
             syncUI: false,
             refreshResults: false
         )
-        searchField.stringValue = query
-        updateCaseSensitivityButtonState()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        updateFilterButtonState(forQuery: query)
-        applyQuerySyntaxHighlighting()
+        searchInput.applyProgrammaticQuery(query, adoptInSession: false)
         refreshSidebarLocations()
         syncScopeAndLoadMoreUI(hasMore: false)
         updateEmptyState()
@@ -440,14 +317,9 @@ final class SearchWindow: NSWindowController {
 
     /// 接收外部深链接参数：按会话裁决的渲染意图填充或刷新窗口状态。
     func applyExternalSearchRequest(_ request: ExternalSearchRequest) {
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.close()
-        }
-        if filterPopoverController.isShown {
-            filterPopoverController.close()
-        }
+        searchInput.closeTransientPopovers()
 
-        switch session.applyExternalSearch(request, currentQuery: searchField.stringValue) {
+        switch session.applyExternalSearch(request, currentQuery: searchInput.currentQuery) {
         case let .applyQuery(targetQuery):
             applyQueryAndScopeToUI(
                 targetQuery,
@@ -457,16 +329,10 @@ final class SearchWindow: NSWindowController {
         case .refreshCurrentQuery:
             didTrimResultsWhileHidden = false
             needsSearchRefreshOnShow = false
-            updateCaseSensitivityButtonState()
-            updateFuzzyModeButtonState()
-            updateRegexModeButtonState()
-            updateMatchPathButtonState()
-            performSearch(query: searchField.stringValue)
+            searchInput.syncChrome()
+            performSearch(query: searchInput.currentQuery)
         case .activateOnly:
-            updateCaseSensitivityButtonState()
-            updateFuzzyModeButtonState()
-            updateRegexModeButtonState()
-            updateMatchPathButtonState()
+            searchInput.syncChrome()
         }
     }
 
@@ -498,11 +364,11 @@ final class SearchWindow: NSWindowController {
             dismissals: bannerDismissals
         )
         searchResultsViewController.updateVolumeBanner(state: bannerState)
-        searchResultsViewController.updateTrackedVolumeStatuses(statuses)
+        searchResultsViewController.emptyStateController.updateTrackedVolumeStatuses(statuses)
 
         // 卷扫描进度与本地重建同在底栏右侧呈现，顶部提示条只留给需要用户决定的事
         let syncing = VolumeScanProgress.syncingVolumes(in: statuses)
-        searchResultsViewController.updateVolumeScanProgress(syncing)
+        searchResultsViewController.bottomBarController.updateVolumeScanProgress(syncing)
         volumeScanText = VolumeScanProgress.summary(for: syncing)
         syncRebuildButtonState(using: statuses)
 
@@ -561,14 +427,17 @@ final class SearchWindow: NSWindowController {
         }
 
         super.showWindow(sender)
+        if searchInput.syncMatchPathFromStoreIfNeeded() {
+            needsSearchRefreshOnShow = true
+        }
         if didTrimResultsWhileHidden {
             didTrimResultsWhileHidden = false
             needsSearchRefreshOnShow = false
             refreshCurrentResults()
         } else if needsSearchRefreshOnShow {
             needsSearchRefreshOnShow = false
-            if let query = searchField?.stringValue,
-               !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let query = searchInput.currentQuery
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 performSearch(query: query)
             }
         }
@@ -619,12 +488,7 @@ final class SearchWindow: NSWindowController {
     /// 统一窗口收起入口：成对关闭过滤浮层与快速查看面板，避免失焦隐藏或全局快捷键收起残留浮窗
     func hideWindow(animated: Bool = true, endReason: SearchSession.ViewingEndReason = .dismissed) {
         cancelPendingScreenOverflowCheck()
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.close()
-        }
-        if filterPopoverController.isShown {
-            filterPopoverController.close()
-        }
+        searchInput.closeTransientPopovers()
         if QLPreviewPanel.sharedPreviewPanelExists() {
             let panel = QLPreviewPanel.shared()
             // 仅在面板由搜索结果控制器或本窗口持有时收起，避免误关工具箱的快速查看面板
@@ -702,7 +566,6 @@ final class SearchWindow: NSWindowController {
         // ── Toolbar with standard sidebar toggle, tracking separator, and search field ──
         searchContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        searchField = NSSearchField()
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.placeholderString = L("search.placeholder")
         searchField.font = .systemFont(ofSize: 14)
@@ -712,56 +575,12 @@ final class SearchWindow: NSWindowController {
         searchField.cell?.lineBreakMode = .byClipping
         // 禁用内层独立外焦点环，由外层工具栏胶囊统一承载边缘轮廓，消除双重线框嵌套
         searchField.focusRingType = .none
-        searchField.delegate = self
         searchField.sendsSearchStringImmediately = false
         searchField.sendsWholeSearchString = false
 
-        searchDivider.translatesAutoresizingMaskIntoConstraints = false
-        searchDivider.boxType = .custom
-        searchDivider.borderWidth = 0
-        searchDivider.fillColor = .separatorColor
-
-        caseSensitivityButton.translatesAutoresizingMaskIntoConstraints = false
-        caseSensitivityButton.target = self
-        caseSensitivityButton.action = #selector(caseSensitivityButtonClicked(_:))
-        caseSensitivityButton.setContentHuggingPriority(.required, for: .horizontal)
-        caseSensitivityButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        fuzzyModeButton.translatesAutoresizingMaskIntoConstraints = false
-        fuzzyModeButton.target = self
-        fuzzyModeButton.action = #selector(fuzzyModeButtonClicked(_:))
-        fuzzyModeButton.setContentHuggingPriority(.required, for: .horizontal)
-        fuzzyModeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        regexModeButton.translatesAutoresizingMaskIntoConstraints = false
-        regexModeButton.target = self
-        regexModeButton.action = #selector(regexModeButtonClicked(_:))
-        regexModeButton.setContentHuggingPriority(.required, for: .horizontal)
-        regexModeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        matchPathButton.translatesAutoresizingMaskIntoConstraints = false
-        matchPathButton.target = self
-        matchPathButton.action = #selector(matchPathButtonClicked(_:))
-        matchPathButton.setContentHuggingPriority(.required, for: .horizontal)
-        matchPathButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        filterButton.translatesAutoresizingMaskIntoConstraints = false
-        filterButton.isBordered = false
-        filterButton.focusRingType = .none
-        filterButton.imagePosition = .imageLeading
-        filterButton.font = .systemFont(ofSize: 11, weight: .semibold)
-        filterButton.target = self
-        filterButton.action = #selector(filterButtonClicked(_:))
-        filterButton.setContentHuggingPriority(.required, for: .horizontal)
-        filterButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
+        let controlsView = searchInput.controlsView
         searchContainer.addSubview(searchField)
-        searchContainer.addSubview(caseSensitivityButton)
-        searchContainer.addSubview(fuzzyModeButton)
-        searchContainer.addSubview(regexModeButton)
-        searchContainer.addSubview(matchPathButton)
-        searchContainer.addSubview(searchDivider)
-        searchContainer.addSubview(filterButton)
+        searchContainer.addSubview(controlsView)
 
         NSLayoutConstraint.activate([
             searchContainer.heightAnchor.constraint(equalToConstant: 28),
@@ -769,73 +588,15 @@ final class SearchWindow: NSWindowController {
 
             searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
             searchField.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor),
-            searchField.trailingAnchor.constraint(equalTo: caseSensitivityButton.leadingAnchor, constant: -6),
+            searchField.trailingAnchor.constraint(equalTo: controlsView.leadingAnchor, constant: -6),
             searchField.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             searchField.heightAnchor.constraint(equalToConstant: 28),
 
-            caseSensitivityButton.trailingAnchor.constraint(equalTo: fuzzyModeButton.leadingAnchor, constant: -4),
-            caseSensitivityButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            caseSensitivityButton.widthAnchor.constraint(equalToConstant: 28),
-            caseSensitivityButton.heightAnchor.constraint(equalToConstant: 20),
-
-            fuzzyModeButton.trailingAnchor.constraint(equalTo: regexModeButton.leadingAnchor, constant: -4),
-            fuzzyModeButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            fuzzyModeButton.widthAnchor.constraint(equalToConstant: 28),
-            fuzzyModeButton.heightAnchor.constraint(equalToConstant: 20),
-
-            regexModeButton.trailingAnchor.constraint(equalTo: matchPathButton.leadingAnchor, constant: -4),
-            regexModeButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            regexModeButton.widthAnchor.constraint(equalToConstant: 28),
-            regexModeButton.heightAnchor.constraint(equalToConstant: 20),
-
-            matchPathButton.trailingAnchor.constraint(equalTo: searchDivider.leadingAnchor, constant: -5),
-            matchPathButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            matchPathButton.widthAnchor.constraint(equalToConstant: 28),
-            matchPathButton.heightAnchor.constraint(equalToConstant: 20),
-
-            searchDivider.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -5),
-            searchDivider.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            searchDivider.widthAnchor.constraint(equalToConstant: 1),
-            searchDivider.heightAnchor.constraint(equalToConstant: 14),
-
-            filterButton.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor, constant: -4),
-            filterButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
-            filterButton.widthAnchor.constraint(equalToConstant: 38),
-            filterButton.heightAnchor.constraint(equalToConstant: 22),
+            controlsView.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor, constant: -4),
+            controlsView.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
         ])
 
-        filterPopoverController.configure(
-            searchField: searchField,
-            onSearch: { [weak self] query in
-                guard let self = self else { return }
-                self.session.adoptQuery(query)
-                if query.isEmpty {
-                    self.searchResultsViewController.updateBottomPath(for: nil)
-                    self.loadDefaultResults()
-                } else {
-                    self.performSearch(query: query)
-                }
-            },
-            onFilterStateChanged: { [weak self] state in
-                self?.updateFilterButton(state: state)
-            }
-        )
-        updateFilterButtonState(forQuery: searchField.stringValue)
-
-        recentSearchDropdownController.onSelect = { [weak self] query in
-            self?.selectRecentSearch(query)
-        }
-        recentSearchDropdownController.onRemove = { [weak self] query in
-            self?.removeRecentSearch(query)
-        }
-        recentSearchDropdownController.onClear = { [weak self] in
-            self?.clearRecentSearches()
-        }
-        recentSearchDropdownController.onClose = { [weak self] in
-            guard let self, self.window?.isVisible == true, NSApp.isActive,
-                  self.window?.firstResponder === self.window else { return }
-            self.focusSearchField()
-        }
+        searchInput.syncChrome(for: searchField.stringValue)
 
         let toolbar = LokiiToolbar(identifier: "LokiiMainToolbar")
         toolbar.delegate = self
@@ -855,34 +616,24 @@ final class SearchWindow: NSWindowController {
     }
 
     func selectRecentSearch(_ query: String) {
-        session.adoptQuery(query)
-        searchField.stringValue = query
-        syncInputChrome(for: query)
-        focusSearchField()
-        performSearch(query: query)
+        searchInput.selectRecentSearch(query)
     }
 
     func removeRecentSearch(_ query: String) {
-        session.removeHistoryEntry(query)
+        searchInput.removeRecentSearch(query)
     }
 
     func clearRecentSearches() {
-        session.clearHistory()
+        searchInput.clearRecentSearches()
     }
 
     @objc func toggleRecentSearchesDropdown(_ sender: Any?) {
-        if filterPopoverController.isShown {
-            filterPopoverController.close()
-        }
-        recentSearchDropdownController.toggle(
-            relativeTo: searchContainer,
-            entries: session.history.entries
-        )
+        searchInput.toggleRecentSearchesDropdown()
     }
 
     func configureRecentSearchTrigger() {
         let historyTitle = L("search.history.title")
-        if let searchCell = searchField?.cell as? NSSearchFieldCell {
+        if let searchCell = searchField.cell as? NSSearchFieldCell {
             searchCell.searchMenuTemplate = nil
             if let searchButtonCell = searchCell.searchButtonCell {
                 let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
@@ -894,16 +645,13 @@ final class SearchWindow: NSWindowController {
                 searchButtonCell.action = #selector(toggleRecentSearchesDropdown(_:))
             }
         }
-        searchField?.toolTip = historyTitle
-        searchField?.needsDisplay = true
+        searchField.toolTip = historyTitle
+        searchField.needsDisplay = true
     }
 
     func syncRecentSearchesUI() {
-        let history = session.history.entries
-        searchResultsViewController.updateRecentSearches(history)
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.update(entries: history)
-        }
+        searchResultsViewController.emptyStateController.updateRecentSearches(session.history.entries)
+        searchInput.refreshRecentSearchesIfShown()
     }
 
     // MARK: - Notifications
@@ -929,14 +677,11 @@ final class SearchWindow: NSWindowController {
                        name: NSApplication.didBecomeActiveNotification, object: nil)
         nc.addObserver(self, selector: #selector(resetToDefaultWindowFrame),
                        name: .lokiiResetWindowSize, object: nil)
-        nc.addObserver(self, selector: #selector(onMatchPathDidChange(_:)),
-                       name: SearchSession.matchPathDidChangeNotification, object: nil)
-        updateMatchPathButtonState()
     }
 
     @objc func onAppDidBecomeActive() {
         let hasFDA = engine.hasFullDiskAccess
-        searchResultsViewController.updateFDAStatus(hasFDA: hasFDA)
+        searchResultsViewController.bottomBarController.updateFDAStatus(hasFDA: hasFDA)
         guard let state = overlayState else { return }
         state.syncDismissedState()
         if hasFDA {
@@ -983,15 +728,10 @@ final class SearchWindow: NSWindowController {
             )
         }
         syncScopeAndLoadMoreUI(hasMore: splitViewController.currentHasMore, statuses: statuses)
-        recentSearchDropdownController.reloadLocalization()
         configureRecentSearchTrigger()
         syncRecentSearchesUI()
         updateStatusLabel()
-        updateFilterButtonState(forQuery: searchField.stringValue)
-        caseSensitivityButton.updateTooltipAndAccessibility()
-        fuzzyModeButton.updateTooltipAndAccessibility()
-        regexModeButton.updateTooltipAndAccessibility()
-        matchPathButton.updateTooltipAndAccessibility()
+        searchInput.reloadLocalization()
         overlayState?.headingText = L("search.buildingIndex")
         overlayState?.statusText = L("search.scanningFiles")
     }
@@ -1007,7 +747,7 @@ final class SearchWindow: NSWindowController {
         } else {
             formatted = base
         }
-        searchResultsViewController.updateStatusText(formatted)
+        searchResultsViewController.bottomBarController.updateStatusText(formatted)
     }
 
     /// 渲染索引状态副作用：冷启动以全窗遮罩呈现进度，热启动与重建以内联指示器呈现
@@ -1023,7 +763,7 @@ final class SearchWindow: NSWindowController {
 
         case .rebuildStarted:
             syncRebuildButtonState()
-            searchResultsViewController.setRebuildSpinning(true)
+            searchResultsViewController.bottomBarController.setRebuildSpinning(true)
             statusText = .key("search.indexing")
             showInlineProgress()
 
@@ -1076,9 +816,9 @@ final class SearchWindow: NSWindowController {
             } else {
                 hideInlineProgress()
             }
-            searchResultsViewController.setRebuildSpinning(false)
+            searchResultsViewController.bottomBarController.setRebuildSpinning(false)
             syncRebuildButtonState()
-            searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
+            searchResultsViewController.bottomBarController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
             refreshSidebarLocations()
             refreshCurrentResults()
 
@@ -1090,13 +830,13 @@ final class SearchWindow: NSWindowController {
             if hadDeferredTotal {
                 statusText = .formatted("search.indexedCount", formatFileCount(total))
             }
-            searchResultsViewController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
+            searchResultsViewController.bottomBarController.updateFDAStatus(hasFDA: engine.hasFullDiskAccess)
             refreshSidebarLocations()
             refreshCurrentResults()
 
         case .rebuildFailed:
             hideInlineProgress()
-            searchResultsViewController.setRebuildSpinning(false)
+            searchResultsViewController.bottomBarController.setRebuildSpinning(false)
             syncRebuildButtonState()
             statusText = .formatted("search.indexedCount", formatFileCount(engine.stats.totalCount))
 
@@ -1108,7 +848,7 @@ final class SearchWindow: NSWindowController {
             hideInlineProgress()
             searchField.isEnabled = false
             syncRebuildButtonState()
-            searchResultsViewController.setRebuildSpinning(false)
+            searchResultsViewController.bottomBarController.setRebuildSpinning(false)
             statusText = .key("search.initializationFailed")
 
             let alert = NSAlert()
@@ -1200,25 +940,23 @@ final class SearchWindow: NSWindowController {
     var hideResultsWhenEmpty = true
 
     var isFilterEffectivelyUnconstrained: Bool {
-        let queryFilterState = FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue).state
-        return queryFilterState.isUnconstrained
-            && (!filterPopoverController.isShown || filterPopoverController.currentState.isUnconstrained)
+        searchInput.isFilterEffectivelyUnconstrained
     }
 
     var shouldShowIdleEmptyState: Bool {
         guard session.scope.isUnconstrained else { return false }
-        return SearchResultsViewController.shouldShowIdleEmptyState(
+        return ResultsEmptyStateController.shouldShowIdleEmptyState(
             hideWhenEmpty: hideResultsWhenEmpty,
             query: searchField.stringValue,
             isFilterUnconstrained: isFilterEffectivelyUnconstrained,
-            hasActiveDirectory: splitViewController.sidebarTreeViewController.selectedPath != nil,
+            hasActiveDirectory: session.scope.directoryPath != nil,
             isIndexingIdle: indexingState == .idle
         )
     }
 
     var shouldShowScopedReadyState: Bool {
         guard !session.scope.isUnconstrained else { return false }
-        return SearchResultsViewController.shouldShowScopedReadyState(
+        return ResultsEmptyStateController.shouldShowScopedReadyState(
             hideWhenEmpty: hideResultsWhenEmpty,
             query: searchField.stringValue,
             isFilterUnconstrained: isFilterEffectivelyUnconstrained,
@@ -1379,7 +1117,9 @@ final class SearchWindow: NSWindowController {
         loadingOverlay = overlay
 
         // Fullscreen indexing overlay with center animation & bottom-trailing pill
-        let cardView = IndexingFullScreenOverlayView(state: state)
+        let cardView = IndexingFullScreenOverlayView(state: state) { [weak self] in
+            self?.navigation?.showFDAGuide()
+        }
         let hostingView = NSHostingView(rootView: cardView)
         hostingView.translatesAutoresizingMaskIntoConstraints = false
         hostingView.wantsLayer = true
@@ -1432,7 +1172,7 @@ final class SearchWindow: NSWindowController {
             self?.loadingOverlay = nil
             self?.overlayState = nil
             // 遮罩已彻底收起，此时再弹出权限引导，避免引导浮窗被建库遮罩覆盖
-            (NSApp.delegate as? AppDelegate)?.checkAndPromptFDA()
+            self?.navigation?.checkAndPromptFDA()
         })
     }
 
@@ -1454,13 +1194,13 @@ final class SearchWindow: NSWindowController {
 
     /// 本地重建与卷扫描共用底栏转圈：任一进行中即显示
     func syncInlineProgress() {
-        searchResultsViewController.setInlineProgressVisible(isInlineProgressActive || volumeScanText != nil)
+        searchResultsViewController.bottomBarController.setInlineProgressVisible(isInlineProgressActive || volumeScanText != nil)
     }
 
     // MARK: - Rebuild Action
 
     func notifyBackgroundIndexingActive() {
-        searchResultsViewController.notifyBackgroundIndexingActive()
+        searchResultsViewController.bottomBarController.notifyBackgroundIndexingActive()
     }
 
     func syncRebuildButtonState(using statuses: [FfiVolumeStatus]? = nil) {
@@ -1468,18 +1208,18 @@ final class SearchWindow: NSWindowController {
         let hasMountedVolumes = !IndexRebuildMenuModel.mountedVolumes(in: currentStatuses).isEmpty
         switch indexingState {
         case .initializing, .failed:
-            searchResultsViewController.setRebuildEnabled(false)
+            searchResultsViewController.bottomBarController.setRebuildEnabled(false)
         case .rebuilding:
-            searchResultsViewController.setRebuildEnabled(hasMountedVolumes)
+            searchResultsViewController.bottomBarController.setRebuildEnabled(hasMountedVolumes)
         case .idle:
-            searchResultsViewController.setRebuildEnabled(true)
+            searchResultsViewController.bottomBarController.setRebuildEnabled(true)
         }
     }
 
     @objc func rebuildIndexClicked() {
         let controller = rebuildMenuController ?? IndexRebuildMenuController(engine: engine)
-        controller.triggerFromWindowButton(anchorView: searchResultsViewController.rebuildContainer) { [weak self] in
-            self?.searchResultsViewController.notifyBackgroundIndexingActive()
+        controller.triggerFromWindowButton(anchorView: searchResultsViewController.bottomBarController.rebuildContainer) { [weak self] in
+            self?.searchResultsViewController.bottomBarController.notifyBackgroundIndexingActive()
         }
     }
 

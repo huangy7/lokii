@@ -94,13 +94,11 @@ final class FileIconResolver {
         return NSImage(size: size, flipped: false) { rect in
             base.draw(in: rect)
             let pillRect = NSRect(x: 7.5, y: 0.0, width: 10.5, height: 8.0)
-            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let pillBg = isDark ? NSColor(calibratedWhite: 0.16, alpha: 0.94) : NSColor.white.withAlphaComponent(0.94)
-            let pillBorder = isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.08)
+            let pillSurface = AppearanceTokens.cloudBadgePillSurface(tone: .currentDrawing)
             let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 3.5, yRadius: 3.5)
-            pillBg.setFill()
+            pillSurface.fill.setFill()
             pillPath.fill()
-            pillBorder.setStroke()
+            pillSurface.border.setStroke()
             pillPath.lineWidth = 0.75
             pillPath.stroke()
             if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
@@ -169,7 +167,7 @@ final class FileIconResolver {
         if isOffline || isPathOffline {
             return nonBlockingTypeIcon(for: path, isDir: isDir, fileExtension: fileExtension)
         }
-        if !SettingsPathStatusResolver.isUnderVolumesNamespace(path),
+        if !VolumePath.isUnderVolumesNamespace(path),
            Self.needsCustomBundleIcon(path: path),
            let cached = iconCache.object(forKey: path as NSString) {
             return cached
@@ -191,7 +189,7 @@ final class FileIconResolver {
     ) {
         guard !isOffline,
               !isPathOffline,
-              !SettingsPathStatusResolver.isUnderVolumesNamespace(path),
+              !VolumePath.isUnderVolumesNamespace(path),
               Self.needsCustomBundleIcon(path: path),
               iconCache.object(forKey: path as NSString) == nil else {
             return

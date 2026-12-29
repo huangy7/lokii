@@ -110,11 +110,13 @@ public final class ResultDirectoryTree {
             let components: [Substring]
             let basePath: String
             if let root = normalizedRootPrefix {
-                if cleanDirPath == root {
+                if cleanDirPath.caseInsensitiveCompare(root) == .orderedSame {
                     components = []
                     basePath = root
-                } else if isContained(cleanDirPath, inDirectory: root) {
-                    let relativeStart = cleanDirPath.index(cleanDirPath.startIndex, offsetBy: root.count + 1)
+                } else if let range = cleanDirPath.range(of: root, options: [.anchored, .caseInsensitive]),
+                          range.upperBound < cleanDirPath.endIndex,
+                          cleanDirPath[range.upperBound] == "/" {
+                    let relativeStart = cleanDirPath.index(after: range.upperBound)
                     components = cleanDirPath[relativeStart...].split(separator: "/")
                     basePath = root
                 } else {
@@ -238,12 +240,9 @@ public final class ResultDirectoryTree {
         return String(path[..<lastSlash])
     }
 
-    /// 判断路径是否位于目标目录之下（含目录自身），零临时字符串拼接
+    /// 判断路径是否位于目标目录之下（含目录自身），委托至 `VolumePath.isPath` 保证大小写规则全局一致。
     static func isContained(_ path: String, inDirectory directory: String) -> Bool {
-        guard path.hasPrefix(directory) else { return false }
-        if path.count == directory.count { return true }
-        let boundaryIndex = path.index(path.startIndex, offsetBy: directory.count)
-        return path[boundaryIndex] == "/"
+        VolumePath.isPath(path, insideOrEqual: directory)
     }
 
     // MARK: - Private Helper Methods

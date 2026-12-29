@@ -25,24 +25,35 @@ private struct FilterPopoverContainerView: View {
 
 // MARK: - 过滤气泡浮层控制器
 
-/// 负责 AppKit NSPopover 容器生命周期管理、双向语法同步协调与胶囊按钮唤起联动。
-/// 核心职责：
-/// 1. 挂载 SwiftUI 原生毛玻璃气泡视图，设置瞬态（transient）响应行为以支持失焦与 Esc 自动收起；
-/// 2. 对接 FilterQuerySyncCoordinator 语法协调器，支持弹出前逆向回填状态与点选时即搜语法回写；
-/// 3. 与主视窗 SearchWindow 工具栏过滤胶囊按钮保持双向状态联动与数量角标刷新。
-public final class FilterPopoverController: NSObject, NSPopoverDelegate {
+/// 负责 AppKit NSPopover 容器生命周期管理与焦点归还，过滤语法双向同步统一交由 `SearchInputController`。
+public final class FilterPopoverController: NSObject, NSPopoverDelegate, SearchFilterPresentation {
     private let popover = NSPopover()
     private var isPopoverConfigured = false
-    private let coordinator = FilterQuerySyncCoordinator()
     private let viewModel = FilterPopoverViewModel()
     private weak var searchField: NSSearchField?
-    private var onSearch: ((String) -> Void)?
-    private var onFilterStateChanged: ((FilterState) -> Void)?
+
+    /// 浮层内部过滤条件被用户编辑时触发，交由 `SearchInputController` 执行 IME 安全的单次语法回写。
+    public var onFilterStateEdited: ((FilterState) -> Void)?
 
     /// 浮层是否处于展示状态
     public var isShown: Bool {
         popover.isShown
     }
+
+    var isPresented: Bool {
+        popover.isShown
+    }
+
+    var currentFilterState: FilterState {
+        viewModel.state
+    }
+
+    var isEditingInternalTextField: Bool {
+        popover.contentViewController?.view.window?.firstResponder is NSTextView
+    }
+
+    var dismissesBeforeRecentDropdown: Bool { true }
+    var dismissesOnWindowHide: Bool { true }
 
     /// 浮层动画开关（默认开启，支持无障碍减少动态效果或自动化测试）
     public var animates: Bool {
@@ -72,22 +83,12 @@ public final class FilterPopoverController: NSObject, NSPopoverDelegate {
         let containerView = FilterPopoverContainerView(
             viewModel: viewModel,
             onStateChanged: { [weak self] newState in
-                guard let self = self else { return }
+                guard let self else { return }
                 self.viewModel.state = newState
                 DispatchQueue.main.async { [weak self] in
                     self?.updatePopoverContentSize()
                 }
-                self.onFilterStateChanged?(newState)
-                if let field = self.searchField {
-                    // 若用户并非在浮层内部数值输入框中键入，确保搜索框处于编辑态以便光标推进至尾部
-                    let popoverEditorActive = self.popover.contentViewController?.view.window?.firstResponder is NSTextView
-                    if field.currentEditor() == nil && !popoverEditorActive {
-                        field.window?.makeFirstResponder(field)
-                    }
-                    self.coordinator.updateQueryFromUI(state: newState, searchField: field) { [weak self] query in
-                        self?.onSearch?(query)
-                    }
-                }
+                self.onFilterStateEdited?(newState)
             },
             onDismiss: { [weak self] in
                 self?.close()
@@ -115,23 +116,24 @@ public final class FilterPopoverController: NSObject, NSPopoverDelegate {
 
     // MARK: - 公共联动接口
 
-    /// 配置搜索输入框弱引用与检索/状态回调闭包
-    public func configure(
-        searchField: NSSearchField,
-        onSearch: @escaping (String) -> Void,
-        onFilterStateChanged: @escaping (FilterState) -> Void
-    ) {
+    /// 绑定关闭浮层后用于恢复焦点的目标搜索框。
+    public func attachFocusRestoreTarget(_ searchField: NSSearchField) {
         self.searchField = searchField
-        self.onSearch = onSearch
-        self.onFilterStateChanged = onFilterStateChanged
     }
 
-    /// 弹出气泡浮层，并在展示前根据当前输入框文本反向解析回填状态
-    public func show(relativeTo view: NSView) {
+    /// 更新浮层展示的过滤状态，不触发回写回调。
+    public func updateDisplayedFilterState(_ state: FilterState) {
+        if viewModel.state != state {
+            viewModel.state = state
+        }
+    }
+
+    /// 弹出气泡浮层；若传入初始状态则先回填视图模型再测量拟合尺寸。
+    public func show(relativeTo view: NSView, initialState: FilterState? = nil) {
         guard view.window != nil else { return }
         ensurePopoverConfigured()
-        if let field = searchField {
-            syncStateFromQuery(field.stringValue)
+        if let initialState {
+            updateDisplayedFilterState(initialState)
         }
         updatePopoverContentSize()
         view.window?.contentView?.layoutSubtreeIfNeeded()
@@ -168,40 +170,19 @@ public final class FilterPopoverController: NSObject, NSPopoverDelegate {
     }
 
     /// 切换气泡浮层的显隐状态
-    public func toggle(relativeTo view: NSView) {
+    public func toggle(relativeTo view: NSView, initialState: FilterState? = nil) {
         if popover.isShown {
             close()
         } else {
-            show(relativeTo: view)
+            show(relativeTo: view, initialState: initialState)
         }
     }
 
-    /// 检查并应用之前因输入法组字而暂存的未提交过滤状态
-    @discardableResult
-    public func flushPendingStateIfNeeded() -> Bool {
-        guard let field = searchField else { return false }
-        guard let state = coordinator.pendingState else { return false }
-        let fieldEditor = field.currentEditor() as? NSTextView
-        if fieldEditor?.hasMarkedText() == true {
-            return false
-        }
-        return coordinator.flushPendingStateIfNeeded(searchField: field) { [weak self] newQuery in
-            self?.viewModel.state = state
-            self?.onFilterStateChanged?(state)
-            self?.onSearch?(newQuery)
-        }
+    func toggleFilterPresentation(relativeTo anchorView: NSView, initialState: FilterState) {
+        toggle(relativeTo: anchorView, initialState: initialState)
     }
 
-    /// 外部输入框按键变动时，实时同步更新浮层内部选定状态
-    public func syncStateFromQuery(_ query: String) {
-        let fieldEditor = searchField?.currentEditor() as? NSTextView
-        // 输入法正在组字或存在未上屏暂存状态时，严禁使用未完成拼音覆盖浮层内部已选状态
-        if fieldEditor?.hasMarkedText() == true || coordinator.pendingState != nil {
-            return
-        }
-        coordinator.updateUIFromQuery(query: query) { [weak self] newState in
-            self?.viewModel.state = newState
-            self?.onFilterStateChanged?(newState)
-        }
+    func closeFilterPresentation() {
+        close()
     }
 }

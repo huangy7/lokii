@@ -108,7 +108,7 @@ struct PreferencesIndexPane: View {
                                 let exactStatus = viewModel.exactSavedVolumeStatus(for: path)
                                 let pierced = SettingsPathStatusResolver.piercedExcludePath(
                                     for: path,
-                                    excludePaths: viewModel.excludePaths
+                                    excludePaths: viewModel.indexDraft.excludePaths
                                 )
                                 SettingsPathRow(
                                     icon: "folder.fill",
@@ -126,7 +126,7 @@ struct PreferencesIndexPane: View {
                                     onClearCache: exactStatus.map { status in
                                         { activeVolumeAlert = .clearCache(path: status.volumeId) }
                                     },
-                                    conflict: SettingsPathStatusResolver.containsSamePath(viewModel.excludePaths, path)
+                                    conflict: SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.excludePaths, path)
                                         ? (L("prefs.index.pathConflict.badge"), L("prefs.index.indexPaths.alsoExcluded")) : nil,
                                     piercedRule: pierced.map { rule in
                                         (
@@ -135,7 +135,7 @@ struct PreferencesIndexPane: View {
                                         )
                                     },
                                     onRemove: {
-                                        viewModel.indexPaths.removeAll(where: { $0 == path })
+                                        viewModel.indexDraft.indexPaths.removeAll(where: { $0 == path })
                                     }
                                 )
                             }
@@ -146,8 +146,8 @@ struct PreferencesIndexPane: View {
                                 Button {
                                     chooseDirectories { normalized in
                                         let normalizedKey = SettingsPathStatusResolver.normalizePath(normalized).lowercased()
-                                        if !viewModel.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == normalizedKey }) {
-                                            viewModel.indexPaths.append(normalized)
+                                        if !viewModel.indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == normalizedKey }) {
+                                            viewModel.indexDraft.indexPaths.append(normalized)
                                         }
                                     }
                                 } label: {
@@ -240,7 +240,7 @@ struct PreferencesIndexPane: View {
                             L("prefs.networkLiveWatch"),
                             description: L("prefs.networkLiveWatch.description"),
                             tip: L("prefs.networkLiveWatch.tip"),
-                            isOn: $viewModel.networkLiveWatch
+                            isOn: $viewModel.indexDraft.networkLiveWatch
                         )
 
                         HStack(alignment: .center, spacing: 14) {
@@ -252,8 +252,8 @@ struct PreferencesIndexPane: View {
                             Spacer(minLength: 12)
                             Picker("", selection: Binding(
                                 get: {
-                                    viewModel.networkRescanEnabled
-                                        ? viewModel.networkRescanMinutes : Self.networkRescanOffTag
+                                    viewModel.indexDraft.networkRescanEnabled
+                                        ? viewModel.indexDraft.networkRescanMinutes : Self.networkRescanOffTag
                                 },
                                 set: { newValue in
                                     switch newValue {
@@ -261,10 +261,10 @@ struct PreferencesIndexPane: View {
                                         isCustomRescanSheetPresented = true
                                     case Self.networkRescanOffTag:
                                         // 只关闭不清空间隔：重新开启或横幅「开启定时重扫」时沿用上次选择
-                                        viewModel.networkRescanEnabled = false
+                                        viewModel.indexDraft.networkRescanEnabled = false
                                     default:
-                                        viewModel.networkRescanMinutes = newValue
-                                        viewModel.networkRescanEnabled = true
+                                        viewModel.indexDraft.networkRescanMinutes = newValue
+                                        viewModel.indexDraft.networkRescanEnabled = true
                                     }
                                 }
                             )) {
@@ -275,10 +275,10 @@ struct PreferencesIndexPane: View {
                                     Text(Self.networkRescanIntervalLabel(minutes: minutes))
                                         .tag(minutes)
                                 }
-                                if viewModel.networkRescanEnabled,
-                                   !Self.networkRescanPresetMinutes.contains(viewModel.networkRescanMinutes) {
-                                    Text(Self.networkRescanCustomIntervalLabel(minutes: viewModel.networkRescanMinutes))
-                                        .tag(viewModel.networkRescanMinutes)
+                                if viewModel.indexDraft.networkRescanEnabled,
+                                   !Self.networkRescanPresetMinutes.contains(viewModel.indexDraft.networkRescanMinutes) {
+                                    Text(Self.networkRescanCustomIntervalLabel(minutes: viewModel.indexDraft.networkRescanMinutes))
+                                        .tag(viewModel.indexDraft.networkRescanMinutes)
                                 }
                                 Divider()
                                 Text(L("prefs.networkRescan.customAction"))
@@ -314,11 +314,11 @@ struct PreferencesIndexPane: View {
                                     path: path,
                                     availabilityState: viewModel.availabilityState(for: path),
                                     showVolumeMetrics: false,
-                                    conflict: SettingsPathStatusResolver.containsSamePath(viewModel.indexPaths, path)
+                                    conflict: SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.indexPaths, path)
                                         ? (L("prefs.index.pathConflict.badge"), L("prefs.index.excludePaths.alsoIndexed")) : nil,
                                     isHighlighted: isRuleHighlighted(viewModel.highlightedRule, target: path),
                                     onRemove: {
-                                        viewModel.excludePaths.removeAll(where: { $0 == path })
+                                        viewModel.indexDraft.excludePaths.removeAll(where: { $0 == path })
                                     }
                                 )
                             }
@@ -332,7 +332,7 @@ struct PreferencesIndexPane: View {
                                             title: path,
                                             isHighlighted: isRuleHighlighted(viewModel.highlightedRule, target: path)
                                         ) {
-                                            viewModel.excludePaths.removeAll(where: { $0 == path })
+                                            viewModel.indexDraft.excludePaths.removeAll(where: { $0 == path })
                                         }
                                     }
                                 }
@@ -359,8 +359,8 @@ struct PreferencesIndexPane: View {
                                 Button {
                                     chooseDirectories { normalized in
                                         let normalizedKey = SettingsPathStatusResolver.normalizePath(normalized).lowercased()
-                                        if !viewModel.excludePaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == normalizedKey }) {
-                                            viewModel.excludePaths.append(normalized)
+                                        if !viewModel.indexDraft.excludePaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == normalizedKey }) {
+                                            viewModel.indexDraft.excludePaths.append(normalized)
                                         }
                                     }
                                 } label: {
@@ -383,7 +383,7 @@ struct PreferencesIndexPane: View {
 
                     // Section 5: 排除名称规则 (Exclude Patterns - Pill Tags)
                     Section {
-                        if viewModel.customExcludePatterns.isEmpty && viewModel.excludeGlobs.isEmpty {
+                        if viewModel.customExcludePatterns.isEmpty && viewModel.indexDraft.excludeGlobs.isEmpty {
                             HStack(spacing: 6) {
                                 Image(systemName: "tag")
                                     .foregroundStyle(.secondary.opacity(0.6))
@@ -401,7 +401,7 @@ struct PreferencesIndexPane: View {
                                         title: pattern,
                                         isHighlighted: viewModel.highlightedRule == pattern
                                     ) {
-                                        viewModel.excludePatterns.removeAll(where: { $0 == pattern })
+                                        viewModel.indexDraft.excludePatterns.removeAll(where: { $0 == pattern })
                                     }
                                 }
                             }
@@ -409,13 +409,13 @@ struct PreferencesIndexPane: View {
                             .padding(.vertical, 2)
                         }
 
-                        if !viewModel.excludeGlobs.isEmpty {
+                        if !viewModel.indexDraft.excludeGlobs.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(L("prefs.excludeGlobs.title"))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.secondary)
                                 FlowLayout(spacing: 6) {
-                                    ForEach(viewModel.excludeGlobs, id: \.self) { pattern in
+                                    ForEach(viewModel.indexDraft.excludeGlobs, id: \.self) { pattern in
                                         PillTagView(
                                             title: pattern,
                                             isHighlighted: viewModel.highlightedRule == pattern
@@ -438,7 +438,7 @@ struct PreferencesIndexPane: View {
                                             title: pattern,
                                             isHighlighted: viewModel.highlightedRule == pattern
                                         ) {
-                                            viewModel.excludePatterns.removeAll(where: { $0 == pattern })
+                                            viewModel.indexDraft.excludePatterns.removeAll(where: { $0 == pattern })
                                         }
                                     }
                                 }
@@ -485,20 +485,20 @@ struct PreferencesIndexPane: View {
                             description: viewModel.appIndexConflicted
                                 ? L("prefs.index.applications.conflict")
                                 : L("prefs.index.applications.description"),
-                            isOn: $viewModel.indexApps
+                            isOn: $viewModel.indexDraft.indexApps
                         )
 
                         SettingsToggleRow(
                             L("prefs.includeHidden"),
                             description: L("prefs.includeHidden.description"),
-                            isOn: $viewModel.includeHidden.animation(.easeInOut(duration: 0.15))
+                            isOn: $viewModel.indexDraft.includeHidden.animation(.easeInOut(duration: 0.15))
                         )
 
-                        if viewModel.includeHidden {
+                        if viewModel.indexDraft.includeHidden {
                             SettingsToggleRow(
                                 L("prefs.excludeSensitive"),
                                 description: L("prefs.excludeSensitive.description"),
-                                isOn: $viewModel.excludeSensitive
+                                isOn: $viewModel.indexDraft.excludeSensitive
                             )
                             .padding(.leading, 16)
                         }
@@ -507,9 +507,9 @@ struct PreferencesIndexPane: View {
                 .formStyle(.grouped)
             }
             .sheet(isPresented: $isCustomRescanSheetPresented) {
-                CustomNetworkRescanSheet(initialMinutes: viewModel.networkRescanMinutes) { totalMinutes in
-                    viewModel.networkRescanMinutes = totalMinutes
-                    viewModel.networkRescanEnabled = true
+                CustomNetworkRescanSheet(initialMinutes: viewModel.indexDraft.networkRescanMinutes) { totalMinutes in
+                    viewModel.indexDraft.networkRescanMinutes = totalMinutes
+                    viewModel.indexDraft.networkRescanEnabled = true
                 }
             }
 
@@ -524,9 +524,9 @@ struct PreferencesIndexPane: View {
                 isConflicting: { value in
                     switch mode {
                     case .indexPath:
-                        return SettingsPathStatusResolver.containsSamePath(viewModel.excludePaths, value)
+                        return SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.excludePaths, value)
                     case .excludePath:
-                        return SettingsPathStatusResolver.containsSamePath(viewModel.indexPaths, value)
+                        return SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.indexPaths, value)
                     case .excludePattern, .excludeGlob:
                         return false
                     }
@@ -535,21 +535,21 @@ struct PreferencesIndexPane: View {
                 switch mode {
                 case .indexPath:
                     let key = SettingsPathStatusResolver.normalizePath(value).lowercased()
-                    if !viewModel.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
-                        viewModel.indexPaths.append(value)
+                    if !viewModel.indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
+                        viewModel.indexDraft.indexPaths.append(value)
                     }
                 case .excludePath:
                     let key = SettingsPathStatusResolver.normalizePath(value).lowercased()
-                    if !viewModel.excludePaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
-                        viewModel.excludePaths.append(value)
+                    if !viewModel.indexDraft.excludePaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
+                        viewModel.indexDraft.excludePaths.append(value)
                     }
                 case .excludePattern:
-                    if !viewModel.excludePatterns.contains(value) {
-                        viewModel.excludePatterns.append(value)
+                    if !viewModel.indexDraft.excludePatterns.contains(value) {
+                        viewModel.indexDraft.excludePatterns.append(value)
                     }
                 case .excludeGlob:
-                    if !viewModel.excludeGlobs.contains(value) {
-                        viewModel.excludeGlobs.append(value)
+                    if !viewModel.indexDraft.excludeGlobs.contains(value) {
+                        viewModel.indexDraft.excludeGlobs.append(value)
                     }
                 }
             }

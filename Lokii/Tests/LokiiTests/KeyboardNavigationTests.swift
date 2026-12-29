@@ -263,6 +263,7 @@ final class KeyboardNavigationTests: XCTestCase {
         searchWindow.showWindow(nil)
         XCTAssertTrue(window.isVisible)
         searchWindow.focusSearchField()
+        XCTAssertTrue(searchWindow.searchField.delegate === searchWindow.searchInput)
         let editor = try XCTUnwrap(searchWindow.searchField.currentEditor() as? NSTextView)
 
         searchWindow.session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2")
@@ -276,7 +277,7 @@ final class KeyboardNavigationTests: XCTestCase {
             replacementRange: NSRange(location: 0, length: 0)
         )
         XCTAssertTrue(editor.hasMarkedText())
-        XCTAssertFalse(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertFalse(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
         XCTAssertEqual(searchWindow.session.scope.directoryPath, "/Volumes/Home2/video/clips")
         XCTAssertEqual(searchWindow.session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
         XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
@@ -287,36 +288,36 @@ final class KeyboardNavigationTests: XCTestCase {
         searchWindow.searchField.stringValue = ""
         XCTAssertFalse(editor.hasMarkedText())
 
-        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertTrue(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
         XCTAssertEqual(searchWindow.session.scope.directoryPath, "/Volumes/Home2/video")
         XCTAssertEqual(searchWindow.session.scope.focusedDirectoryRoot, "/Volumes/Home2/video")
         XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
 
-        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertTrue(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
         XCTAssertNil(searchWindow.session.scope.directoryPath)
         XCTAssertNil(searchWindow.session.scope.focusedDirectoryRoot)
         XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
 
-        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertTrue(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
         XCTAssertEqual(searchWindow.session.scope, .all)
 
-        XCTAssertFalse(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        XCTAssertFalse(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
 
         // 分层 Esc：有词时清空词保留卷；无词有范围时清除范围且保持窗口开启；再次 Esc 收起窗口
         searchWindow.session.setLocation(.volume(volumeId: "vol-1"), displayName: "Home2")
         searchWindow.searchField.stringValue = "report"
         editor.string = "report"
-        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertTrue(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
         XCTAssertEqual(searchWindow.searchField.stringValue, "")
         XCTAssertEqual(searchWindow.session.scope.location, .volume(volumeId: "vol-1"))
         XCTAssertTrue(window.isVisible)
 
         editor.string = ""
-        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertTrue(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
         XCTAssertEqual(searchWindow.session.scope, .all)
         XCTAssertTrue(window.isVisible)
 
-        XCTAssertTrue(searchWindow.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertTrue(searchWindow.searchInput.control(searchWindow.searchField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
         XCTAssertFalse(window.isVisible)
     }
 }

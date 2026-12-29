@@ -42,8 +42,12 @@ final class ThemeManager: ObservableObject {
     }
 
     private func applyAppearance(_ theme: AppTheme) {
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
             NSApp.appearance = theme.appearance
+        } else {
+            DispatchQueue.main.async {
+                NSApp.appearance = theme.appearance
+            }
         }
     }
 }

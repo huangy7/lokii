@@ -206,38 +206,45 @@ final class VolumeReconnectTests: XCTestCase {
         controller.displayResults([offlineItem], preserveSelection: false)
         controller.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
 
+        final class ReconnectCaptureDelegate: SearchResultsSurfaceDelegate {
+            var lastAction: OfflineReconnectAction?
+            func searchResultsDidRequestOfflineReconnect(item: FfiSearchResult, action: OfflineReconnectAction) {
+                lastAction = action
+            }
+        }
+        let surfaceDelegate = ReconnectCaptureDelegate()
+        controller.surfaceDelegate = surfaceDelegate
+
         let openItem = NSMenuItem(
             title: L("search.ctx.open"),
-            action: #selector(SearchResultsViewController.openSelected(_:)),
+            action: #selector(ResultsActionCoordinator.openSelected(_:)),
             keyEquivalent: ""
         )
         let revealItem = NSMenuItem(
             title: L("search.ctx.revealInFinder"),
-            action: #selector(SearchResultsViewController.revealSelected(_:)),
+            action: #selector(ResultsActionCoordinator.revealSelected(_:)),
             keyEquivalent: ""
         )
 
         // 不可自动重连时保持禁用并维持原标题
-        controller.canReconnectOfflinePathHandler = { _ in false }
-        XCTAssertFalse(controller.validateMenuItem(openItem))
+        controller.actionCoordinator.environment.canReconnectOfflinePath = { _ in false }
+        XCTAssertFalse(controller.actionCoordinator.validateMenuItem(openItem))
         XCTAssertEqual(openItem.title, L("search.ctx.open"))
-        XCTAssertFalse(controller.validateMenuItem(revealItem))
+        XCTAssertFalse(controller.actionCoordinator.validateMenuItem(revealItem))
         XCTAssertEqual(revealItem.title, L("search.ctx.revealInFinder"))
 
         // 可自动重连网络卷时启用并动态切换为重连文案
-        controller.canReconnectOfflinePathHandler = { _ in true }
-        XCTAssertTrue(controller.validateMenuItem(openItem))
+        controller.actionCoordinator.environment.canReconnectOfflinePath = { _ in true }
+        XCTAssertTrue(controller.actionCoordinator.validateMenuItem(openItem))
         XCTAssertEqual(openItem.title, L("search.ctx.reconnectAndOpen"))
-        XCTAssertTrue(controller.validateMenuItem(revealItem))
+        XCTAssertTrue(controller.actionCoordinator.validateMenuItem(revealItem))
         XCTAssertEqual(revealItem.title, L("search.ctx.reconnectAndReveal"))
 
         // 校验触发动作透传
-        var capturedAction: OfflineReconnectAction?
-        controller.onRequestReconnectOfflineAction = { _, action in capturedAction = action }
-        controller.openSelected()
-        XCTAssertEqual(capturedAction, .open)
-        controller.revealSelected()
-        XCTAssertEqual(capturedAction, .reveal)
+        controller.actionCoordinator.openSelected()
+        XCTAssertEqual(surfaceDelegate.lastAction, .open)
+        controller.actionCoordinator.revealSelected()
+        XCTAssertEqual(surfaceDelegate.lastAction, .reveal)
 
         // 校验不可重连文案区分本地外置盘与缺 URL 旧网络卷
         let engine = SearchEngine()
@@ -264,8 +271,7 @@ final class VolumeReconnectTests: XCTestCase {
     }
 
     func testReconnectRequiresConfirmationAndSuppressesBlurDismissal() {
-        let engine = SearchEngine()
-        engine.setVolumeStatusesForTesting([
+        let core = InMemoryCoreAdapter(volumeStatuses: [
             TestFixture.volumeStatus(
                 volumeId: "nas-1",
                 configuredPath: "/Volumes/SynologyNAS",
@@ -277,6 +283,8 @@ final class VolumeReconnectTests: XCTestCase {
                 mountUrl: "smb://bob@nas.local/Share"
             ),
         ])
+        let engine = SearchEngine.makeInMemoryForTesting(core: core)
+        engine.refreshVolumeStatusesSync()
         let offlineItem = TestFixture.searchResult(
             name: "财务报表.xlsx",
             path: "/Volumes/SynologyNAS/Backup/2025/财务报表.xlsx",
@@ -529,7 +537,8 @@ final class VolumeReconnectTests: XCTestCase {
     }
 
     func testOfflineResultActionCoordinatorCoversUnavailableCancelAndMountedReveal() {
-        let engine = SearchEngine()
+        let core = InMemoryCoreAdapter()
+        let engine = SearchEngine.makeInMemoryForTesting(core: core)
         let nasStatus = TestFixture.volumeStatus(
             volumeId: "nas-coord-1",
             configuredPath: "/Volumes/CoordNAS",
@@ -550,7 +559,8 @@ final class VolumeReconnectTests: XCTestCase {
             hasCache: true,
             mountUrl: nil
         )
-        engine.setVolumeStatusesForTesting([nasStatus, localDiskStatus])
+        core.volumeStatuses = [nasStatus, localDiskStatus]
+        engine.refreshVolumeStatusesSync()
 
         var blockedMessages: [String] = []
         var progressMessages: [String] = []

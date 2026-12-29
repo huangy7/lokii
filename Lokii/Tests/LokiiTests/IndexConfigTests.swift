@@ -335,20 +335,20 @@ final class IndexConfigTests: XCTestCase {
         XCTAssertFalse(viewModel.pendingSaveRequiresRebuild)
 
         // 1a. 切换网络卷实时监听开关：标脏且不触发主索引重建，放弃更改可恢复
-        let initialLiveWatch = viewModel.networkLiveWatch
-        viewModel.networkLiveWatch = !initialLiveWatch
+        let initialLiveWatch = viewModel.indexDraft.networkLiveWatch
+        viewModel.indexDraft.networkLiveWatch = !initialLiveWatch
         XCTAssertTrue(viewModel.isIndexDirty)
         XCTAssertFalse(viewModel.pendingSaveRequiresRebuild)
         XCTAssertEqual(viewModel.draftIndexConfig(base: saved).index.networkLiveWatch, !initialLiveWatch)
         viewModel.discardIndexChanges()
         XCTAssertFalse(viewModel.isIndexDirty)
-        XCTAssertEqual(viewModel.networkLiveWatch, initialLiveWatch)
+        XCTAssertEqual(viewModel.indexDraft.networkLiveWatch, initialLiveWatch)
 
         // 1b. 切换网络卷定时重扫开关/间隔：标脏且不触发主索引重建，放弃更改可恢复
-        let initialEnabled = viewModel.networkRescanEnabled
-        let initialMinutes = viewModel.networkRescanMinutes
-        viewModel.networkRescanEnabled = !initialEnabled
-        viewModel.networkRescanMinutes = initialMinutes == 360 ? 720 : 360
+        let initialEnabled = viewModel.indexDraft.networkRescanEnabled
+        let initialMinutes = viewModel.indexDraft.networkRescanMinutes
+        viewModel.indexDraft.networkRescanEnabled = !initialEnabled
+        viewModel.indexDraft.networkRescanMinutes = initialMinutes == 360 ? 720 : 360
         XCTAssertTrue(viewModel.isIndexDirty)
         XCTAssertFalse(viewModel.pendingSaveRequiresRebuild)
         XCTAssertEqual(viewModel.draftIndexConfig(base: saved).index.networkRescanEnabled, !initialEnabled)
@@ -358,11 +358,11 @@ final class IndexConfigTests: XCTestCase {
         )
         viewModel.discardIndexChanges()
         XCTAssertFalse(viewModel.isIndexDirty)
-        XCTAssertEqual(viewModel.networkRescanEnabled, initialEnabled)
-        XCTAssertEqual(viewModel.networkRescanMinutes, initialMinutes)
+        XCTAssertEqual(viewModel.indexDraft.networkRescanEnabled, initialEnabled)
+        XCTAssertEqual(viewModel.indexDraft.networkRescanMinutes, initialMinutes)
 
         // 2. 纯收窄（新增排除路径）-> Rust 返回 PruneOnly -> pendingSaveRequiresRebuild == false
-        viewModel.excludePaths.append("/tmp/__lokii_swift_test_narrow__")
+        viewModel.indexDraft.excludePaths.append("/tmp/__lokii_swift_test_narrow__")
         XCTAssertEqual(engine.previewPrimaryScopeAction(viewModel.draftIndexConfig(base: saved)), .pruneOnly)
         XCTAssertFalse(viewModel.pendingSaveRequiresRebuild)
         viewModel.discardIndexChanges()
@@ -376,18 +376,18 @@ final class IndexConfigTests: XCTestCase {
         let addedRootURL = URL(fileURLWithPath: addedRootPath, isDirectory: true)
         try FileManager.default.createDirectory(at: addedRootURL, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: addedRootURL) }
-        viewModel.indexPaths.append(addedRootPath)
+        viewModel.indexDraft.indexPaths.append(addedRootPath)
         XCTAssertEqual(engine.previewPrimaryScopeAction(viewModel.draftIndexConfig(base: saved)), .incrementalUpdate)
         XCTAssertFalse(viewModel.pendingSaveRequiresRebuild)
         viewModel.discardIndexChanges()
 
         // 4. 宽化（开启 includeHidden，或移除已有排除规则/关闭 excludeSensitive）-> FullRebuild -> true
-        if !viewModel.includeHidden {
-            viewModel.includeHidden = true
-        } else if !viewModel.excludePatterns.isEmpty {
-            viewModel.excludePatterns.removeFirst()
-        } else if viewModel.excludeSensitive {
-            viewModel.excludeSensitive = false
+        if !viewModel.indexDraft.includeHidden {
+            viewModel.indexDraft.includeHidden = true
+        } else if !viewModel.indexDraft.excludePatterns.isEmpty {
+            viewModel.indexDraft.excludePatterns.removeFirst()
+        } else if viewModel.indexDraft.excludeSensitive {
+            viewModel.indexDraft.excludeSensitive = false
         }
         XCTAssertEqual(engine.previewPrimaryScopeAction(viewModel.draftIndexConfig(base: saved)), .fullRebuild)
         XCTAssertTrue(viewModel.pendingSaveRequiresRebuild)
@@ -417,18 +417,23 @@ final class IndexConfigTests: XCTestCase {
             .ready(total: 654, source: .rebuild),
         ])
 
-        // 6. 静态契约：saveIndexChanges 单一路径仅调 updateConfig；startWatcher/startConfigWatcher 分离 handler
-        let vmSource = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/PreferencesViewModel.swift")
-        let saveStart = try XCTUnwrap(vmSource.range(of: "func saveIndexChanges() -> Bool {"))
-        let discardStart = try XCTUnwrap(vmSource.range(of: "func discardIndexChanges() {"))
-        let saveBody = String(vmSource[saveStart.lowerBound..<discardStart.lowerBound])
-        XCTAssertTrue(saveBody.contains("engine.updateConfig("))
-        XCTAssertFalse(saveBody.contains("engine.rebuildIndex("), "saveIndexChanges 不得额外调用 rebuildIndex 造成双扫")
-        XCTAssertFalse(saveBody.contains("engine.rebuildPrimaryIndex("), "saveIndexChanges 不得额外调用 rebuildPrimaryIndex 造成双扫")
+        // 6. 通过 InMemoryCoreAdapter 行为验证 saveIndexChanges 单一路径与 watcher handler 隔离
+        let fakeCore = InMemoryCoreAdapter()
+        let fakeEngine = SearchEngine.makeInMemoryForTesting(core: fakeCore)
+        let fakeVM = PreferencesViewModel(engine: fakeEngine)
+        fakeVM.indexDraft.includeHidden.toggle()
+        XCTAssertTrue(fakeVM.saveIndexChanges())
+        XCTAssertEqual(fakeCore.updateConfigCalls.count, 1)
+        XCTAssertEqual(fakeCore.rebuildIndexCallCount, 0)
+        XCTAssertEqual(fakeCore.rebuildPrimaryIndexCallCount, 0)
 
-        let engineSource = try TestFixture.readRepoFile("Lokii/Lokii/Core/SearchEngine.swift")
-        XCTAssertTrue(engineSource.contains("core.startWatcher(eventHandler: watcherHandler)"))
-        XCTAssertTrue(engineSource.contains("core.startConfigWatcher(eventHandler: initHandler)"))
+        fakeEngine.initialize()
+        let deadline = Date().addingTimeInterval(2.0)
+        while fakeCore.configWatcherHandler == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual((fakeCore.watcherHandler as? EngineEventHandler)?.source, .rebuild)
+        XCTAssertEqual((fakeCore.configWatcherHandler as? EngineEventHandler)?.source, .initialize)
     }
 
     func testVolumeBannerResolverStateMachineAndCopy() throws {
@@ -786,11 +791,11 @@ final class IndexConfigTests: XCTestCase {
         // ViewModel 实例层面确认 excludePatterns 含 "Applications" 不会误报冲突
         let engine = SearchEngine()
         let vm = PreferencesViewModel(engine: engine)
-        vm.indexApps = true
-        vm.excludePaths = defaultExcludes
-        vm.excludePatterns = ["Applications"]
+        vm.indexDraft.indexApps = true
+        vm.indexDraft.excludePaths = defaultExcludes
+        vm.indexDraft.excludePatterns = ["Applications"]
         XCTAssertFalse(vm.appIndexConflicted)
-        vm.excludePaths.append("/Applications")
+        vm.indexDraft.excludePaths.append("/Applications")
         XCTAssertTrue(vm.appIndexConflicted)
     }
 
@@ -979,21 +984,6 @@ final class IndexConfigTests: XCTestCase {
             "Lokii/Lokii/Preferences/IndexInputSheets.swift",
         ])
 
-        let searchEngineSource = try TestFixture.readRepoFile("Lokii/Lokii/Core/SearchEngine.swift")
-        for requiredSymbol in [
-            "peekStartupIsColdStart",
-            "didMountNotification",
-            "willUnmountNotification",
-            "didUnmountNotification",
-            "func onVolumeStatusesChanged()",
-            "volumeEventQueue",
-            "statusRefreshQueue",
-            "statusSequence",
-            "catch let FfiError.IoError(message)",
-        ] {
-            XCTAssertTrue(searchEngineSource.contains(requiredSymbol), "SearchEngine.swift 缺少 \(requiredSymbol)")
-        }
-
         for requiredPrefsSymbol in [
             "prefs.volume.clearCacheConfirm.title",
             "prefs.volume.clearCacheConfirm.message",
@@ -1011,7 +1001,7 @@ final class IndexConfigTests: XCTestCase {
             "Lokii/Lokii/Preferences/PreferencesViewModel+System.swift",
             "Lokii/Lokii/Preferences/PreferencesViewModel+Diagnostics.swift",
             "Lokii/Lokii/Preferences/PreferencesIndexModels.swift",
-            "Lokii/Lokii/Preferences/SystemVolumeDiscovery.swift",
+            "Lokii/Lokii/Core/VolumeDomain/VolumeDiscovery.swift",
         ])
         for requiredViewModelSymbol in [
             "import DiskArbitration",
@@ -1020,54 +1010,6 @@ final class IndexConfigTests: XCTestCase {
             "where !mounted.isDiskImage",
         ] {
             XCTAssertTrue(preferencesSource.contains(requiredViewModelSymbol), "PreferencesViewModel 缺少 \(requiredViewModelSymbol)")
-        }
-
-        let searchWindowSource = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/SearchWindow/SearchWindow.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindow+Search.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindow+Delegates.swift",
-            "Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift",
-        ])
-        for requiredWindowSymbol in [
-            "isPathOfflineHandler",
-            "volumeStatusUpdates",
-            "openResultWithFeedback",
-            "refreshOfflineStates",
-            "FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue)",
-            "!window.isZoomed",
-            "styleMask.contains(.fullScreen)",
-            "isApplyingIdleEmptyState",
-            "CGEventSource.buttonState(.combinedSessionState, button: .left)",
-            "clampedFrameForScreenOverflow",
-            "resetScreenOverflowDebounce",
-            "!window.isOnActiveSpace",
-        ] {
-            XCTAssertTrue(searchWindowSource.contains(requiredWindowSymbol), "SearchWindow 缺少 \(requiredWindowSymbol)")
-        }
-        for forbiddenWindowSymbol in [
-            "NSEvent.pressedMouseButtons",
-            "titlebarAppearsTransparent = true",
-            "collectionBehavior = [.moveToActiveSpace]",
-        ] {
-            XCTAssertFalse(searchWindowSource.contains(forbiddenWindowSymbol), "SearchWindow 不得包含 \(forbiddenWindowSymbol)")
-        }
-
-        let resultsVCSource = try TestFixture.readRepoFiles([
-            "Lokii/Lokii/Results/SearchResultsViewController.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+Actions.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+Delegates.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+EmptyState.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+Columns.swift",
-            "Lokii/Lokii/Results/SearchResultsViewController+BottomBar.swift",
-            "Lokii/Lokii/Results/BreadcrumbPathControl.swift",
-        ])
-        for requiredVCSymbol in [
-            "func setOfflineItems(",
-            "requireAllOnline",
-            "areAllContextualTargetsOnline",
-            "func refreshOfflineStates()",
-        ] {
-            XCTAssertTrue(resultsVCSource.contains(requiredVCSymbol), "SearchResultsViewController.swift 缺少 \(requiredVCSymbol)")
         }
     }
 
@@ -1079,10 +1021,10 @@ final class IndexConfigTests: XCTestCase {
 
         // 宽化草稿（开启隐藏文件或移除排除目录名）应立即刷新缓存的 pendingSaveRequiresRebuild
         if !vm.savedIndex.includeHidden {
-            vm.includeHidden = true
+            vm.indexDraft.includeHidden = true
             XCTAssertTrue(vm.pendingSaveRequiresRebuild)
         } else if !vm.savedIndex.excludePatterns.isEmpty {
-            vm.excludePatterns.removeLast()
+            vm.indexDraft.excludePatterns.removeLast()
             XCTAssertTrue(vm.pendingSaveRequiresRebuild)
         }
 

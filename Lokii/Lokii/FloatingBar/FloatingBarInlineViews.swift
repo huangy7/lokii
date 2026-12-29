@@ -18,14 +18,35 @@ final class FloatingBarHairlineDividerView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let lineColor = isDark
-            ? NSColor.white.withAlphaComponent(0.10)
-            : NSColor.black.withAlphaComponent(0.06)
-        lineColor.setFill()
+        AppearanceTokens.hairlineDividerColor(tone: appearanceTone).setFill()
         let lineHeight: CGFloat = 0.5
         let y = floor((bounds.height - lineHeight) * 0.5)
         NSRect(x: 0, y: max(0, y), width: bounds.width, height: lineHeight).fill()
+    }
+}
+
+/// 悬浮搜索条瞬态提示胶囊：集中通过 `AppearanceTokens.transientToastStyle` 解析底色、描边与文字色，
+/// 并随深浅外观切换即时更新 `CALayer` 颜色。
+final class FloatingTransientToastView: NSView {
+    weak var label: NSTextField?
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func updateLayer() {
+        guard let layer = layer else { return }
+        layer.cornerRadius = 11
+        layer.borderWidth = 0.5
+        withEffectiveDrawingAppearance { tone in
+            let style = AppearanceTokens.transientToastStyle(tone: tone)
+            layer.backgroundColor = style.fill.cgColor
+            layer.borderColor = style.border.cgColor
+            label?.textColor = style.text
+        }
     }
 }
 
@@ -184,22 +205,23 @@ final class FloatingGlassPillButton: NSButton {
     }
 
     private func updateAppearance() {
-        let fg: NSColor
+        let pillTone: AppearanceTokens.GlassPillTone
         let weight: NSFont.Weight
         switch visualStyle {
         case .inactive:
-            fg = NSColor.labelColor.withAlphaComponent(0.78)
+            pillTone = .inactive
             weight = .medium
         case .neutralActive:
-            fg = .labelColor
+            pillTone = .neutralActive
             weight = .semibold
         case .accentActive:
-            fg = .white
+            pillTone = .accentActive
             weight = .semibold
         case .prominentAction:
-            fg = .controlAccentColor
+            pillTone = .prominentAction
             weight = .semibold
         }
+        let fg = AppearanceTokens.floatingGlassPillForeground(tone: pillTone, appearance: appearanceTone)
         let fontSize: CGFloat = (visualStyle == .prominentAction) ? 12 : 11.5
         textLabel.font = .systemFont(ofSize: fontSize, weight: weight)
         textLabel.textColor = fg
@@ -212,54 +234,23 @@ final class FloatingGlassPillButton: NSButton {
         guard pillRect.width > 0, pillRect.height > 0 else { return }
         let radius = pillRect.height / 2.0
         let path = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-
+        let pillTone: AppearanceTokens.GlassPillTone
         switch visualStyle {
-        case .accentActive:
-            let fill = isHighlighted
-                ? (NSColor.controlAccentColor.blended(withFraction: 0.14, of: .black) ?? .controlAccentColor)
-                : NSColor.controlAccentColor
-            fill.setFill()
-            path.fill()
-        case .neutralActive:
-            let fillColor: NSColor
-            let borderColor: NSColor
-            if isDark {
-                let alpha: CGFloat = isHighlighted ? 0.25 : (isHovered ? 0.22 : 0.18)
-                fillColor = NSColor.white.withAlphaComponent(alpha)
-                borderColor = NSColor.white.withAlphaComponent(0.20)
-            } else {
-                let alpha: CGFloat = isHighlighted ? 0.15 : (isHovered ? 0.12 : 0.09)
-                fillColor = NSColor.black.withAlphaComponent(alpha)
-                borderColor = NSColor.black.withAlphaComponent(0.10)
-            }
-            fillColor.setFill()
-            path.fill()
-            borderColor.setStroke()
-            path.lineWidth = 0.75
-            path.stroke()
-        case .prominentAction:
-            let fillAlpha: CGFloat = isHighlighted ? 0.24 : (isHovered ? 0.19 : 0.13)
-            NSColor.controlAccentColor.withAlphaComponent(fillAlpha).setFill()
-            path.fill()
-            NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.42 : 0.28).setStroke()
-            path.lineWidth = 0.75
-            path.stroke()
-        case .inactive:
-            let fillColor: NSColor
-            let borderColor: NSColor
-            if isDark {
-                let alpha: CGFloat = isHighlighted ? 0.16 : (isHovered ? 0.12 : 0.07)
-                fillColor = NSColor.white.withAlphaComponent(alpha)
-                borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.18 : 0.10)
-            } else {
-                let alpha: CGFloat = isHighlighted ? 0.105 : (isHovered ? 0.075 : 0.038)
-                fillColor = NSColor.black.withAlphaComponent(alpha)
-                borderColor = NSColor.black.withAlphaComponent(isHovered ? 0.11 : 0.055)
-            }
-            fillColor.setFill()
-            path.fill()
-            borderColor.setStroke()
+        case .inactive: pillTone = .inactive
+        case .neutralActive: pillTone = .neutralActive
+        case .accentActive: pillTone = .accentActive
+        case .prominentAction: pillTone = .prominentAction
+        }
+        let surface = AppearanceTokens.floatingGlassPillSurface(
+            tone: pillTone,
+            isHovered: isHovered,
+            isHighlighted: isHighlighted,
+            appearance: appearanceTone
+        )
+        surface.fill.setFill()
+        path.fill()
+        if surface.border != .clear {
+            surface.border.setStroke()
             path.lineWidth = 0.75
             path.stroke()
         }
@@ -325,11 +316,11 @@ final class FloatingInlineFilterBarView: NSView {
         case (nil, nil):
             return L("floatingBar.filter.size")
         case (let min?, nil):
-            return "> \(SearchResultsViewController.formatCompactFileSize(min))"
+            return "> \(formatCompactFileSize(min))"
         case (nil, let max?):
-            return "< \(SearchResultsViewController.formatCompactFileSize(max))"
+            return "< \(formatCompactFileSize(max))"
         case (let min?, let max?):
-            return "\(SearchResultsViewController.formatCompactFileSize(min))–\(SearchResultsViewController.formatCompactFileSize(max))"
+            return "\(formatCompactFileSize(min))–\(formatCompactFileSize(max))"
         }
     }
 
@@ -601,11 +592,16 @@ final class FloatingGlassEmptyStateView: NSView {
         secondaryActionHandler?()
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        iconView.contentTintColor = AppearanceTokens.dynamic(.secondaryLabelColor, alpha: 0.78)
+    }
+
     private func setupViews() {
         wantsLayer = true
 
         iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(0.75)
+        iconView.contentTintColor = AppearanceTokens.dynamic(.secondaryLabelColor, alpha: 0.78)
         iconView.imageScaling = .scaleProportionallyDown
         iconView.setAccessibilityElement(false)
         addSubview(iconView)
