@@ -7,11 +7,11 @@ extension PreferencesViewModel {
     func setCloudDriveIndexed(_ item: ManagedCloudDriveItem, enabled: Bool) {
         let targetKey = SettingsPathStatusResolver.normalizePath(item.path).lowercased()
         if enabled {
-            if !indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }) {
-                indexPaths.append(item.path)
+            if !indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }) {
+                indexDraft.indexPaths.append(item.path)
             }
         } else {
-            indexPaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
+            indexDraft.indexPaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
         }
     }
 
@@ -36,7 +36,7 @@ extension PreferencesViewModel {
         var coveredMountedKeys: Set<String> = []
         var seenConfiguredKeys: Set<String> = []
 
-        let indexedSet = Set(indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
+        let indexedSet = Set(indexDraft.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
         let savedIndexedSet = Set(savedIndex.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
         let mountedByKey = Dictionary(
             mountedVolumes.map { ($0.path.lowercased(), $0) },
@@ -65,7 +65,7 @@ extension PreferencesViewModel {
                 id: key,
                 configuredPath: normalizedConfig,
                 activePath: normalizedActive,
-                displayName: status.displayName.isEmpty ? (normalizedConfig as NSString).lastPathComponent : status.displayName,
+                displayName: status.resolvedDisplayName,
                 kind: status.kind,
                 isIndexed: indexedSet.contains(key),
                 isSavedIndexed: savedIndexedSet.contains(key),
@@ -78,7 +78,7 @@ extension PreferencesViewModel {
         }
 
         // 2. 纳入草稿 indexPaths 中尚未被后端追踪的整卷路径（例如手动输入了一个离线卷路径）
-        for rawPath in indexPaths {
+        for rawPath in indexDraft.indexPaths {
             let normalized = SettingsPathStatusResolver.normalizePath(rawPath)
             guard SettingsPathStatusResolver.isVolumeRootPath(normalized) else { continue }
             let key = normalized.lowercased()
@@ -133,11 +133,11 @@ extension PreferencesViewModel {
     func setVolumeIndexed(_ volume: ManagedVolumeItem, enabled: Bool) {
         let targetKey = SettingsPathStatusResolver.normalizePath(volume.configuredPath).lowercased()
         if enabled {
-            if !indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }) {
-                indexPaths.append(volume.configuredPath)
+            if !indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }) {
+                indexDraft.indexPaths.append(volume.configuredPath)
             }
         } else {
-            indexPaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
+            indexDraft.indexPaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
         }
     }
 
@@ -238,7 +238,9 @@ extension PreferencesViewModel {
             return
         }
 
-        let displayName = status.displayName.isEmpty ? volume.displayName : status.displayName
+        let displayName = status.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? volume.displayName
+            : status.resolvedDisplayName
         let descriptor = OfflineVolumeDescriptor(
             displayName: displayName,
             configuredPath: status.configuredPath,
@@ -267,7 +269,7 @@ extension PreferencesViewModel {
     /// 后台探测非卷本地目录存在性，避免失联挂载点阻塞 SwiftUI 布局线程
     func refreshLocalPathChecks() {
         let currentVolumes = volumeStatuses
-        let candidatePaths = Set(indexPaths + excludePaths)
+        let candidatePaths = Set(indexDraft.indexPaths + indexDraft.excludePaths)
         let nonVolumeTargets = candidatePaths.compactMap { raw -> String? in
             let normalized = SettingsPathStatusResolver.normalizePath(raw)
             if SettingsPathStatusResolver.isUnderVolumesNamespace(normalized) {
@@ -309,7 +311,7 @@ extension PreferencesViewModel {
             }
             DispatchQueue.main.async {
                 guard let self, self.localProbeGeneration == generation else { return }
-                let currentValidKeys = Set((self.indexPaths + self.excludePaths).map(SettingsPathStatusResolver.normalizePath))
+                let currentValidKeys = Set((self.indexDraft.indexPaths + self.indexDraft.excludePaths).map(SettingsPathStatusResolver.normalizePath))
                 for (path, available) in results where currentValidKeys.contains(path) {
                     self.localPathAvailability[path] = available
                 }

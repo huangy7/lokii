@@ -276,7 +276,7 @@ struct IndexPathDiagnosticSection: View {
 
                         if draft.status == .excludedByHidden {
                             Button(L("prefs.diagnostic.fix.enableHidden")) {
-                                viewModel.includeHidden = true
+                                viewModel.indexDraft.includeHidden = true
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -417,11 +417,11 @@ struct IndexPathDiagnosticSection: View {
 
     private func locateMode(for status: FfiPathDiagnosisStatus, rule: String) -> IndexInputSheetMode? {
         switch status {
-        case .excludedByPathPrefix where SettingsPathStatusResolver.containsSamePath(viewModel.excludePaths, rule):
+        case .excludedByPathPrefix where SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.excludePaths, rule):
             return .excludePath
-        case .excludedByName where viewModel.excludePatterns.contains(rule):
+        case .excludedByName where viewModel.indexDraft.excludePatterns.contains(rule):
             return .excludePattern
-        case .excludedByGlob where viewModel.excludeGlobs.contains(rule):
+        case .excludedByGlob where viewModel.indexDraft.excludeGlobs.contains(rule):
             return .excludeGlob
         default:
             return nil

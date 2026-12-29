@@ -23,15 +23,15 @@ final class IndexSettingsTests: XCTestCase {
     }
 
     func testViewModelDirtyDiscardAndRestoreGoThroughOneValue() {
-        let vm = PreferencesViewModel(engine: SearchEngine())
+        let vm = PreferencesViewModel(engine: SearchEngine.makeInMemoryForTesting())
         XCTAssertFalse(vm.isIndexDirty)
 
-        vm.networkRescanMinutes = vm.savedIndex.networkRescanMinutes + 1
+        vm.indexDraft.networkRescanMinutes = vm.savedIndex.networkRescanMinutes + 1
         XCTAssertTrue(vm.isIndexDirty)
         vm.discardIndexChanges()
         XCTAssertEqual(vm.indexDraft, vm.savedIndex)
 
-        vm.networkLiveWatch = !vm.savedIndex.networkLiveWatch
+        vm.indexDraft.networkLiveWatch = !vm.savedIndex.networkLiveWatch
         XCTAssertTrue(vm.isIndexDirty)
         vm.discardIndexChanges()
         XCTAssertEqual(vm.indexDraft, vm.savedIndex)

@@ -144,74 +144,25 @@ class PreferencesViewModel: ObservableObject {
         availableTerminals.first { $0.id == terminalBundleId }
     }
 
-    // 索引配置草稿态
-    @Published var indexPaths: [String] = LokiiConfig.IndexConfig.defaultIndexPaths {
+    /// 索引配置草稿态：单一 `IndexSettings` 值驱动脏状态、局部探活、重建预判与诊断刷新
+    @Published var indexDraft: IndexSettings = .defaults {
         didSet {
-            guard !isLoading else { return }
-            refreshLocalPathChecks()
+            guard !isLoading, indexDraft != oldValue else { return }
+            let pathsChanged = indexDraft.indexPaths != oldValue.indexPaths
+                || indexDraft.excludePaths != oldValue.excludePaths
+            let diagFieldsChanged = pathsChanged
+                || indexDraft.indexApps != oldValue.indexApps
+                || indexDraft.excludePatterns != oldValue.excludePatterns
+                || indexDraft.excludeGlobs != oldValue.excludeGlobs
+                || indexDraft.includeHidden != oldValue.includeHidden
+                || indexDraft.excludeSensitive != oldValue.excludeSensitive
+            if pathsChanged {
+                refreshLocalPathChecks()
+            }
             recomputePendingSaveRequiresRebuild()
-            refreshDiagnosticIfNeeded()
-        }
-    }
-    @Published var indexApps: Bool = false {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
-            refreshDiagnosticIfNeeded()
-        }
-    }
-    @Published var excludePatterns: [String] = LokiiConfig.IndexConfig.defaultExclude {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
-            refreshDiagnosticIfNeeded()
-        }
-    }
-    @Published var excludeGlobs: [String] = LokiiConfig.defaultConfig.index.excludeGlobs {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
-            refreshDiagnosticIfNeeded()
-        }
-    }
-    @Published var excludePaths: [String] = LokiiConfig.IndexConfig.defaultExcludePaths {
-        didSet {
-            guard !isLoading else { return }
-            refreshLocalPathChecks()
-            recomputePendingSaveRequiresRebuild()
-            refreshDiagnosticIfNeeded()
-        }
-    }
-    @Published var includeHidden: Bool = false {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
-            refreshDiagnosticIfNeeded()
-        }
-    }
-    @Published var excludeSensitive: Bool = true {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
-            refreshDiagnosticIfNeeded()
-        }
-    }
-    @Published var networkLiveWatch: Bool = LokiiConfig.IndexConfig.defaultNetworkLiveWatch {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
-        }
-    }
-    @Published var networkRescanEnabled: Bool = LokiiConfig.IndexConfig.defaultNetworkRescanEnabled {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
-        }
-    }
-    @Published var networkRescanMinutes: Int = LokiiConfig.IndexConfig.defaultNetworkRescanMinutes {
-        didSet {
-            guard !isLoading else { return }
-            recomputePendingSaveRequiresRebuild()
+            if diagFieldsChanged {
+                refreshDiagnosticIfNeeded()
+            }
         }
     }
 
@@ -260,7 +211,6 @@ class PreferencesViewModel: ObservableObject {
     /// 缓存当前索引草稿保存是否触发全量重建：仅在草稿/已存配置/卷挂载生命周期/FDA 变更时重算，避免 SwiftUI 高频重绘反复跨 FFI。
     @Published private(set) var pendingSaveRequiresRebuild: Bool = false
 
-    var volumeStatusObserver: NSObjectProtocol?
     var indexStatusSubscriptions: Set<AnyCancellable> = []
     var volumeStatusSubscription: AnyCancellable?
     private var reconnectStateSubscription: AnyCancellable?
@@ -276,36 +226,6 @@ class PreferencesViewModel: ObservableObject {
     @Published private(set) var savedIndex: IndexSettings = .defaults
     var sensitiveNames: [String] = LokiiConfig.IndexConfig.defaultSensitiveNames
     var serialScanPaths: [String] = LokiiConfig.IndexConfig.defaultSerialScanPaths
-
-    /// 当前索引草稿：各字段仍以独立 @Published 属性绑定到表单控件，整体读写经由此值完成
-    var indexDraft: IndexSettings {
-        get {
-            var draft = IndexSettings.defaults
-            draft.indexPaths = indexPaths
-            draft.indexApps = indexApps
-            draft.excludePatterns = excludePatterns
-            draft.excludeGlobs = excludeGlobs
-            draft.excludePaths = excludePaths
-            draft.includeHidden = includeHidden
-            draft.excludeSensitive = excludeSensitive
-            draft.networkLiveWatch = networkLiveWatch
-            draft.networkRescanEnabled = networkRescanEnabled
-            draft.networkRescanMinutes = networkRescanMinutes
-            return draft
-        }
-        set {
-            indexPaths = newValue.indexPaths
-            indexApps = newValue.indexApps
-            excludePatterns = newValue.excludePatterns
-            excludeGlobs = newValue.excludeGlobs
-            excludePaths = newValue.excludePaths
-            includeHidden = newValue.includeHidden
-            excludeSensitive = newValue.excludeSensitive
-            networkLiveWatch = newValue.networkLiveWatch
-            networkRescanEnabled = newValue.networkRescanEnabled
-            networkRescanMinutes = newValue.networkRescanMinutes
-        }
-    }
 
     /// 设置页不编辑、但保存时必须原样写回的索引字段
     var nonEditableIndexBase: LokiiConfig.IndexConfig {
@@ -338,19 +258,18 @@ class PreferencesViewModel: ObservableObject {
         updateFDAStatus()
         refreshLaunchAtLoginStatus()
         refreshCliStatus()
-        volumeStatusSubscription = engine.$volumeStatuses.dropFirst().sink { [weak self] statuses in
-            self?.volumeStatuses = statuses
+        volumeStatusSubscription = engine.volumeStatusUpdates.sink { [weak self] update in
+            guard let self else { return }
+            if self.volumeStatuses != update.statuses {
+                self.volumeStatuses = update.statuses
+            }
+            if update.lifecycleChanged {
+                self.refreshLocalPathChecks()
+                self.refreshMountedVolumes()
+                self.recomputePendingSaveRequiresRebuild()
+            }
         }
         bindReconnectService()
-        volumeStatusObserver = NotificationCenter.default.addObserver(
-            forName: SearchEngine.volumeStatusesChangedNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.refreshLocalPathChecks()
-            self?.refreshMountedVolumes()
-            self?.recomputePendingSaveRequiresRebuild()
-        }
         engine.indexStatus.$phase
             .removeDuplicates()
             .sink { [weak self] phase in
@@ -424,9 +343,6 @@ class PreferencesViewModel: ObservableObject {
     }
 
     deinit {
-        if let observer = volumeStatusObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
         if let observer = windowSizeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -441,7 +357,7 @@ class PreferencesViewModel: ObservableObject {
 
     /// 供「索引路径」分组展示的目录列表：过滤掉已由「外置磁盘与网络卷」分组统一托管的整卷根路径，避免重复展示
     var nonVolumeIndexPaths: [String] {
-        indexPaths.filter { !SettingsPathStatusResolver.isVolumeRootPath($0) }
+        indexDraft.indexPaths.filter { !SettingsPathStatusResolver.isVolumeRootPath($0) }
     }
 
     /// 供「索引路径」分组展示的常规目录列表：同时过滤掉已由「本机云盘」分组托管的云盘根路径
@@ -451,7 +367,7 @@ class PreferencesViewModel: ObservableObject {
 
     /// 供「本机云盘」分组展示的统一云盘清单（合并后台发现云盘与已配置云盘根路径）
     var managedCloudDrives: [ManagedCloudDriveItem] {
-        let indexedSet = Set(indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
+        let indexedSet = Set(indexDraft.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
         let savedIndexedSet = Set(savedIndex.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
         var seenKeys: Set<String> = []
         var items: [ManagedCloudDriveItem] = []
@@ -471,7 +387,7 @@ class PreferencesViewModel: ObservableObject {
             ))
         }
 
-        for rawPath in (indexPaths + savedIndex.indexPaths) where CloudDriveDiscovery.isCloudDriveRootPath(rawPath) {
+        for rawPath in (indexDraft.indexPaths + savedIndex.indexPaths) where CloudDriveDiscovery.isCloudDriveRootPath(rawPath) {
             let normPath = SettingsPathStatusResolver.normalizePath(rawPath)
             let key = normPath.lowercased()
             guard seenKeys.insert(key).inserted else { continue }
@@ -534,27 +450,8 @@ class PreferencesViewModel: ObservableObject {
         refreshDiagnosticIfNeeded()
     }
 
-    func saveGeneralConfig() {
-        guard !isLoading else { return }
-        _ = engine.updateConfig(LokiiConfig(
-            general: .init(
-                language: language,
-                dockIconMode: dockIconMode,
-                showMenuBarIcon: showMenuBarIcon,
-                terminalBundleId: terminalBundleId,
-                hideResultsWhenEmpty: hideResultsWhenEmpty,
-                defaultSort: defaultSort
-            ),
-            index: savedIndex.applied(to: nonEditableIndexBase),
-            window: .init(
-                hideOnBlur: hideOnBlur,
-                rememberPosition: rememberPosition
-            )
-        ))
-    }
-
-    /// 按当前草稿拼装完整配置对象，供 `previewPrimaryScopeAction` 与保存路径共用。
-    func draftIndexConfig(base: LokiiConfig? = nil) -> LokiiConfig {
+    /// 使用指定索引设置拼装完整配置对象，供常规保存、草稿预览与已保存快照共用。
+    func makeConfig(using indexSettings: IndexSettings, base: LokiiConfig? = nil) -> LokiiConfig {
         var config = base ?? LokiiConfig(
             general: .init(
                 language: language,
@@ -570,8 +467,18 @@ class PreferencesViewModel: ObservableObject {
                 rememberPosition: rememberPosition
             )
         )
-        config.index = indexDraft.applied(to: config.index)
+        config.index = indexSettings.applied(to: config.index)
         return config
+    }
+
+    func saveGeneralConfig() {
+        guard !isLoading else { return }
+        _ = engine.updateConfig(makeConfig(using: savedIndex))
+    }
+
+    /// 按当前草稿拼装完整配置对象，供 `previewPrimaryScopeAction` 与保存路径共用。
+    func draftIndexConfig(base: LokiiConfig? = nil) -> LokiiConfig {
+        makeConfig(using: indexDraft, base: base)
     }
 
     var isIndexDirty: Bool {
@@ -641,23 +548,11 @@ class PreferencesViewModel: ObservableObject {
     }
 
     func discardIndexChanges() {
-        let wasLoading = isLoading
-        isLoading = true
         indexDraft = savedIndex
-        isLoading = wasLoading
-        refreshLocalPathChecks()
-        recomputePendingSaveRequiresRebuild()
-        refreshDiagnosticIfNeeded()
     }
 
     func restoreIndexDefaults() {
-        let wasLoading = isLoading
-        isLoading = true
         indexDraft = .defaults
-        isLoading = wasLoading
-        refreshLocalPathChecks()
-        recomputePendingSaveRequiresRebuild()
-        refreshDiagnosticIfNeeded()
     }
 
 }

@@ -2,74 +2,59 @@ import Cocoa
 
 // MARK: - SearchMainSplitViewControllerDelegate
 
-/// 主分栏视图中介协调器代理协议
+/// 主分栏视图中介协调器代理协议（仅包含真正需要跨左右两栏协调的事件）
 protocol SearchMainSplitViewControllerDelegate: AnyObject {
-    /// 检索结果条目单选变更回调（用于联动更新底部路径栏等）
-    func searchMainSplitViewDidSelect(result: FfiSearchResult?)
-    /// 检索结果条目双击确认回调（用于触发打开文件动作）
-    func searchMainSplitViewDidDoubleClick(result: FfiSearchResult)
-    /// 索引重建请求回调
-    func searchMainSplitViewDidRequestRebuild()
-    /// 虚拟列表首行上移回调，用于将焦点交还搜索输入框
-    func searchMainSplitViewDidRequestFocusSearchField()
-    /// 检索结果条目被移入废纸篓回调（用于联动外部窗口更新命中项计数等）
-    func searchMainSplitViewDidTrashItems(paths: Set<String>, remainingCount: Int)
-    /// 检索结果条目被有效消费回调（如访达定位、终端唤起、复制、预览、拖拽等），用于归档有效搜索历史
-    func searchMainSplitViewDidConsumeResult()
-    /// 左侧目录作用域过滤引起主列表可见结果数变化时回调（用于联动更新底栏命中计数）
+    /// 左侧目录作用域本地切片或静默退回引起主列表可见结果数变化时回调
     func searchMainSplitViewDidFilterResults(filteredCount: Int, totalCount: Int, activeDirectory: String?)
-    /// 用户切换需全量索引重排的列排序方式时回调（大小/修改日期/创建日期）
-    func searchMainSplitViewDidChangeServerSort(_ sort: FfiSearchSort)
-    /// 用户切换回客户端本地排序列（名称/路径/扩展名）时回调，用于同步清理服务端排序状态
-    func searchMainSplitViewDidSwitchToClientSort()
-    /// 选中「位置」分组条目（全部位置 / 本机 / 本机多根目录 / 外置或网络卷）
-    func searchMainSplitViewDidSelectLocation(_ location: FfiSearchLocation, displayName: String?, preferredDirectoryPath: String?)
-    /// 基准结果已截断时，点击下区子目录请求后端定向重查
+    /// 基准结果已截断或排序偏离时，点击子目录请求后端定向重查
     func searchMainSplitViewDidRequestScopedDirectoryQuery(directory: String)
     /// 冻结子树退回顶节点且当前排序与基准排序不一致时，请求后端重新拉取基准结果
     func searchMainSplitViewDidRequestExitSubdirectoryToBase()
-    /// 请求将指定目录聚焦为下区目录分布的新根节点
-    func searchMainSplitViewDidRequestFocusDirectory(path: String)
-    /// 请求以 `in:` 条件写入搜索框
-    func searchMainSplitViewDidRequestInsertInScope(path: String)
-    /// 请求在访达中显示指定路径
-    func searchMainSplitViewDidRequestRevealInFinder(path: String)
-    /// 点击尚无缓存的待确认卷，请求打开索引规则设置页
-    func searchMainSplitViewDidRequestManageIndexRules()
+    /// 检索结果条目被移入废纸篓或删除回调
+    func searchMainSplitViewDidTrashItems(paths: Set<String>, remainingCount: Int)
+    /// 用户切换需全量索引重排的列排序方式时回调（大小/修改日期/创建日期）
+    func searchMainSplitViewDidChangeServerSort(_ sort: FfiSearchSort)
+    /// 用户切换回客户端本地排序列（名称/路径/扩展名）时回调
+    func searchMainSplitViewDidSwitchToClientSort()
 }
 
 extension SearchMainSplitViewControllerDelegate {
-    func searchMainSplitViewDidSelect(result: FfiSearchResult?) {}
-    func searchMainSplitViewDidDoubleClick(result: FfiSearchResult) {}
-    func searchMainSplitViewDidRequestRebuild() {}
-    func searchMainSplitViewDidRequestFocusSearchField() {}
-    func searchMainSplitViewDidTrashItems(paths: Set<String>, remainingCount: Int) {}
-    func searchMainSplitViewDidConsumeResult() {}
     func searchMainSplitViewDidFilterResults(filteredCount: Int, totalCount: Int, activeDirectory: String?) {}
-    func searchMainSplitViewDidChangeServerSort(_ sort: FfiSearchSort) {}
-    func searchMainSplitViewDidSwitchToClientSort() {}
-    func searchMainSplitViewDidSelectLocation(_ location: FfiSearchLocation, displayName: String?, preferredDirectoryPath: String?) {}
     func searchMainSplitViewDidRequestScopedDirectoryQuery(directory: String) {}
     func searchMainSplitViewDidRequestExitSubdirectoryToBase() {}
-    func searchMainSplitViewDidRequestFocusDirectory(path: String) {}
-    func searchMainSplitViewDidRequestInsertInScope(path: String) {}
-    func searchMainSplitViewDidRequestRevealInFinder(path: String) {}
-    func searchMainSplitViewDidRequestManageIndexRules() {}
+    func searchMainSplitViewDidTrashItems(paths: Set<String>, remainingCount: Int) {}
+    func searchMainSplitViewDidChangeServerSort(_ sort: FfiSearchSort) {}
+    func searchMainSplitViewDidSwitchToClientSort() {}
+}
+
+// MARK: - Standalone Scope Authority
+
+/// 脱离完整 `SearchSession` 单独实例化分栏控制器时使用的内置作用域存储（仅供隔离单测使用）
+private final class StandaloneScopeAuthority: SearchScopeAuthority {
+    private(set) var scope: SearchScope = .all
+
+    func syncScope(_ scope: SearchScope) {
+        self.scope = scope
+    }
+
+    @discardableResult
+    func setDirectoryScope(_ path: String?) -> Bool {
+        let normalized = path.map(SearchScope.normalizePath).flatMap { $0.isEmpty ? nil : $0 }
+        let nextDirectory = normalized ?? scope.focusedDirectoryRoot
+        guard nextDirectory != scope.directoryPath else { return false }
+        scope.directoryPath = nextDirectory
+        return true
+    }
 }
 
 // MARK: - SearchMainSplitViewController
 
 /// 原生 AppKit 双栏分栏容器控制器与单向中介协调器
 ///
-/// 承载左侧目录聚合树（SidebarTreeViewController）与右侧主检索虚拟列表（SearchResultsViewController）的容器组装。
-///
-/// 作为中介者协调器（Mediator），维护严格的单向数据流与作用域派发：
-/// 1. 左栏变更：选中目录前缀时，基于前缀对全量结果集进行范围过滤并推入主列表；
-/// 2. 主列表变更：选中文件条目时，通知外部窗口更新路径栏，
-///    绝对阻断向左侧目录树的反向过滤或回写，确保数据流向单向无环；
-/// 3. 工具栏联动：暴露左栏折叠显隐控制与状态查询接口。
+/// 仅承载左侧目录聚合树与右侧结果列表的容器装配、两级基准/冻结子树状态机与本地切片过滤；
+/// 位置导航与单条结果动作分别由 `SidebarNavigationDelegate` 和 `SearchResultsSurfaceDelegate` 直达宿主窗口。
 final class SearchMainSplitViewController: NSSplitViewController {
-    /// 基准未切片状态的不可变分组快照，保证基准结果、分页状态、目录树与排序来源始终同生共灭
+    /// 基准未切片状态的不可变分组快照，保证基准结果、分页状态、目录树与排序来源同生共灭
     struct BaseSnapshot {
         var results: [FfiSearchResult] = []
         var hasMore: Bool = false
@@ -124,6 +109,9 @@ final class SearchMainSplitViewController: NSSplitViewController {
     let sidebarSplitViewItem: NSSplitViewItem
     let contentSplitViewItem: NSSplitViewItem
 
+    private let scopeAuthority: SearchScopeAuthority
+    private let standaloneScopeAuthority: StandaloneScopeAuthority?
+
     private(set) var rawResults: [FfiSearchResult] = []
     private var baseSnapshot = BaseSnapshot()
     var baseResults: [FfiSearchResult] { baseSnapshot.results }
@@ -132,21 +120,18 @@ final class SearchMainSplitViewController: NSSplitViewController {
     var baseSort: FfiSearchSort { baseSnapshot.sort }
     var baseDirectoryPath: String? { baseSnapshot.directoryPath }
     var currentTreeRootPrefix: String? { baseSnapshot.treeRootPrefix }
-    private(set) var activeScope: SearchScope = .all
+    var activeScope: SearchScope { scopeAuthority.scope }
     private(set) var isTreeFrozen: Bool = false
     private(set) var currentHasMore: Bool = false
     private(set) var currentSort: FfiSearchSort = .relevance
-    private(set) var isUpdatingSearchResults = false
-    /// 侧边栏折叠期间推迟了目录树构建的脏标记，待用户展开侧边栏或触发目录过滤时即时补建
+    private var isUpdatingSearchResults = false
     private var isDirectoryTreeDirty = false
-    /// 当前结果集是否应自动预选首行（活跃检索为 true，默认空查询列表为 false）
     private var autoSelectFirstResult = false
-    /// 当前结果集是否已按后端全量排序就绪（侧边栏切换目录前缀时沿用该状态避免客户端重排破坏全局 Top-K 顺序）
     private var usesServerSortOrder = false
 
     /// 当前是否需要立即维护左侧目录聚合树（仅在侧边栏展开或存在生效目录过滤时为 true）
     var needsDirectoryTree: Bool {
-        !isSidebarCollapsed || sidebarTreeViewController.selectedPath != nil
+        !isSidebarCollapsed || activeScope.directoryPath != nil
     }
 
     /// 冻结态退回顶节点时，是否可以直接复用 `baseResults` 而无需重新请求后端
@@ -167,12 +152,20 @@ final class SearchMainSplitViewController: NSSplitViewController {
 
     init(
         sidebarTreeViewController: SidebarTreeViewController = SidebarTreeViewController(),
-        searchResultsViewController: SearchResultsViewController = SearchResultsViewController()
+        searchResultsViewController: SearchResultsViewController = SearchResultsViewController(),
+        scopeAuthority: SearchScopeAuthority? = nil
     ) {
         self.sidebarTreeViewController = sidebarTreeViewController
         self.searchResultsViewController = searchResultsViewController
+        if let scopeAuthority {
+            self.scopeAuthority = scopeAuthority
+            self.standaloneScopeAuthority = nil
+        } else {
+            let standalone = StandaloneScopeAuthority()
+            self.scopeAuthority = standalone
+            self.standaloneScopeAuthority = standalone
+        }
 
-        // 左栏：目录聚合树，.sidebar 风格，宽度 180~320 pt，可折叠，默认折叠收起
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarTreeViewController)
         sidebarItem.minimumThickness = 180
         sidebarItem.maximumThickness = 320
@@ -181,7 +174,6 @@ final class SearchMainSplitViewController: NSSplitViewController {
         sidebarItem.isCollapsed = true
         self.sidebarSplitViewItem = sidebarItem
 
-        // 右栏：主检索虚拟列表，.contentList 风格，最小 460 pt，低持有优先级（吸收主视窗横向拉伸），不可折叠以防止塌陷
         let contentItem = NSSplitViewItem(contentListWithViewController: searchResultsViewController)
         contentItem.minimumThickness = 460
         contentItem.holdingPriority = NSLayoutConstraint.Priority(200)
@@ -193,8 +185,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
         addSplitViewItem(sidebarItem)
         addSplitViewItem(contentItem)
 
-        sidebarTreeViewController.delegate = self
-        searchResultsViewController.delegate = self
+        sidebarTreeViewController.directoryDelegate = self
+        searchResultsViewController.splitDelegate = self
         searchResultsViewController.handlesServerSortRemotely = true
     }
 
@@ -212,7 +204,6 @@ final class SearchMainSplitViewController: NSSplitViewController {
 
     // MARK: - Panel Collapse & Visibility Control
 
-    /// 左侧目录聚合树是否处于折叠隐藏状态
     var isSidebarCollapsed: Bool {
         get {
             sidebarSplitViewItem.isCollapsed
@@ -225,7 +216,6 @@ final class SearchMainSplitViewController: NSSplitViewController {
         }
     }
 
-    /// 切换左侧目录聚合树展开与折叠状态（无参调用入口）
     func toggleSidebar() {
         toggleSidebar(nil)
     }
@@ -244,7 +234,6 @@ final class SearchMainSplitViewController: NSSplitViewController {
         }
     }
 
-    /// 侧边栏由折叠转为展开时，若存在挂起未建的目录聚合树，基于当前基准结果与根前缀即时补建
     private func ensureDirectoryTreeBuiltIfNeeded() {
         guard isDirectoryTreeDirty else { return }
         isDirectoryTreeDirty = false
@@ -271,7 +260,7 @@ final class SearchMainSplitViewController: NSSplitViewController {
         showCounts: Bool
     ) {
         withSuppressedCallbacks {
-            self.activeScope = activeScope
+            standaloneScopeAuthority?.syncScope(activeScope)
             sidebarTreeViewController.updateLocations(
                 snapshot,
                 activeScope: activeScope,
@@ -281,8 +270,7 @@ final class SearchMainSplitViewController: NSSplitViewController {
     }
 
     /// 派发并同步最新的检索结果集、截断状态、聚合树与作用域状态。
-    /// 调用方通过互斥的 `ResultUpdateKind` 明确表达基准、分页、子目录补全或清空意图，
-    /// 由中介者内部统一强制保持两级结果与冻结子树不变量。
+    /// 本入口严格不回吐 `searchMainSplitViewDidFilterResults`，杜绝同步重入回声。
     func applyResults(
         _ results: [FfiSearchResult],
         hasMore: Bool = false,
@@ -292,7 +280,7 @@ final class SearchMainSplitViewController: NSSplitViewController {
             switch kind {
             case let .clear(scope, treeRootPrefix, activeServerSort, deferTreeBuild):
                 let serverSorted = (activeServerSort != .relevance)
-                self.activeScope = scope
+                standaloneScopeAuthority?.syncScope(scope)
                 self.rawResults = []
                 self.currentHasMore = false
                 self.currentSort = activeServerSort
@@ -313,20 +301,20 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     scope: scope,
                     deferTreeBuild: deferTreeBuild
                 )
-                let activePrefix = scope.directoryPath ?? sidebarTreeViewController.selectedPath
                 renderResultsList(
                     [],
-                    activeDirectory: activePrefix,
+                    activeDirectory: scope.directoryPath,
                     preserveSelection: false,
                     autoSelectFirstRow: false,
                     preserveSortDescriptors: serverSorted,
                     skipLocalSort: serverSorted,
-                    activeServerSort: activeServerSort
+                    activeServerSort: activeServerSort,
+                    notifyFilterChanged: false
                 )
 
             case let .subdirectoryFill(scope, autoSelectFirstRow, activeServerSort, preferredSelectionPath):
                 let serverSorted = (activeServerSort != .relevance)
-                self.activeScope = scope
+                standaloneScopeAuthority?.syncScope(scope)
                 self.rawResults = results
                 self.currentHasMore = hasMore
                 self.currentSort = activeServerSort
@@ -342,11 +330,12 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     skipLocalSort: serverSorted,
                     activeServerSort: activeServerSort,
                     preferredSelectionPath: preferredSelectionPath,
-                    preserveScrollOrigin: false
+                    preserveScrollOrigin: false,
+                    notifyFilterChanged: false
                 )
 
             case let .subdirectoryPagination(scope):
-                self.activeScope = scope
+                standaloneScopeAuthority?.syncScope(scope)
                 self.rawResults = results
                 self.currentHasMore = hasMore
                 self.autoSelectFirstResult = false
@@ -360,7 +349,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     skipLocalSort: usesServerSortOrder,
                     activeServerSort: nil,
                     preferredSelectionPath: nil,
-                    preserveScrollOrigin: true
+                    preserveScrollOrigin: true,
+                    notifyFilterChanged: false
                 )
 
             case let .base(
@@ -374,7 +364,7 @@ final class SearchMainSplitViewController: NSSplitViewController {
                 preferredSelectionPath
             ):
                 let serverSorted = (activeServerSort != .relevance)
-                self.activeScope = scope
+                standaloneScopeAuthority?.syncScope(scope)
                 self.rawResults = results
                 self.currentHasMore = hasMore
                 self.currentSort = activeServerSort
@@ -396,7 +386,7 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     directoryPath: coveredDir,
                     treeRootPrefix: treeRootPrefix
                 )
-                let activePrefix = scope.directoryPath ?? sidebarTreeViewController.selectedPath
+                let activePrefix = scope.directoryPath
                 let itemsToDisplay = resultsAlreadyScoped
                     ? results
                     : ResultDirectoryTree.filter(results: results, byDirectoryPrefix: activePrefix)
@@ -409,11 +399,12 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     skipLocalSort: serverSorted,
                     activeServerSort: activeServerSort,
                     preferredSelectionPath: preferredSelectionPath,
-                    preserveScrollOrigin: false
+                    preserveScrollOrigin: false,
+                    notifyFilterChanged: false
                 )
 
             case let .basePagination(scope, tree, treeRootPrefix, deferTreeBuild, resultsAlreadyScoped):
-                self.activeScope = scope
+                standaloneScopeAuthority?.syncScope(scope)
                 self.rawResults = results
                 self.currentHasMore = hasMore
                 self.autoSelectFirstResult = false
@@ -433,7 +424,7 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     directoryPath: coveredDir,
                     treeRootPrefix: treeRootPrefix
                 )
-                let activePrefix = scope.directoryPath ?? sidebarTreeViewController.selectedPath
+                let activePrefix = scope.directoryPath
                 let itemsToDisplay = resultsAlreadyScoped
                     ? results
                     : ResultDirectoryTree.filter(results: results, byDirectoryPrefix: activePrefix)
@@ -446,7 +437,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     skipLocalSort: usesServerSortOrder,
                     activeServerSort: nil,
                     preferredSelectionPath: nil,
-                    preserveScrollOrigin: true
+                    preserveScrollOrigin: true,
+                    notifyFilterChanged: false
                 )
             }
         }
@@ -475,12 +467,11 @@ final class SearchMainSplitViewController: NSSplitViewController {
 
     /// 清除左侧目录树残留的目录过滤，使外部跳转带入的目标文件不会被旧作用域滤掉。
     func clearDirectoryFilter() {
-        activeScope.directoryPath = activeScope.focusedDirectoryRoot
+        scopeAuthority.setDirectoryScope(nil)
         isTreeFrozen = false
         sidebarTreeViewController.clearDirectoryFilterSilently()
     }
 
-    /// 将给定结果集合推入右侧主列表并向代理同步当前可见条目数
     private func renderResultsList(
         _ items: [FfiSearchResult],
         activeDirectory: String?,
@@ -490,7 +481,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
         skipLocalSort: Bool = false,
         activeServerSort: FfiSearchSort? = nil,
         preferredSelectionPath: String? = nil,
-        preserveScrollOrigin: Bool = false
+        preserveScrollOrigin: Bool = false,
+        notifyFilterChanged: Bool
     ) {
         searchResultsViewController.displayResults(
             items,
@@ -502,16 +494,16 @@ final class SearchMainSplitViewController: NSSplitViewController {
             preferredSelectionPath: preferredSelectionPath,
             preserveScrollOrigin: preserveScrollOrigin
         )
-        delegate?.searchMainSplitViewDidFilterResults(
-            filteredCount: items.count,
-            totalCount: baseSnapshot.results.count,
-            activeDirectory: activeDirectory
-        )
+        if notifyFilterChanged {
+            delegate?.searchMainSplitViewDidFilterResults(
+                filteredCount: items.count,
+                totalCount: baseSnapshot.results.count,
+                activeDirectory: activeDirectory
+            )
+        }
     }
 
     /// 基于指定目录路径过滤检索结果，并联动更新侧边栏选中状态
-    ///
-    /// - Parameter path: 目标过滤目录路径
     func filterByDirectory(path: String) {
         let normalized = SearchScope.normalizePath(path)
         guard !normalized.isEmpty else { return }
@@ -529,9 +521,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
     }
 
     private func applySubdirectorySelection(_ normalizedPath: String) {
-        activeScope.directoryPath = normalizedPath
-        // 基准结果已截断，或冻结态下当前排序已偏离 baseSort 时，维持冻结并走后端定向重查，
-        // 避免切到兄弟目录时切片旧排序的 baseResults 并跳过本地排序导致列头与顺序不一致。
+        scopeAuthority.setDirectoryScope(normalizedPath)
+        // 基准结果已截断，或冻结态下当前排序已偏离 baseSort 时，维持冻结并走后端定向重查
         if baseHasMore || (isTreeFrozen && currentSort != baseSort) {
             isTreeFrozen = true
             delegate?.searchMainSplitViewDidRequestScopedDirectoryQuery(directory: normalizedPath)
@@ -545,7 +536,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
             filtered,
             activeDirectory: normalizedPath,
             preserveSortDescriptors: true,
-            skipLocalSort: usesServerSortOrder
+            skipLocalSort: usesServerSortOrder,
+            notifyFilterChanged: true
         )
     }
 
@@ -559,7 +551,7 @@ final class SearchMainSplitViewController: NSSplitViewController {
 
     private func handleSelectTopDirectory() {
         let normalizedFocused = activeScope.normalizedFocusedRoot
-        activeScope.directoryPath = activeScope.focusedDirectoryRoot
+        scopeAuthority.setDirectoryScope(nil)
         if isTreeFrozen {
             if canRestoreBaseSilently {
                 isTreeFrozen = false
@@ -570,7 +562,8 @@ final class SearchMainSplitViewController: NSSplitViewController {
                     baseResults,
                     activeDirectory: activeScope.directoryPath,
                     preserveSortDescriptors: true,
-                    skipLocalSort: usesServerSortOrder
+                    skipLocalSort: usesServerSortOrder,
+                    notifyFilterChanged: true
                 )
             } else {
                 isTreeFrozen = false
@@ -593,37 +586,24 @@ final class SearchMainSplitViewController: NSSplitViewController {
             items,
             activeDirectory: activeScope.directoryPath,
             preserveSortDescriptors: true,
-            skipLocalSort: usesServerSortOrder
+            skipLocalSort: usesServerSortOrder,
+            notifyFilterChanged: true
         )
     }
 
-    // MARK: - Notifications & Localization
+    // MARK: - Localization
 
-    /// 语言切换由本中介统一下发至各子栏，子栏不再各自订阅同一通知
     @objc func onLanguageChanged() {
         searchResultsViewController.onLanguageChanged()
     }
 }
 
-// MARK: - SidebarTreeViewControllerDelegate
+// MARK: - SidebarDirectorySelectionDelegate
 
-extension SearchMainSplitViewController: SidebarTreeViewControllerDelegate {
-    func sidebarDidSelectLocation(
-        _ location: FfiSearchLocation,
-        displayName: String?,
-        preferredDirectoryPath: String?
-    ) {
-        guard !isUpdatingSearchResults else { return }
-        delegate?.searchMainSplitViewDidSelectLocation(
-            location,
-            displayName: displayName,
-            preferredDirectoryPath: preferredDirectoryPath
-        )
-    }
-
+extension SearchMainSplitViewController: SidebarDirectorySelectionDelegate {
     func sidebarDidSelectDirectory(path: String?) {
         guard !isUpdatingSearchResults else { return }
-        let normalizedFocused = activeScope.focusedDirectoryRoot.map(SearchScope.normalizePath).flatMap { $0.isEmpty ? nil : $0 }
+        let normalizedFocused = activeScope.normalizedFocusedRoot
         let normalizedPath = path.map(SearchScope.normalizePath).flatMap { $0.isEmpty ? nil : $0 }
 
         if normalizedPath == nil || (normalizedFocused != nil && normalizedPath == normalizedFocused) {
@@ -634,44 +614,11 @@ extension SearchMainSplitViewController: SidebarTreeViewControllerDelegate {
         guard let targetDir = normalizedPath else { return }
         applySubdirectorySelection(targetDir)
     }
-
-    func sidebarDidRequestFocusDirectory(path: String) {
-        delegate?.searchMainSplitViewDidRequestFocusDirectory(path: path)
-    }
-
-    func sidebarDidRequestInsertInScope(path: String) {
-        delegate?.searchMainSplitViewDidRequestInsertInScope(path: path)
-    }
-
-    func sidebarDidRequestRevealInFinder(path: String) {
-        delegate?.searchMainSplitViewDidRequestRevealInFinder(path: path)
-    }
-
-    func sidebarDidRequestManageIndexRules() {
-        delegate?.searchMainSplitViewDidRequestManageIndexRules()
-    }
 }
 
-// MARK: - SearchResultsViewControllerDelegate
+// MARK: - SearchResultsSplitDelegate
 
-extension SearchMainSplitViewController: SearchResultsViewControllerDelegate {
-    func searchResultsDidSelect(result: FfiSearchResult?) {
-        // 单向流动：主列表单选变更通知外部窗口，绝不反向改动左侧目录树
-        delegate?.searchMainSplitViewDidSelect(result: result)
-    }
-
-    func searchResultsDidDoubleClick(result: FfiSearchResult) {
-        delegate?.searchMainSplitViewDidDoubleClick(result: result)
-    }
-
-    func searchResultsDidRequestRebuild() {
-        delegate?.searchMainSplitViewDidRequestRebuild()
-    }
-
-    func searchResultsDidRequestFocusSearchField() {
-        delegate?.searchMainSplitViewDidRequestFocusSearchField()
-    }
-
+extension SearchMainSplitViewController: SearchResultsSplitDelegate {
     func searchResultsDidTrashItems(paths: Set<String>) {
         rawResults.removeAll { paths.contains($0.path) }
         baseSnapshot.results.removeAll { paths.contains($0.path) }
@@ -697,14 +644,6 @@ extension SearchMainSplitViewController: SearchResultsViewControllerDelegate {
 
     func searchResultsDidRequestScopeFilter(path: String) {
         filterByDirectory(path: path)
-    }
-
-    func searchResultsDidRequestFocusDirectory(path: String) {
-        delegate?.searchMainSplitViewDidRequestFocusDirectory(path: path)
-    }
-
-    func searchResultsDidConsumeResult() {
-        delegate?.searchMainSplitViewDidConsumeResult()
     }
 
     func searchResultsDidChangeServerSort(_ sort: FfiSearchSort) {

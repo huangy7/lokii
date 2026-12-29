@@ -10,7 +10,7 @@ final class FloatingSearchWindowController: NSWindowController {
     let positionStore = FloatingBarPositionStore.shared
 
     var onRequestSwitchToStandardWindow: ((SearchHandoffState) -> Void)?
-    var onOpenIndexPreferences: ((String?) -> Void)?
+    weak var navigation: AppNavigation?
     /// 悬浮搜索条即将显现前的钩子：用于同步回落激活策略并开启失焦保护；返回 `true` 表示本次从 `.regular` 切至 `.accessory`。
     var onWillShow: ((NSWindow) -> Bool)?
     /// 悬浮搜索条主动收起前的钩子：用于及时撤销窗口保活状态。
@@ -34,7 +34,6 @@ final class FloatingSearchWindowController: NSWindowController {
     var results: [FfiSearchResult] = []
     /// 检索意图、防抖与代际淘汰统一由检索会话持有，本悬浮条只负责渲染
     let session: SearchSession
-    var hasAppliedFilterSyntaxHighlighting = false
     var isIndexingActive: Bool = false
     var indexStatusCancellable: AnyCancellable?
     var expansionState: FloatingSearchBarLayout.ExpansionState = .collapsed
@@ -56,37 +55,28 @@ final class FloatingSearchWindowController: NSWindowController {
     var scrollSnapWorkItem: DispatchWorkItem?
 
     // MARK: - Glass Surface & Views
-    let glassHostView = NSView()
+    var glassHostView: GlassMaterialHostView!
     let contentContainer = NSView()
     let reduceTransparencyBackingView = FloatingBarReduceTransparencyBackingView()
-    var glassEffectViewRef: AnyObject?
-    var fallbackEffectView: NSVisualEffectView?
-    var fallbackSpecularRimView: FloatingBarSpecularRimView?
 
     let inputBarContainer = NSView()
     let searchIconButton = NSButton()
     let indexingSpinner = NSProgressIndicator()
     let scopePillView = FloatingScopePillView()
-    var searchField: NSSearchField!
+    let searchField = NSSearchField()
     var searchFieldLeadingCollapsedConstraint: NSLayoutConstraint!
     var searchFieldLeadingWithPillConstraint: NSLayoutConstraint!
     let selectedPreviewIconButton = NSButton()
     var selectedPreviewPath: String?
     let clearButton = NSButton()
-    let caseSensitivityButton = CaseSensitivityButton()
-    let fuzzyModeButton = FuzzyModeButton()
-    let regexModeButton = RegexModeButton()
-    let matchPathButton = MatchPathButton()
-    let modeDivider = NSBox()
-    let filterButton = FilterTriggerButton()
     let expandWindowButton = NSButton()
-    let filterCoordinator = FilterQuerySyncCoordinator()
-    let recentSearchDropdownController = RecentSearchDropdownController()
+    let inlineFilterBar = FloatingInlineFilterBarView()
+    let inlineFilterBarAdapter: FloatingInlineFilterBarAdapter
+    let searchInput: SearchInputController
     var isFilterBarExpanded = false
     var needsSearchRefreshOnShow = false
 
     let topDivider = FloatingBarHairlineDividerView()
-    let inlineFilterBar = FloatingInlineFilterBarView()
     let bodyContainer = NSView()
     let tableScrollView = NSScrollView()
     let tableView = FloatingResultsTableView()
@@ -98,7 +88,7 @@ final class FloatingSearchWindowController: NSWindowController {
     var bodyTopConstraint: NSLayoutConstraint!
     var bodyBottomConstraint: NSLayoutConstraint!
 
-    let transientToastView = NSView()
+    let transientToastView = FloatingTransientToastView()
     let transientToastLabel = NSTextField(labelWithString: "")
 
     // MARK: - Icon Cache (shared with main results list)
@@ -106,9 +96,20 @@ final class FloatingSearchWindowController: NSWindowController {
 
     var volumeStatusCancellable: AnyCancellable?
 
-    init(engine: SearchEngine, session: SearchSession? = nil) {
+    init(engine: SearchEngine, session: SearchSession? = nil, navigation: AppNavigation? = nil) {
         self.engine = engine
-        self.session = session ?? SearchSession(engine: engine)
+        self.navigation = navigation
+        let resolvedSession = session ?? SearchSession(engine: engine)
+        self.session = resolvedSession
+        let filterAdapter = FloatingInlineFilterBarAdapter(barView: inlineFilterBar)
+        self.inlineFilterBarAdapter = filterAdapter
+        self.searchInput = SearchInputController(
+            session: resolvedSession,
+            searchField: searchField,
+            defaultFontSize: 20,
+            controlsStyle: .floatingBar,
+            filterPresentation: filterAdapter
+        )
 
         let screen = NSScreen.main ?? NSScreen.screens.first
         let initialRect = screen.map {
@@ -118,17 +119,15 @@ final class FloatingSearchWindowController: NSWindowController {
         let panel = FloatingSearchPanel(contentRect: initialRect)
         super.init(window: panel)
 
-        self.session.onHistoryDidChange = { [weak self] in
-            guard let self, self.recentSearchDropdownController.isShown else { return }
-            self.recentSearchDropdownController.update(entries: self.session.history.entries)
-        }
+        inlineFilterBarAdapter.owner = self
+        searchInput.host = self
 
         panel.delegate = self
         panel.previewPanelHandler = self
         panel.onEscape = { [weak self] in self?.handleEscape() }
         panel.onCommandShiftM = { [weak self] in self?.switchToStandardWindow() }
         panel.onOptionF = { [weak self] in
-            self?.toggleFilterBar()
+            self?.searchInput.toggleFilterPresentation()
         }
         panel.onCommandF = { [weak self] in self?.focusSearchField() }
         panel.onCommandReturn = { [weak self] in self?.revealSelectedAndDismiss() }
@@ -209,9 +208,12 @@ final class FloatingSearchWindowController: NSWindowController {
         super.showWindow(nil)
         idleTrimWorkItem?.cancel()
         idleTrimWorkItem = nil
+        if searchInput.syncMatchPathFromStoreIfNeeded() {
+            needsSearchRefreshOnShow = true
+        }
         if needsSearchRefreshOnShow {
             needsSearchRefreshOnShow = false
-            let query = searchField.stringValue
+            let query = searchInput.currentQuery
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 performSearch(query: query)
             }
@@ -257,9 +259,7 @@ final class FloatingSearchWindowController: NSWindowController {
     }
 
     func hideWindow(animated: Bool = false, endReason: SearchSession.ViewingEndReason = .dismissed) {
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.close()
-        }
+        searchInput.closeTransientPopovers()
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
@@ -362,21 +362,14 @@ final class FloatingSearchWindowController: NSWindowController {
         needsSearchRefreshOnShow = false
         session.invalidate()
         scrollSnapWorkItem?.cancel()
-        session.adoptQuery("")
         if clearScope {
             session.clearScope()
         }
-        hasAppliedFilterSyntaxHighlighting = false
         isFilterBarExpanded = false
         results = []
-        searchField.stringValue = ""
+        searchInput.applyProgrammaticQuery("", adoptInSession: true, commitClearedHistory: true)
         clearButton.isHidden = true
         updateSelectedPreviewBadge(for: nil)
-        inlineFilterBar.update(state: FilterState())
-        updateFilterButtonState(forQuery: "")
-        updateCaseSensitivityButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
         updateScopePill()
         tableView.reloadData()
         applyExpansionState(.collapsed, animate: animate)
@@ -385,24 +378,16 @@ final class FloatingSearchWindowController: NSWindowController {
     // MARK: - Handoff Between Modes
 
     func currentHandoffState() -> SearchHandoffState {
-        session.handoffState(query: searchField?.stringValue ?? "")
+        session.handoffState(query: searchField.stringValue)
     }
 
     private func applyQueryAndFilterStateToUI(_ targetQuery: String) {
         needsSearchRefreshOnShow = false
         updateScopePill()
-        searchField.stringValue = targetQuery
-        clearButton.isHidden = targetQuery.isEmpty
-        updateCaseSensitivityButtonState()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        updateFilterButtonState(forQuery: targetQuery)
-        applyQuerySyntaxHighlighting()
+        searchInput.applyProgrammaticQuery(targetQuery, adoptInSession: false)
 
         let trimmed = targetQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filterState = FilterQuerySyncCoordinator.deserialize(query: targetQuery).state
-        inlineFilterBar.update(state: filterState)
+        let filterState = searchInput.currentFilterState
         if trimmed.isEmpty && filterState.isUnconstrained {
             results = []
             updateSelectedPreviewBadge(for: nil)
@@ -420,25 +405,17 @@ final class FloatingSearchWindowController: NSWindowController {
 
     /// 接收外部深链接参数，按会话裁决的渲染意图填充或刷新悬浮搜索条状态。
     func applyExternalSearchRequest(_ request: ExternalSearchRequest) {
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.close()
-        }
+        searchInput.closeTransientPopovers()
 
-        switch session.applyExternalSearch(request, currentQuery: searchField.stringValue) {
+        switch session.applyExternalSearch(request, currentQuery: searchInput.currentQuery) {
         case let .applyQuery(targetQuery):
             applyQueryAndFilterStateToUI(targetQuery)
         case .refreshCurrentQuery:
             needsSearchRefreshOnShow = false
-            updateCaseSensitivityButtonState()
-            updateFuzzyModeButtonState()
-            updateRegexModeButtonState()
-            updateMatchPathButtonState()
-            performSearch(query: searchField.stringValue)
+            searchInput.syncChrome()
+            performSearch(query: searchInput.currentQuery)
         case .activateOnly:
-            updateCaseSensitivityButtonState()
-            updateFuzzyModeButtonState()
-            updateRegexModeButtonState()
-            updateMatchPathButtonState()
+            searchInput.syncChrome()
         }
     }
 
@@ -455,15 +432,18 @@ final class FloatingSearchWindowController: NSWindowController {
     func setupUI() {
         guard let panel = window else { return }
 
-        // 使用纯透明、连续圆角裁剪的宿主视图包裹原生玻璃视图，裁除激活态玻璃着色器溢出的四角微弱通道，同时完整保留外层窗口阴影
-        glassHostView.frame = panel.contentLayoutRect
-        glassHostView.autoresizingMask = [.width, .height]
-        glassHostView.wantsLayer = true
-        glassHostView.layer?.backgroundColor = NSColor.clear.cgColor
-        glassHostView.layer?.cornerCurve = .continuous
-        glassHostView.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
-        glassHostView.layer?.masksToBounds = true
-        panel.contentView = glassHostView
+        // 使用纯透明、连续圆角裁剪的宿主视图包裹双适配器玻璃表面，裁除激活态玻璃着色器溢出的四角微弱通道，同时完整保留外层窗口阴影
+        let hostView = GlassMaterialHostView(
+            frame: panel.contentLayoutRect,
+            configuration: .init(
+                cornerRadius: FloatingSearchBarLayout.collapsedCornerRadius,
+                fallbackMaterial: .hudWindow,
+                addsFallbackSpecularRim: true
+            )
+        )
+        hostView.autoresizingMask = [.width, .height]
+        glassHostView = hostView
+        panel.contentView = hostView
 
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.wantsLayer = true
@@ -475,47 +455,7 @@ final class FloatingSearchWindowController: NSWindowController {
         reduceTransparencyBackingView.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(reduceTransparencyBackingView)
 
-        if #available(macOS 26.0, *) {
-            let glassView = NSGlassEffectView(frame: glassHostView.bounds)
-            glassView.autoresizingMask = [.width, .height]
-            glassView.style = .regular
-            glassView.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
-            glassView.contentView = contentContainer
-            glassHostView.addSubview(glassView)
-            glassEffectViewRef = glassView
-        } else {
-            let visualView = NSVisualEffectView(frame: glassHostView.bounds)
-            visualView.autoresizingMask = [.width, .height]
-            visualView.material = .hudWindow
-            visualView.blendingMode = .behindWindow
-            visualView.state = .active
-            visualView.wantsLayer = true
-            visualView.layer?.backgroundColor = NSColor.clear.cgColor
-            visualView.layer?.cornerCurve = .continuous
-            visualView.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
-            visualView.layer?.masksToBounds = true
-            glassHostView.addSubview(visualView)
-            fallbackEffectView = visualView
-
-            visualView.addSubview(contentContainer)
-
-            let rimView = FloatingBarSpecularRimView()
-            rimView.translatesAutoresizingMaskIntoConstraints = false
-            visualView.addSubview(rimView)
-            fallbackSpecularRimView = rimView
-
-            NSLayoutConstraint.activate([
-                contentContainer.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
-                contentContainer.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
-                contentContainer.topAnchor.constraint(equalTo: visualView.topAnchor),
-                contentContainer.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
-
-                rimView.leadingAnchor.constraint(equalTo: visualView.leadingAnchor),
-                rimView.trailingAnchor.constraint(equalTo: visualView.trailingAnchor),
-                rimView.topAnchor.constraint(equalTo: visualView.topAnchor),
-                rimView.bottomAnchor.constraint(equalTo: visualView.bottomAnchor),
-            ])
-        }
+        hostView.installContentView(contentContainer)
 
         NSLayoutConstraint.activate([
             reduceTransparencyBackingView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
@@ -528,7 +468,7 @@ final class FloatingSearchWindowController: NSWindowController {
         setupDividers()
         setupBodyContainer()
         setupTransientToast()
-        updateControlVisualOpacity()
+        searchInput.syncFilterPresentationOpacity()
     }
 
     func setupInputBar() {
@@ -555,14 +495,12 @@ final class FloatingSearchWindowController: NSWindowController {
             self?.clearScopeFromPill()
         }
 
-        searchField = NSSearchField()
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.isBordered = false
         searchField.isBezeled = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
         searchField.font = .systemFont(ofSize: 20, weight: .regular)
-        searchField.delegate = self
         searchField.sendsSearchStringImmediately = false
         searchField.sendsWholeSearchString = false
         if let cell = searchField.cell as? NSSearchFieldCell {
@@ -578,7 +516,7 @@ final class FloatingSearchWindowController: NSWindowController {
         selectedPreviewIconButton.focusRingType = .none
         selectedPreviewIconButton.imageScaling = .scaleProportionallyUpOrDown
         selectedPreviewIconButton.wantsLayer = true
-        selectedPreviewIconButton.layer?.cornerRadius = 7
+        selectedPreviewIconButton.layer?.cornerRadius = 6
         selectedPreviewIconButton.layer?.masksToBounds = true
         selectedPreviewIconButton.target = self
         selectedPreviewIconButton.action = #selector(selectedPreviewClicked)
@@ -595,33 +533,6 @@ final class FloatingSearchWindowController: NSWindowController {
         clearButton.action = #selector(clearButtonClicked)
         clearButton.isHidden = true
 
-        caseSensitivityButton.translatesAutoresizingMaskIntoConstraints = false
-        caseSensitivityButton.target = self
-        caseSensitivityButton.action = #selector(caseSensitivityButtonClicked)
-
-        fuzzyModeButton.translatesAutoresizingMaskIntoConstraints = false
-        fuzzyModeButton.target = self
-        fuzzyModeButton.action = #selector(fuzzyModeButtonClicked)
-
-        regexModeButton.translatesAutoresizingMaskIntoConstraints = false
-        regexModeButton.target = self
-        regexModeButton.action = #selector(regexModeButtonClicked)
-
-        matchPathButton.translatesAutoresizingMaskIntoConstraints = false
-        matchPathButton.target = self
-        matchPathButton.action = #selector(matchPathButtonClicked)
-
-        modeDivider.translatesAutoresizingMaskIntoConstraints = false
-        modeDivider.boxType = .custom
-        modeDivider.borderWidth = 0
-        modeDivider.fillColor = NSColor.separatorColor.withAlphaComponent(0.45)
-
-        filterButton.translatesAutoresizingMaskIntoConstraints = false
-        filterButton.isBordered = false
-        filterButton.focusRingType = .none
-        filterButton.target = self
-        filterButton.action = #selector(filterButtonClicked)
-
         let expandConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         expandWindowButton.translatesAutoresizingMaskIntoConstraints = false
         expandWindowButton.isBordered = false
@@ -629,17 +540,14 @@ final class FloatingSearchWindowController: NSWindowController {
         expandWindowButton.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: L("floatingBar.expandToStandard"))?
             .withSymbolConfiguration(expandConfig)
         expandWindowButton.contentTintColor = .secondaryLabelColor
+        expandWindowButton.alphaValue = 0.82
         expandWindowButton.target = self
         expandWindowButton.action = #selector(switchToStandardWindow)
 
+        let controlsView = searchInput.controlsView
         let controlsStack = NSStackView(views: [
             clearButton,
-            caseSensitivityButton,
-            fuzzyModeButton,
-            regexModeButton,
-            matchPathButton,
-            modeDivider,
-            filterButton,
+            controlsView,
             expandWindowButton,
             selectedPreviewIconButton,
         ])
@@ -647,6 +555,7 @@ final class FloatingSearchWindowController: NSWindowController {
         controlsStack.orientation = .horizontal
         controlsStack.alignment = .centerY
         controlsStack.spacing = 3
+        controlsStack.setCustomSpacing(8, after: expandWindowButton)
         controlsStack.setHuggingPriority(.required, for: .horizontal)
 
         inputBarContainer.addSubview(searchIconButton)
@@ -693,52 +602,14 @@ final class FloatingSearchWindowController: NSWindowController {
 
             clearButton.widthAnchor.constraint(equalToConstant: 20),
             clearButton.heightAnchor.constraint(equalToConstant: 20),
-            caseSensitivityButton.widthAnchor.constraint(equalToConstant: 24),
-            caseSensitivityButton.heightAnchor.constraint(equalToConstant: 20),
-            fuzzyModeButton.widthAnchor.constraint(equalToConstant: 24),
-            fuzzyModeButton.heightAnchor.constraint(equalToConstant: 20),
-            regexModeButton.widthAnchor.constraint(equalToConstant: 24),
-            regexModeButton.heightAnchor.constraint(equalToConstant: 20),
-            matchPathButton.widthAnchor.constraint(equalToConstant: 24),
-            matchPathButton.heightAnchor.constraint(equalToConstant: 20),
-            modeDivider.widthAnchor.constraint(equalToConstant: 1),
-            modeDivider.heightAnchor.constraint(equalToConstant: 14),
-            filterButton.widthAnchor.constraint(equalToConstant: 36),
-            filterButton.heightAnchor.constraint(equalToConstant: 22),
             expandWindowButton.widthAnchor.constraint(equalToConstant: 24),
             expandWindowButton.heightAnchor.constraint(equalToConstant: 22),
-            selectedPreviewIconButton.widthAnchor.constraint(equalToConstant: 28),
-            selectedPreviewIconButton.heightAnchor.constraint(equalToConstant: 28),
+            selectedPreviewIconButton.widthAnchor.constraint(equalToConstant: 24),
+            selectedPreviewIconButton.heightAnchor.constraint(equalToConstant: 24),
         ])
 
-        inlineFilterBar.onStateChanged = { [weak self] newState in
-            guard let self else { return }
-            self.filterCoordinator.updateQueryFromUI(state: newState, searchField: self.searchField) { [weak self] newQuery in
-                guard let self else { return }
-                self.session.adoptQuery(newQuery)
-                self.clearButton.isHidden = newQuery.isEmpty
-                self.updateFilterButton(state: newState)
-                self.applyQuerySyntaxHighlighting()
-                self.evaluateQueryAndSearch(query: newQuery)
-            }
-        }
-        updateFilterButtonState(forQuery: "")
+        searchInput.syncChrome(for: "")
         updateScopePill()
-
-        recentSearchDropdownController.onSelect = { [weak self] query in
-            self?.selectRecentSearch(query)
-        }
-        recentSearchDropdownController.onRemove = { [weak self] query in
-            self?.removeRecentSearch(query)
-        }
-        recentSearchDropdownController.onClear = { [weak self] in
-            self?.clearRecentSearches()
-        }
-        recentSearchDropdownController.onClose = { [weak self] in
-            guard let self, self.window?.isVisible == true, NSApp.isActive,
-                  self.window?.firstResponder === self.window else { return }
-            self.focusSearchField()
-        }
     }
 
     func setupDividers() {
@@ -830,19 +701,19 @@ final class FloatingSearchWindowController: NSWindowController {
     func setupTransientToast() {
         transientToastView.translatesAutoresizingMaskIntoConstraints = false
         transientToastView.wantsLayer = true
-        transientToastView.layer?.cornerRadius = 11
-        transientToastView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.72).cgColor
         transientToastView.isHidden = true
         transientToastView.alphaValue = 0.0
 
         transientToastLabel.translatesAutoresizingMaskIntoConstraints = false
         transientToastLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        transientToastLabel.textColor = .white
         transientToastLabel.alignment = .center
         transientToastLabel.lineBreakMode = .byTruncatingTail
 
+        transientToastView.label = transientToastLabel
         transientToastView.addSubview(transientToastLabel)
         contentContainer.addSubview(transientToastView)
+        transientToastView.needsDisplay = true
+        transientToastView.updateLayer()
 
         NSLayoutConstraint.activate([
             transientToastLabel.leadingAnchor.constraint(equalTo: transientToastView.leadingAnchor, constant: 12),
@@ -854,15 +725,6 @@ final class FloatingSearchWindowController: NSWindowController {
             transientToastView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor, constant: -10),
             transientToastView.widthAnchor.constraint(lessThanOrEqualTo: contentContainer.widthAnchor, constant: -40),
         ])
-    }
-
-    func updateControlVisualOpacity() {
-        caseSensitivityButton.alphaValue = (caseSensitivityButton.visualState == .inactive) ? 0.72 : 1.0
-        fuzzyModeButton.alphaValue = (fuzzyModeButton.visualState == .inactive) ? 0.72 : 1.0
-        regexModeButton.alphaValue = (regexModeButton.visualState == .inactive) ? 0.72 : 1.0
-        matchPathButton.alphaValue = (matchPathButton.visualState == .inactive || matchPathButton.visualState == .inactiveSlashed) ? 0.72 : 1.0
-        filterButton.alphaValue = (isFilterBarExpanded || filterButton.activeCount > 0) ? 1.0 : 0.72
-        expandWindowButton.alphaValue = 0.72
     }
 
     func setupContextMenu() {
@@ -890,14 +752,9 @@ final class FloatingSearchWindowController: NSWindowController {
 
     func updateGlassCornerRadius(for state: FloatingSearchBarLayout.ExpansionState) {
         let radius = FloatingSearchBarLayout.cornerRadius(for: state, filterBarExpanded: isFilterBarExpanded)
-        glassHostView.layer?.cornerRadius = radius
+        glassHostView?.updateCornerRadius(radius)
         contentContainer.layer?.cornerRadius = radius
         reduceTransparencyBackingView.cornerRadius = radius
-        if #available(macOS 26.0, *), let glassView = glassEffectViewRef as? NSGlassEffectView {
-            glassView.cornerRadius = radius
-        }
-        fallbackEffectView?.layer?.cornerRadius = radius
-        fallbackSpecularRimView?.cornerRadius = radius
     }
 
     func applyExpansionState(_ newState: FloatingSearchBarLayout.ExpansionState, animate: Bool) {
@@ -920,7 +777,7 @@ final class FloatingSearchWindowController: NSWindowController {
         }
 
         updateGlassCornerRadius(for: newState)
-        updateControlVisualOpacity()
+        searchInput.syncFilterPresentationOpacity()
 
         switch newState {
         case .collapsed:
@@ -1039,8 +896,6 @@ final class FloatingSearchWindowController: NSWindowController {
             .sink { [weak self] effect in self?.render(effect) }
         nc.addObserver(self, selector: #selector(onConfigReloaded), name: SearchEngine.configReloadedNotification, object: nil)
         nc.addObserver(self, selector: #selector(resetSavedPosition), name: .lokiiResetWindowSize, object: nil)
-        nc.addObserver(self, selector: #selector(onMatchPathDidChange(_:)), name: SearchSession.matchPathDidChangeNotification, object: nil)
-        updateMatchPathButtonState()
         nc.addObserver(self, selector: #selector(onWillStartLiveScroll(_:)), name: NSScrollView.willStartLiveScrollNotification, object: tableScrollView)
         nc.addObserver(self, selector: #selector(onDidEndLiveScroll(_:)), name: NSScrollView.didEndLiveScrollNotification, object: tableScrollView)
         nc.addObserver(self, selector: #selector(onScrollClipBoundsChanged(_:)), name: NSView.boundsDidChangeNotification, object: tableScrollView.contentView)
@@ -1084,15 +939,9 @@ final class FloatingSearchWindowController: NSWindowController {
         searchIconButton.toolTip = L("search.history.title")
         clearButton.toolTip = L("floatingBar.clear")
         expandWindowButton.toolTip = L("floatingBar.expandToStandard")
-        caseSensitivityButton.updateTooltipAndAccessibility()
-        fuzzyModeButton.updateTooltipAndAccessibility()
-        regexModeButton.updateTooltipAndAccessibility()
-        matchPathButton.updateTooltipAndAccessibility()
-        updateFilterButtonState(forQuery: searchField.stringValue)
+        expandWindowButton.alphaValue = 0.82
         updateScopePill()
-        inlineFilterBar.refreshLocalization()
-        recentSearchDropdownController.reloadLocalization()
-        updateControlVisualOpacity()
+        searchInput.reloadLocalization()
         tableView.rowContextMenu?.refreshLocalizedTitles()
         tableView.reloadData()
     }
@@ -1122,12 +971,6 @@ final class FloatingSearchWindowController: NSWindowController {
         case .totalChanged:
             break
         }
-    }
-
-    @objc func onVolumeStatusesChanged() {
-        handleVolumeStatusUpdate(
-            SearchEngine.VolumeStatusUpdate(statuses: engine.volumeStatuses, lifecycleChanged: true)
-        )
     }
 
     func handleVolumeStatusUpdate(_ update: SearchEngine.VolumeStatusUpdate) {

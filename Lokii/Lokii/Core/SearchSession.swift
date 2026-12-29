@@ -1,5 +1,19 @@
 import Foundation
 
+/// 与 UI 框架无关的搜索模式指示器视觉状态，由 `SearchSession` 推导并交由胶囊控件渲染。
+enum ModeIndicatorState: Equatable, Sendable {
+    case inactive          // 幽灵浅灰
+    case autoActive        // 柔和强调色微光，120ms 弹性微动效
+    case locked            // 强调色实心胶囊，纯白高对比度文字
+    case inactiveSlashed   // 幽灵浅灰带斜杠
+}
+
+/// 结构化作用域的唯一读写权威接缝，由 `SearchSession` 持有并注入分栏协调器，避免多处维护影子作用域副本。
+protocol SearchScopeAuthority: AnyObject {
+    var scope: SearchScope { get }
+    @discardableResult func setDirectoryScope(_ path: String?) -> Bool
+}
+
 /// 检索会话：一个检索视窗（标准视窗或悬浮搜索条）背后与 AppKit 无关的检索意图与调度状态。
 ///
 /// 两种呈现模式共享同一套规则：模式与大小写策略、16ms 输入防抖、代际令牌淘汰陈旧后台结果、
@@ -56,8 +70,6 @@ final class SearchSession {
     static let debounceInterval: TimeInterval = 0.016
     /// 完整路径匹配模式持久化键名（跨重启记忆，默认关闭）
     static let matchPathDefaultsKey = "LokiiMatchPathEnabled"
-    /// 完整路径匹配开关变更广播，用于在标准窗口、悬浮搜索条与菜单栏之间即时同步状态
-    static let matchPathDidChangeNotification = Notification.Name("LokiiMatchPathDidChange")
 
     /// 外部深链接应用后的渲染意图，由视窗适配器消费。
     enum ExternalSearchEffect: Equatable {
@@ -114,7 +126,6 @@ final class SearchSession {
     private let search: (Request) -> FfiSearchResponse
     private let scheduler: Scheduler
     private let defaults: UserDefaults
-    private let notificationCenter: NotificationCenter
     private let isIndexReady: () -> Bool
     private let now: () -> TimeInterval
     private let generationLock = NSLock()
@@ -126,7 +137,6 @@ final class SearchSession {
         history: RecentSearchHistory = RecentSearchHistory(),
         scheduler: Scheduler = .live,
         defaults: UserDefaults = .standard,
-        notificationCenter: NotificationCenter = .default,
         defaultSort: FfiSearchSort = .relevance,
         isIndexReady: @escaping () -> Bool = { true },
         baseLimitProvider: @escaping () -> UInt64 = { 500 },
@@ -136,7 +146,6 @@ final class SearchSession {
         self.history = history
         self.scheduler = scheduler
         self.defaults = defaults
-        self.notificationCenter = notificationCenter
         self.isIndexReady = isIndexReady
         self.baseLimitProvider = baseLimitProvider
         self.now = now
@@ -267,14 +276,13 @@ final class SearchSession {
         setMatchPath(true)
     }
 
-    /// 显式设置「匹配完整路径」状态，变化时写入 UserDefaults 并广播同步通知
+    /// 显式设置「匹配完整路径」状态，变化时写入 UserDefaults 供视窗显现与移交时按需同步
     func setMatchPath(_ enabled: Bool) {
         let changed = (matchPath != enabled)
         matchPath = enabled
         defaults.set(enabled, forKey: Self.matchPathDefaultsKey)
         if changed {
             resetPagination()
-            notificationCenter.post(name: Self.matchPathDidChangeNotification, object: self)
         }
     }
 
@@ -778,7 +786,7 @@ final class SearchSession {
         query: String,
         responseCaseSensitive: Bool? = nil,
         preview: FfiQueryPreview? = nil
-    ) -> InlinePillButton.VisualState {
+    ) -> ModeIndicatorState {
         switch caseSensitivity {
         case .sensitive:
             return .locked
@@ -792,7 +800,7 @@ final class SearchSession {
         }
     }
 
-    var fuzzyIndicator: InlinePillButton.VisualState {
+    var fuzzyIndicator: ModeIndicatorState {
         mode == .fuzzy ? .locked : .inactive
     }
 
@@ -801,7 +809,7 @@ final class SearchSession {
         query: String,
         effectiveMode: FfiSearchMode? = nil,
         preview: FfiQueryPreview? = nil
-    ) -> InlinePillButton.VisualState {
+    ) -> ModeIndicatorState {
         if mode == .regex { return .locked }
         let effective = effectiveMode.map { $0 == .regex }
             ?? preview?.hasRegexSugar
@@ -816,7 +824,7 @@ final class SearchSession {
     func matchPathIndicator(
         query: String,
         preview: FfiQueryPreview? = nil
-    ) -> InlinePillButton.VisualState {
+    ) -> ModeIndicatorState {
         if mode == .fuzzy {
             return matchPath ? .inactiveSlashed : .inactive
         }
@@ -900,3 +908,5 @@ struct RecentSearchHistory {
         return "\(query.prefix(headCount))…\(query.suffix(tailCount))"
     }
 }
+
+extension SearchSession: SearchScopeAuthority {}

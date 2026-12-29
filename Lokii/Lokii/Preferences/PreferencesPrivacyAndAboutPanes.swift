@@ -4,6 +4,7 @@ import AppKit
 // MARK: - Privacy Preferences Pane
 struct PreferencesPrivacyPane: View {
     @ObservedObject var viewModel: PreferencesViewModel
+    var onShowFDAGuide: () -> Void = { FDAGuideWindowController.show() }
 
     var body: some View {
         Form {
@@ -32,7 +33,7 @@ struct PreferencesPrivacyPane: View {
                     if !viewModel.hasFullDiskAccess {
                         HStack(spacing: 10) {
                             Button(L("prefs.privacy.viewGuide")) {
-                                FDAGuideWindowController.show()
+                                onShowFDAGuide()
                             }
                             .buttonStyle(.bordered)
 

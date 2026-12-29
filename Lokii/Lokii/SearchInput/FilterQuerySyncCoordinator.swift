@@ -351,12 +351,7 @@ public final class FilterQuerySyncCoordinator {
 
         guard !spans.isEmpty else { return result }
 
-        let pillBackground = NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return isDark
-                ? NSColor.controlAccentColor.withAlphaComponent(0.24)
-                : NSColor.controlAccentColor.withAlphaComponent(0.14)
-        }
+        let pillBackground = AppearanceTokens.querySyntaxPillBackground
 
         for span in spans {
             let keyStart = Int(span.keyStartUtf16)
@@ -384,12 +379,14 @@ public final class FilterQuerySyncCoordinator {
 
     // MARK: - 状态与输入框双向联动
 
-    /// UI 侧变动驱动搜索框文本更新与即时检索触发
-    /// 具备重入锁拦截与输入法组字守卫，并在过滤条件激活时自动追加尾随空格且将光标推进至末尾
-    public func updateQueryFromUI(
+    /// UI 侧变动驱动搜索框文本更新与即时检索触发（复用已知关键字与可注入分析器，避免单次编辑多次往返核心）。
+    func updateQueryFromUI(
         state: FilterState,
         searchField: NSSearchField,
-        performSearch: (String) -> Void
+        precomputedKeyword: String?,
+        mode: FfiSearchMode,
+        queryAnalyzer: (String, FfiSearchMode) -> FfiQueryAnalysis,
+        performSearch: (String, FfiQueryAnalysis) -> Void
     ) {
         guard !isSynchronizing else { return }
         isSynchronizing = true
@@ -404,13 +401,20 @@ public final class FilterQuerySyncCoordinator {
         }
         pendingState = nil
 
-        let currentQuery = searchField.stringValue
-        let (keyword, _) = Self.deserialize(query: currentQuery)
+        let currentQuery = fieldEditor?.string ?? searchField.stringValue
+        let keyword: String
+        if let precomputedKeyword {
+            keyword = precomputedKeyword
+        } else {
+            let trimmed = currentQuery.trimmingCharacters(in: .whitespaces)
+            keyword = trimmed.isEmpty ? "" : queryAnalyzer(trimmed, mode).keyword
+        }
         let serialized = Self.serialize(keyword: keyword, state: state)
         let newQuery = (!serialized.isEmpty && !state.isUnconstrained) ? "\(serialized) " : serialized
+        let newAnalysis = queryAnalyzer(newQuery, mode)
 
         let baseFont = searchField.font ?? .systemFont(ofSize: 14)
-        let formatted = Self.formatQuerySyntax(newQuery, baseFont: baseFont)
+        let formatted = Self.formatQuerySyntax(newQuery, spans: newAnalysis.highlightSpans, baseFont: baseFont)
         searchField.attributedStringValue = formatted
 
         // 若当前处于编辑状态，同步更新字段编辑器中的文字属性并将光标推进至文本末尾（便于直接继续键入检索词）
@@ -430,7 +434,50 @@ public final class FilterQuerySyncCoordinator {
             ]
         }
 
-        performSearch(newQuery)
+        performSearch(newQuery, newAnalysis)
+    }
+
+    /// UI 侧变动驱动搜索框文本更新与即时检索触发
+    /// 具备重入锁拦截与输入法组字守卫，并在过滤条件激活时自动追加尾随空格且将光标推进至末尾
+    public func updateQueryFromUI(
+        state: FilterState,
+        searchField: NSSearchField,
+        performSearch: (String) -> Void
+    ) {
+        updateQueryFromUI(
+            state: state,
+            searchField: searchField,
+            precomputedKeyword: nil,
+            mode: .auto,
+            queryAnalyzer: { analyzeQuery(query: $0, mode: $1) },
+            performSearch: { query, _ in performSearch(query) }
+        )
+    }
+
+    /// 检查并应用之前因输入法组字而暂存的未提交过滤状态（单次分析重载）。
+    @discardableResult
+    func flushPendingStateIfNeeded(
+        searchField: NSSearchField,
+        precomputedKeyword: String?,
+        mode: FfiSearchMode,
+        queryAnalyzer: (String, FfiSearchMode) -> FfiQueryAnalysis,
+        performSearch: (String, FfiQueryAnalysis) -> Void
+    ) -> Bool {
+        guard let state = pendingState else { return false }
+        let fieldEditor = searchField.currentEditor() as? NSTextView
+        if fieldEditor?.hasMarkedText() == true {
+            return false
+        }
+        pendingState = nil
+        updateQueryFromUI(
+            state: state,
+            searchField: searchField,
+            precomputedKeyword: precomputedKeyword,
+            mode: mode,
+            queryAnalyzer: queryAnalyzer,
+            performSearch: performSearch
+        )
+        return true
     }
 
     /// 检查并应用之前因输入法组字而暂存的未提交过滤状态
@@ -439,14 +486,24 @@ public final class FilterQuerySyncCoordinator {
         searchField: NSSearchField,
         performSearch: (String) -> Void
     ) -> Bool {
-        guard let state = pendingState else { return false }
-        let fieldEditor = searchField.currentEditor() as? NSTextView
-        if fieldEditor?.hasMarkedText() == true {
-            return false
-        }
-        pendingState = nil
-        updateQueryFromUI(state: state, searchField: searchField, performSearch: performSearch)
-        return true
+        flushPendingStateIfNeeded(
+            searchField: searchField,
+            precomputedKeyword: nil,
+            mode: .auto,
+            queryAnalyzer: { analyzeQuery(query: $0, mode: $1) },
+            performSearch: { query, _ in performSearch(query) }
+        )
+    }
+
+    /// 搜索框键盘键入变动时，在重入锁保护下将已解析好的 `FilterState` 回填至过滤 UI。
+    func syncUIFromPrecomputedState(
+        _ state: FilterState,
+        updateState: (FilterState) -> Void
+    ) {
+        guard !isSynchronizing else { return }
+        isSynchronizing = true
+        defer { isSynchronizing = false }
+        updateState(state)
     }
 
     /// 搜索框键盘键入变动逆向驱动浮层 UI 状态回填

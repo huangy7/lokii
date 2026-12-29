@@ -5,173 +5,6 @@ extension KeyboardShortcuts.Name {
     static let toggleWindow = Self("toggleWindow", default: .init(.space, modifiers: [.command, .shift]))
 }
 
-@_silgen_name("flock")
-private func darwinFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
-/// Enforces a single live Lokii instance via a non-blocking exclusive `flock` lockfile
-/// before `LokiiCore`, watchers, or the query server initialize.
-final class SingleInstanceGuard {
-    enum AcquireResult {
-        case acquired(SingleInstanceGuard)
-        case alreadyHeld(holderPid: pid_t)
-        case ioError(Int32)
-    }
-
-    private static var activeGuard: SingleInstanceGuard?
-
-    private let fd: Int32
-
-    private init(fd: Int32) {
-        self.fd = fd
-    }
-
-    deinit {
-        if fd >= 0 {
-            Darwin.close(fd)
-        }
-    }
-
-    var fileDescriptor: Int32 { fd }
-
-    /// Resolves the single-instance lock path, honoring `LOKII_CONFIG_DIR` so isolated
-    /// test/smoke launches never collide with a running desktop instance.
-    static func lockPath(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        homeDirectory: String = NSHomeDirectory()
-    ) -> String {
-        if let raw = environment["LOKII_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
-            return (raw as NSString).appendingPathComponent("lokii.lock")
-        }
-        return (homeDirectory as NSString).appendingPathComponent(".config/lokii/lokii.lock")
-    }
-
-    static var defaultLockPath: String {
-        lockPath()
-    }
-
-    static func tryAcquire(at lockPath: String) -> AcquireResult {
-        let parentDir = (lockPath as NSString).deletingLastPathComponent
-        if !parentDir.isEmpty {
-            try? FileManager.default.createDirectory(
-                atPath: parentDir,
-                withIntermediateDirectories: true,
-                attributes: nil
-            )
-        }
-
-        // Open with O_CLOEXEC so child processes never inherit the lock fd and keep
-        // subsequent Lokii launches blocked after the parent exits.
-        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else {
-            return .ioError(Darwin.errno)
-        }
-
-        var lockRc: Int32 = -1
-        repeat {
-            lockRc = darwinFlock(fd, LOCK_EX | LOCK_NB)
-        } while lockRc != 0 && Darwin.errno == EINTR
-
-        if lockRc == 0 {
-            Darwin.ftruncate(fd, 0)
-            Darwin.lseek(fd, 0, SEEK_SET)
-            let pidLine = "\(Darwin.getpid())\n"
-            _ = pidLine.withCString { ptr in
-                Darwin.write(fd, ptr, strlen(ptr))
-            }
-            return .acquired(SingleInstanceGuard(fd: fd))
-        }
-
-        let lockErr = Darwin.errno
-        if lockErr == EWOULDBLOCK || lockErr == EAGAIN {
-            var buffer = [CChar](repeating: 0, count: 32)
-            let bytesRead = Darwin.pread(fd, &buffer, buffer.count - 1, 0)
-            var holderPid: pid_t = 0
-            if bytesRead > 0 {
-                let text = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let parsed = pid_t(text), parsed > 0 {
-                    holderPid = parsed
-                }
-            }
-            Darwin.close(fd)
-            return .alreadyHeld(holderPid: holderPid)
-        }
-
-        Darwin.close(fd)
-        return .ioError(lockErr)
-    }
-
-    static func acquireOrActivateExistingAndExit() {
-        switch tryAcquire(at: defaultLockPath) {
-        case .acquired(let guardHandle):
-            activeGuard = guardHandle
-        case .alreadyHeld(let holderPid):
-            activateExistingInstance(holderPid: holderPid)
-            Darwin.exit(0)
-        case .ioError(let code):
-            NSLog("[Lokii] Single-instance lock open failed (errno=%d); continuing startup", code)
-        }
-    }
-
-    /// Verifies that a PID read from the lockfile actually belongs to a Lokii instance
-    /// so a recycled PID read in a narrow race window never activates an unrelated app.
-    static func matchesExistingInstance(
-        candidateBundleId: String?,
-        candidateName: String?,
-        currentBundleId: String?,
-        fallbackBundleId: String = "com.lokii.app"
-    ) -> Bool {
-        let expectedBundleId = currentBundleId ?? fallbackBundleId
-        if let candidateBundleId {
-            return candidateBundleId == expectedBundleId
-        }
-        return currentBundleId == nil && candidateName == "Lokii"
-    }
-
-    private static func activateExistingInstance(holderPid: pid_t) {
-        let selfPid = Darwin.getpid()
-        let currentBundleId = Bundle.main.bundleIdentifier
-        let bundleId = currentBundleId ?? "com.lokii.app"
-        let candidateByPid: NSRunningApplication? = {
-            guard holderPid > 0, holderPid != selfPid else { return nil }
-            guard let app = NSRunningApplication(processIdentifier: holderPid),
-                  !app.isTerminated,
-                  matchesExistingInstance(
-                      candidateBundleId: app.bundleIdentifier,
-                      candidateName: app.localizedName,
-                      currentBundleId: currentBundleId
-                  ) else {
-                return nil
-            }
-            return app
-        }()
-        let existingApp = candidateByPid
-            ?? NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-                .first(where: { $0.processIdentifier != selfPid && !$0.isTerminated })
-
-        guard let existingApp else { return }
-        existingApp.unhide()
-        if #available(macOS 14.0, *) {
-            existingApp.activate(options: [.activateAllWindows])
-        } else {
-            existingApp.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-        }
-
-        // Reopen through LaunchServices so an accessory-mode instance whose window is
-        // hidden by hideOnBlur receives applicationShouldHandleReopen and shows itself.
-        if let bundleURL = existingApp.bundleURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            config.createsNewApplicationInstance = false
-            let delivered = DispatchSemaphore(value: 0)
-            NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
-                delivered.signal()
-            }
-            _ = delivered.wait(timeout: .now() + 0.5)
-        }
-    }
-}
-
 /// 管理顶部菜单栏图标的按需创建与移除，确保配置切换即时生效且多次同步保持幂等。
 final class StatusItemVisibilityController<Item: AnyObject> {
     private(set) var currentItem: Item?
@@ -231,10 +64,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dockCoordinator = coordinator
         coordinator.syncPolicyNow()
 
-        FDAGuideWindowController.onWillShow = { [weak self] in
-            self?.dockCoordinator?.prepareForWindowPresentation()
-        }
-
         // 注册应用支持向系统“服务（Services）”导出的数据类型
         NSApp.registerServicesMenuSendTypes(Array(ServicesPasteboard.allTypes), returnTypes: [])
 
@@ -273,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                name: WindowPresentationModeStore.didChangeNotification, object: nil)
         registerGlobalShortcut()
 
-        let mainWindow = SearchWindow(engine: engine)
+        let mainWindow = SearchWindow(engine: engine, navigation: self)
         mainWindow.rebuildMenuController = rebuildController
         self.mainWindow = mainWindow
         mainWindow.onWillShow = { [weak self] in
@@ -285,13 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindow.onRequestSwitchToFloatingBar = { [weak self] state in
             self?.presentation?.switchMode(to: .floatingBar, handoff: state)
         }
-        mainWindow.onFindLargeFilesInDirectory = { [weak self] dirPath in
-            MainActor.assumeIsolated {
-                self?.openToolkit(section: .largeFiles, scopePath: dirPath)
-            }
-        }
 
-        let floatingSearchWindow = FloatingSearchWindowController(engine: engine)
+        let floatingSearchWindow = FloatingSearchWindowController(engine: engine, navigation: self)
         self.floatingSearchWindow = floatingSearchWindow
         floatingSearchWindow.onWillShow = { [weak self] panel in
             self?.dockCoordinator?.prepareForFloatingPresentation(for: panel) ?? false
@@ -301,9 +125,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         floatingSearchWindow.onRequestSwitchToStandardWindow = { [weak self] state in
             self?.presentation?.switchMode(to: .standardWindow, handoff: state)
-        }
-        floatingSearchWindow.onOpenIndexPreferences = { [weak self] pathHint in
-            self?.openIndexPreferences(diagnosticPath: pathHint)
         }
 
         let presentation = PresentationController(
@@ -482,6 +303,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if mainWindow?.isOverlayVisible == true {
             return
         }
+        showFDAGuide()
+    }
+
+    func showFDAGuide() {
+        dockCoordinator?.prepareForWindowPresentation()
         FDAGuideWindowController.show()
     }
 
@@ -499,7 +325,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onLanguageChanged() {
         NSApp.mainMenu?.refreshLocalizedTitles()
         statusItem?.menu?.refreshLocalizedTitles()
-        rebuildMenuController?.refreshAll()
     }
 
     private func setupMainMenu() {
@@ -619,7 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openPreferences() {
-        showPreferences()
+        openPreferences(tab: nil, diagnosticPath: nil)
     }
 
     @MainActor
@@ -631,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func openToolkit(section: ToolkitSection = .largeFiles, scopePath: String? = nil) {
         dockCoordinator?.prepareForWindowPresentation()
         if toolkitController == nil {
-            let controller = ToolkitWindowController(engine: engine)
+            let controller = ToolkitWindowController(engine: engine, navigation: self)
             controller.onClosed = { [weak self, weak controller] in
                 guard let self, self.toolkitController === controller else { return }
                 self.toolkitController = nil
@@ -648,15 +473,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         floatingSearchWindow?.resetSavedPosition()
     }
 
-    /// 从搜索结果空态直达索引页，可选带入需排查的路径
-    func openIndexPreferences(diagnosticPath: String? = nil) {
-        showPreferences(tab: "index", diagnosticPath: diagnosticPath)
-    }
-
-    private func showPreferences(tab: String? = nil, diagnosticPath: String? = nil) {
+    func openPreferences(tab: PreferencesTab? = nil, diagnosticPath: String? = nil) {
         dockCoordinator?.prepareForWindowPresentation()
         if preferencesController == nil {
-            let controller = PreferencesWindowController(engine: engine)
+            let controller = PreferencesWindowController(engine: engine, navigation: self)
             controller.onClosed = { [weak self, weak controller] in
                 guard let self, self.preferencesController === controller else { return }
                 self.preferencesController = nil
@@ -664,14 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             preferencesController = controller
         }
-        if let tab {
-            preferencesController?.selectTab(tab)
-        }
-        preferencesController?.showWindow(nil)
-        if let diagnosticPath, !diagnosticPath.isEmpty {
-            preferencesController?.prefillDiagnosticPath(diagnosticPath)
-        }
-        preferencesController?.window?.makeKeyAndOrderFront(nil)
+        preferencesController?.open(tab: tab, diagnosticPath: diagnosticPath)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -687,6 +500,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 }
+
+extension AppDelegate: AppNavigation {}
 
 extension AppDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

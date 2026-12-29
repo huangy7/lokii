@@ -56,71 +56,11 @@ extension FloatingSearchWindowController {
 
     // MARK: - Search Execution
 
-    @objc func searchChanged() {
-        searchChanged(precomputedFilterState: nil)
-    }
-
-    func searchChanged(precomputedFilterState: FilterState?) {
-        let fieldEditor = searchField.currentEditor() as? NSTextView
-        if fieldEditor?.hasMarkedText() != true,
-           filterCoordinator.flushPendingStateIfNeeded(searchField: searchField, performSearch: { [weak self] newQuery in
-               guard let self else { return }
-               self.session.adoptQuery(newQuery)
-               self.clearButton.isHidden = newQuery.isEmpty
-               let state = self.syncInputChrome(for: newQuery)
-               if self.isFilterBarExpanded {
-                   self.inlineFilterBar.update(state: state)
-               }
-               self.evaluateQueryAndSearch(query: newQuery)
-           }) {
-            return
-        }
-        let query = searchField.stringValue
-        clearButton.isHidden = query.isEmpty
-        if fieldEditor?.hasMarkedText() != true && filterCoordinator.pendingState == nil {
-            if let precomputedFilterState {
-                inlineFilterBar.update(state: precomputedFilterState)
-                updateFilterButton(state: precomputedFilterState)
-            } else {
-                filterCoordinator.updateUIFromQuery(query: query) { [weak self] state in
-                    self?.inlineFilterBar.update(state: state)
-                    self?.updateFilterButton(state: state)
-                }
-            }
-        } else if let precomputedFilterState {
-            updateFilterButton(state: precomputedFilterState)
-        } else {
-            updateFilterButtonState(forQuery: query)
-        }
-        guard session.noteQuery(query) else { return }
-        evaluateQueryAndSearch(query: query)
-    }
-
-    @discardableResult
-    func syncInputChrome(for query: String) -> FilterState {
-        let state = SearchBarChromeHelper.analyzeAndSyncInputChrome(
-            query: query,
-            searchField: searchField,
-            defaultFontSize: 20,
-            hasAppliedHighlighting: &hasAppliedFilterSyntaxHighlighting,
-            session: session,
-            caseButton: caseSensitivityButton,
-            fuzzyButton: fuzzyModeButton,
-            regexButton: regexModeButton,
-            matchPathButton: matchPathButton,
-            filterButton: filterButton
-        ).filterState
-        updateControlVisualOpacity()
-        return state
-    }
-
     func evaluateQueryAndSearch(query: String) {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             session.invalidate()
             results = []
-            updateCaseSensitivityButtonState()
-            updateRegexModeButtonState()
-            updateMatchPathButtonState()
+            searchInput.syncChrome(for: query)
             tableView.reloadData()
             applyExpansionState(.collapsed, animate: true)
             return
@@ -135,9 +75,7 @@ extension FloatingSearchWindowController {
             guard let self else { return }
             let preferredSelectionPath = self.session.consumePendingSelectionPath()
             self.results = response.results
-            self.updateCaseSensitivityButtonState(responseCaseSensitive: response.isCaseSensitive)
-            self.updateRegexModeButtonState(effectiveMode: response.effectiveMode)
-            self.updateMatchPathButtonState()
+            self.searchInput.applySearchResponse(response)
             self.tableView.reloadData()
 
             if response.results.isEmpty {
@@ -251,7 +189,7 @@ extension FloatingSearchWindowController {
                     guard let self else { return }
                     let pathHint = SearchSession.diagnosticPathCandidate(from: self.searchField.stringValue)
                     self.hideWindow(animated: false)
-                    self.onOpenIndexPreferences?(pathHint)
+                    self.navigation?.openIndexPreferences(diagnosticPath: pathHint)
                 }
             ))
             return
@@ -262,9 +200,10 @@ extension FloatingSearchWindowController {
             return
         }
 
-        let rawQuery = searchField.stringValue
+        let rawQuery = searchInput.currentQuery
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentFilterState = FilterQuerySyncCoordinator.deserialize(query: rawQuery).state
+        let snapshot = searchInput.snapshot(for: rawQuery, mode: session.mode)
+        let currentFilterState = snapshot.filterState
 
         if !session.scope.isUnconstrained {
             let scopeName = session.scope.noMatchScopeName(
@@ -274,7 +213,7 @@ extension FloatingSearchWindowController {
             let subtitle: String
             if trimmed.isEmpty {
                 subtitle = L("floatingBar.noMatches.genericHint")
-            } else if analyzeQuery(query: trimmed, mode: session.mode).hasInlineScope {
+            } else if snapshot.hasInlineScope {
                 subtitle = String(format: L("search.empty.subtitleWithScopeAndInlineIn"), trimmed, scopeName)
             } else {
                 subtitle = String(format: L("search.empty.subtitleWithScope"), trimmed, scopeName)
@@ -319,7 +258,7 @@ extension FloatingSearchWindowController {
                 subtitle: L("floatingBar.noMatches.genericHint"),
                 actionTitle: L("floatingBar.enableMatchPath"),
                 onAction: { [weak self] in
-                    self?.enableMatchPathFromEmptyState()
+                    self?.searchInput.enableMatchPathForSearch()
                     self?.focusSearchField()
                 }
             ))
@@ -333,7 +272,7 @@ extension FloatingSearchWindowController {
                 subtitle: L("floatingBar.noMatches.pathHint"),
                 actionTitle: L("floatingBar.enableFuzzy"),
                 onAction: { [weak self] in
-                    self?.toggleMode(.fuzzy)
+                    self?.searchInput.toggleMode(.fuzzy)
                     self?.focusSearchField()
                 }
             ))
@@ -347,12 +286,12 @@ extension FloatingSearchWindowController {
                 subtitle: L("floatingBar.noMatches.multiWordHint"),
                 actionTitle: L("floatingBar.enableMatchPath"),
                 onAction: { [weak self] in
-                    self?.enableMatchPathFromEmptyState()
+                    self?.searchInput.enableMatchPathForSearch()
                     self?.focusSearchField()
                 },
                 secondaryActionTitle: L("floatingBar.enableFuzzy"),
                 onSecondaryAction: { [weak self] in
-                    self?.toggleMode(.fuzzy)
+                    self?.searchInput.toggleMode(.fuzzy)
                     self?.focusSearchField()
                 }
             ))
@@ -365,12 +304,12 @@ extension FloatingSearchWindowController {
             subtitle: L("floatingBar.noMatches.fuzzyHint"),
             actionTitle: L("floatingBar.enableFuzzy"),
             onAction: { [weak self] in
-                self?.toggleMode(.fuzzy)
+                self?.searchInput.toggleMode(.fuzzy)
                 self?.focusSearchField()
             },
             secondaryActionTitle: L("floatingBar.enableMatchPath"),
             onSecondaryAction: { [weak self] in
-                self?.enableMatchPathFromEmptyState()
+                self?.searchInput.enableMatchPathForSearch()
                 self?.focusSearchField()
             }
         ))
@@ -436,7 +375,7 @@ extension FloatingSearchWindowController {
     }
 
     func volumeKind(for result: FfiSearchResult) -> String? {
-        SettingsPathStatusResolver.matchVolumeStatus(forPath: result.path, in: engine.volumeStatuses)?.kind
+        VolumePath.matchVolumeStatus(forPath: result.path, in: engine.volumeStatuses)?.kind
     }
 
     func openSelectedAndDismiss() {
@@ -540,212 +479,44 @@ extension FloatingSearchWindowController {
         dismissAfterAction()
     }
 
-    // MARK: - Mode Toggles & Filter Popover
-
-    @objc func caseSensitivityButtonClicked() {
-        session.cycleCaseSensitivity()
-        updateCaseSensitivityButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
-
-    func updateCaseSensitivityButtonState(responseCaseSensitive: Bool? = nil) {
-        caseSensitivityButton.visualState = session.caseIndicator(
-            query: searchField?.stringValue ?? "",
-            responseCaseSensitive: responseCaseSensitive
-        )
-        updateControlVisualOpacity()
-    }
-
-    @objc func fuzzyModeButtonClicked() { toggleMode(.fuzzy) }
-    @objc func regexModeButtonClicked() { toggleMode(.regex) }
-
-    func toggleMode(_ mode: FfiSearchMode) {
-        session.toggleMode(mode)
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
-
-    func updateFuzzyModeButtonState() {
-        fuzzyModeButton.visualState = session.fuzzyIndicator
-        updateControlVisualOpacity()
-    }
-
-    func updateRegexModeButtonState(effectiveMode: FfiSearchMode? = nil) {
-        regexModeButton.visualState = session.regexIndicator(
-            query: searchField?.stringValue ?? "",
-            effectiveMode: effectiveMode
-        )
-        updateControlVisualOpacity()
-    }
-
-    @objc func matchPathButtonClicked() { toggleMatchPath() }
-
-    @objc func toggleMatchPath() {
-        session.toggleMatchPath()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
-
-    func enableMatchPathFromEmptyState() {
-        session.enableMatchPathForSearch()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            performSearch(query: query)
-        }
-    }
+    // MARK: - Search Input Forwarding & Escape / Focus
 
     var isMatchPathEffectivelyActive: Bool {
-        session.matchPath && session.mode != .fuzzy
+        searchInput.isMatchPathEffectivelyActive
     }
-
-    func toggleMatchPathFromExternalMenu() {
-        session.toggleMatchPath()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        let query = searchField.stringValue
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        if window?.isVisible == true {
-            needsSearchRefreshOnShow = false
-            performSearch(query: query)
-        } else {
-            needsSearchRefreshOnShow = true
-        }
-    }
-
-    @objc func onMatchPathDidChange(_ notification: Notification) {
-        guard notification.object as AnyObject !== session else { return }
-        let prevMode = session.mode
-        let changed = session.syncMatchPathFromStore()
-        updateFuzzyModeButtonState()
-        updateRegexModeButtonState()
-        updateMatchPathButtonState()
-        guard (changed || prevMode != session.mode),
-              (session.mode != .fuzzy || prevMode == .fuzzy) else {
-            return
-        }
-        let query = searchField.stringValue
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        if window?.isVisible == true {
-            needsSearchRefreshOnShow = false
-            performSearch(query: query)
-        } else {
-            needsSearchRefreshOnShow = true
-        }
-    }
-
-    func updateMatchPathButtonState() {
-        matchPathButton.visualState = session.matchPathIndicator(
-            query: searchField?.stringValue ?? ""
-        )
-        updateControlVisualOpacity()
-    }
-
-    @objc func filterButtonClicked() {
-        toggleFilterBar()
-    }
-
-    func toggleFilterBar() {
-        isFilterBarExpanded.toggle()
-        if isFilterBarExpanded {
-            let state = FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue).state
-            inlineFilterBar.update(state: state)
-        }
-        applyExpansionState(expansionState, animate: true)
-        focusSearchField()
-    }
-
-    func updateFilterButtonState(forQuery query: String) {
-        let (_, state) = FilterQuerySyncCoordinator.deserialize(query: query)
-        updateFilterButton(state: state)
-    }
-
-    func updateFilterButton(state: FilterState) {
-        SearchBarChromeHelper.updateFilterButton(filterButton, state: state)
-        updateControlVisualOpacity()
-    }
-
-    // MARK: - Recent Searches Dropdown
 
     @objc func toggleRecentSearchesDropdown(_ sender: NSButton) {
-        recentSearchDropdownController.toggle(
-            relativeTo: inputBarContainer,
-            horizontalInset: 10,
-            entries: session.history.entries
-        )
+        searchInput.toggleRecentSearchesDropdown()
     }
 
     func selectRecentSearch(_ query: String) {
-        searchField.stringValue = query
-        session.adoptQuery(query)
-        clearButton.isHidden = query.isEmpty
-        let filterState = syncInputChrome(for: query)
-        if isFilterBarExpanded {
-            inlineFilterBar.update(state: filterState)
-        }
-        focusSearchField()
-        evaluateQueryAndSearch(query: query)
+        searchInput.selectRecentSearch(query)
     }
 
     func removeRecentSearch(_ query: String) {
-        session.removeHistoryEntry(query)
+        searchInput.removeRecentSearch(query)
     }
 
     func clearRecentSearches() {
-        session.clearHistory()
+        searchInput.clearRecentSearches()
     }
 
     func recordCurrentSearchQueryIfNeeded() {
         session.noteResultConsumed()
     }
 
-    // MARK: - Syntax Highlighting & Escape / Focus
-
-    func applyQuerySyntaxHighlighting() {
-        SearchBarChromeHelper.applyQuerySyntaxHighlighting(
-            to: searchField,
-            defaultFontSize: 20,
-            hasAppliedHighlighting: &hasAppliedFilterSyntaxHighlighting
-        )
-    }
-
     func handleEscape() {
-        if recentSearchDropdownController.isShown {
-            recentSearchDropdownController.close()
+        if searchInput.closeRecentSearchDropdownIfShown() {
             return
         }
         if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
             return
         }
-        if isFilterBarExpanded {
-            isFilterBarExpanded = false
-            applyExpansionState(expansionState, animate: true)
-            focusSearchField()
+        if searchInput.closeFilterPresentationIfShown() {
             return
         }
-        let filterState = FilterQuerySyncCoordinator.deserialize(query: searchField.stringValue).state
-        if !searchField.stringValue.isEmpty || !filterState.isUnconstrained {
+        if !searchField.stringValue.isEmpty || !searchInput.currentFilterState.isUnconstrained {
             resetToCollapsedIdleState(animate: true)
             focusSearchField()
             return
@@ -758,15 +529,7 @@ extension FloatingSearchWindowController {
     }
 
     func focusSearchField(selectAll: Bool = false) {
-        guard let window, let searchField else { return }
-        window.makeFirstResponder(searchField)
-        if let editor = searchField.currentEditor() as? NSTextView {
-            let length = (searchField.stringValue as NSString).length
-            let targetRange = selectAll ? NSRange(location: 0, length: length) : NSRange(location: length, length: 0)
-            editor.selectedRange = targetRange
-            editor.scrollRangeToVisible(targetRange)
-        }
-        applyQuerySyntaxHighlighting()
+        searchInput.focusSearchField(behavior: selectAll ? .selectAll : .cursorAtEnd)
     }
 
     // MARK: - Safe Icon Loading

@@ -3,7 +3,7 @@ import XCTest
 @testable import LokiiAppLib
 
 final class SidebarTreeViewControllerTests: XCTestCase {
-    private final class MockSidebarDelegate: SidebarTreeViewControllerDelegate {
+    private final class MockSidebarDelegate: SidebarDirectorySelectionDelegate, SidebarNavigationDelegate {
         struct LocationEvent: Equatable {
             let location: FfiSearchLocation
             let displayName: String?
@@ -244,7 +244,8 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         let controller = SidebarTreeViewController()
         _ = controller.view
         let delegate = MockSidebarDelegate()
-        controller.delegate = delegate
+        controller.directoryDelegate = delegate
+        controller.navigationDelegate = delegate
 
         let docsPath = SettingsPathStatusResolver.normalizePath("~/Documents")
         let offlineVol = TestFixture.volumeStatus(
@@ -320,7 +321,8 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         let controller = SidebarTreeViewController()
         _ = controller.view
         let delegate = MockSidebarDelegate()
-        controller.delegate = delegate
+        controller.directoryDelegate = delegate
+        controller.navigationDelegate = delegate
 
         let home2 = TestFixture.volumeStatus(
             volumeId: "vol-home2",
@@ -406,7 +408,8 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         let controller = SidebarTreeViewController()
         _ = controller.view
         let delegate = MockSidebarDelegate()
-        controller.delegate = delegate
+        controller.directoryDelegate = delegate
+        controller.navigationDelegate = delegate
 
         // 未显式绑定自定义双击动作时，AppKit doubleAction 回落到单选 action
         XCTAssertEqual(controller.outlineView.doubleAction, controller.outlineView.action)
@@ -602,7 +605,8 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         let controller = SidebarTreeViewController()
         _ = controller.view
         let delegate = MockSidebarDelegate()
-        controller.delegate = delegate
+        controller.directoryDelegate = delegate
+        controller.navigationDelegate = delegate
 
         let home2 = TestFixture.volumeStatus(
             volumeId: "vol-home2",

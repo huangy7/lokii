@@ -1,5 +1,45 @@
 import Foundation
 
+/// 外置卷类型分类，统一封装规范 SF Symbol 与本地化标签。
+enum VolumeKind: String, Equatable, Hashable, Sendable {
+    case localExternal = "local_external"
+    case network = "network"
+
+    init(rawKind: String) {
+        self = (rawKind == Self.network.rawValue) ? .network : .localExternal
+    }
+
+    var symbolName: String {
+        switch self {
+        case .network:
+            return "externaldrive.connected.to.line.below"
+        case .localExternal:
+            return "externaldrive"
+        }
+    }
+
+    var localizedTitleKey: String {
+        switch self {
+        case .network:
+            return "prefs.volume.kind.network"
+        case .localExternal:
+            return "prefs.volume.kind.localExternal"
+        }
+    }
+
+    var localizedTitle: String {
+        L(localizedTitleKey)
+    }
+
+    static func symbolName(forRawKind kind: String) -> String {
+        VolumeKind(rawKind: kind).symbolName
+    }
+
+    static func localizedTitle(forRawKind kind: String) -> String {
+        VolumeKind(rawKind: kind).localizedTitle
+    }
+}
+
 extension FfiVolumeStatus {
     /// 忽略高频跳动的条目计数与实时扫描进度，避免 150ms 节流进度触发重搜或 IOKit 挂载表轮询。
     func hasSameLifecycle(as other: Self) -> Bool {
@@ -7,6 +47,16 @@ extension FfiVolumeStatus {
         status.entryCount = other.entryCount
         status.scannedCount = other.scannedCount
         return status == other
+    }
+
+    /// 强类型卷分类。
+    var volumeKind: VolumeKind {
+        VolumeKind(rawKind: kind)
+    }
+
+    /// 对应卷类型的规范 SF Symbol 名称。
+    var symbolName: String {
+        volumeKind.symbolName
     }
 
     /// 在线、无法实时更新、且仍跟随全局默认（默认未开启定时重扫）的卷：用户可能并不知道改动不会自动进入索引，
@@ -35,9 +85,9 @@ extension FfiVolumeStatus {
     /// 归一化有效根路径：优先使用当前激活挂载点，否则回落配置根路径。
     var effectiveRootPath: String {
         if let active = activePath, !active.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return SearchScope.normalizePath(active)
+            return VolumePath.normalizeTrimmed(active)
         }
-        return SearchScope.normalizePath(configuredPath)
+        return VolumePath.normalizeTrimmed(configuredPath)
     }
 
     /// 解析后的面向用户展示名称：优先 `displayName`，空时退回有效根路径末段或 `volumeId`。
@@ -46,13 +96,37 @@ extension FfiVolumeStatus {
         if !trimmed.isEmpty {
             return trimmed
         }
-        let pathName = SearchScope.displayName(forPath: effectiveRootPath)
+        let pathName = VolumePath.displayName(forPath: effectiveRootPath)
         return pathName.isEmpty ? volumeId : pathName
     }
 
     /// 展示在范围胶囊与准备态卡片上的条目标数（同步中取已扫描计数，其余取已建库计数）。
     var displayEntryCount: UInt64 {
         state == .syncing ? scannedCount : entryCount
+    }
+
+    /// 侧边栏与范围列表的规范排序权重：在线/同步/有缓存待确认优先，离线其次，无缓存待确认置后。
+    var scopeSortRank: Int {
+        switch state {
+        case .online, .syncing:
+            return 0
+        case .needsConfirmation:
+            return hasBrowsableCache ? 0 : 2
+        case .offline, .missing:
+            return 1
+        }
+    }
+
+    /// 规范卷排序比较器：权重 -> 展示名 -> `volumeId`。
+    static func compareCanonical(_ lhs: FfiVolumeStatus, _ rhs: FfiVolumeStatus) -> Bool {
+        if lhs.scopeSortRank != rhs.scopeSortRank {
+            return lhs.scopeSortRank < rhs.scopeSortRank
+        }
+        let titleOrder = lhs.resolvedDisplayName.localizedStandardCompare(rhs.resolvedDisplayName)
+        if titleOrder != .orderedSame {
+            return titleOrder == .orderedAscending
+        }
+        return lhs.volumeId.localizedStandardCompare(rhs.volumeId) == .orderedAscending
     }
 }
 
@@ -113,10 +187,7 @@ enum VolumeBannerResolver {
     }
 
     static func displayName(for status: FfiVolumeStatus) -> String {
-        if !status.displayName.isEmpty {
-            return status.displayName
-        }
-        return (status.configuredPath as NSString).lastPathComponent
+        status.resolvedDisplayName
     }
 
     static func message(
@@ -192,4 +263,3 @@ enum VolumeScanProgress {
             : String(format: localize("volume.scanProgress.multiNoCount"), syncing.count)
     }
 }
-

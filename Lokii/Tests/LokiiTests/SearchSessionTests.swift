@@ -59,7 +59,6 @@ final class SearchSessionTests: XCTestCase {
 
     private func makeSession(
         clock: ManualClock,
-        notificationCenter: NotificationCenter = NotificationCenter(),
         defaultSort: FfiSearchSort = .relevance,
         isIndexReady: @escaping () -> Bool = { true },
         now: @escaping () -> TimeInterval = { 0 },
@@ -70,7 +69,6 @@ final class SearchSessionTests: XCTestCase {
             history: RecentSearchHistory(defaults: defaults),
             scheduler: clock.scheduler,
             defaults: defaults,
-            notificationCenter: notificationCenter,
             defaultSort: defaultSort,
             isIndexReady: isIndexReady,
             now: now
@@ -250,18 +248,7 @@ final class SearchSessionTests: XCTestCase {
     }
 
     func testMatchPathPersistsSyncsAndDrivesIndicators() {
-        let nc = NotificationCenter()
-        var notifiedCount = 0
-        let token = nc.addObserver(
-            forName: SearchSession.matchPathDidChangeNotification,
-            object: nil,
-            queue: nil
-        ) { _ in
-            notifiedCount += 1
-        }
-        defer { nc.removeObserver(token) }
-
-        let first = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        let first = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
         XCTAssertFalse(first.matchPath, "默认应关闭匹配完整路径")
         XCTAssertEqual(first.matchPathIndicator(query: "report"), .inactive)
         XCTAssertEqual(first.matchPathIndicator(query: "src/main"), .autoActive)
@@ -279,22 +266,19 @@ final class SearchSessionTests: XCTestCase {
         first.toggleMatchPath()
         XCTAssertTrue(first.matchPath)
         XCTAssertEqual(first.matchPathIndicator(query: "report"), .locked)
-        XCTAssertEqual(notifiedCount, 1)
 
-        let second = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        let second = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
         XCTAssertTrue(second.matchPath, "重启或新建会话应从 UserDefaults 恢复匹配完整路径开关")
 
         first.setMatchPath(false)
-        XCTAssertEqual(notifiedCount, 2)
         XCTAssertTrue(second.syncMatchPathFromStore())
         XCTAssertFalse(second.matchPath)
         XCTAssertFalse(second.syncMatchPathFromStore(), "状态一致时同步返回 false")
     }
 
     func testMatchPathFuzzyInteractionAndEmptyStateActivation() {
-        let nc = NotificationCenter()
-        let first = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
-        let second = makeSession(clock: ManualClock(), notificationCenter: nc) { [unowned self] _ in self.response([]) }
+        let first = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
+        let second = makeSession(clock: ManualClock()) { [unowned self] _ in self.response([]) }
 
         // 先开启 Match Path 再切换为模糊匹配：Match Path 开关保留但呈暂停态 (.inactiveSlashed)
         first.setMatchPath(true)
@@ -712,7 +696,6 @@ final class SearchSessionTests: XCTestCase {
             history: RecentSearchHistory(defaults: defaults),
             scheduler: ManualClock().scheduler,
             defaults: defaults,
-            notificationCenter: NotificationCenter(),
             baseLimitProvider: { configuredLimit }
         )
 

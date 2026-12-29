@@ -157,9 +157,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
             } else if let volumeName {
                 volumeBadgeLabel.stringValue = volumeName
             }
-            let symbolName = volumeKind == "network"
-                ? "externaldrive.connected.to.line.below"
-                : "externaldrive"
+            let symbolName = VolumeKind.symbolName(forRawKind: volumeKind ?? "")
             let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
             volumeBadgeIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(config)
@@ -198,7 +196,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
             prefixParts.append(kind)
         }
         if !result.isDir {
-            prefixParts.append(SearchResultsViewController.formatCompactFileSize(result.size))
+            prefixParts.append(formatCompactFileSize(result.size))
         }
         if result.modified > 0 {
             prefixParts.append(Self.dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(result.modified))))
@@ -247,8 +245,8 @@ final class FloatingSearchResultCellView: NSTableCellView {
 
     private func localizedKindDescription(for result: FfiSearchResult) -> String? {
         let isBundleDir = result.isDir
-            && (SearchResultsViewController.needsCustomBundleIcon(path: result.path)
-                || SearchResultsViewController.isPackageBundle(path: result.path))
+            && (FileIconResolver.needsCustomBundleIcon(path: result.path)
+                || FileIconResolver.isPackageBundle(path: result.path))
         if result.isDir && !isBundleDir {
             let key = "__dir__" as NSString
             if let cached = Self.kindDescriptionCache.object(forKey: key) { return cached as String }
@@ -262,7 +260,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
             : (result.path as NSString).pathExtension.lowercased()
         let key = (isBundleDir ? "__pkg_\(ext)" : "__ext_\(ext)") as NSString
         if let cached = Self.kindDescriptionCache.object(forKey: key) { return cached as String }
-        let utType = SearchResultsViewController.resolvedUTType(forExtension: ext, isBundleDir: isBundleDir)
+        let utType = FileIconResolver.resolvedUTType(forExtension: ext, isBundleDir: isBundleDir)
         let desc = utType.localizedDescription ?? ""
         Self.kindDescriptionCache.setObject(desc as NSString, forKey: key)
         return desc
@@ -361,8 +359,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
     }
 
     private func renderText() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-
+        let tone = appearanceTone
         let nameBaseColor: NSColor
         let nameHighlightColor: NSColor
         let pathBaseColor: NSColor
@@ -371,22 +368,26 @@ final class FloatingSearchResultCellView: NSTableCellView {
         let badgeForegroundColor: NSColor
 
         if isRowSelected {
-            nameBaseColor = NSColor.white.withAlphaComponent(0.94)
-            nameHighlightColor = .white
-            pathBaseColor = NSColor.white.withAlphaComponent(0.80)
-            pathHighlightColor = .white
-            badgeBackgroundColor = NSColor.white.withAlphaComponent(0.18)
-            badgeForegroundColor = NSColor.white.withAlphaComponent(0.92)
+            nameBaseColor = AppearanceTokens.selectedForegroundColor(alpha: 0.94)
+            nameHighlightColor = AppearanceTokens.matchHighlightColor(isSelected: true, tone: tone)
+            pathBaseColor = AppearanceTokens.selectedForegroundColor(alpha: 0.80)
+            pathHighlightColor = AppearanceTokens.matchHighlightColor(isSelected: true, tone: tone)
+            badgeBackgroundColor = AppearanceTokens.resultVolumeBadgeFill(isSelected: true, tone: tone)
+            badgeForegroundColor = AppearanceTokens.selectedForegroundColor(alpha: 0.92)
         } else {
-            nameBaseColor = .labelColor
-            nameHighlightColor = isDark ? .controlAccentColor : .labelColor
+            nameBaseColor = AppearanceTokens.unselectedMatchBaseColor(
+                defaultColor: .labelColor,
+                hasMatches: resolvedTitle.hasMatches,
+                tone: tone
+            )
+            nameHighlightColor = AppearanceTokens.matchHighlightColor(isSelected: false, tone: tone)
             pathBaseColor = .secondaryLabelColor
-            pathHighlightColor = isDark ? .controlAccentColor : .labelColor
-            badgeBackgroundColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.09 : 0.055)
+            pathHighlightColor = AppearanceTokens.matchHighlightColor(isSelected: false, tone: tone)
+            badgeBackgroundColor = AppearanceTokens.resultVolumeBadgeFill(isSelected: false, tone: tone)
             badgeForegroundColor = .secondaryLabelColor
         }
 
-        effectiveAppearance.performAsCurrentDrawingAppearance {
+        withEffectiveDrawingAppearance { _ in
             volumeBadgeView.layer?.backgroundColor = badgeBackgroundColor.cgColor
         }
         volumeBadgeIconView.contentTintColor = badgeForegroundColor

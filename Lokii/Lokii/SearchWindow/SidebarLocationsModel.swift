@@ -229,9 +229,7 @@ struct SidebarLocationsSnapshot: Equatable {
                 return nil
             }
 
-            let iconName = status.kind == "network"
-                ? "externaldrive.connected.to.line.below"
-                : "externaldrive"
+            let iconName = status.symbolName
 
             let normalizedPath = status.effectiveRootPath
             let title = status.resolvedDisplayName
@@ -241,7 +239,7 @@ struct SidebarLocationsSnapshot: Equatable {
             let isOffline: Bool
             let isSyncing: Bool
             let needsConfirmationWithoutCache: Bool
-            let sortRank: Int
+            let sortRank = status.scopeSortRank
 
             switch status.state {
             case .online:
@@ -250,14 +248,12 @@ struct SidebarLocationsSnapshot: Equatable {
                 isOffline = false
                 isSyncing = false
                 needsConfirmationWithoutCache = false
-                sortRank = 0
             case .syncing:
                 count = status.scannedCount
                 badgeText = L("search.sidebar.location.syncing")
                 isOffline = false
                 isSyncing = true
                 needsConfirmationWithoutCache = false
-                sortRank = 0
             case .needsConfirmation:
                 if status.hasBrowsableCache {
                     // 保留旧缓存的待确认卷仍允许直接浏览检索历史缓存
@@ -266,14 +262,12 @@ struct SidebarLocationsSnapshot: Equatable {
                     isOffline = false
                     isSyncing = false
                     needsConfirmationWithoutCache = false
-                    sortRank = 0
                 } else {
                     count = nil
                     badgeText = nil
                     isOffline = false
                     isSyncing = false
                     needsConfirmationWithoutCache = true
-                    sortRank = 2
                 }
             case .offline, .missing:
                 count = status.entryCount
@@ -281,7 +275,6 @@ struct SidebarLocationsSnapshot: Equatable {
                 isOffline = true
                 isSyncing = false
                 needsConfirmationWithoutCache = false
-                sortRank = 1
             }
 
             let targetPath: String? = (isOffline || normalizedPath.isEmpty) ? nil : normalizedPath

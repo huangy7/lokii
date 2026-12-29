@@ -47,16 +47,16 @@ extension PreferencesViewModel {
             let cloudMatches = managedCloudDrives.filter {
                 $0.displayName.lowercased().contains(lower) || $0.path.lowercased().contains(lower)
             }
-            let excludePathMatches = excludePaths
+            let excludePathMatches = indexDraft.excludePaths
                 .filter { $0.lowercased().contains(lower) }
                 .map { MatchedExcludeRule(value: $0, isPreset: presetExPaths.contains($0.lowercased())) }
-            let excludePatternMatches = excludePatterns
+            let excludePatternMatches = indexDraft.excludePatterns
                 .filter { $0.lowercased().contains(lower) }
                 .map { MatchedExcludeRule(value: $0, isPreset: presetExPatterns.contains($0)) }
-            let excludeGlobMatches = excludeGlobs
+            let excludeGlobMatches = indexDraft.excludeGlobs
                 .filter { $0.lowercased().contains(lower) }
                 .map { MatchedExcludeRule(value: $0, isPreset: false, isGlob: true) }
-            let indexPathMatches = indexPaths.filter { $0.lowercased().contains(lower) }
+            let indexPathMatches = indexDraft.indexPaths.filter { $0.lowercased().contains(lower) }
             diagnosticResult = .keyword(KeywordRuleMatchResult(
                 query: query,
                 matchedCloudDrives: cloudMatches,
@@ -84,42 +84,28 @@ extension PreferencesViewModel {
     }
 
     func savedIndexConfigSnapshot() -> LokiiConfig {
-        LokiiConfig(
-            general: .init(
-                language: language,
-                dockIconMode: dockIconMode,
-                showMenuBarIcon: showMenuBarIcon,
-                terminalBundleId: terminalBundleId,
-                hideResultsWhenEmpty: hideResultsWhenEmpty,
-                defaultSort: defaultSort
-            ),
-            index: savedIndex.applied(to: nonEditableIndexBase),
-            window: .init(
-                hideOnBlur: hideOnBlur,
-                rememberPosition: rememberPosition
-            )
-        )
+        makeConfig(using: savedIndex)
     }
 
     func addIndexPathIfMissing(_ rawPath: String) {
         let key = SettingsPathStatusResolver.normalizePath(rawPath).lowercased()
         guard !key.isEmpty else { return }
-        if !indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
-            indexPaths.append(rawPath)
+        if !indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
+            indexDraft.indexPaths.append(rawPath)
         }
     }
 
     func removeExcludePattern(_ pattern: String) {
-        excludePatterns.removeAll { $0 == pattern }
+        indexDraft.excludePatterns.removeAll { $0 == pattern }
     }
 
     func removeExcludeGlob(_ pattern: String) {
-        excludeGlobs.removeAll { $0 == pattern }
+        indexDraft.excludeGlobs.removeAll { $0 == pattern }
     }
 
     func removeExcludePath(_ path: String) {
         let targetKey = SettingsPathStatusResolver.normalizePath(path).lowercased()
-        excludePaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
+        indexDraft.excludePaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
     }
 
     func openPrivacyTab() {
@@ -143,7 +129,7 @@ extension PreferencesViewModel {
     /// 开关已打开且存在自动应用根被排除路径精确同路径（大小写无关、忽略尾随 `/`）排除时返回 true，
     /// 与后端同深度排除优先规则保持一致（默认 `/System` 排除与名称规则不会挡住系统应用根）。
     var appIndexConflicted: Bool {
-        Self.isAppIndexConflicted(indexApps: indexApps, excludePaths: excludePaths)
+        Self.isAppIndexConflicted(indexApps: indexDraft.indexApps, excludePaths: indexDraft.excludePaths)
     }
 
     static func isAppIndexConflicted(indexApps: Bool, excludePaths: [String]) -> Bool {
@@ -162,19 +148,19 @@ extension PreferencesViewModel {
     static var defaultExcludePaths: [String] { LokiiConfig.IndexConfig.defaultExcludePaths }
 
     var customExcludePaths: [String] {
-        excludePaths.filter { !Self.defaultExcludePaths.contains($0) }
+        indexDraft.excludePaths.filter { !Self.defaultExcludePaths.contains($0) }
     }
 
     var presetExcludePaths: [String] {
-        excludePaths.filter { Self.defaultExcludePaths.contains($0) }
+        indexDraft.excludePaths.filter { Self.defaultExcludePaths.contains($0) }
     }
 
     var customExcludePatterns: [String] {
-        excludePatterns.filter { !Self.defaultExcludePatterns.contains($0) }
+        indexDraft.excludePatterns.filter { !Self.defaultExcludePatterns.contains($0) }
     }
 
     var presetExcludePatterns: [String] {
-        excludePatterns.filter { Self.defaultExcludePatterns.contains($0) }
+        indexDraft.excludePatterns.filter { Self.defaultExcludePatterns.contains($0) }
     }
 
     var isDefaultIndexState: Bool {

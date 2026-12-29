@@ -114,31 +114,10 @@ final class FloatingScopePillView: NSView {
         guard pillRect.width > 0, pillRect.height > 0 else { return }
         let radius = pillRect.height / 2.0
         let path = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-
-        let fillColor: NSColor
-        let borderColor: NSColor
-        if isOffline {
-            if isDark {
-                fillColor = NSColor.white.withAlphaComponent(0.065)
-                borderColor = NSColor.white.withAlphaComponent(0.11)
-            } else {
-                fillColor = NSColor.black.withAlphaComponent(0.038)
-                borderColor = NSColor.black.withAlphaComponent(0.06)
-            }
-        } else {
-            if isDark {
-                fillColor = NSColor.white.withAlphaComponent(0.14)
-                borderColor = NSColor.white.withAlphaComponent(0.20)
-            } else {
-                fillColor = NSColor.black.withAlphaComponent(0.08)
-                borderColor = NSColor.black.withAlphaComponent(0.11)
-            }
-        }
-
-        fillColor.setFill()
+        let surface = AppearanceTokens.floatingScopePillSurface(isOffline: isOffline, tone: appearanceTone)
+        surface.fill.setFill()
         path.fill()
-        borderColor.setStroke()
+        surface.border.setStroke()
         path.lineWidth = 0.75
         path.stroke()
     }

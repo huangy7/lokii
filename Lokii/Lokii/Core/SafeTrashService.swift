@@ -42,10 +42,7 @@ enum SafeTrashService {
 
     /// 判定路径是否位于 `/Volumes/<entry>` 挂载卷命名空间内
     static func isUnderVolumesNamespace(_ path: String) -> Bool {
-        let lower = path.lowercased()
-        guard lower.hasPrefix("/volumes/") else { return false }
-        let remainder = lower.dropFirst("/volumes/".count)
-        return !remainder.isEmpty && !remainder.allSatisfy { $0 == "/" }
+        VolumePath.isUnderVolumesNamespace(path)
     }
 
     /// 判断错误链是否表明目标卷或文件系统不支持“移到废纸篓”操作

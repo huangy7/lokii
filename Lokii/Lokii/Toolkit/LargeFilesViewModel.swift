@@ -1,11 +1,19 @@
+import Combine
 import Foundation
 import SwiftUI
 
 /// 大文件查询引擎抽象，用于隔离底层 UniFFI 实现并支持单元测试注入。
 protocol LargeFilesEngineClient: AnyObject, Sendable {
+    var volumeStatusUpdates: AnyPublisher<SearchEngine.VolumeStatusUpdate, Never> { get }
     func getVolumeStatuses() -> [FfiVolumeStatus]
     func queryLargeFiles(request: FfiLargeFilesRequest) -> FfiLargeFilesResponse
     func isItemOffline(_ path: String) -> Bool
+}
+
+extension LargeFilesEngineClient {
+    var volumeStatusUpdates: AnyPublisher<SearchEngine.VolumeStatusUpdate, Never> {
+        Empty().eraseToAnyPublisher()
+    }
 }
 
 extension SearchEngine: LargeFilesEngineClient {
@@ -41,28 +49,12 @@ struct ToolkitVolumeOption: Identifiable, Equatable {
     }
 
     init(status: FfiVolumeStatus) {
-        let resolvedName: String
-        if !status.displayName.isEmpty {
-            resolvedName = status.displayName
-        } else {
-            let lastComponent = (status.configuredPath as NSString).lastPathComponent
-            resolvedName = lastComponent.isEmpty ? status.volumeId : lastComponent
-        }
-
-        let resolvedPath: String?
-        if let activePath = status.activePath, !activePath.isEmpty {
-            resolvedPath = activePath
-        } else if !status.configuredPath.isEmpty {
-            resolvedPath = status.configuredPath
-        } else {
-            resolvedPath = nil
-        }
-
+        let effectiveRoot = status.effectiveRootPath
         self.volumeId = status.volumeId
-        self.displayName = resolvedName
+        self.displayName = status.resolvedDisplayName
         self.kind = status.kind
         self.isOffline = status.isOfflineOrMissing
-        self.activeOrConfiguredPath = resolvedPath
+        self.activeOrConfiguredPath = effectiveRoot.isEmpty ? nil : effectiveRoot
     }
 }
 
@@ -243,6 +235,14 @@ final class LargeFilesViewModel: ObservableObject {
     }
 
     private let engine: LargeFilesEngineClient
+
+    /// 仅在卷生命周期变化时发出通知，供面板按需刷新范围而不响应纯扫描计数波动。
+    var volumeStatusLifecycleUpdates: AnyPublisher<Void, Never> {
+        engine.volumeStatusUpdates
+            .filter(\.lifecycleChanged)
+            .map { _ in () }
+            .eraseToAnyPublisher()
+    }
     private let maxResults: UInt32
     private var hasInitializedVolumes: Bool = false
     private var knownOnlineVolumeIds: Set<String> = []
@@ -620,7 +620,7 @@ final class LargeFilesViewModel: ObservableObject {
         displayedItems = sorted
         displayedRows = sorted.map { item in
             let isExternal = item.volumeId != nil
-                || SafeTrashService.isUnderVolumesNamespace(item.path)
+                || VolumePath.isUnderVolumesNamespace(item.path)
             return LargeFileDisplayRow(
                 item: item,
                 displayParent: Self.abbreviateHomePath(item.parent),

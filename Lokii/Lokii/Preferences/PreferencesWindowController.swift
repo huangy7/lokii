@@ -24,17 +24,25 @@ private final class PreferencesWindow: NSWindow {
 
 final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
     private let engine: SearchEngine
-    private var viewModel: PreferencesViewModel?
+    private(set) var viewModel: PreferencesViewModel?
     private var allowCloseAfterUnsavedPrompt = false
     var onClosed: (() -> Void)?
 
-    init(engine: SearchEngine) {
+    init(engine: SearchEngine, navigation: AppNavigation? = nil) {
         self.engine = engine
 
         let vm = PreferencesViewModel(engine: engine)
         self.viewModel = vm
 
-        let host = NSHostingController(rootView: PreferencesView(viewModel: vm))
+        let resolvedShowFDAGuide: () -> Void = navigation.map { nav in
+            { [weak nav] in
+                nav?.showFDAGuide()
+            }
+        } ?? {
+            FDAGuideWindowController.show()
+        }
+
+        let host = NSHostingController(rootView: PreferencesView(viewModel: vm, onShowFDAGuide: resolvedShowFDAGuide))
         let window = PreferencesWindow(contentViewController: host)
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         window.title = L("prefs.windowTitle")
@@ -71,14 +79,17 @@ final class PreferencesWindowController: NSWindowController, NSWindowDelegate {
         viewModel?.updateFDAStatus()
     }
 
-    /// 指定设置页签；窗口展示仍由调用方负责
-    func selectTab(_ tab: String) {
-        viewModel?.selectedTab = tab
-    }
-
-    /// 预填索引诊断路径（需在 showWindow 完成 loadConfig 后调用，避免被重载覆盖）
-    func prefillDiagnosticPath(_ path: String) {
-        viewModel?.diagnosticInput = path
+    /// 原子化打开偏好设置窗口：先切换页签，再加载最新配置并展示窗口，最后回填非空诊断路径并置前窗口，
+    /// 消除调用方必须手动维护 `selectTab` / `showWindow` / `prefillDiagnosticPath` 调用顺序的时序陷阱。
+    func open(tab: PreferencesTab? = nil, diagnosticPath: String? = nil) {
+        if let tab {
+            viewModel?.selectedTab = tab.rawValue
+        }
+        showWindow(nil)
+        if let diagnosticPath, !diagnosticPath.isEmpty {
+            viewModel?.diagnosticInput = diagnosticPath
+        }
+        window?.makeKeyAndOrderFront(nil)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

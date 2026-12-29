@@ -57,6 +57,12 @@ final class SearchTableView: NSTableView {
 
     /// 列表焦点位于首行（或无选区）时继续向上移动的接力回调
     var onMoveUpAtTop: (() -> Void)?
+    /// 列表空格键快速查看回调
+    var onQuickLook: (() -> Void)?
+    /// 列表 Command+Delete 移入废纸篓回调
+    var onMoveToTrash: (() -> Void)?
+    /// 列表 Command+Option+Delete 立即删除回调
+    var onDeleteImmediately: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
         // Escape (keyCode 53)：当焦点处于结果列表时，触发统一 Escape 分层响应
@@ -69,7 +75,7 @@ final class SearchTableView: NSTableView {
             if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
                 QLPreviewPanel.shared().orderOut(nil)
             } else if selectedRow >= 0 {
-                (delegate as? SearchResultsViewController)?.quickLookSelected()
+                onQuickLook?()
             }
             return
         }
@@ -86,15 +92,13 @@ final class SearchTableView: NSTableView {
 
         // ⌘⌫ 移到废纸篓；⌘⌥⌫ 立即永久删除（不经过废纸篓）
         let deleteModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        if event.keyCode == 51,
-           let targetController = delegate as? SearchResultsViewController,
-           !targetController.selectedResults.isEmpty {
+        if event.keyCode == 51, selectedRow >= 0 {
             if deleteModifiers == [.command, .option] {
-                targetController.deleteImmediatelySelected()
+                onDeleteImmediately?()
                 return
             }
             if deleteModifiers == [.command] {
-                targetController.moveToTrashSelected()
+                onMoveToTrash?()
                 return
             }
         }
@@ -204,6 +208,10 @@ enum SearchResultTitleFormatter {
         let primaryRanges: [NSRange]
         let secondary: String?
         let secondaryRanges: [NSRange]
+
+        var hasMatches: Bool {
+            !primaryRanges.isEmpty || !secondaryRanges.isEmpty
+        }
 
         static let empty = ResolvedTitle(
             primary: "",
@@ -435,11 +443,17 @@ class SearchHighlightCellView: NSTableCellView {
 
     private func renderText() {
         let isSelected = backgroundStyle == .emphasized
-        let defaultColor: NSColor = isSelected ? NSColor.white.withAlphaComponent(selectedAlpha) : baseColor
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let highlightColor: NSColor = isSelected ? .white : (isDark ? .controlAccentColor : .labelColor)
+        let tone = appearanceTone
+        let defaultColor: NSColor = isSelected
+            ? AppearanceTokens.selectedForegroundColor(alpha: selectedAlpha)
+            : AppearanceTokens.unselectedMatchBaseColor(
+                defaultColor: baseColor,
+                hasMatches: resolvedTitle.hasMatches,
+                tone: tone
+            )
+        let highlightColor = AppearanceTokens.matchHighlightColor(isSelected: isSelected, tone: tone)
         let secondaryColor: NSColor = isSelected
-            ? NSColor.white.withAlphaComponent(0.62)
+            ? AppearanceTokens.selectedForegroundColor(alpha: 0.62)
             : .secondaryLabelColor
 
         let style = SearchResultTitleFormatter.RenderStyle(

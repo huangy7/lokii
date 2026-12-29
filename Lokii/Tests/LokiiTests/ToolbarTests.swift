@@ -247,15 +247,24 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(swSource.contains("allowsDisplayModeCustomization = false"))
 
         let dropdownSource = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/RecentSearchDropdownController.swift")
-        let floatingSource = try TestFixture.readRepoSwiftFiles(inDirectory: "Lokii/Lokii/FloatingBar")
         XCTAssertEqual(RecentSearchHistory.capacity, 8)
         XCTAssertFalse(swSource.contains("searchModeSelected"))
-        XCTAssertTrue(swSource.contains("RecentSearchDropdownController"))
         XCTAssertTrue(swSource.contains("searchCell.searchMenuTemplate = nil"))
         XCTAssertFalse(swSource.contains("alternateItem.isAlternate = true"))
-        XCTAssertTrue(floatingSource.contains("RecentSearchDropdownController"))
         XCTAssertTrue(dropdownSource.contains("L(\"search.history.empty\")"))
         XCTAssertTrue(dropdownSource.contains("L(\"search.history.removeItem\")"))
         XCTAssertTrue(rvSource.contains("func searchResultsDidConsumeResult()"))
+
+        let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { true }
+        defer { searchWindow.window?.orderOut(nil) }
+        XCTAssertTrue(searchWindow.searchField.delegate === searchWindow.searchInput)
+        XCTAssertNotNil(searchWindow.searchInput.recentSearchDropdownController.onSelect)
+
+        let floating = FloatingSearchWindowController(engine: SearchEngine())
+        floating.shouldReduceMotion = { true }
+        defer { floating.window?.orderOut(nil) }
+        XCTAssertTrue(floating.searchField.delegate === floating.searchInput)
+        XCTAssertNotNil(floating.searchInput.recentSearchDropdownController.onSelect)
     }
 }

@@ -35,18 +35,90 @@ private final class PillSlashOverlayView: NSView {
     }
 }
 
-/// 搜索框内联胶囊按钮基类。
+/// 搜索框内联模式胶囊按钮。
 /// 统一实现：焦点封锁（点击不夺走搜索框光标）、悬停跟踪、胶囊底衬绘制，
-/// 以及状态由本地推导激活时的 120ms 弹性微动效。子类仅提供文案、字型与各状态提示。
+/// 以及状态由本地推导激活时的 120ms 弹性微动效。各模式差异通过 `Kind` 数据配置描述。
 /// 文案交由原生 NSTextField 渲染，避免在 NSView.draw(_:) 中直接调用 NSStringDrawing
 /// 导致系统深浅外观切换时 CoreText 内部抛出字典空值异常。
-class InlinePillButton: NSButton {
-    enum VisualState: Equatable {
-        case inactive          // 幽灵浅灰
-        case autoActive        // 柔和强调色微光，120ms 弹性微动效
-        case locked            // 强调色实心胶囊，纯白高对比度文字
-        case inactiveSlashed   // 幽灵浅灰带斜杠
+final class InlinePillButton: NSButton {
+    typealias VisualState = ModeIndicatorState
+
+    enum Kind: CaseIterable, Equatable {
+        case caseSensitivity
+        case fuzzy
+        case regex
+        case matchPath
+
+        /// 胶囊内文案（如 "Aa"、".*"）。
+        var buttonText: String {
+            switch self {
+            case .caseSensitivity: return "Aa"
+            case .fuzzy: return "~"
+            case .regex: return ".*"
+            case .matchPath: return "/"
+            }
+        }
+
+        /// 胶囊内文本字型。
+        var labelFont: NSFont {
+            switch self {
+            case .caseSensitivity: return .systemFont(ofSize: 11, weight: .semibold)
+            case .fuzzy: return .monospacedSystemFont(ofSize: 13, weight: .semibold)
+            case .regex: return .monospacedSystemFont(ofSize: 11, weight: .semibold)
+            case .matchPath: return .monospacedSystemFont(ofSize: 11, weight: .semibold)
+            }
+        }
+
+        /// 禁用态斜杠是否反转方向（供 `/` 字形按钮绘制交叉 `\`）。
+        var slashReversed: Bool {
+            self == .matchPath
+        }
+
+        func tooltipText(for state: ModeIndicatorState) -> String {
+            switch self {
+            case .caseSensitivity:
+                switch state {
+                case .inactive:
+                    return L("search.caseSensitivity.auto")
+                case .autoActive:
+                    return L("search.caseSensitivity.autoActive")
+                case .locked:
+                    return L("search.caseSensitivity.sensitive")
+                case .inactiveSlashed:
+                    return L("search.caseSensitivity.insensitive")
+                }
+            case .fuzzy:
+                switch state {
+                case .inactive, .inactiveSlashed, .autoActive:
+                    return L("search.fuzzy.inactive")
+                case .locked:
+                    return L("search.fuzzy.locked")
+                }
+            case .regex:
+                switch state {
+                case .inactive, .inactiveSlashed:
+                    return L("search.regex.inactive")
+                case .autoActive:
+                    return L("search.regex.autoActive")
+                case .locked:
+                    return L("search.regex.locked")
+                }
+            case .matchPath:
+                switch state {
+                case .inactive:
+                    return L("search.matchPath.inactive")
+                case .inactiveSlashed:
+                    return L("search.matchPath.pausedInFuzzy")
+                case .autoActive:
+                    return L("search.matchPath.autoActive")
+                case .locked:
+                    return L("search.matchPath.locked")
+                }
+            }
+        }
     }
+
+    let kind: Kind
 
     var visualState: VisualState = .inactive {
         didSet {
@@ -60,13 +132,13 @@ class InlinePillButton: NSButton {
     }
 
     /// 胶囊内文案（如 "Aa"、".*"）。
-    var buttonText: String { "" }
+    var buttonText: String { kind.buttonText }
 
     /// 胶囊内文本字型。
-    var labelFont: NSFont { .systemFont(ofSize: 11, weight: .semibold) }
+    var labelFont: NSFont { kind.labelFont }
 
     /// 禁用态斜杠是否反转方向（供 `/` 字形按钮绘制交叉 `\`）。
-    var slashReversed: Bool { false }
+    var slashReversed: Bool { kind.slashReversed }
 
     override var acceptsFirstResponder: Bool { false }
     override var canBecomeKeyView: Bool { false }
@@ -96,12 +168,18 @@ class InlinePillButton: NSButton {
     private let slashOverlay = PillSlashOverlayView()
     private var trackingAreaRef: NSTrackingArea?
 
-    override init(frame frameRect: NSRect) {
+    init(kind: Kind = .caseSensitivity, frame frameRect: NSRect = .zero) {
+        self.kind = kind
         super.init(frame: frameRect)
         commonInit()
     }
 
+    convenience override init(frame frameRect: NSRect) {
+        self.init(kind: .caseSensitivity, frame: frameRect)
+    }
+
     required init?(coder: NSCoder) {
+        self.kind = .caseSensitivity
         super.init(coder: coder)
         commonInit()
     }
@@ -205,9 +283,9 @@ class InlinePillButton: NSButton {
         layer.add(anim, forKey: "capsulePulse")
     }
 
-    /// 子类覆写以提供各状态的工具提示与无障碍标签。
+    /// 提供各状态的工具提示与无障碍标签。
     func tooltipText(for state: VisualState) -> String {
-        ""
+        kind.tooltipText(for: state)
     }
 
     func updateTooltipAndAccessibility() {

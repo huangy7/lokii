@@ -18,6 +18,7 @@ final class ToolkitWindowController: NSWindowController, NSWindowDelegate {
 
     init(
         engine: LargeFilesEngineClient,
+        navigation: AppNavigation? = nil,
         onOpenPreferences: (@MainActor () -> Void)? = nil
     ) {
         let navState = ToolkitNavigationState()
@@ -25,9 +26,8 @@ final class ToolkitWindowController: NSWindowController, NSWindowDelegate {
         self.navigationState = navState
         self.largeFilesViewModel = viewModel
 
-        let resolvedOpenPreferences = onOpenPreferences ?? {
-            let app: NSApplication? = NSApp
-            (app?.delegate as? AppDelegate)?.openIndexPreferences()
+        let resolvedOpenPreferences: @MainActor () -> Void = onOpenPreferences ?? { [weak navigation] in
+            navigation?.openIndexPreferences()
         }
 
         let windowBox = WeakWindowBox()

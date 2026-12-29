@@ -110,7 +110,7 @@ struct VolumeScopePicker: View {
                     .padding(.vertical, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isHovered ? Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05) : .clear)
+                            .fill(isHovered ? AppearanceTokens.SwiftUISurface(colorScheme: colorScheme).controlHoverFill : .clear)
                     )
                     .contentShape(Rectangle())
                 }
@@ -241,7 +241,7 @@ struct VolumeScopePicker: View {
         HStack(spacing: 6) {
             Toggle(isOn: binding) {
                 HStack(spacing: 6) {
-                    Image(systemName: isNetwork ? "externaldrive.connected.to.line.below" : "externaldrive")
+                    Image(systemName: isNetwork ? VolumeKind.network.symbolName : VolumeKind.localExternal.symbolName)
                         .font(.system(size: 11.5))
                         .foregroundStyle(volume.isOffline ? Color.secondary.opacity(0.6) : .secondary)
                     Text(volume.displayName)

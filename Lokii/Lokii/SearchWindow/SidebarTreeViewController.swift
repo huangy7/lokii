@@ -1,17 +1,21 @@
 import Cocoa
 
-// MARK: - SidebarTreeViewControllerDelegate
+// MARK: - Sidebar Delegates
 
-/// 左侧双分区侧边栏事件代理协议
-protocol SidebarTreeViewControllerDelegate: AnyObject {
+/// 左侧下区目录分布选区代理（仅连接主分栏协调器以执行结果切片与子树冻结）
+protocol SidebarDirectorySelectionDelegate: AnyObject {
+    /// 目录分布单选变更回调；选中顶节点（全部目录或当前聚焦根）时回调 nil，选中具体子目录时回调完整路径
+    func sidebarDidSelectDirectory(path: String?)
+}
+
+/// 左侧上区位置与上下文导航代理（直连宿主窗口，跳过分栏中介透传）
+protocol SidebarNavigationDelegate: AnyObject {
     /// 选中「位置」分组条目（全部位置 / 本机 / 本机多根目录 / 外置或网络卷）
     func sidebarDidSelectLocation(
         _ location: FfiSearchLocation,
         displayName: String?,
         preferredDirectoryPath: String?
     )
-    /// 目录分布单选变更回调；选中顶节点（全部目录或当前聚焦根）时回调 nil，选中具体子目录时回调完整路径
-    func sidebarDidSelectDirectory(path: String?)
     /// 右键请求将指定目录聚焦为下区目录分布的新根节点
     func sidebarDidRequestFocusDirectory(path: String)
     /// 右键请求以 `in:` 条件写入搜索框
@@ -22,7 +26,7 @@ protocol SidebarTreeViewControllerDelegate: AnyObject {
     func sidebarDidRequestManageIndexRules()
 }
 
-extension SidebarTreeViewControllerDelegate {
+extension SidebarNavigationDelegate {
     func sidebarDidSelectLocation(
         _ location: FfiSearchLocation,
         displayName: String?,
@@ -54,7 +58,8 @@ final class SidebarAllResultsItem: NSObject {
 /// 上区「位置」常驻显示全部位置、本机及外置/网络卷，在空态即可预选检索范围；
 /// 下区「目录分布」仅在存在有效结果树时动态展现，并配合锚点高亮维持当前位置上下文可见。
 final class SidebarTreeViewController: NSViewController {
-    weak var delegate: SidebarTreeViewControllerDelegate?
+    weak var directoryDelegate: SidebarDirectorySelectionDelegate?
+    weak var navigationDelegate: SidebarNavigationDelegate?
 
     let outlineView = SidebarOutlineView()
     let scrollView = NSScrollView()
@@ -188,7 +193,7 @@ final class SidebarTreeViewController: NSViewController {
             let targetPath = currentFocusedRoot
             if selectedPath != targetPath {
                 selectedPath = targetPath
-                delegate?.sidebarDidSelectDirectory(path: nil)
+                directoryDelegate?.sidebarDidSelectDirectory(path: nil)
                 syncAnchorAppearance()
             }
             return
@@ -196,7 +201,7 @@ final class SidebarTreeViewController: NSViewController {
 
         if let locItem = item as? SidebarLocationItem {
             if locItem.needsConfirmationWithoutCache {
-                delegate?.sidebarDidRequestManageIndexRules()
+                navigationDelegate?.sidebarDidRequestManageIndexRules()
                 return
             }
             emitLocationSelectionIfNeeded(for: locItem)
@@ -348,7 +353,7 @@ final class SidebarTreeViewController: NSViewController {
     /// 编程式选中指定目录节点并触发范围过滤（支持命中单链折叠段内的祖先路径）
     func selectDirectory(path: String) {
         guard let tree = currentTree else { return }
-        let normalized = SettingsPathStatusResolver.normalizePath(path)
+        let normalized = VolumePath.normalize(path)
 
         outlineView.beginUpdates()
         outlineView.expandItem(directoriesSectionItem)
@@ -366,7 +371,7 @@ final class SidebarTreeViewController: NSViewController {
         selectedPath = normalized
         syncAnchorAppearance()
         if previousPath != normalized {
-            delegate?.sidebarDidSelectDirectory(path: normalized)
+            directoryDelegate?.sidebarDidSelectDirectory(path: normalized)
         }
     }
 
@@ -378,7 +383,7 @@ final class SidebarTreeViewController: NSViewController {
             guard activeLocation == .localOnly, let activeRoot = activeLocationDirectoryRoot else {
                 return false
             }
-            return SettingsPathStatusResolver.normalizePath(path).caseInsensitiveCompare(activeRoot) == .orderedSame
+            return VolumePath.isSamePath(path, activeRoot)
         }
 
         if case .localOnly = item.kind {
@@ -386,7 +391,7 @@ final class SidebarTreeViewController: NSViewController {
             if let activeRoot = activeLocationDirectoryRoot, !item.children.isEmpty {
                 let matchingChild = item.children.first { child in
                     if case .localRoot(let path) = child.kind {
-                        return SettingsPathStatusResolver.normalizePath(path).caseInsensitiveCompare(activeRoot) == .orderedSame
+                        return VolumePath.isSamePath(path, activeRoot)
                     }
                     return false
                 }
@@ -501,17 +506,17 @@ final class SidebarTreeViewController: NSViewController {
 
     @objc private func contextFocusDirectory(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
-        delegate?.sidebarDidRequestFocusDirectory(path: path)
+        navigationDelegate?.sidebarDidRequestFocusDirectory(path: path)
     }
 
     @objc private func contextInsertInScope(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
-        delegate?.sidebarDidRequestInsertInScope(path: path)
+        navigationDelegate?.sidebarDidRequestInsertInScope(path: path)
     }
 
     @objc private func contextRevealInFinder(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
-        delegate?.sidebarDidRequestRevealInFinder(path: path)
+        navigationDelegate?.sidebarDidRequestRevealInFinder(path: path)
     }
 
     // MARK: - Private Helpers
@@ -647,7 +652,7 @@ final class SidebarTreeViewController: NSViewController {
             for item in locationsSnapshot.items where item.kind == .localOnly {
                 for child in item.children {
                     if case .localRoot(let path) = child.kind,
-                       SettingsPathStatusResolver.normalizePath(path).caseInsensitiveCompare(activeRoot) == .orderedSame {
+                       VolumePath.isSamePath(path, activeRoot) {
                         let row = outlineView.row(forItem: child)
                         if row >= 0 { return row }
                     }
@@ -739,7 +744,7 @@ final class SidebarTreeViewController: NSViewController {
 
         if let locItem = item as? SidebarLocationItem {
             if locItem.needsConfirmationWithoutCache {
-                delegate?.sidebarDidRequestManageIndexRules()
+                navigationDelegate?.sidebarDidRequestManageIndexRules()
                 return
             }
             emitLocationSelectionIfNeeded(for: locItem)
@@ -751,7 +756,7 @@ final class SidebarTreeViewController: NSViewController {
             let targetPath = currentFocusedRoot
             if selectedPath != targetPath {
                 selectedPath = targetPath
-                delegate?.sidebarDidSelectDirectory(path: nil)
+                directoryDelegate?.sidebarDidSelectDirectory(path: nil)
             }
             syncAnchorAppearance()
             return
@@ -760,7 +765,7 @@ final class SidebarTreeViewController: NSViewController {
         if let node = item as? DirectoryTreeNode {
             if selectedPath != node.fullPath {
                 selectedPath = node.fullPath
-                delegate?.sidebarDidSelectDirectory(path: node.fullPath)
+                directoryDelegate?.sidebarDidSelectDirectory(path: node.fullPath)
             }
             syncAnchorAppearance()
         }
@@ -784,7 +789,7 @@ final class SidebarTreeViewController: NSViewController {
         selectedPath = preferredDirectory
 
         let displayName: String? = item.kind == .all ? nil : item.title
-        delegate?.sidebarDidSelectLocation(
+        navigationDelegate?.sidebarDidSelectLocation(
             item.location,
             displayName: displayName,
             preferredDirectoryPath: preferredDirectory
@@ -837,7 +842,7 @@ final class SidebarTreeViewController: NSViewController {
     private static func normalizedOrNil(_ path: String) -> String? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let normalized = SettingsPathStatusResolver.normalizePath(trimmed)
+        let normalized = VolumePath.normalize(trimmed)
         return normalized.isEmpty ? nil : normalized
     }
 
@@ -1309,12 +1314,13 @@ final class SidebarTreeCellView: NSTableCellView {
 
         textField?.font = .systemFont(ofSize: 13, weight: useAnchorStyle ? .semibold : .regular)
 
+        let pillFillColor: NSColor
         if isSelected {
-            textField?.textColor = .white
-            iconImageView.contentTintColor = .white
-            countBadgeLabel.textColor = NSColor.white.withAlphaComponent(0.82)
-            badgePillLabel.textColor = NSColor.white.withAlphaComponent(0.92)
-            badgePillView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+            textField?.textColor = AppearanceTokens.selectedForegroundColor()
+            iconImageView.contentTintColor = AppearanceTokens.selectedForegroundColor()
+            countBadgeLabel.textColor = AppearanceTokens.selectedForegroundColor(alpha: 0.82)
+            badgePillLabel.textColor = AppearanceTokens.selectedForegroundColor(alpha: 0.92)
+            pillFillColor = AppearanceTokens.sidebarSelectedBadgeFill()
         } else {
             textField?.textColor = isOffline ? .secondaryLabelColor : .labelColor
             iconImageView.contentTintColor = useAnchorStyle
@@ -1323,11 +1329,14 @@ final class SidebarTreeCellView: NSTableCellView {
             countBadgeLabel.textColor = .secondaryLabelColor
             if isSyncing {
                 badgePillLabel.textColor = .controlAccentColor
-                badgePillView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+                pillFillColor = AppearanceTokens.dynamic(.controlAccentColor, alpha: 0.14)
             } else {
                 badgePillLabel.textColor = .secondaryLabelColor
-                badgePillView.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.14).cgColor
+                pillFillColor = AppearanceTokens.dynamic(.secondaryLabelColor, alpha: 0.14)
             }
+        }
+        withEffectiveDrawingAppearance { _ in
+            badgePillView.layer?.backgroundColor = pillFillColor.cgColor
         }
     }
 }

@@ -17,29 +17,27 @@ public struct FilterPopoverView: View {
 
     @State var localBox: FilterPopoverLocalState
 
+    var palette: AppearanceTokens.SwiftUISurface {
+        AppearanceTokens.SwiftUISurface(colorScheme: colorScheme)
+    }
+
     var isDark: Bool {
-        colorScheme == .dark
+        palette.isDark
     }
 
     /// 气泡面板自适应高不透明度底色，阻断跨窗口边缘时的半透明透底割裂感
     var surfaceBackground: Color {
-        isDark
-            ? Color(red: 0.14, green: 0.145, blue: 0.165).opacity(0.96)
-            : Color(red: 0.965, green: 0.968, blue: 0.978).opacity(0.96)
+        palette.popoverBackground
     }
 
     /// 内部卡片层级底色：浅色为明亮白，深色为微亮板岩色（避免深色下死黑块对比失衡）
     var cardBackground: Color {
-        isDark
-            ? Color.white.opacity(0.055)
-            : Color.white
+        palette.cardBackground
     }
 
     /// 内部卡片微细描边色
     var cardBorder: Color {
-        isDark
-            ? Color.white.opacity(0.09)
-            : Color.black.opacity(0.07)
+        palette.cardBorder
     }
 
     // 内部本地大小输入状态（结合状态箱保障独立宿主与视图树生命周期双向一致）
@@ -133,11 +131,11 @@ public struct FilterPopoverView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             topBarSection
-            Divider().opacity(isDark ? 0.4 : 0.6)
+            Divider().opacity(palette.dividerOpacity)
             fileTypesSection
-            Divider().opacity(isDark ? 0.4 : 0.6)
+            Divider().opacity(palette.dividerOpacity)
             fileSizeSection
-            Divider().opacity(isDark ? 0.4 : 0.6)
+            Divider().opacity(palette.dividerOpacity)
             modifiedTimeSection
             bottomBarSection
         }
@@ -207,8 +205,8 @@ public struct FilterPopoverView: View {
                     .background(
                         Capsule()
                             .fill(isAllSelected
-                                  ? Color.accentColor.opacity(isDark ? 0.22 : 0.12)
-                                  : (isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)))
+                                  ? palette.sectionBadgeFill(isActive: true)
+                                  : palette.sectionBadgeFill(isActive: false))
                     )
                 }
                 .buttonStyle(.plain)
@@ -228,7 +226,7 @@ public struct FilterPopoverView: View {
 
                             Text(L(item.key))
                                 .font(.system(size: 12, weight: isSelected ? .medium : .regular))
-                                .foregroundStyle(isSelected ? (isDark ? Color.white : Color.accentColor) : Color.primary.opacity(0.9))
+                                .foregroundStyle(palette.chipForeground(isSelected: isSelected))
                                 .lineLimit(1)
 
                             Spacer(minLength: 4)
@@ -240,14 +238,14 @@ public struct FilterPopoverView: View {
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(isSelected
-                                      ? Color.accentColor.opacity(isDark ? 0.20 : 0.10)
+                                      ? palette.chipFill(isSelected: true)
                                       : cardBackground)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(
                                     isSelected
-                                        ? Color.accentColor.opacity(isDark ? 0.55 : 0.40)
+                                        ? palette.chipBorder(isSelected: true)
                                         : cardBorder,
                                     lineWidth: 1
                                 )
@@ -417,8 +415,8 @@ public struct FilterPopoverView: View {
                     .background(
                         Capsule()
                             .fill(isAnySelected
-                                  ? Color.accentColor.opacity(isDark ? 0.22 : 0.12)
-                                  : (isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)))
+                                  ? palette.sectionBadgeFill(isActive: true)
+                                  : palette.sectionBadgeFill(isActive: false))
                     )
                 }
                 .buttonStyle(.plain)
@@ -480,7 +478,7 @@ public struct FilterPopoverView: View {
         }) {
             Text(L(preset.titleKey))
                 .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? (isDark ? Color.white : Color.accentColor) : Color.primary.opacity(0.9))
+                .foregroundStyle(palette.chipForeground(isSelected: isSelected))
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 6)
@@ -488,14 +486,14 @@ public struct FilterPopoverView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(isSelected
-                              ? Color.accentColor.opacity(isDark ? 0.20 : 0.10)
+                              ? palette.chipFill(isSelected: true)
                               : cardBackground)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .strokeBorder(
                             isSelected
-                                ? Color.accentColor.opacity(isDark ? 0.55 : 0.40)
+                                ? palette.chipBorder(isSelected: true)
                                 : cardBorder,
                             lineWidth: 1
                         )
@@ -527,14 +525,9 @@ public struct FilterPopoverView: View {
     func checkboxIndicator(isChecked: Bool) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(isChecked ? Color.accentColor : (isDark ? Color.white.opacity(0.04) : Color.clear))
+                .fill(palette.checkboxFill(isChecked: isChecked))
             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(
-                    isChecked
-                        ? Color.accentColor
-                        : (isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.18)),
-                    lineWidth: 1.2
-                )
+                .strokeBorder(palette.checkboxBorder(isChecked: isChecked), lineWidth: 1.2)
             if isChecked {
                 Image(systemName: "checkmark")
                     .font(.system(size: 8.5, weight: .bold))
@@ -555,18 +548,11 @@ public struct FilterPopoverView: View {
             .frame(width: 68)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isDark
-                          ? Color.white.opacity(isEnabled ? 0.08 : 0.03)
-                          : (isEnabled ? Color(red: 0.96, green: 0.965, blue: 0.975) : Color.black.opacity(0.025)))
+                    .fill(palette.inputFill(isEnabled: isEnabled))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(
-                        isDark
-                            ? Color.white.opacity(isEnabled ? 0.16 : 0.06)
-                            : Color.black.opacity(isEnabled ? 0.12 : 0.05),
-                        lineWidth: 1
-                    )
+                    .strokeBorder(palette.inputBorder(isEnabled: isEnabled), lineWidth: 1)
             )
             .disabled(!isEnabled)
             .accessibilityLabel(Text(accessibilityKey))
@@ -603,18 +589,11 @@ public struct FilterPopoverView: View {
             .frame(width: 72)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isDark
-                          ? Color.white.opacity(isEnabled ? 0.08 : 0.03)
-                          : (isEnabled ? Color(red: 0.96, green: 0.965, blue: 0.975) : Color.black.opacity(0.025)))
+                    .fill(palette.inputFill(isEnabled: isEnabled))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(
-                        isDark
-                            ? Color.white.opacity(isEnabled ? 0.16 : 0.06)
-                            : Color.black.opacity(isEnabled ? 0.12 : 0.05),
-                        lineWidth: 1
-                    )
+                    .strokeBorder(palette.inputBorder(isEnabled: isEnabled), lineWidth: 1)
             )
         }
         .menuStyle(.borderlessButton)

@@ -63,13 +63,28 @@ final class IndexRebuildMenuController: NSObject, NSMenuItemValidation {
         engine: SearchEngine? = nil,
         modelProvider: @escaping (String) -> IndexRebuildMenuModel,
         toolTipProvider: @escaping () -> String = { "Lokii" },
-        executeTarget: @escaping (IndexRebuildTarget) -> IndexRebuildExecutionResult
+        executeTarget: @escaping (IndexRebuildTarget) -> IndexRebuildExecutionResult,
+        notificationCenter: NotificationCenter = .default
     ) {
         self.engine = engine
         self.modelProvider = modelProvider
         self.toolTipProvider = toolTipProvider
         self.executeTarget = executeTarget
         super.init()
+
+        // 语言切换刷新由菜单控制器单一持有，避免上层代理再次调用 refreshAll() 造成重复刷新。
+        notificationCenter
+            .publisher(for: L10n.languageChangedNotification)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    self?.refreshAll()
+                } else {
+                    DispatchQueue.main.async {
+                        self?.refreshAll()
+                    }
+                }
+            }
+            .store(in: &cancellables)
 
         if let engine {
             bind(to: engine)
@@ -251,8 +266,7 @@ final class IndexRebuildMenuController: NSObject, NSMenuItemValidation {
     // MARK: - Private
 
     private func bind(to engine: SearchEngine) {
-        engine.$volumeStatuses
-            .dropFirst()
+        engine.volumeStatusUpdates
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshAll()
@@ -271,14 +285,6 @@ final class IndexRebuildMenuController: NSObject, NSMenuItemValidation {
         engine.indexStatus.$rebuildScannedCount
             .removeDuplicates()
             .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshAll()
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default
-            .publisher(for: L10n.languageChangedNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshAll()

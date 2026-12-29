@@ -18,89 +18,145 @@ extension FloatingSearchWindowController: NSWindowDelegate {
     }
 }
 
-// MARK: - NSSearchFieldDelegate
+// MARK: - Inline Filter Bar Adapter
 
-extension FloatingSearchWindowController: NSSearchFieldDelegate {
-    func controlTextDidChange(_ obj: Notification) {
-        let currentQuery = searchField.currentEditor()?.string ?? searchField.stringValue
-        if recentSearchDropdownController.isShown {
-            if !currentQuery.isEmpty {
-                recentSearchDropdownController.close()
-            } else {
-                recentSearchDropdownController.clearSelection()
-            }
-        }
-        let filterState = syncInputChrome(for: currentQuery)
-        searchChanged(precomputedFilterState: filterState)
+final class FloatingInlineFilterBarAdapter: SearchFilterPresentation {
+    weak var owner: FloatingSearchWindowController?
+    let barView: FloatingInlineFilterBarView
+
+    var isPresented: Bool {
+        owner?.isFilterBarExpanded ?? false
     }
 
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if SearchBarChromeHelper.handleSharedFieldCommand(
-            commandSelector,
-            textView: textView,
-            recentSearchDropdownController: recentSearchDropdownController,
-            hasActiveScope: !session.scope.isUnconstrained,
-            onStepOutScope: { _ = stepOutScopeAndRefresh() },
-            onEscape: { handleEscape() }
-        ) {
-            return true
-        }
-
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            if textView.hasMarkedText() {
-                return false
-            }
-            if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
-                revealSelectedAndDismiss()
-            } else {
-                openSelectedAndDismiss()
-            }
-            return true
-        }
-
-        if commandSelector == #selector(NSResponder.moveDown(_:)) {
-            if (textView.string as NSString).length == 0 && results.isEmpty && !session.history.entries.isEmpty {
-                recentSearchDropdownController.show(
-                    relativeTo: inputBarContainer,
-                    horizontalInset: 10,
-                    entries: session.history.entries,
-                    selectFirst: true
-                )
-                return true
-            }
-            guard !results.isEmpty else { return false }
-            let currentRow = tableView.selectedRow
-            let nextRow = currentRow < 0 ? 0 : min(currentRow + 1, results.count - 1)
-            tableView.selectRowIndexes(IndexSet(integer: nextRow), byExtendingSelection: false)
-            tableView.scrollRowToVisible(nextRow)
-            snapScrollToRowBoundary(animated: false)
-            return true
-        }
-
-        if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            if (textView.string as NSString).length == 0, let last = session.history.entries.first {
-                searchField.stringValue = last
-                session.adoptQuery(last)
-                clearButton.isHidden = false
-                let filterState = syncInputChrome(for: last)
-                if isFilterBarExpanded {
-                    inlineFilterBar.update(state: filterState)
-                }
-                focusSearchField()
-                evaluateQueryAndSearch(query: last)
-                return true
-            }
-            guard !results.isEmpty else { return false }
-            let currentRow = tableView.selectedRow
-            let prevRow = max(currentRow - 1, 0)
-            tableView.selectRowIndexes(IndexSet(integer: prevRow), byExtendingSelection: false)
-            tableView.scrollRowToVisible(prevRow)
-            snapScrollToRowBoundary(animated: false)
-            return true
-        }
-
-        return false
+    var currentFilterState: FilterState {
+        barView.state
     }
+
+    var dismissesBeforeRecentDropdown: Bool { false }
+    var dismissesOnWindowHide: Bool { false }
+
+    var onFilterStateEdited: ((FilterState) -> Void)? {
+        get { barView.onStateChanged }
+        set { barView.onStateChanged = newValue }
+    }
+
+    init(barView: FloatingInlineFilterBarView) {
+        self.barView = barView
+    }
+
+    func updateDisplayedFilterState(_ state: FilterState) {
+        barView.update(state: state)
+    }
+
+    func toggleFilterPresentation(relativeTo anchorView: NSView, initialState: FilterState) {
+        guard let owner else { return }
+        owner.isFilterBarExpanded.toggle()
+        if owner.isFilterBarExpanded {
+            barView.update(state: initialState)
+        }
+        owner.applyExpansionState(owner.expansionState, animate: true)
+        owner.focusSearchField()
+    }
+
+    func closeFilterPresentation() {
+        guard let owner, owner.isFilterBarExpanded else { return }
+        owner.isFilterBarExpanded = false
+        owner.applyExpansionState(owner.expansionState, animate: true)
+        owner.focusSearchField()
+    }
+
+    func reloadLocalization() {
+        barView.refreshLocalization()
+    }
+}
+
+// MARK: - SearchInputHost
+
+extension FloatingSearchWindowController: SearchInputHost {
+    var canPerformSearch: Bool { true }
+
+    var hasVisibleResults: Bool {
+        !results.isEmpty
+    }
+
+    var recentSearchDropdownAnchorView: NSView {
+        inputBarContainer
+    }
+
+    var recentSearchDropdownHorizontalInset: CGFloat {
+        10
+    }
+
+    func searchInput(
+        _ input: SearchInputController,
+        didChangeQuery query: String,
+        snapshot: QueryAnalysisSnapshot,
+        wasEmpty: Bool,
+        isNowEmpty: Bool
+    ) {
+        evaluateQueryAndSearch(query: query)
+    }
+
+    func searchInput(
+        _ input: SearchInputController,
+        didCommitQuery query: String,
+        snapshot: QueryAnalysisSnapshot,
+        source: SearchInputCommitSource
+    ) {
+        evaluateQueryAndSearch(query: query)
+    }
+
+    func searchInput(
+        _ input: SearchInputController,
+        didChangeModeForQuery query: String,
+        snapshot: QueryAnalysisSnapshot
+    ) {
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            performSearch(query: query)
+        }
+    }
+
+    func searchInputDidSubmitReturn(_ input: SearchInputController, commandModifier: Bool) {
+        if commandModifier {
+            revealSelectedAndDismiss()
+        } else {
+            openSelectedAndDismiss()
+        }
+    }
+
+    func searchInput(
+        _ input: SearchInputController,
+        handleVerticalNavigation direction: SearchInputNavigationDirection,
+        textView: NSTextView
+    ) -> Bool {
+        guard !results.isEmpty else { return false }
+        let currentRow = tableView.selectedRow
+        let targetRow: Int
+        switch direction {
+        case .down:
+            targetRow = currentRow < 0 ? 0 : min(currentRow + 1, results.count - 1)
+        case .up:
+            targetRow = max(currentRow - 1, 0)
+        }
+        tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+        tableView.scrollRowToVisible(targetRow)
+        snapScrollToRowBoundary(animated: false)
+        return true
+    }
+
+    func searchInputDidRequestStepOutScope(_ input: SearchInputController) -> Bool {
+        stepOutScopeAndRefresh()
+    }
+
+    func searchInputDidRequestEscape(_ input: SearchInputController) {
+        handleEscape()
+    }
+
+    func searchInput(_ input: SearchInputController, didUpdateDisplayedQuery query: String) {
+        clearButton.isHidden = query.isEmpty
+    }
+
+    func searchInput(_ input: SearchInputController, didUpdateRecentHistory entries: [String]) {}
 }
 
 // MARK: - NSTableViewDataSource & NSTableViewDelegate
