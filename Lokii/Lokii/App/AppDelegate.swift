@@ -44,12 +44,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dockCoordinator: DockVisibilityCoordinator?
     private var rebuildMenuController: IndexRebuildMenuController?
     private var pendingDeepLink: LokiiDeepLink?
+    private var awaitingFirstSearch = false
 
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Read the launch event here, not the persistent login-item preference.
+        let background = LokiiApplication.shouldLaunchInBackground(
+            arguments: CommandLine.arguments, event: NSAppleEventManager.shared().currentAppleEvent
+        )
+        awaitingFirstSearch = background
         let config = engine.getConfig()
 
         // 在创建任何 UI 之前加载语言包
@@ -106,7 +112,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindow.rebuildMenuController = rebuildController
         self.mainWindow = mainWindow
         mainWindow.onWillShow = { [weak self] in
-            self?.dockCoordinator?.prepareForWindowPresentation() ?? false
+            self?.resumeDeferredFDACheck()
+            return self?.dockCoordinator?.prepareForWindowPresentation() ?? false
         }
         mainWindow.onDidHide = { [weak self] in
             self?.dockCoordinator?.schedulePolicySync()
@@ -118,7 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let floatingSearchWindow = FloatingSearchWindowController(engine: engine, navigation: self)
         self.floatingSearchWindow = floatingSearchWindow
         floatingSearchWindow.onWillShow = { [weak self] panel in
-            self?.dockCoordinator?.prepareForFloatingPresentation(for: panel) ?? false
+            self?.resumeDeferredFDACheck()
+            return self?.dockCoordinator?.prepareForFloatingPresentation(for: panel) ?? false
         }
         floatingSearchWindow.onWillHide = { [weak self] in
             self?.dockCoordinator?.cancelActiveWindowPreservation()
@@ -143,14 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingDeepLink = nil
             handleDeepLink(pending)
         } else {
-            presentation.presentInitial()
+            presentation.presentInitial(background: background)
         }
 
-        // 热启动直接就绪场景下，延迟 0.3 秒主动弹出授权提醒浮窗
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.checkAndPromptFDA()
+        if !background {
+            scheduleFDACheck()
         }
-
         AppUpdater.shared.start()
     }
 
@@ -296,8 +302,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Full Disk Access
 
+    private func resumeDeferredFDACheck() {
+        guard awaitingFirstSearch else { return }
+        awaitingFirstSearch = false
+        scheduleFDACheck()
+    }
+
+    private func scheduleFDACheck() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.checkAndPromptFDA()
+        }
+    }
+
     func checkAndPromptFDA() {
-        guard !clearFDAPromptIfGranted() else { return }
+        guard !awaitingFirstSearch, !clearFDAPromptIfGranted() else { return }
         guard !FDAGuideWindowController.isPromptDismissed else { return }
         // 若主窗口处于冷启动全屏建库遮罩状态，暂不弹出，待索引就绪遮罩收起后再弹出
         if mainWindow?.isOverlayVisible == true {
@@ -529,6 +547,14 @@ extension AppDelegate: NSMenuDelegate {
 
 /// 应用启动入口，供可执行包装层调用以保证单实例锁在初始化任何核心服务前生效。
 public enum LokiiApplication {
+    static let backgroundFlag = "--background"
+
+    static func shouldLaunchInBackground(arguments: [String], event: NSAppleEventDescriptor?) -> Bool {
+        if arguments.contains(backgroundFlag) { return true }
+        guard let event, event.eventClass == kCoreEventClass, event.eventID == kAEOpenApplication else { return false }
+        return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+    }
+
     public static func main() {
         if CommandLine.arguments.contains("--check-disk-access") {
             TCCFolderAccessRequester.runPreflightProbeAndExit()

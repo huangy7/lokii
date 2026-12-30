@@ -127,7 +127,8 @@ final class PresentationController {
     // MARK: - Events
 
     /// 启动时按持久化模式呈现检索视窗
-    func presentInitial() {
+    func presentInitial(background: Bool = false) {
+        guard !background else { return }
         clearTransientResignState()
         surface(for: currentMode).present(anchorRect: nil)
         activateApp()

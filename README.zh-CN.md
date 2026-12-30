@@ -63,6 +63,12 @@ brew install --cask huangy7/tap/lokii
 
 下载后打开 `.dmg` 镜像，将 `Lokii.app` 拖入 `Applications`（应用程序）目录即可。
 
+开启「登录时自动启动」后，Lokii 会在登录时静默启动。手动打开时仍会显示搜索窗口。自定义登录脚本可使用以下命令：
+
+```sh
+open -g -n -a Lokii --args --background
+```
+
 ## 核心功能
 
 | 功能 | 说明 |

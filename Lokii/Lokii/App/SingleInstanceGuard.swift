@@ -102,7 +102,9 @@ final class SingleInstanceGuard {
         case .acquired(let guardHandle):
             activeGuard = guardHandle
         case .alreadyHeld(let holderPid):
-            activateExistingInstance(holderPid: holderPid)
+            if !CommandLine.arguments.contains(LokiiApplication.backgroundFlag) {
+                activateExistingInstance(holderPid: holderPid)
+            }
             Darwin.exit(0)
         case .ioError(let code):
             NSLog("[Lokii] Single-instance lock open failed (errno=%d); continuing startup", code)
