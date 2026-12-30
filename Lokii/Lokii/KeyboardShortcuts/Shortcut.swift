@@ -8,6 +8,12 @@ extension KeyboardShortcuts {
 	A keyboard shortcut.
 	*/
 	public struct Shortcut: Hashable, Codable, Sendable {
+		/// 快捷键触发形态的穷尽枚举：编译期隔离组合键与单侧修饰键双击，避免哨兵键码误撞 `Key.a`。
+		public enum Trigger: Hashable, Sendable {
+			case keyCombo(carbonKeyCode: Int, carbonModifiers: Int)
+			case doubleTap(DoubleTapModifier)
+		}
+
 		/**
 		Carbon modifiers are not always stored as the same number.
 
@@ -17,29 +23,64 @@ extension KeyboardShortcuts {
 			NSEvent.ModifierFlags(carbon: carbonModifiers).carbon
 		}
 
+		public let trigger: Trigger
+
 		/**
 		The keyboard key of the shortcut.
 		*/
-		public var key: Key? { Key(rawValue: carbonKeyCode) }
+		public var key: Key? {
+			switch trigger {
+			case let .keyCombo(code, _): return Key(rawValue: code)
+			case .doubleTap: return nil
+			}
+		}
 
 		/**
 		The modifier keys of the shortcut.
 		*/
-		public var modifiers: NSEvent.ModifierFlags { NSEvent.ModifierFlags(carbon: carbonModifiers) }
+		public var modifiers: NSEvent.ModifierFlags {
+			switch trigger {
+			case let .keyCombo(_, mods): return NSEvent.ModifierFlags(carbon: mods)
+			case .doubleTap: return []
+			}
+		}
 
 		/**
 		Low-level representation of the key.
 
 		You most likely don't need this.
 		*/
-		public let carbonKeyCode: Int
+		public var carbonKeyCode: Int {
+			switch trigger {
+			case let .keyCombo(code, _): return code
+			case .doubleTap: return 0
+			}
+		}
 
 		/**
 		Low-level representation of the modifier keys.
 
 		You most likely don't need this.
 		*/
-		public let carbonModifiers: Int
+		public var carbonModifiers: Int {
+			switch trigger {
+			case let .keyCombo(_, mods): return mods
+			case .doubleTap: return 0
+			}
+		}
+
+		/// 单侧修饰键双击配置；常规组合键时为 `nil`。
+		public var doubleTapModifier: DoubleTapModifier? {
+			switch trigger {
+			case .keyCombo: return nil
+			case let .doubleTap(modifier): return modifier
+			}
+		}
+
+		public var isDoubleTapModifier: Bool {
+			if case .doubleTap = trigger { return true }
+			return false
+		}
 
 		/**
 		Initialize from a strongly-typed key and modifiers.
@@ -49,6 +90,11 @@ extension KeyboardShortcuts {
 				carbonKeyCode: key.rawValue,
 				carbonModifiers: modifiers.carbon
 			)
+		}
+
+		/// Initialize from a single-side modifier double-tap trigger.
+		public init(doubleTap: DoubleTapModifier) {
+			self.trigger = .doubleTap(doubleTap)
 		}
 
 		/**
@@ -83,8 +129,38 @@ extension KeyboardShortcuts {
 		You most likely don't need this.
 		*/
 		public init(carbonKeyCode: Int, carbonModifiers: Int = 0) {
-			self.carbonKeyCode = carbonKeyCode
-			self.carbonModifiers = Self.normalizeModifiers(carbonModifiers)
+			self.trigger = .keyCombo(
+				carbonKeyCode: carbonKeyCode,
+				carbonModifiers: Self.normalizeModifiers(carbonModifiers)
+			)
+		}
+
+		private enum CodingKeys: String, CodingKey {
+			case carbonKeyCode
+			case carbonModifiers
+			case doubleTapModifier
+		}
+
+		public init(from decoder: Decoder) throws {
+			let container = try decoder.container(keyedBy: CodingKeys.self)
+			if let doubleTap = try container.decodeIfPresent(DoubleTapModifier.self, forKey: .doubleTapModifier) {
+				self.init(doubleTap: doubleTap)
+				return
+			}
+			let code = try container.decode(Int.self, forKey: .carbonKeyCode)
+			let mods = try container.decode(Int.self, forKey: .carbonModifiers)
+			self.init(carbonKeyCode: code, carbonModifiers: mods)
+		}
+
+		public func encode(to encoder: Encoder) throws {
+			var container = encoder.container(keyedBy: CodingKeys.self)
+			switch trigger {
+			case let .doubleTap(doubleTap):
+				try container.encode(doubleTap, forKey: .doubleTapModifier)
+			case let .keyCombo(code, mods):
+				try container.encode(code, forKey: .carbonKeyCode)
+				try container.encode(mods, forKey: .carbonModifiers)
+			}
 		}
 	}
 }
@@ -105,6 +181,9 @@ extension KeyboardShortcuts.Shortcut {
 	Check whether the keyboard shortcut is disallowed.
 	*/
 	var isDisallowed: Bool {
+		guard case let .keyCombo(_, carbonMods) = trigger else {
+			return false
+		}
 		let osVersion = ProcessInfo.processInfo.operatingSystemVersion
 
 		guard
@@ -115,19 +194,24 @@ extension KeyboardShortcuts.Shortcut {
 			return false
 		}
 
-		if !modifiers.contains(.option) {
+		let mods = NSEvent.ModifierFlags(carbon: carbonMods)
+		if !mods.contains(.option) {
 			return false // Allowed if Option is not involved
 		}
 
 		// If Option is present, ensure there's at least one modifier other than Option and Shift
 		let otherModifiers: NSEvent.ModifierFlags = [.command, .control, .function, .capsLock]
-		return modifiers.isDisjoint(with: otherModifiers)
+		return mods.isDisjoint(with: otherModifiers)
 	}
 
 	/**
 	Check whether the keyboard shortcut is already taken by the system.
 	*/
 	var isTakenBySystem: Bool {
+		guard case .keyCombo = trigger else {
+			return false
+		}
+
 		guard self != Self(.f12, modifiers: []) else {
 			return false
 		}
@@ -177,7 +261,7 @@ extension KeyboardShortcuts.Shortcut {
 	*/
 	@MainActor
 	var takenByMainMenu: NSMenuItem? {
-		guard let mainMenu = NSApp.mainMenu else {
+		guard case .keyCombo = trigger, let mainMenu = NSApp.mainMenu else {
 			return nil
 		}
 
@@ -707,22 +791,79 @@ extension KeyboardShortcuts.Shortcut {
 	*/
 	@MainActor
 	public var nsMenuItemKeyEquivalent: String? {
-		if
-			let key,
-			let specialKey = keyToSpecialKeyMapping[key]
-		{
-			if let keyEquivalent = specialKey.appKitMenuItemKeyEquivalent {
-				return String(keyEquivalent)
+		switch trigger {
+		case .doubleTap:
+			return nil
+		case .keyCombo:
+			if
+				let key,
+				let specialKey = keyToSpecialKeyMapping[key]
+			{
+				if let keyEquivalent = specialKey.appKitMenuItemKeyEquivalent {
+					return String(keyEquivalent)
+				}
+			} else if let character = keyToCharacter() {
+				return String(character)
 			}
-		} else if let character = keyToCharacter() {
-			return String(character)
-		}
 
-		return nil
+			return nil
+		}
 	}
 }
 
 extension KeyboardShortcuts.Shortcut: CustomStringConvertible {
+	/// 规范化的修饰键符号数组（顺序：`⌃` `⌥` `⇧` `⌘`）。
+	public static func modifierSymbols(from modifiers: NSEvent.ModifierFlags) -> [String] {
+		var symbols: [String] = []
+		if modifiers.contains(.control) { symbols.append("⌃") }
+		if modifiers.contains(.option) { symbols.append("⌥") }
+		if modifiers.contains(.shift) { symbols.append("⇧") }
+		if modifiers.contains(.command) { symbols.append("⌘") }
+		return symbols
+	}
+
+	/// 按键本体展示文本，避免在调用方重复剥离修饰符前缀字符串。
+	@MainActor
+	public var keyDisplayTitle: String {
+		guard case let .keyCombo(code, _) = trigger else { return "" }
+		let key = KeyboardShortcuts.Key(rawValue: code)
+		if let specialKey = keyToSpecialKeyMapping[key] {
+			return specialKey.presentableDescription
+		}
+		return String(keyToCharacter() ?? "\u{FFFD}").capitalized
+	}
+
+	/// 空格分隔的录制器展示文本（如 `⌘ ⇧ Space` 或 `双击左 ⌘`）。
+	@MainActor
+	public var spacedDisplayString: String {
+		switch trigger {
+		case let .doubleTap(doubleTapModifier):
+			return doubleTapModifier.presentableDescription
+		case let .keyCombo(_, carbonMods):
+			let symbols = Self.modifierSymbols(from: NSEvent.ModifierFlags(carbon: carbonMods))
+			let keyTitle = keyDisplayTitle
+			if keyTitle.isEmpty {
+				return symbols.joined(separator: " ")
+			}
+			if symbols.isEmpty {
+				return keyTitle
+			}
+			return symbols.joined(separator: " ") + " " + keyTitle
+		}
+	}
+
+	/// 紧凑符号展示文本（如 `⌥F` 或 `双击左 ⌘`）。
+	@MainActor
+	public var compactDisplayString: String {
+		switch trigger {
+		case let .doubleTap(doubleTapModifier):
+			return doubleTapModifier.presentableDescription
+		case let .keyCombo(_, carbonMods):
+			let symbols = Self.modifierSymbols(from: NSEvent.ModifierFlags(carbon: carbonMods)).joined()
+			return symbols + keyDisplayTitle
+		}
+	}
+
 	/**
 	The string representation of the keyboard shortcut.
 
@@ -731,17 +872,14 @@ extension KeyboardShortcuts.Shortcut: CustomStringConvertible {
 	//=> "⌘A"
 	```
 	*/
-
 	@MainActor
 	var presentableDescription: String {
-		if
-			let key,
-			let specialKey = keyToSpecialKeyMapping[key]
-		{
-			return modifiers.ks_symbolicRepresentation + specialKey.presentableDescription
+		switch trigger {
+		case let .doubleTap(doubleTapModifier):
+			return doubleTapModifier.presentableDescription
+		case let .keyCombo(_, carbonMods):
+			return NSEvent.ModifierFlags(carbon: carbonMods).ks_symbolicRepresentation + keyDisplayTitle
 		}
-
-		return modifiers.ks_symbolicRepresentation + String(keyToCharacter() ?? "�").capitalized
 	}
 
 	@MainActor
@@ -755,27 +893,32 @@ extension KeyboardShortcuts.Shortcut {
 	@available(macOS 11, *)
 	@MainActor
 	var toSwiftUI: KeyboardShortcut? {
-		if
-			let key,
-			let specialKey = keyToSpecialKeyMapping[key]
-		{
-			if let keyEquivalent = specialKey.swiftUIKeyEquivalent {
+		switch trigger {
+		case .doubleTap:
+			return nil
+		case .keyCombo:
+			if
+				let key,
+				let specialKey = keyToSpecialKeyMapping[key]
+			{
+				if let keyEquivalent = specialKey.swiftUIKeyEquivalent {
+					if #available(macOS 12.0, *) {
+						// We do `localization: .custom)` since the KeyboardShortcuts shortcuts are not localized.
+						return KeyboardShortcut(keyEquivalent, modifiers: modifiers.toEventModifiers, localization: .custom)
+					} else {
+						return KeyboardShortcut(keyEquivalent, modifiers: modifiers.toEventModifiers)
+					}
+				}
+			} else if let character = keyToCharacter() {
 				if #available(macOS 12.0, *) {
-					// We do `localization: .custom)` since the KeyboardShortcuts shortcuts are not localized.
-					return KeyboardShortcut(keyEquivalent, modifiers: modifiers.toEventModifiers, localization: .custom)
+					return KeyboardShortcut(KeyEquivalent(character), modifiers: modifiers.toEventModifiers, localization: .custom)
 				} else {
-					return KeyboardShortcut(keyEquivalent, modifiers: modifiers.toEventModifiers)
+					return KeyboardShortcut(KeyEquivalent(character), modifiers: modifiers.toEventModifiers)
 				}
 			}
-		} else if let character = keyToCharacter() {
-			if #available(macOS 12.0, *) {
-				return KeyboardShortcut(KeyEquivalent(character), modifiers: modifiers.toEventModifiers, localization: .custom)
-			} else {
-				return KeyboardShortcut(KeyEquivalent(character), modifiers: modifiers.toEventModifiers)
-			}
-		}
 
-		return nil
+			return nil
+		}
 	}
 }
 #endif

@@ -2,15 +2,92 @@
 import AppKit
 import Carbon.HIToolbox
 
+/// 快捷键录制控件的持久化与校验策略接缝，由全局热键与搜索窗口局部热键两个真实适配器实现。
+protocol ShortcutRecorderBinding: AnyObject {
+	var currentShortcut: KeyboardShortcuts.Shortcut? { get }
+	var allowsDoubleTapModifier: Bool { get set }
+	var requiresPrimaryModifier: Bool { get }
+	var postsRecorderActiveStatus: Bool { get }
+	var changeNotificationName: Notification.Name { get }
+	func matchesChangeNotification(_ notification: Notification) -> Bool
+	func clearShortcut()
+	@MainActor func commitShortcut(_ shortcut: KeyboardShortcuts.Shortcut, in hostWindow: NSWindow?)
+}
+
+private final class GlobalShortcutRecorderBinding: ShortcutRecorderBinding {
+	var shortcutName: KeyboardShortcuts.Name
+	var allowsDoubleTapModifier: Bool
+	let onChange: ((_ shortcut: KeyboardShortcuts.Shortcut?) -> Void)?
+
+	init(
+		name: KeyboardShortcuts.Name,
+		allowsDoubleTapModifier: Bool,
+		onChange: ((_ shortcut: KeyboardShortcuts.Shortcut?) -> Void)?
+	) {
+		self.shortcutName = name
+		self.allowsDoubleTapModifier = allowsDoubleTapModifier
+		self.onChange = onChange
+	}
+
+	var currentShortcut: KeyboardShortcuts.Shortcut? {
+		KeyboardShortcuts.getShortcut(for: shortcutName)
+	}
+
+	var requiresPrimaryModifier: Bool { false }
+	var postsRecorderActiveStatus: Bool { true }
+	var changeNotificationName: Notification.Name { .shortcutByNameDidChange }
+
+	func matchesChangeNotification(_ notification: Notification) -> Bool {
+		guard let nameInNotification = notification.userInfo?["name"] as? KeyboardShortcuts.Name else {
+			return false
+		}
+		return nameInNotification == shortcutName
+	}
+
+	func clearShortcut() {
+		KeyboardShortcuts.setShortcut(nil, for: shortcutName)
+		onChange?(nil)
+	}
+
+	@MainActor
+	func commitShortcut(_ shortcut: KeyboardShortcuts.Shortcut, in hostWindow: NSWindow?) {
+		if let menuItem = shortcut.takenByMainMenu {
+			DispatchQueue.main.async {
+				guard let hostWindow else { return }
+				let alert = NSAlert()
+				alert.messageText = String.localizedStringWithFormat("keyboard_shortcut_used_by_menu_item".localized, menuItem.title)
+				alert.alertStyle = .warning
+				alert.beginSheetModal(for: hostWindow, completionHandler: nil)
+			}
+			return
+		}
+
+		if shortcut.isDisallowed {
+			DispatchQueue.main.async {
+				guard let hostWindow else { return }
+				let alert = NSAlert()
+				alert.messageText = "keyboard_shortcut_disallowed".localized
+				alert.alertStyle = .warning
+				alert.beginSheetModal(for: hostWindow, completionHandler: nil)
+			}
+			return
+		}
+
+		KeyboardShortcuts.setShortcut(shortcut, for: shortcutName)
+		onChange?(shortcut)
+	}
+}
+
 extension KeyboardShortcuts {
 	/**
-	macOS 原生单体胶囊式全局快捷键录制控件（方案 A 标准原生按钮风格）。
-	彻底消除多层卡片小方块嵌套，回归纯正 macOS 原生胶囊质感。
-	支持全域点击（空白区域或自身 Toggle）安全失焦退出与按键实时监听，彻底屏蔽系统输入法上下文。
+	macOS 原生单体胶囊式快捷键录制控件。
+	通过 `ShortcutRecorderBinding` 统一承载全局热键与搜索窗口局部热键录制，
+	支持全域点击安全失焦退出与按键实时监听，彻底屏蔽系统输入法上下文。
 	*/
 	public final class RecorderCocoa: NSControl {
 		private let controlHeight = 24.0
-		private let onChange: ((_ shortcut: Shortcut?) -> Void)?
+		private let binding: ShortcutRecorderBinding
+		private let globalBinding: GlobalShortcutRecorderBinding?
 		private var canBecomeKey = false
 		private var isHovered = false
 		private var shortcutsNameChangeObserver: NSObjectProtocol?
@@ -23,15 +100,24 @@ extension KeyboardShortcuts {
 		private var labelTrailingToSelfConstraint: NSLayoutConstraint?
 
 		public private(set) var isRecording = false
+		public var allowsDoubleTapModifier: Bool {
+			get { binding.allowsDoubleTapModifier }
+			set { binding.allowsDoubleTapModifier = newValue }
+		}
 		private var currentModifiers: NSEvent.ModifierFlags = []
+		private var doubleTapDetector = DoubleTapModifierDetector()
+		private var pendingTapHintTarget: DoubleTapModifier?
+		private var pendingTapRevertWorkItem: DispatchWorkItem?
 		private var temporaryNotice: String?
 
 		/**
-		强类型快捷键名称标识
+		强类型快捷键名称标识（仅全局热键适配器有效）。
 		*/
 		public var shortcutName: Name {
-			didSet {
-				guard shortcutName != oldValue else { return }
+			get { globalBinding?.shortcutName ?? Name("") }
+			set {
+				guard let globalBinding, globalBinding.shortcutName != newValue else { return }
+				globalBinding.shortcutName = newValue
 				updateUI()
 			}
 		}
@@ -47,7 +133,7 @@ extension KeyboardShortcuts {
 		}
 
 		private var hasShortcut: Bool {
-			getShortcut(for: shortcutName) != nil
+			binding.currentShortcut != nil
 		}
 
 		private let displayLabel: NSTextField = {
@@ -82,10 +168,26 @@ extension KeyboardShortcuts {
 
 		public required init(
 			for name: Name,
+			allowsDoubleTapModifier: Bool = false,
 			onChange: ((_ shortcut: Shortcut?) -> Void)? = nil
 		) {
-			self.shortcutName = name
-			self.onChange = onChange
+			let adapter = GlobalShortcutRecorderBinding(
+				name: name,
+				allowsDoubleTapModifier: allowsDoubleTapModifier,
+				onChange: onChange
+			)
+			self.binding = adapter
+			self.globalBinding = adapter
+			super.init(frame: NSRect(x: 0, y: 0, width: 80, height: controlHeight))
+
+			setupUI()
+			setupEvents()
+			updateUI()
+		}
+
+		internal init(binding: ShortcutRecorderBinding) {
+			self.binding = binding
+			self.globalBinding = nil
 			super.init(frame: NSRect(x: 0, y: 0, width: 80, height: controlHeight))
 
 			setupUI()
@@ -111,6 +213,10 @@ extension KeyboardShortcuts {
 			}
 		}
 
+		internal func reloadBindingDisplay() {
+			updateUI()
+		}
+
 		private func setupUI() {
 			wantsLayer = true
 			layer?.cornerRadius = 5
@@ -122,28 +228,18 @@ extension KeyboardShortcuts {
 			addSubview(displayLabel)
 			addSubview(clearButton)
 
-			let centerYConstraint = displayLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
-			let leadingConstraint = displayLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8)
-			let heightConstraint = heightAnchor.constraint(equalToConstant: controlHeight)
-			let minWidthConstraint = widthAnchor.constraint(greaterThanOrEqualToConstant: 76)
-
-			let clearCenter = clearButton.centerYAnchor.constraint(equalTo: centerYAnchor)
-			let clearTrailing = clearButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
-			let clearW = clearButton.widthAnchor.constraint(equalToConstant: 13)
-			let clearH = clearButton.heightAnchor.constraint(equalToConstant: 13)
-
 			labelTrailingToClearConstraint = clearButton.leadingAnchor.constraint(equalTo: displayLabel.trailingAnchor, constant: 4)
 			labelTrailingToSelfConstraint = trailingAnchor.constraint(equalTo: displayLabel.trailingAnchor, constant: 8)
 
 			NSLayoutConstraint.activate([
-				centerYConstraint,
-				leadingConstraint,
-				heightConstraint,
-				minWidthConstraint,
-				clearCenter,
-				clearTrailing,
-				clearW,
-				clearH,
+				displayLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+				displayLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+				heightAnchor.constraint(equalToConstant: controlHeight),
+				widthAnchor.constraint(greaterThanOrEqualToConstant: 76),
+				clearButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+				clearButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+				clearButton.widthAnchor.constraint(equalToConstant: 13),
+				clearButton.heightAnchor.constraint(equalToConstant: 13),
 			])
 		}
 
@@ -158,18 +254,13 @@ extension KeyboardShortcuts {
 
 		private func setupEvents() {
 			shortcutsNameChangeObserver = NotificationCenter.default.addObserver(
-				forName: .shortcutByNameDidChange,
+				forName: binding.changeNotificationName,
 				object: nil,
-				queue: nil
+				queue: .main
 			) { [weak self] notification in
-				guard
-					let self,
-					let nameInNotification = notification.userInfo?["name"] as? KeyboardShortcuts.Name,
-					nameInNotification == self.shortcutName
-				else {
+				guard let self, self.binding.matchesChangeNotification(notification) else {
 					return
 				}
-
 				self.updateUI()
 			}
 		}
@@ -178,7 +269,6 @@ extension KeyboardShortcuts {
 			guard let layer else { return }
 
 			let shouldShowClear = hasShortcut && !isRecording
-
 			if shouldShowClear {
 				labelTrailingToSelfConstraint?.isActive = false
 				labelTrailingToClearConstraint?.isActive = true
@@ -192,7 +282,6 @@ extension KeyboardShortcuts {
 			// 0.5pt 边框在 1x 屏上只落在右/下两条边，按屏幕缩放取一个物理像素保证四边完整
 			let hairline = 1 / (window?.backingScaleFactor ?? 1)
 
-			// 单体原生按钮质感调色（彻底消灭多层小框嵌套）
 			withEffectiveDrawingAppearance { tone in
 				let surface = AppearanceTokens.shortcutRecorderSurface(
 					isRecording: isRecording,
@@ -204,25 +293,26 @@ extension KeyboardShortcuts {
 				layer.backgroundColor = surface.fill.cgColor
 			}
 
-			// 单体文本格式化与排版渲染
 			if let notice = temporaryNotice {
 				displayLabel.stringValue = notice
 				displayLabel.font = .systemFont(ofSize: 10, weight: .medium)
 				displayLabel.textColor = .systemOrange
 			} else if isRecording {
 				displayLabel.font = .systemFont(ofSize: 11, weight: .medium)
-				if currentModifiers.isEmpty {
+				if let pendingTarget = pendingTapHintTarget {
+					displayLabel.textColor = .labelColor
+					displayLabel.stringValue = String(format: "shortcut.doubleTap.tapAgain".localized, pendingTarget.symbol)
+				} else if currentModifiers.isEmpty {
 					displayLabel.textColor = .secondaryLabelColor
 					displayLabel.stringValue = "press_shortcut".localized
 				} else {
 					displayLabel.textColor = .labelColor
-					let symbols = modifierSymbols(from: currentModifiers)
-					displayLabel.stringValue = symbols.joined(separator: " ") + " …"
+					displayLabel.stringValue = Shortcut.modifierSymbols(from: currentModifiers).joined(separator: " ") + " …"
 				}
-			} else if let shortcut = getShortcut(for: shortcutName) {
+			} else if let shortcut = binding.currentShortcut {
 				displayLabel.font = .systemFont(ofSize: 11, weight: .medium)
 				displayLabel.textColor = .labelColor
-				displayLabel.stringValue = formattedShortcutString(for: shortcut)
+				displayLabel.stringValue = shortcut.spacedDisplayString
 			} else {
 				displayLabel.font = .systemFont(ofSize: 11, weight: .regular)
 				displayLabel.textColor = .secondaryLabelColor
@@ -242,47 +332,16 @@ extension KeyboardShortcuts {
 			updateUI()
 		}
 
-		private func formattedShortcutString(for shortcut: Shortcut) -> String {
-			let symbols = modifierSymbols(from: shortcut.modifiers)
-			let keyTitle = extractKeyTitle(from: shortcut)
-			if keyTitle.isEmpty {
-				return symbols.joined(separator: " ")
-			}
-			if symbols.isEmpty {
-				return keyTitle
-			}
-			return symbols.joined(separator: " ") + " " + keyTitle
-		}
-
-		private func modifierSymbols(from modifiers: NSEvent.ModifierFlags) -> [String] {
-			var symbols: [String] = []
-			if modifiers.contains(.control) { symbols.append("⌃") }
-			if modifiers.contains(.option) { symbols.append("⌥") }
-			if modifiers.contains(.shift) { symbols.append("⇧") }
-			if modifiers.contains(.command) { symbols.append("⌘") }
-			return symbols
-		}
-
-		private func extractKeyTitle(from shortcut: Shortcut) -> String {
-			let fullDesc = "\(shortcut)"
-			let modStr = shortcut.modifiers.ks_symbolicRepresentation
-			if fullDesc.hasPrefix(modStr) {
-				let keyPart = String(fullDesc.dropFirst(modStr.count))
-				return keyPart.isEmpty ? fullDesc : keyPart
-			}
-			return fullDesc
-		}
-
 		// MARK: - 录制生命周期与外部点击失焦监听（Local Event Monitor）
 
 		private func startRecording() {
 			guard !isRecording else { return }
 			isRecording = true
 			currentModifiers = []
+			resetDoubleTapState()
 			temporaryNotice = nil
 			removeEventMonitor()
 
-			// 注册本地鼠标监视器：支持点击界面任意空白/外部区域直接取消，点击自身 Toggle 取消
 			mouseEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
 				guard let self, self.isRecording else { return event }
 
@@ -294,26 +353,26 @@ extension KeyboardShortcuts {
 
 				let locationInView = self.convert(event.locationInWindow, from: nil)
 
-				// 点击自身：Toggle 取消录制，并吞掉事件以阻断 mouseDown 重新唤醒
 				if self.bounds.contains(locationInView) {
 					self.endRecording(cancelled: true)
 					self.window?.makeFirstResponder(nil)
 					return nil
 				}
 
-				// 点击外部任意区域：平滑退出录制，并透传事件让外部控件正常响应
 				self.endRecording(cancelled: true)
 				self.window?.makeFirstResponder(nil)
 				return event
 			}
 
-			// 注销自身全局热键，否则系统会先截走当前快捷键，录制控件收不到按键
+			// 注销全局热键，防止系统先截走当前快捷键导致录制控件收不到按键
 			KeyboardShortcuts.isEnabled = false
-			NotificationCenter.default.post(
-				name: .recorderActiveStatusDidChange,
-				object: nil,
-				userInfo: ["isActive": true]
-			)
+			if binding.postsRecorderActiveStatus {
+				NotificationCenter.default.post(
+					name: .recorderActiveStatusDidChange,
+					object: nil,
+					userInfo: ["isActive": true]
+				)
+			}
 			updateUI()
 		}
 
@@ -321,14 +380,17 @@ extension KeyboardShortcuts {
 			guard isRecording else { return }
 			isRecording = false
 			currentModifiers = []
+			resetDoubleTapState()
 			temporaryNotice = nil
 			removeEventMonitor()
 			KeyboardShortcuts.isEnabled = true
-			NotificationCenter.default.post(
-				name: .recorderActiveStatusDidChange,
-				object: nil,
-				userInfo: ["isActive": false]
-			)
+			if binding.postsRecorderActiveStatus {
+				NotificationCenter.default.post(
+					name: .recorderActiveStatusDidChange,
+					object: nil,
+					userInfo: ["isActive": false]
+				)
+			}
 			updateUI()
 		}
 
@@ -353,7 +415,14 @@ extension KeyboardShortcuts {
 			return super.resignFirstResponder()
 		}
 
-		// MARK: - 原生键盘事件处理（无 LocalEventMonitor 释放后重用崩溃风险）
+		// MARK: - 原生键盘事件处理
+
+		private func resetDoubleTapState() {
+			doubleTapDetector.reset()
+			pendingTapHintTarget = nil
+			pendingTapRevertWorkItem?.cancel()
+			pendingTapRevertWorkItem = nil
+		}
 
 		override public func flagsChanged(with event: NSEvent) {
 			guard isRecording else {
@@ -363,6 +432,42 @@ extension KeyboardShortcuts {
 
 			let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
 			currentModifiers = modifiers
+
+			if allowsDoubleTapModifier {
+				let rawFlags = UInt64(event.modifierFlags.rawValue)
+				let triggered = doubleTapDetector.process(.flagsChanged(
+					keyCode: event.keyCode,
+					rawFlags: rawFlags,
+					modifierFlags: event.modifierFlags,
+					timestamp: event.timestamp
+				))
+				if let doubleTap = triggered {
+					let hostWindow = window
+					resetDoubleTapState()
+					binding.commitShortcut(Shortcut(doubleTap: doubleTap), in: hostWindow)
+					endRecording(cancelled: false)
+					window?.makeFirstResponder(nil)
+					return
+				}
+
+				pendingTapRevertWorkItem?.cancel()
+				pendingTapRevertWorkItem = nil
+				if let pending = doubleTapDetector.pendingFirstTapTarget {
+					pendingTapHintTarget = pending
+					let revertItem = DispatchWorkItem { [weak self] in
+						guard let self, self.isRecording else { return }
+						self.doubleTapDetector.reset()
+						self.pendingTapHintTarget = nil
+						self.pendingTapRevertWorkItem = nil
+						self.updateUI()
+					}
+					pendingTapRevertWorkItem = revertItem
+					DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: revertItem)
+				} else {
+					pendingTapHintTarget = nil
+				}
+			}
+
 			updateUI()
 		}
 
@@ -383,6 +488,7 @@ extension KeyboardShortcuts {
 
 		@discardableResult
 		private func processKeyEvent(_ event: NSEvent) -> Bool {
+			resetDoubleTapState()
 			if event.keyCode == kVK_Escape {
 				endRecording(cancelled: true)
 				window?.makeFirstResponder(nil)
@@ -392,7 +498,7 @@ extension KeyboardShortcuts {
 			let activeModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
 			if (event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete), activeModifiers.isEmpty {
-				saveShortcut(nil)
+				binding.clearShortcut()
 				endRecording(cancelled: false)
 				window?.makeFirstResponder(nil)
 				return true
@@ -404,7 +510,10 @@ extension KeyboardShortcuts {
 				return true
 			}
 
-			guard !activeModifiers.isEmpty || event.specialKey?.isFunctionKey == true else {
+			let requiredModifiers = binding.requiresPrimaryModifier
+				? activeModifiers.intersection([.command, .option, .control])
+				: activeModifiers
+			guard !requiredModifiers.isEmpty || event.specialKey?.isFunctionKey == true else {
 				showModifierRequiredNotice()
 				return true
 			}
@@ -414,40 +523,11 @@ extension KeyboardShortcuts {
 				return true
 			}
 
-			// 检查主菜单冲突
-			if let menuItem = shortcut.takenByMainMenu {
-				let hostWindow = self.window
-				DispatchQueue.main.async {
-					guard let hostWindow else { return }
-					let alert = NSAlert()
-					alert.messageText = String.localizedStringWithFormat("keyboard_shortcut_used_by_menu_item".localized, menuItem.title)
-					alert.alertStyle = .warning
-					alert.beginSheetModal(for: hostWindow, completionHandler: nil)
-				}
-				endRecording(cancelled: true)
-				window?.makeFirstResponder(nil)
-				return true
-			}
-
-			// 检查系统沙盒限制
-			if shortcut.isDisallowed {
-				let hostWindow = self.window
-				DispatchQueue.main.async {
-					guard let hostWindow else { return }
-					let alert = NSAlert()
-					alert.messageText = "keyboard_shortcut_disallowed".localized
-					alert.alertStyle = .warning
-					alert.beginSheetModal(for: hostWindow, completionHandler: nil)
-				}
-				endRecording(cancelled: true)
-				window?.makeFirstResponder(nil)
-				return true
-			}
-
-			// 保存快捷键并生效
-			saveShortcut(shortcut)
+			let hostWindow = window
 			endRecording(cancelled: false)
 			window?.makeFirstResponder(nil)
+			binding.commitShortcut(shortcut, in: hostWindow)
+			updateUI()
 			return true
 		}
 
@@ -471,13 +551,8 @@ extension KeyboardShortcuts {
 		}
 
 		@objc private func clearButtonClicked() {
-			saveShortcut(nil)
+			binding.clearShortcut()
 			endRecording(cancelled: false)
-		}
-
-		private func saveShortcut(_ shortcut: Shortcut?) {
-			setShortcut(shortcut, for: shortcutName)
-			onChange?(shortcut)
 			updateUI()
 		}
 

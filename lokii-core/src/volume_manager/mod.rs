@@ -65,13 +65,14 @@ pub enum ShardScope<'a> {
     VolumeId(&'a str),
 }
 
-fn snapshot_slot(slot: &VolumeSlot) -> ShardSnapshot {
-    ShardSnapshot {
+fn snapshot_slot(slot: &VolumeSlot) -> VolumeShardSnapshot {
+    VolumeShardSnapshot {
         store: slot.store.clone(),
+        volume_id: slot.volume_id.clone(),
+        display_name: slot.display_name.clone(),
         configured_path: slot.configured_path.clone(),
         active_configured_path: slot.active_configured_path.clone(),
-        display_name: slot.display_name.clone(),
-        // NeedsConfirmation 保持旧缓存在线可搜（is_offline = false）
+        // NeedsConfirmation 保持旧缓存在线可搜（is_offline = false），仅离线或缺失卷视为不可达。
         is_offline: matches!(slot.state, VolumeState::Offline | VolumeState::Missing),
     }
 }
@@ -568,7 +569,7 @@ impl VolumeCoordinator {
             }
             ShardScope::All => {
                 // 在短读锁下复制分片句柄与元数据后立即释放协调器锁，避免检索阻塞挂载事件处理。
-                let snapshots: Vec<ShardSnapshot> = {
+                let snapshots: Vec<VolumeShardSnapshot> = {
                     let inner = self.inner.read();
                     inner.slots.iter().map(snapshot_slot).collect()
                 };
@@ -603,19 +604,7 @@ impl VolumeCoordinator {
     /// 短读锁复制各卷分片的 `IndexStore` 引用与元数据后立即释放锁，不阻塞事件流或检索热路径。
     pub fn volume_shard_snapshots(&self) -> Vec<VolumeShardSnapshot> {
         let inner = self.inner.read();
-        inner
-            .slots
-            .iter()
-            .map(|slot| VolumeShardSnapshot {
-                store: slot.store.clone(),
-                volume_id: slot.volume_id.clone(),
-                display_name: slot.display_name.clone(),
-                configured_path: slot.configured_path.clone(),
-                active_configured_path: slot.active_configured_path.clone(),
-                // NeedsConfirmation 保持旧缓存在线可读（is_offline = false），仅离线或缺失卷视为不可达。
-                is_offline: matches!(slot.state, VolumeState::Offline | VolumeState::Missing),
-            })
-            .collect()
+        inner.slots.iter().map(snapshot_slot).collect()
     }
 
     /// 挂载表探测与执行副作用由适配层负责，决策统一交给 `transition`

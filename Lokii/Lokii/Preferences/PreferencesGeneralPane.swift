@@ -164,16 +164,6 @@ struct PreferencesGeneralPane: View {
                     )
                 }
                 .padding(.vertical, 2)
-
-                HStack(alignment: .center, spacing: 14) {
-                    SettingsRowLabel(
-                        L("prefs.globalShortcut"),
-                        description: L("prefs.globalShortcut.description")
-                    )
-                    Spacer(minLength: 12)
-                    KeyboardShortcuts.Recorder(for: .toggleWindow)
-                }
-                .padding(.vertical, 2)
             }
 
             // Section 4: 外观与语言

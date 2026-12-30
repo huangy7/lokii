@@ -92,9 +92,17 @@ final class FilterPopoverControllerTests: XCTestCase {
             defer: false
         )
 
+        let suiteName = "FilterPopoverControllerTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let shortcutStore = SearchShortcutStore(defaults: defaults, notificationCenter: NotificationCenter())
+
         var optionFCalled = false
         var commandFCalled = false
-        window.onOptionF = { optionFCalled = true }
+        window.searchShortcutStore = shortcutStore
+        window.onSearchShortcut = { action in
+            if action == .toggleFilterPanel { optionFCalled = true }
+        }
         window.onCommandF = { commandFCalled = true }
 
         let optionFEvent = NSEvent.keyEvent(

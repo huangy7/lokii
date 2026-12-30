@@ -5,13 +5,13 @@ import ServiceManagement
 
 extension PreferencesViewModel {
     func setCloudDriveIndexed(_ item: ManagedCloudDriveItem, enabled: Bool) {
-        let targetKey = SettingsPathStatusResolver.normalizePath(item.path).lowercased()
+        let targetKey = VolumePath.normalize(item.path).lowercased()
         if enabled {
-            if !indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }) {
+            if !indexDraft.indexPaths.contains(where: { VolumePath.normalize($0).lowercased() == targetKey }) {
                 indexDraft.indexPaths.append(item.path)
             }
         } else {
-            indexDraft.indexPaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
+            indexDraft.indexPaths.removeAll { VolumePath.normalize($0).lowercased() == targetKey }
         }
     }
 
@@ -36,8 +36,8 @@ extension PreferencesViewModel {
         var coveredMountedKeys: Set<String> = []
         var seenConfiguredKeys: Set<String> = []
 
-        let indexedSet = Set(indexDraft.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
-        let savedIndexedSet = Set(savedIndex.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
+        let indexedSet = Set(indexDraft.indexPaths.map { VolumePath.normalize($0).lowercased() })
+        let savedIndexedSet = Set(savedIndex.indexPaths.map { VolumePath.normalize($0).lowercased() })
         let mountedByKey = Dictionary(
             mountedVolumes.map { ($0.path.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
@@ -45,12 +45,12 @@ extension PreferencesViewModel {
 
         // 1. 先纳入后端已知的外部卷状态（涵盖在线、重挂载漂移与离线保留缓存的卷）
         for status in volumeStatuses {
-            let normalizedConfig = SettingsPathStatusResolver.normalizePath(status.configuredPath)
-            guard SettingsPathStatusResolver.isVolumeRootPath(normalizedConfig) else { continue }
+            let normalizedConfig = VolumePath.normalize(status.configuredPath)
+            guard VolumePath.isVolumeRootPath(normalizedConfig) else { continue }
             let key = normalizedConfig.lowercased()
             guard seenConfiguredKeys.insert(key).inserted else { continue }
 
-            let normalizedActive = status.activePath.map(SettingsPathStatusResolver.normalizePath)
+            let normalizedActive = status.activePath.map(VolumePath.normalize)
             let activeKey = normalizedActive?.lowercased()
             let mountedMatch = activeKey.flatMap { mountedByKey[$0] } ?? mountedByKey[key]
             if let mountedMatch {
@@ -66,7 +66,7 @@ extension PreferencesViewModel {
                 configuredPath: normalizedConfig,
                 activePath: normalizedActive,
                 displayName: status.resolvedDisplayName,
-                kind: status.kind,
+                kind: status.volumeKind,
                 isIndexed: indexedSet.contains(key),
                 isSavedIndexed: savedIndexedSet.contains(key),
                 isMounted: mountedMatch != nil
@@ -79,8 +79,8 @@ extension PreferencesViewModel {
 
         // 2. 纳入草稿 indexPaths 中尚未被后端追踪的整卷路径（例如手动输入了一个离线卷路径）
         for rawPath in indexDraft.indexPaths {
-            let normalized = SettingsPathStatusResolver.normalizePath(rawPath)
-            guard SettingsPathStatusResolver.isVolumeRootPath(normalized) else { continue }
+            let normalized = VolumePath.normalize(rawPath)
+            guard VolumePath.isVolumeRootPath(normalized) else { continue }
             let key = normalized.lowercased()
             guard seenConfiguredKeys.insert(key).inserted else { continue }
 
@@ -93,7 +93,7 @@ extension PreferencesViewModel {
                 configuredPath: normalized,
                 activePath: mountedMatch?.path,
                 displayName: mountedMatch?.displayName ?? (normalized as NSString).lastPathComponent,
-                kind: mountedMatch?.kind ?? "local_external",
+                kind: mountedMatch?.volumeKind ?? .localExternal,
                 isIndexed: true,
                 isSavedIndexed: savedIndexedSet.contains(key),
                 isMounted: mountedMatch != nil,
@@ -111,7 +111,7 @@ extension PreferencesViewModel {
                 configuredPath: mounted.path,
                 activePath: mounted.path,
                 displayName: mounted.displayName,
-                kind: mounted.kind,
+                kind: mounted.volumeKind,
                 isIndexed: indexedSet.contains(key),
                 isSavedIndexed: savedIndexedSet.contains(key),
                 isMounted: true,
@@ -131,13 +131,13 @@ extension PreferencesViewModel {
     }
 
     func setVolumeIndexed(_ volume: ManagedVolumeItem, enabled: Bool) {
-        let targetKey = SettingsPathStatusResolver.normalizePath(volume.configuredPath).lowercased()
+        let targetKey = VolumePath.normalize(volume.configuredPath).lowercased()
         if enabled {
-            if !indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }) {
+            if !indexDraft.indexPaths.contains(where: { VolumePath.normalize($0).lowercased() == targetKey }) {
                 indexDraft.indexPaths.append(volume.configuredPath)
             }
         } else {
-            indexDraft.indexPaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
+            indexDraft.indexPaths.removeAll { VolumePath.normalize($0).lowercased() == targetKey }
         }
     }
 
@@ -156,18 +156,18 @@ extension PreferencesViewModel {
 
     /// 精确匹配已保存索引路径对应的后端卷槽位，用于安全绑定行级「重新扫描 / 清除缓存」动作
     func exactSavedVolumeStatus(for path: String) -> FfiVolumeStatus? {
-        let normalized = SettingsPathStatusResolver.normalizePath(path)
+        let normalized = VolumePath.normalize(path)
         let isSaved = savedIndex.indexPaths.contains {
-            SettingsPathStatusResolver.normalizePath($0).caseInsensitiveCompare(normalized) == .orderedSame
+            VolumePath.normalize($0).caseInsensitiveCompare(normalized) == .orderedSame
         }
         guard isSaved else { return nil }
         return volumeStatuses.first { status in
-            if SettingsPathStatusResolver.normalizePath(status.configuredPath)
+            if VolumePath.normalize(status.configuredPath)
                 .caseInsensitiveCompare(normalized) == .orderedSame {
                 return true
             }
             if let active = status.activePath, !active.isEmpty,
-               SettingsPathStatusResolver.normalizePath(active)
+               VolumePath.normalize(active)
                 .caseInsensitiveCompare(normalized) == .orderedSame {
                 return true
             }
@@ -225,13 +225,13 @@ extension PreferencesViewModel {
     }
 
     func reconnectVolume(_ volume: ManagedVolumeItem) {
-        let targetKey = SettingsPathStatusResolver.normalizePath(volume.configuredPath).lowercased()
+        let targetKey = VolumePath.normalize(volume.configuredPath).lowercased()
         let liveStatus = volumeStatuses.first {
-            SettingsPathStatusResolver.normalizePath($0.configuredPath).lowercased() == targetKey
+            VolumePath.normalize($0.configuredPath).lowercased() == targetKey
         } ?? volume.status
         guard let status = liveStatus,
               status.isOfflineOrMissing,
-              status.kind == "network",
+              status.volumeKind == .network,
               let rawURL = status.mountUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               VolumeReconnectService.parseMountURL(rawURL) != nil,
               !volumeReconnectService.isReconnecting(configuredPath: status.configuredPath) else {
@@ -244,7 +244,7 @@ extension PreferencesViewModel {
         let descriptor = OfflineVolumeDescriptor(
             displayName: displayName,
             configuredPath: status.configuredPath,
-            kind: status.kind,
+            kind: status.volumeKind,
             mountUrl: rawURL
         )
         volumeActionErrorMessage = nil
@@ -271,11 +271,11 @@ extension PreferencesViewModel {
         let currentVolumes = volumeStatuses
         let candidatePaths = Set(indexDraft.indexPaths + indexDraft.excludePaths)
         let nonVolumeTargets = candidatePaths.compactMap { raw -> String? in
-            let normalized = SettingsPathStatusResolver.normalizePath(raw)
-            if SettingsPathStatusResolver.isUnderVolumesNamespace(normalized) {
+            let normalized = VolumePath.normalize(raw)
+            if VolumePath.isUnderVolumesNamespace(normalized) {
                 return nil
             }
-            let isTrackedVolume = SettingsPathStatusResolver.matchVolumeStatus(
+            let isTrackedVolume = VolumePath.matchVolumeStatus(
                 normalizedTarget: normalized,
                 volumeStatuses: currentVolumes
             ) != nil
@@ -311,7 +311,7 @@ extension PreferencesViewModel {
             }
             DispatchQueue.main.async {
                 guard let self, self.localProbeGeneration == generation else { return }
-                let currentValidKeys = Set((self.indexDraft.indexPaths + self.indexDraft.excludePaths).map(SettingsPathStatusResolver.normalizePath))
+                let currentValidKeys = Set((self.indexDraft.indexPaths + self.indexDraft.excludePaths).map(VolumePath.normalize))
                 for (path, available) in results where currentValidKeys.contains(path) {
                     self.localPathAvailability[path] = available
                 }

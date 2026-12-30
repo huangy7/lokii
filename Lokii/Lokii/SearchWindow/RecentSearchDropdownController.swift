@@ -49,30 +49,16 @@ final class RecentSearchRemoveButton: NSButton {
 
 // MARK: - 紧贴搜索框下方展开的历史列表控制器
 
-private final class RecentSearchDropdownPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-}
-
-/// 主搜索窗与悬浮搜索条共用的玻璃历史面板控制器
+/// 主搜索窗与悬浮搜索条共用的玻璃历史面板控制器（基于懒创建 `GlassDropdownHost`）。
 final class RecentSearchDropdownController: NSObject {
-    private static let cornerRadius: CGFloat = 16
-
-    private let panel: RecentSearchDropdownPanel
     private let contentController = RecentSearchDropdownContentViewController()
-    private let animates: Bool
+    private let dropdownHost: GlassDropdownHost
 
-    private weak var anchorView: NSView?
-    private var horizontalInset: CGFloat = 0
-    private var mouseMonitor: Any?
-    private var windowObservers: [NSObjectProtocol] = []
-    private var animationToken: UInt64 = 0
-    private var isOpen = false
-
-    var isShown: Bool { isOpen }
+    var isShown: Bool { dropdownHost.isShown }
+    var isPanelCreated: Bool { dropdownHost.isPanelCreated }
     var entries: [String] { contentController.entries }
     var selectedIndex: Int? { contentController.selectedIndex }
-    var panelFrameForTesting: NSRect { panel.frame }
+    var panelFrameForTesting: NSRect { dropdownHost.panelFrame }
     var rowViewsForTesting: [RecentSearchDropdownRowView] { contentController.rowViews }
 
     var onSelect: ((String) -> Void)?
@@ -81,32 +67,20 @@ final class RecentSearchDropdownController: NSObject {
     var onClose: (() -> Void)?
 
     init(animates: Bool = true) {
-        self.animates = animates
-        self.panel = RecentSearchDropdownPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+        let controller = contentController
+        self.dropdownHost = GlassDropdownHost(
+            configuration: .init(
+                cornerRadius: 16,
+                animates: animates,
+                fadeInDuration: 0.16,
+                fadeOutDuration: 0.11,
+                minAvailableWidth: 120
+            ),
+            contentView: { controller.view },
+            measuredWidth: { controller.measuredWidth() },
+            calculatedSize: { controller.calculatedSize(width: $0) }
         )
         super.init()
-        setupPanel()
-    }
-
-    deinit {
-        removeMonitorsAndObservers()
-    }
-
-    private func setupPanel() {
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-
-        setupPanelSurface()
 
         contentController.onSelect = { [weak self] query in
             self?.close()
@@ -119,27 +93,10 @@ final class RecentSearchDropdownController: NSObject {
         contentController.onClear = { [weak self] in
             self?.onClear?()
         }
-    }
-
-    private func setupPanelSurface() {
-        let hostView = GlassMaterialHostView(
-            frame: panel.contentLayoutRect,
-            configuration: .init(
-                cornerRadius: Self.cornerRadius,
-                fallbackMaterial: .popover,
-                addsFallbackSpecularRim: false
-            )
-        )
-        hostView.autoresizingMask = [.width, .height]
-        panel.contentView = hostView
-
-        let contentView = contentController.view
-        contentView.translatesAutoresizingMaskIntoConstraints = false
-        hostView.installContentView(contentView)
-
-        let rimView = RecentSearchDropdownRimView(frame: hostView.bounds, cornerRadius: Self.cornerRadius)
-        rimView.autoresizingMask = [.width, .height]
-        hostView.addSubview(rimView)
+        dropdownHost.onClose = { [weak self] in
+            self?.contentController.clearSelection()
+            self?.onClose?()
+        }
     }
 
     func toggle(
@@ -147,7 +104,7 @@ final class RecentSearchDropdownController: NSObject {
         horizontalInset: CGFloat = 0,
         entries: [String]
     ) {
-        if isOpen {
+        if isShown {
             close()
         } else {
             show(relativeTo: anchorView, horizontalInset: horizontalInset, entries: entries)
@@ -160,82 +117,21 @@ final class RecentSearchDropdownController: NSObject {
         entries: [String],
         selectFirst: Bool = false
     ) {
-        guard let parentWindow = anchorView.window else { return }
-        self.anchorView = anchorView
-        self.horizontalInset = horizontalInset
-
-        animationToken &+= 1
-        isOpen = true
-
+        guard anchorView.window != nil else { return }
         contentController.update(entries: entries, preserveSelection: false)
         if selectFirst && !entries.isEmpty {
             contentController.setSelectedIndex(0)
         }
-
-        let targetFrame = computedPanelFrame(for: anchorView, in: parentWindow)
-        panel.setFrame(targetFrame, display: true)
-        if panel.parent !== parentWindow {
-            panel.parent?.removeChildWindow(panel)
-            parentWindow.addChildWindow(panel, ordered: .above)
-        }
-
-        installMonitorsAndObservers(on: parentWindow)
-
-        if animates && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            panel.alphaValue = 0.0
-            panel.orderFront(nil)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1.0)
-                panel.animator().alphaValue = 1.0
-            }
-        } else {
-            panel.alphaValue = 1.0
-            panel.orderFront(nil)
-        }
+        dropdownHost.show(relativeTo: anchorView, horizontalInset: horizontalInset)
     }
 
     func update(entries: [String]) {
         contentController.update(entries: entries, preserveSelection: true)
-        guard isOpen, let anchorView, let parentWindow = anchorView.window else { return }
-        let targetFrame = computedPanelFrame(for: anchorView, in: parentWindow)
-        if animates && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1.0)
-                panel.animator().setFrame(targetFrame, display: true)
-            }
-        } else {
-            panel.setFrame(targetFrame, display: true)
-        }
+        dropdownHost.reposition(animated: true)
     }
 
     func close() {
-        guard isOpen else { return }
-        isOpen = false
-        removeMonitorsAndObservers()
-        contentController.clearSelection()
-
-        animationToken &+= 1
-        let token = animationToken
-
-        panel.parent?.removeChildWindow(panel)
-        if animates && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && panel.isVisible {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.11
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 0.0
-            }, completionHandler: { [weak self] in
-                guard let self, self.animationToken == token else { return }
-                self.panel.orderOut(nil)
-                self.panel.alphaValue = 1.0
-            })
-        } else {
-            panel.orderOut(nil)
-            panel.alphaValue = 1.0
-        }
-
-        onClose?()
+        dropdownHost.close()
     }
 
     func reloadLocalization() {
@@ -263,135 +159,9 @@ final class RecentSearchDropdownController: NSObject {
     func removeSelection() {
         contentController.removeSelection()
     }
-
-    // MARK: - Geometry & Window Tracking
-
-    private func computedPanelFrame(for anchorView: NSView, in parentWindow: NSWindow) -> NSRect {
-        let anchorInWindow = anchorView.convert(anchorView.bounds, to: nil)
-        let anchorScreen = parentWindow.convertToScreen(anchorInWindow)
-        let screen = WindowFrameManager.bestScreen(for: anchorScreen, in: NSScreen.screens.map(ScreenMetrics.init(screen:)))
-        let visibleFrame = screen?.visibleFrame ?? parentWindow.screen?.visibleFrame
-        let availableWidth = max(anchorScreen.width - horizontalInset * 2, 120)
-        let width = min(contentController.measuredWidth(), availableWidth, visibleFrame?.width ?? availableWidth)
-        let size = contentController.calculatedSize(width: width)
-        let gap: CGFloat = 4
-        var frame = NSRect(
-            x: anchorScreen.minX + horizontalInset,
-            y: anchorScreen.minY - size.height - gap,
-            width: size.width,
-            height: size.height
-        )
-        guard let visibleFrame else { return frame }
-
-        let spaceBelow = anchorScreen.minY - visibleFrame.minY - gap
-        let spaceAbove = visibleFrame.maxY - anchorScreen.maxY - gap
-        if spaceBelow < size.height && spaceAbove > spaceBelow {
-            frame.origin.y = anchorScreen.maxY + gap
-        }
-        frame.origin.x = min(max(frame.minX, visibleFrame.minX), visibleFrame.maxX - size.width)
-        let maxY = max(visibleFrame.minY, visibleFrame.maxY - size.height)
-        frame.origin.y = min(max(frame.minY, visibleFrame.minY), maxY)
-        return frame
-    }
-
-    private func installMonitorsAndObservers(on parentWindow: NSWindow) {
-        removeMonitorsAndObservers()
-
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, self.isOpen else { return event }
-            if event.window === self.panel {
-                return event
-            }
-            if let anchor = self.anchorView, event.window === anchor.window {
-                let pointInAnchor = anchor.convert(event.locationInWindow, from: nil)
-                if anchor.bounds.contains(pointInAnchor) {
-                    return event
-                }
-            }
-            self.close()
-            return event
-        }
-
-        let nc = NotificationCenter.default
-        let resizeObserver = nc.addObserver(
-            forName: NSWindow.didResizeNotification,
-            object: parentWindow,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self, self.isOpen, let anchor = self.anchorView,
-                  let parentWindow = anchor.window else { return }
-            let updatedFrame = self.computedPanelFrame(for: anchor, in: parentWindow)
-            self.panel.setFrame(updatedFrame, display: true)
-        }
-        let resignObserver = nc.addObserver(
-            forName: NSWindow.didResignKeyNotification,
-            object: parentWindow,
-            queue: .main
-        ) { [weak self] _ in
-            self?.close()
-        }
-        windowObservers = [resizeObserver, resignObserver]
-    }
-
-    private func removeMonitorsAndObservers() {
-        if let mouseMonitor {
-            NSEvent.removeMonitor(mouseMonitor)
-            self.mouseMonitor = nil
-        }
-        for observer in windowObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        windowObservers.removeAll()
-    }
 }
 
 // MARK: - 下拉列表内容视图控制器
-
-private final class RecentSearchDropdownRimView: NSView {
-    private let gradient = CAGradientLayer()
-    private let rimMask = CALayer()
-
-    init(frame: NSRect, cornerRadius: CGFloat) {
-        super.init(frame: frame)
-        // 描边遮罩使用与面板相同的连续圆角，缩放时高光始终贴着玻璃边缘。
-        rimMask.frame = bounds
-        rimMask.cornerCurve = .continuous
-        rimMask.cornerRadius = cornerRadius
-        rimMask.borderWidth = 1
-        rimMask.borderColor = NSColor.black.cgColor
-        rimMask.actions = ["bounds": NSNull(), "position": NSNull()]
-        gradient.mask = rimMask
-        gradient.startPoint = CGPoint(x: 0.1, y: 1)
-        gradient.endPoint = CGPoint(x: 0.9, y: 0)
-        gradient.locations = [0, 0.48, 1]
-        // 直接托管渐变图层，避免视图重绘时丢失描边遮罩。
-        layer = gradient
-        wantsLayer = true
-        updateRimColors()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func layout() {
-        super.layout()
-        rimMask.frame = bounds
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateRimColors()
-    }
-
-    private func updateRimColors() {
-        withEffectiveDrawingAppearance { tone in
-            gradient.colors = AppearanceTokens.dropdownRimGradientColors(tone: tone).map(\.cgColor)
-        }
-    }
-}
 
 private final class RecentSearchClearButton: NSButton {
     private var isHovered = false {
@@ -450,20 +220,7 @@ private final class RecentSearchClearButton: NSButton {
     }
 }
 
-private final class RecentSearchDropdownContentView: NSView {
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        withEffectiveDrawingAppearance { tone in
-            // 半透明白色底衬提亮浅色菜单，同时保留可见的背景色。
-            layer?.backgroundColor = AppearanceTokens.dropdownContentTint(tone: tone).cgColor
-        }
-    }
-}
-
 private final class RecentSearchDropdownContentViewController: NSViewController {
-    // 行高与字号照原生菜单：13pt 菜单字体、24pt 行高
     private static let headerHeight: CGFloat = 32
     fileprivate static let textLeading: CGFloat = 10
     fileprivate static let iconSize: CGFloat = 14
@@ -492,7 +249,7 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
     private let clearButton = RecentSearchClearButton()
 
     override func loadView() {
-        let rootView = RecentSearchDropdownContentView()
+        let rootView = GlassDropdownContentView()
         rootView.wantsLayer = true
 
         let mainStack = NSStackView()
@@ -561,7 +318,7 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
 
         self.view = rootView
         reloadLocalization()
-        update(entries: entries, preserveSelection: false)
+        rebuildRows()
     }
 
     func update(entries: [String], preserveSelection: Bool) {
@@ -572,7 +329,10 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
             selectedIndex = nil
         }
         self.entries = entries
+        rebuildRows()
+    }
 
+    private func rebuildRows() {
         for subview in listStack.arrangedSubviews {
             listStack.removeArrangedSubview(subview)
             subview.removeFromSuperview()
@@ -606,7 +366,7 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
         return NSSize(width: width, height: Self.headerHeight + contentHeight)
     }
 
-    /// 面板宽度按最长一条内容收窄，跟原生菜单一样不铺满搜索框
+    /// 面板宽度按最长一条内容收窄，保持紧凑菜单比例。
     func measuredWidth() -> CGFloat {
         let font = NSFont.menuFont(ofSize: 0)
         func textWidth(_ text: String) -> CGFloat {
@@ -690,24 +450,10 @@ private final class RecentSearchDropdownContentViewController: NSViewController 
 // MARK: - 下拉列表单行视图
 
 /// 下拉列表单行视图：悬停或键盘选中时右端浮现移除按钮，点击文本区回填检索
-final class RecentSearchDropdownRowView: NSView {
+final class RecentSearchDropdownRowView: GlassDropdownRowView {
     private let query: String
     var onSelect: ((String) -> Void)?
     var onRemove: ((String) -> Void)?
-
-    var isKeyboardSelected: Bool = false {
-        didSet {
-            guard oldValue != isKeyboardSelected else { return }
-            syncVisualState()
-        }
-    }
-
-    private var isMouseHovered = false {
-        didSet {
-            guard oldValue != isMouseHovered else { return }
-            syncVisualState()
-        }
-    }
 
     var isRemoveIconActive: Bool {
         !removeButton.isHidden
@@ -725,49 +471,8 @@ final class RecentSearchDropdownRowView: NSView {
         syncVisualState()
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        guard let layer else { return }
-        layer.cornerRadius = 6
-        withEffectiveDrawingAppearance { tone in
-            layer.backgroundColor = AppearanceTokens.dropdownRowFill(
-                isSelected: isKeyboardSelected,
-                isHovered: isMouseHovered,
-                tone: tone
-            ).cgColor
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas {
-            removeTrackingArea(area)
-        }
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isMouseHovered = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isMouseHovered = false
+    override func selectionOrHoverDidChange() {
+        syncVisualState()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -803,7 +508,7 @@ final class RecentSearchDropdownRowView: NSView {
     }
 
     func setHoveredForTesting(_ hovered: Bool) {
-        isMouseHovered = hovered
+        setMouseHoveredForTesting(hovered)
     }
 
     func reloadLocalization() {
@@ -814,11 +519,9 @@ final class RecentSearchDropdownRowView: NSView {
 
     private func syncVisualState() {
         removeButton.isHidden = !(isKeyboardSelected || isMouseHovered)
-        needsDisplay = true
     }
 
     private func setupView() {
-        wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
         toolTip = query
         setAccessibilityElement(true)

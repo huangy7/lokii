@@ -7,7 +7,8 @@ final class LokiiWindow: NSWindow {
     var onEscape: (() -> Void)?
     var onReturn: (() -> Void)?
     var onCommandF: (() -> Void)?
-    var onOptionF: (() -> Void)?
+    var onSearchShortcut: ((SearchShortcutAction) -> Void)?
+    var searchShortcutStore: SearchShortcutStore = .shared
     var onCommandP: (() -> Void)?
     var onCommandShiftM: (() -> Void)?
 
@@ -20,7 +21,12 @@ final class LokiiWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if SearchInputShortcuts.interceptFilterToggleKeyDown(event, in: self, onOptionF: onOptionF) {
+        if SearchInputShortcuts.interceptSearchShortcutKeyDown(
+            event,
+            in: self,
+            store: searchShortcutStore,
+            onAction: onSearchShortcut
+        ) {
             return
         }
         super.sendEvent(event)
@@ -40,11 +46,13 @@ final class LokiiWindow: NSWindow {
                 return true
             }
         }
-        if SearchInputShortcuts.matchesOptionLetter(event, letter: "f", keyCode: 3) {
-            if let onOptionF = onOptionF {
-                onOptionF()
-                return true
-            }
+        if SearchInputShortcuts.interceptSearchShortcutKeyDown(
+            event,
+            in: self,
+            store: searchShortcutStore,
+            onAction: onSearchShortcut
+        ) {
+            return true
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -72,8 +80,12 @@ final class LokiiWindow: NSWindow {
                 onCommandF?()
                 return
             }
-            if SearchInputShortcuts.matchesOptionLetter(event, letter: "f", keyCode: 3) {
-                onOptionF?()
+            if SearchInputShortcuts.interceptSearchShortcutKeyDown(
+                event,
+                in: self,
+                store: searchShortcutStore,
+                onAction: onSearchShortcut
+            ) {
                 return
             }
             super.keyDown(with: event)

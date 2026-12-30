@@ -17,6 +17,13 @@ enum SearchInputCommitSource: Equatable {
     case programmatic
 }
 
+/// 文本变化后向宿主视窗传达的检索调度意图。
+enum SearchInputQueryExecution: Equatable {
+    case immediate
+    case debounced(TimeInterval)
+    case holdCurrentResults
+}
+
 enum SearchInputNavigationDirection: Equatable {
     case up
     case down
@@ -56,8 +63,10 @@ protocol SearchInputHost: AnyObject {
         didChangeQuery query: String,
         snapshot: QueryAnalysisSnapshot,
         wasEmpty: Bool,
-        isNowEmpty: Bool
+        isNowEmpty: Bool,
+        execution: SearchInputQueryExecution
     )
+    func searchInputDirectoryCompletionCandidates(_ input: SearchInputController) -> [SyntaxCompletionItem]
     func searchInput(
         _ input: SearchInputController,
         didCommitQuery query: String,
@@ -81,6 +90,12 @@ protocol SearchInputHost: AnyObject {
     func searchInput(_ input: SearchInputController, didUpdateRecentHistory entries: [String])
 }
 
+extension SearchInputHost {
+    func searchInputDirectoryCompletionCandidates(_ input: SearchInputController) -> [SyntaxCompletionItem] {
+        []
+    }
+}
+
 /// 统一编排双窗口搜索输入行为的深度模块：
 /// 1. 单条目 `(query, mode)` 词法快照缓存，消除单次击键下多处重复跨 FFI 分析；
 /// 2. 安全语法胶囊高亮（保护 IME 组字与重置 `typingAttributes`）；
@@ -93,6 +108,7 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
     let controlsView: SearchInputControlsView
     let filterPresentation: SearchFilterPresentation
     let recentSearchDropdownController: RecentSearchDropdownController
+    let syntaxCompletionController: QuerySyntaxCompletionController
     weak var host: SearchInputHost?
 
     private let defaultFontSize: CGFloat
@@ -100,6 +116,9 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
     private let queryAnalyzer: (String, FfiSearchMode) -> FfiQueryAnalysis
     private var cachedSnapshot: QueryAnalysisSnapshot?
     private var hasAppliedFilterSyntaxHighlighting = false
+    private var activeCompletionTokenRange: NSRange?
+    private var syntaxCompletionAcceptsReturn = false
+    private var pendingBareColonCompletion: (token: String, range: NSRange)?
 
     init(
         session: SearchSession,
@@ -108,6 +127,7 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
         controlsStyle: SearchInputControlsStyle,
         filterPresentation: SearchFilterPresentation,
         recentSearchDropdownController: RecentSearchDropdownController = RecentSearchDropdownController(),
+        syntaxCompletionController: QuerySyntaxCompletionController = QuerySyntaxCompletionController(),
         queryAnalyzer: @escaping (String, FfiSearchMode) -> FfiQueryAnalysis = { analyzeQuery(query: $0, mode: $1) }
     ) {
         self.session = session
@@ -116,6 +136,7 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
         self.controlsView = SearchInputControlsView(style: controlsStyle)
         self.filterPresentation = filterPresentation
         self.recentSearchDropdownController = recentSearchDropdownController
+        self.syntaxCompletionController = syntaxCompletionController
         self.queryAnalyzer = queryAnalyzer
         super.init()
 
@@ -150,6 +171,10 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
                 return
             }
             self.focusSearchField(behavior: .cursorAtEnd)
+        }
+
+        syntaxCompletionController.onSelect = { [weak self] item in
+            self?.applySyntaxCompletion(item)
         }
 
         session.onHistoryDidChange = { [weak self] in
@@ -322,6 +347,8 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
         focus: SearchFieldFocusBehavior? = nil,
         commitSource: SearchInputCommitSource? = nil
     ) {
+        closeSyntaxCompletionIfShown()
+        pendingBareColonCompletion = nil
         searchField.stringValue = query
         if query.isEmpty {
             hasAppliedFilterSyntaxHighlighting = false
@@ -342,7 +369,31 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
 
     /// 供程序化写入 `searchField.stringValue` 后的兼容入口复用完整编辑管线。
     func handleProgrammaticFieldChange() {
-        processFieldTextChange(query: currentQuery)
+        processFieldTextChange(query: currentQuery, isInteractiveEdit: false)
+    }
+
+    /// 统一处理搜索视窗局部快捷键（切换过滤浮层或单选切换文件类型）。
+    func handleSearchShortcut(_ action: SearchShortcutAction) {
+        switch action {
+        case .toggleFilterPanel:
+            toggleFilterPresentation()
+        case .filterCode, .filterDocument, .filterImage, .filterMedia, .filterArchive, .filterFolder:
+            guard let fileType = action.fileType else { return }
+            toggleExclusiveFileType(fileType)
+        }
+    }
+
+    /// 单选切换文件类型筛选：按下其他类型直接切换，再次按下当前唯一选中类型则清除类型约束。
+    func toggleExclusiveFileType(_ type: FfiFileType) {
+        closeSyntaxCompletionIfShown()
+        pendingBareColonCompletion = nil
+        var nextState = currentFilterState
+        if nextState.selectedTypes == [type] {
+            nextState.selectedTypes.removeAll()
+        } else {
+            nextState.selectedTypes = [type]
+        }
+        handleFilterEdited(nextState)
     }
 
     // MARK: - Mode Toggles & Store Sync
@@ -421,6 +472,7 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
     }
 
     func toggleRecentSearchesDropdown() {
+        closeSyntaxCompletionIfShown()
         if filterPresentation.dismissesBeforeRecentDropdown && filterPresentation.isPresented {
             filterPresentation.closeFilterPresentation()
             controlsView.syncOpacity(isFilterPresented: filterPresentation.isPresented)
@@ -434,6 +486,7 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
     }
 
     func showRecentSearchesDropdown(selectFirst: Bool) {
+        closeSyntaxCompletionIfShown()
         if filterPresentation.dismissesBeforeRecentDropdown && filterPresentation.isPresented {
             filterPresentation.closeFilterPresentation()
             controlsView.syncOpacity(isFilterPresented: filterPresentation.isPresented)
@@ -448,6 +501,15 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
     }
 
     @discardableResult
+    func closeSyntaxCompletionIfShown() -> Bool {
+        activeCompletionTokenRange = nil
+        syntaxCompletionAcceptsReturn = false
+        guard syntaxCompletionController.isShown else { return false }
+        syntaxCompletionController.close()
+        return true
+    }
+
+    @discardableResult
     func closeRecentSearchDropdownIfShown() -> Bool {
         guard recentSearchDropdownController.isShown else { return false }
         recentSearchDropdownController.close()
@@ -455,6 +517,8 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
     }
 
     func closeTransientPopovers() {
+        closeSyntaxCompletionIfShown()
+        pendingBareColonCompletion = nil
         if recentSearchDropdownController.isShown {
             recentSearchDropdownController.close()
         }
@@ -488,6 +552,7 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
     }
 
     func reloadLocalization() {
+        closeSyntaxCompletionIfShown()
         recentSearchDropdownController.reloadLocalization()
         filterPresentation.reloadLocalization()
         controlsView.reloadLocalization(
@@ -580,10 +645,97 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
                 recentSearchDropdownController.clearSelection()
             }
         }
-        processFieldTextChange(query: query)
+        processFieldTextChange(query: query, isInteractiveEdit: true)
     }
 
-    private func processFieldTextChange(query: String) {
+    private func currentCaretUtf16Offset(in query: String) -> Int {
+        if let editor = searchField.currentEditor() as? NSTextView {
+            return editor.selectedRange.location + editor.selectedRange.length
+        }
+        return (query as NSString).length
+    }
+
+    private func replaceUtf16Range(_ range: NSRange, with replacement: String, commit: Bool) {
+        let current = currentQuery
+        let nsCurrent = current as NSString
+        guard range.location >= 0, range.location + range.length <= nsCurrent.length else { return }
+        let newQuery = nsCurrent.replacingCharacters(in: range, with: replacement)
+        let newCaret = range.location + (replacement as NSString).length
+        let snap = snapshot(for: newQuery, mode: session.mode)
+        let baseFont = searchField.font ?? .systemFont(ofSize: defaultFontSize)
+        let formatted = FilterQuerySyncCoordinator.formatQuerySyntax(
+            newQuery,
+            spans: snap.analysis.highlightSpans,
+            baseFont: baseFont
+        )
+
+        searchField.stringValue = newQuery
+        if let editor = searchField.currentEditor() as? NSTextView, let storage = editor.textStorage {
+            PillLayoutManager.ensureInstalled(on: editor)
+            storage.beginEditing()
+            storage.setAttributedString(formatted)
+            storage.endEditing()
+            let targetRange = NSRange(location: newCaret, length: 0)
+            editor.selectedRange = targetRange
+            editor.scrollRangeToVisible(targetRange)
+            editor.typingAttributes = [
+                .font: baseFont,
+                .foregroundColor: NSColor.labelColor,
+            ]
+        }
+        hasAppliedFilterSyntaxHighlighting = snap.hasFilterSyntax
+        pendingBareColonCompletion = nil
+        activeCompletionTokenRange = nil
+        syntaxCompletionAcceptsReturn = false
+
+        if commit {
+            session.adoptQuery(newQuery)
+            syncChrome(for: newQuery)
+            filterPresentation.updateDisplayedFilterState(snap.filterState)
+            host?.searchInput(self, didUpdateDisplayedQuery: newQuery)
+            host?.searchInput(self, didCommitQuery: newQuery, snapshot: snap, source: .filterEdit)
+        } else {
+            processFieldTextChange(query: newQuery, isInteractiveEdit: true)
+        }
+    }
+
+    private func applySyntaxCompletion(_ item: SyntaxCompletionItem) {
+        guard let range = activeCompletionTokenRange else { return }
+        replaceUtf16Range(range, with: item.insertText, commit: true)
+    }
+
+    private func presentSyntaxCompletion(
+        kind: QueryDirectiveKind,
+        tokenRange: NSRange,
+        valuePrefix: String,
+        prefixText: String,
+        acceptsReturn: Bool
+    ) {
+        pendingBareColonCompletion = nil
+        let dirCandidates = (kind == .inScope)
+            ? (host?.searchInputDirectoryCompletionCandidates(self) ?? [])
+            : []
+        let items = QuerySyntaxTypingAnalyzer.completionItems(
+            for: kind,
+            valuePrefix: valuePrefix,
+            prefixText: prefixText,
+            directoryCandidates: dirCandidates
+        )
+        guard !items.isEmpty, let host else {
+            closeSyntaxCompletionIfShown()
+            return
+        }
+        closeRecentSearchDropdownIfShown()
+        activeCompletionTokenRange = tokenRange
+        syntaxCompletionAcceptsReturn = acceptsReturn
+        syntaxCompletionController.showOrUpdate(
+            items: items,
+            relativeTo: host.recentSearchDropdownAnchorView,
+            horizontalInset: host.recentSearchDropdownHorizontalInset
+        )
+    }
+
+    private func processFieldTextChange(query: String, isInteractiveEdit: Bool) {
         guard host?.canPerformSearch ?? true else { return }
 
         // 优先释放因输入法组字暂存的过滤状态，避免后续陈旧短词覆盖已应用过滤的即时检索。
@@ -604,6 +756,49 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
 
         let wasEmpty = session.lastQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isNowEmpty = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if isNowEmpty || isComposing || !isInteractiveEdit {
+            closeSyntaxCompletionIfShown()
+            pendingBareColonCompletion = nil
+        }
+
+        var execution: SearchInputQueryExecution = .debounced(SearchSession.debounceInterval)
+        if !isNowEmpty && !isComposing && isInteractiveEdit {
+            let caret = currentCaretUtf16Offset(in: query)
+            let decision = QuerySyntaxTypingAnalyzer.analyze(snapshot: snap, caretUtf16Offset: caret)
+            switch decision {
+            case .normal:
+                closeSyntaxCompletionIfShown()
+                pendingBareColonCompletion = nil
+                execution = .debounced(SearchSession.debounceInterval)
+
+            case let .bareDirectivePrefix(exactColonToken, tokenRange, interval):
+                closeSyntaxCompletionIfShown()
+                pendingBareColonCompletion = exactColonToken.map { (token: $0, range: tokenRange) }
+                execution = .debounced(interval)
+
+            case let .incompleteDirective(kind, tokenRange, valuePrefix, prefixText):
+                presentSyntaxCompletion(
+                    kind: kind,
+                    tokenRange: tokenRange,
+                    valuePrefix: valuePrefix,
+                    prefixText: prefixText,
+                    acceptsReturn: true
+                )
+                execution = .holdCurrentResults
+
+            case let .completableDirective(kind, tokenRange, valuePrefix, prefixText):
+                presentSyntaxCompletion(
+                    kind: kind,
+                    tokenRange: tokenRange,
+                    valuePrefix: valuePrefix,
+                    prefixText: prefixText,
+                    acceptsReturn: false
+                )
+                execution = .debounced(SearchSession.debounceInterval)
+            }
+        }
+
         guard session.noteQuery(query) else { return }
 
         if isNowEmpty {
@@ -614,11 +809,45 @@ final class SearchInputController: NSObject, NSSearchFieldDelegate {
             didChangeQuery: query,
             snapshot: snap,
             wasEmpty: wasEmpty,
-            isNowEmpty: isNowEmpty
+            isNowEmpty: isNowEmpty,
+            execution: execution
         )
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if syntaxCompletionController.isShown && !textView.hasMarkedText() {
+            if commandSelector == #selector(NSResponder.moveDown(_:)) {
+                syntaxCompletionAcceptsReturn = true
+                syntaxCompletionController.moveSelectionDown()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.moveUp(_:)) {
+                syntaxCompletionAcceptsReturn = true
+                syntaxCompletionController.moveSelectionUp()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertTab(_:)) {
+                syntaxCompletionController.confirmSelection()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)), syntaxCompletionAcceptsReturn {
+                syntaxCompletionController.confirmSelection()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                closeSyntaxCompletionIfShown()
+                return true
+            }
+        }
+
+        if !syntaxCompletionController.isShown,
+           !textView.hasMarkedText(),
+           commandSelector == #selector(NSResponder.insertTab(_:)),
+           let bare = pendingBareColonCompletion {
+            replaceUtf16Range(bare.range, with: bare.token, commit: false)
+            return true
+        }
+
         if recentSearchDropdownController.isShown {
             if commandSelector == #selector(NSResponder.moveDown(_:)) {
                 recentSearchDropdownController.moveSelectionDown()

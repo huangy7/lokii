@@ -22,14 +22,7 @@ extension SearchWindow {
 
     func refreshSidebarLocations(statuses: [FfiVolumeStatus]? = nil) {
         let currentStatuses = statuses ?? engine.volumeStatuses
-        let localPaths: [String]
-        if let cached = cachedLocalIndexPaths {
-            localPaths = cached
-        } else {
-            let fetched = engine.getConfig()?.index.indexPaths ?? []
-            cachedLocalIndexPaths = fetched
-            localPaths = fetched
-        }
+        let localPaths = engine.getConfig()?.index.indexPaths ?? []
         let snapshot = SidebarLocationsSnapshot.build(
             stats: engine.stats,
             localIndexPaths: localPaths,
@@ -453,6 +446,7 @@ extension SearchWindow {
         query: String,
         autoSelectFirstRow: Bool = true,
         debounce: Bool = false,
+        debounceInterval: TimeInterval? = nil,
         isSubdirectoryFill: Bool = false,
         preserveScrollOrigin: Bool = false
     ) {
@@ -469,7 +463,7 @@ extension SearchWindow {
         let shouldBuildTree = !isSubdirectoryFill && splitViewController.needsDirectoryTree
         let hasInlineScope = searchInput.snapshot(for: query, mode: request.mode).hasInlineScope
 
-        session.run(request, debounce: debounce, prepare: { response, _ -> (response: FfiSearchResponse, tree: ResultDirectoryTree?)? in
+        session.run(request, debounce: debounce, debounceInterval: debounceInterval, prepare: { response, _ -> (response: FfiSearchResponse, tree: ResultDirectoryTree?)? in
             let tree: ResultDirectoryTree? = (shouldBuildTree && !response.results.isEmpty)
                 ? ResultDirectoryTree.build(from: response.results, rootPrefix: treeRootPrefix)
                 : nil
@@ -653,8 +647,10 @@ extension SearchWindow {
     /// 5. 若存在作用域约束，清空作用域；
     /// 6. 其余情况触发窗口退出微动效并隐藏视窗。
     func handleEscape() {
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
+        if searchInput.closeSyntaxCompletionIfShown() {
+            return
+        }
+        if QuickLookOwnership.dismissIfOwned(byWindow: window, controller: searchResultsViewController) {
             return
         }
         if searchInput.closeRecentSearchDropdownIfShown() {

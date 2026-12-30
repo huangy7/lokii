@@ -202,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         presentation?.didBecomeActive()
         engine.refreshPermissions()
         clearFDAPromptIfGranted()
+        KeyboardShortcuts.refreshDoubleTapMonitorIfNeeded()
     }
 
     func applicationWillResignActive(_ notification: Notification) {

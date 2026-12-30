@@ -13,11 +13,11 @@ enum OfflineReconnectAction: Equatable {
 struct OfflineVolumeDescriptor: Equatable {
     let displayName: String
     let configuredPath: String
-    let kind: String
+    let kind: VolumeKind
     let mountUrl: String?
 
     var canAutoReconnect: Bool {
-        kind == "network" && VolumeReconnectService.parseMountURL(mountUrl) != nil
+        kind == .network && VolumeReconnectService.parseMountURL(mountUrl) != nil
     }
 }
 

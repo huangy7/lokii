@@ -306,4 +306,37 @@ final class AppNavigationTests: XCTestCase {
         let langHandlerTail = appDelegateSource[langHandlerRange.lowerBound...].prefix(220)
         XCTAssertFalse(langHandlerTail.contains("rebuildMenuController?.refreshAll()"))
     }
+
+    func testQuickLookOwnershipAndSurfaceVisibilityController() {
+        let searchWin = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        let floatingWin = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        let toolkitWin = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+
+        let searchOwner = NSObject()
+        let floatingOwner = NSObject()
+        let toolkitView = QuickLookResponderView()
+        toolkitWin.contentView?.addSubview(toolkitView)
+
+        XCTAssertTrue(QuickLookOwnership.isOwned(currentController: searchOwner, byWindow: searchWin, controller: searchOwner))
+        XCTAssertFalse(QuickLookOwnership.isOwned(currentController: toolkitView, byWindow: searchWin, controller: searchOwner))
+        XCTAssertFalse(QuickLookOwnership.isOwned(currentController: toolkitView, byWindow: floatingWin, controller: floatingOwner))
+        XCTAssertTrue(QuickLookOwnership.isOwned(currentController: toolkitView, byWindow: toolkitWin, matchesController: { $0 is QuickLookResponderView }))
+        XCTAssertFalse(QuickLookOwnership.isOwned(currentController: searchOwner, byWindow: toolkitWin, matchesController: { $0 is QuickLookResponderView }))
+
+        let visibility = SurfaceVisibilityController { 300 }
+        let showToken = visibility.beginShowToken()
+        XCTAssertTrue(visibility.isCurrentToken(showToken))
+        visibility.invalidateAnimationsAndCancelIdleTrim()
+        XCTAssertFalse(visibility.isCurrentToken(showToken))
+
+        var releaseCalls = 0
+        visibility.onReleaseIdleBuffers = {
+            releaseCalls += 1
+            return true
+        }
+        XCTAssertFalse(visibility.releaseIdleBuffersNow(isWindowVisible: true))
+        XCTAssertEqual(releaseCalls, 0)
+        XCTAssertTrue(visibility.releaseIdleBuffersNow(isWindowVisible: false))
+        XCTAssertEqual(releaseCalls, 1)
+    }
 }

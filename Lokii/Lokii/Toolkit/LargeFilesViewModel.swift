@@ -26,18 +26,18 @@ extension SearchEngine: LargeFilesEngineClient {
 struct ToolkitVolumeOption: Identifiable, Equatable {
     let volumeId: String
     let displayName: String
-    let kind: String
+    let kind: VolumeKind
     let isOffline: Bool
     let activeOrConfiguredPath: String?
 
     var id: String { volumeId }
-    var isNetwork: Bool { kind == "network" }
+    var isNetwork: Bool { kind == .network }
     var isLocalExternal: Bool { !isNetwork }
 
     init(
         volumeId: String,
         displayName: String,
-        kind: String,
+        kind: VolumeKind,
         isOffline: Bool,
         activeOrConfiguredPath: String?
     ) {
@@ -52,7 +52,7 @@ struct ToolkitVolumeOption: Identifiable, Equatable {
         let effectiveRoot = status.effectiveRootPath
         self.volumeId = status.volumeId
         self.displayName = status.resolvedDisplayName
-        self.kind = status.kind
+        self.kind = status.volumeKind
         self.isOffline = status.isOfflineOrMissing
         self.activeOrConfiguredPath = effectiveRoot.isEmpty ? nil : effectiveRoot
     }
@@ -89,6 +89,18 @@ enum LargeFileCategoryFilter: String, CaseIterable, Identifiable {
     case other
 
     var id: String { rawValue }
+
+    init(ffiCategory: FfiLargeFileCategory) {
+        switch ffiCategory {
+        case .video: self = .video
+        case .audio: self = .audio
+        case .image: self = .image
+        case .document: self = .document
+        case .archive: self = .archive
+        case .code: self = .code
+        case .other: self = .other
+        }
+    }
 
     var ffiCategory: String? {
         switch self {
@@ -257,30 +269,6 @@ final class LargeFilesViewModel: ObservableObject {
         return raw.hasSuffix("/") && raw.count > 1 ? String(raw.dropLast()) : raw
     }()
 
-    private static let videoExtensions: Set<String> = [
-        "mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "wmv", "ts",
-    ]
-    private static let audioExtensions: Set<String> = [
-        "mp3", "m4a", "wav", "flac", "aac", "ogg", "aiff", "wma",
-    ]
-    private static let archiveExtensions: Set<String> = [
-        "zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz", "zst", "dmg", "iso", "pkg",
-    ]
-    private static let imageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "heif",
-        "tiff", "bmp", "ico", "psd", "ai", "raw",
-    ]
-    private static let documentExtensions: Set<String> = [
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md",
-        "markdown", "rtf", "pages", "numbers", "key", "keynote", "csv", "epub", "mobi", "odt",
-    ]
-    private static let codeExtensions: Set<String> = [
-        "rs", "swift", "c", "cpp", "h", "hpp", "m", "mm", "go", "py", "js", "ts",
-        "jsx", "tsx", "vue", "svelte", "html", "css", "scss", "json", "yaml", "yml",
-        "toml", "xml", "sql", "sh", "zsh", "bash", "kt", "java", "rb", "php", "lua",
-        "zig", "dart", "proto", "graphql",
-    ]
-
     init(engine: LargeFilesEngineClient, maxResults: UInt32 = 500) {
         self.engine = engine
         self.maxResults = maxResults
@@ -405,36 +393,29 @@ final class LargeFilesViewModel: ObservableObject {
         hasInitializedVolumes = true
     }
 
-    var canQueryCurrentScope: Bool {
+    static func canQueryScope(
+        includePrimary: Bool,
+        selectedVolumeIds: Set<String>,
+        scopePath: String?
+    ) -> Bool {
         if let scopePath, !scopePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return true
         }
         return includePrimary || !selectedVolumeIds.isEmpty
     }
 
-    /// 依据扩展名映射唯一具体文件分类（与 `lokii-core` 分类优先级保持一致）。
-    static func concreteCategory(forExtension ext: String) -> LargeFileCategoryFilter {
-        let extLower = ext.lowercased()
-        if videoExtensions.contains(extLower) {
-            return .video
-        } else if audioExtensions.contains(extLower) {
-            return .audio
-        } else if imageExtensions.contains(extLower) {
-            return .image
-        } else if documentExtensions.contains(extLower) {
-            return .document
-        } else if archiveExtensions.contains(extLower) {
-            return .archive
-        } else if codeExtensions.contains(extLower) {
-            return .code
-        } else {
-            return .other
-        }
+    var canQueryCurrentScope: Bool {
+        Self.canQueryScope(
+            includePrimary: includePrimary,
+            selectedVolumeIds: selectedVolumeIds,
+            scopePath: scopePath
+        )
     }
 
-    static func matchesCategory(_ ext: String, filter: LargeFileCategoryFilter) -> Bool {
+    /// 复用 Rust 核心随条目回传的互斥分类结果，不再在 Swift 侧维护第二份扩展名表。
+    static func matchesCategory(_ category: FfiLargeFileCategory, filter: LargeFileCategoryFilter) -> Bool {
         guard filter != .all else { return true }
-        return concreteCategory(forExtension: ext) == filter
+        return LargeFileCategoryFilter(ffiCategory: category) == filter
     }
 
     /// 立即在后台线程读取内存索引聚合大文件，通过代际令牌丢弃乱序到达的旧查询结果。
@@ -527,7 +508,7 @@ final class LargeFilesViewModel: ObservableObject {
                     }
                     if response.stats.truncatedCount == 0 {
                         selectedItemsByPath = selectedItemsByPath.filter { path, item in
-                            if Self.matchesCategory(item.extension, filter: category) {
+                            if Self.matchesCategory(item.category, filter: category) {
                                 return itemsByPath[path] != nil
                             }
                             return true
@@ -707,7 +688,7 @@ final class LargeFilesViewModel: ObservableObject {
     func selectedCount(in category: LargeFileCategoryFilter) -> Int {
         guard category != .all else { return selectedItemsByPath.count }
         return selectedItemsByPath.values.reduce(into: 0) { count, item in
-            if Self.concreteCategory(forExtension: item.extension) == category {
+            if LargeFileCategoryFilter(ffiCategory: item.category) == category {
                 count += 1
             }
         }
@@ -759,7 +740,7 @@ final class LargeFilesViewModel: ObservableObject {
 
         if var currentStats = stats {
             let activeMatchedRemoved = removedItems.filter {
-                Self.matchesCategory($0.extension, filter: categoryFilter)
+                Self.matchesCategory($0.category, filter: categoryFilter)
             }
             let activeRemovedCount = UInt64(activeMatchedRemoved.count)
             let activeRemovedBytes = activeMatchedRemoved.reduce(into: UInt64(0)) { sum, item in
@@ -780,7 +761,7 @@ final class LargeFilesViewModel: ObservableObject {
 
             for item in removedItems {
                 let size = item.size
-                switch Self.concreteCategory(forExtension: item.extension) {
+                switch item.category {
                 case .video:
                     breakdown.video.count -= min(breakdown.video.count, 1)
                     breakdown.video.bytes -= min(breakdown.video.bytes, size)
@@ -802,8 +783,6 @@ final class LargeFilesViewModel: ObservableObject {
                 case .other:
                     breakdown.other.count -= min(breakdown.other.count, 1)
                     breakdown.other.bytes -= min(breakdown.other.bytes, size)
-                case .all:
-                    break
                 }
             }
             currentStats.categories = breakdown

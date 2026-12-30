@@ -126,4 +126,48 @@ final class DiskAccessTests: XCTestCase {
             resolvedStatus: .granted
         ))
     }
+
+    func testInputMonitoringPrivacyStatusAndAttentionDerivation() {
+        XCTAssertEqual(
+            InputMonitoringPrivacyStatus.resolve(isGranted: true, usesDoubleTapShortcut: false),
+            .granted
+        )
+        XCTAssertEqual(
+            InputMonitoringPrivacyStatus.resolve(isGranted: true, usesDoubleTapShortcut: true),
+            .granted
+        )
+        XCTAssertEqual(
+            InputMonitoringPrivacyStatus.resolve(isGranted: false, usesDoubleTapShortcut: true),
+            .requiredMissing
+        )
+        XCTAssertEqual(
+            InputMonitoringPrivacyStatus.resolve(isGranted: false, usesDoubleTapShortcut: false),
+            .optionalMissing
+        )
+
+        XCTAssertFalse(InputMonitoringPrivacyStatus.needsPrivacyAttention(
+            hasFullDiskAccess: true,
+            inputMonitoringStatus: .granted
+        ))
+        XCTAssertFalse(InputMonitoringPrivacyStatus.needsPrivacyAttention(
+            hasFullDiskAccess: true,
+            inputMonitoringStatus: .optionalMissing
+        ))
+        XCTAssertTrue(InputMonitoringPrivacyStatus.needsPrivacyAttention(
+            hasFullDiskAccess: true,
+            inputMonitoringStatus: .requiredMissing
+        ))
+        XCTAssertTrue(InputMonitoringPrivacyStatus.needsPrivacyAttention(
+            hasFullDiskAccess: false,
+            inputMonitoringStatus: .granted
+        ))
+        XCTAssertTrue(InputMonitoringPrivacyStatus.needsPrivacyAttention(
+            hasFullDiskAccess: false,
+            inputMonitoringStatus: .optionalMissing
+        ))
+        XCTAssertTrue(InputMonitoringPrivacyStatus.needsPrivacyAttention(
+            hasFullDiskAccess: false,
+            inputMonitoringStatus: .requiredMissing
+        ))
+    }
 }

@@ -79,9 +79,9 @@ final class ToolkitUITests: XCTestCase {
     @MainActor
     func testVolumeScopePickerSummaryText() {
         let options = [
-            ToolkitVolumeOption(volumeId: "vol-1", displayName: "SSD", kind: "local_external", isOffline: false, activeOrConfiguredPath: "/Volumes/SSD"),
-            ToolkitVolumeOption(volumeId: "vol-2", displayName: "NAS", kind: "network", isOffline: false, activeOrConfiguredPath: "/Volumes/NAS"),
-            ToolkitVolumeOption(volumeId: "vol-off", displayName: "Backup", kind: "local_external", isOffline: true, activeOrConfiguredPath: "/Volumes/Backup"),
+            ToolkitVolumeOption(volumeId: "vol-1", displayName: "SSD", kind: .localExternal, isOffline: false, activeOrConfiguredPath: "/Volumes/SSD"),
+            ToolkitVolumeOption(volumeId: "vol-2", displayName: "NAS", kind: .network, isOffline: false, activeOrConfiguredPath: "/Volumes/NAS"),
+            ToolkitVolumeOption(volumeId: "vol-off", displayName: "Backup", kind: .localExternal, isOffline: true, activeOrConfiguredPath: "/Volumes/Backup"),
         ]
         XCTAssertTrue(options[0].isLocalExternal)
         XCTAssertFalse(options[0].isNetwork)
@@ -250,6 +250,7 @@ final class ToolkitUITests: XCTestCase {
                 name: "file_\(index).iso",
                 parent: "/Users/demo/Downloads",
                 extension: "iso",
+                category: .archive,
                 size: size,
                 modified: 1_700_000_000 + UInt64(index),
                 createdAt: 1_690_000_000,

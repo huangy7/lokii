@@ -69,8 +69,8 @@ The narrow protocol conformed to by `SearchSession` making it the sole authority
 _Avoid_: mirrored `activeScope` copies and `applyResults` filter echoes.
 
 **CoreClient**:
-The minimal protocol seam below `SearchEngine` wrapping the UniFFI `LokiiCore` runtime; production uses `LokiiCore` directly while tests inject `InMemoryCoreAdapter` to drive startup, volume lifecycle, config persistence, and error handling deterministically without disk state.
-_Avoid_: calling `LokiiCore()` directly or adding `forTesting` hooks onto `SearchEngine`.
+The minimal protocol seam below `SearchEngine` wrapping the UniFFI `LokiiCore` runtime; production uses `LokiiCore` directly while tests inject `InMemoryCoreAdapter` to drive startup, volume lifecycle, config persistence, and error handling deterministically without disk state. `SearchEngine` caches `LokiiConfig` alongside `volumeStatuses` under `statusLock`, refreshing outside the lock on initialization, `updateConfig(_:)`, and `onConfigReloaded`.
+_Avoid_: calling `LokiiCore()` directly, caller-side shadow config caches, or adding `forTesting` hooks onto `SearchEngine`.
 
 **indexDraft**:
 The single stored `IndexSettings` value owned by `PreferencesViewModel` representing all editable index preferences, replacing mirrored per-field draft properties and repeated `LokiiConfig` assembly helpers.
@@ -83,3 +83,19 @@ _Avoid_: `NSApp.delegate as? AppDelegate` casts, global `FDAGuideWindowControlle
 **SingleInstanceGuard**:
 The standalone startup lock module under `App/SingleInstanceGuard.swift` enforcing a single live Lokii instance via non-blocking exclusive `flock` before `LokiiCore`, watchers, or the query server initialize.
 _Avoid_: embedding process lock mechanics inside `AppDelegate.swift`.
+
+**GlassDropdownHost**:
+The shared lazy non-activating glass panel host under `Components/GlassDropdownHost.swift` (paired with `GlassDropdownContentView` and `GlassDropdownRowView`) backing both recent-search history and inline syntax completion dropdowns, encapsulating panel creation, multi-screen positioning, outside-click dismissal, and fade animations.
+_Avoid_: duplicated `NSPanel` / rim / monitor / hover implementations per dropdown.
+
+**ShortcutRecorderBinding**:
+The policy seam implemented by `GlobalShortcutRecorderBinding` and `LocalShortcutRecorderBinding` so global hotkeys and local search shortcuts share one `KeyboardShortcuts.RecorderCocoa` capsule control.
+_Avoid_: copied AppKit shortcut recorder subclasses.
+
+**SearchShortcutStore**:
+The persisted store and in-memory matcher under `SearchInput/SearchShortcutStore.swift` owning customizable search-window filter panel and exclusive file-type shortcuts across both `SearchSurface` windows.
+_Avoid_: hardcoded `⌥F` branches in window subclasses.
+
+**SurfaceVisibilityController**:
+The shared visibility lifecycle module under `App/SurfaceVisibilityController.swift` (paired with `QuickLookOwnership`) managing fade-animation generation tokens, reduce-motion gating, programmatic frame guards, attached-sheet teardown, idle buffer trimming, and ownership-verified `QLPreviewPanel` dismissal across both `SearchSurface` windows and Toolkit.
+_Avoid_: duplicated `hideAnimationToken` / `idleTrimWorkItem` state machines or unguarded `QLPreviewPanel.shared().orderOut(nil)` calls.

@@ -31,6 +31,7 @@
 
 /* PreferencesWindowController - toolbar */
 "prefs.tab.general" = "通用";
+"prefs.tab.shortcuts" = "快捷键";
 "prefs.tab.index" = "索引";
 "prefs.tab.privacy" = "隐私";
 
@@ -74,7 +75,23 @@
 "prefs.maxResults.description" = "结果越多，列表越完整；一般保持默认值即可。";
 
 "prefs.globalShortcut" = "全局快捷键";
-"prefs.globalShortcut.description" = "无论当前在哪个应用，都可以通过这个快捷键快速呼出搜索框。";
+"prefs.globalShortcut.description" = "支持组合键，或双击左/右 ⌘、⌥、⌃ 修饰键快速呼出搜索框。";
+
+/* PreferencesWindowController - Shortcuts */
+"prefs.shortcuts.section.global" = "全局唤起";
+"prefs.shortcuts.section.searchFilter" = "搜索窗口筛选";
+"prefs.shortcuts.toggleFilterPanel" = "展开/收起过滤面板";
+"prefs.shortcuts.toggleFilterPanel.description" = "在搜索框聚焦时切换文件类型、大小与修改时间筛选面板。";
+"prefs.shortcuts.fileTypes.footer" = "按下快捷键时单选切换对应类型，再次按下同一快捷键可清除类型筛选；需要多选时请打开过滤面板。支持裸 ⌥ + 字母（如 ⌥C、⌥M）。";
+"prefs.shortcuts.resetDefaults" = "恢复默认";
+"prefs.shortcuts.reserved" = "该快捷键已保留给搜索窗口的核心操作。";
+"prefs.shortcuts.usedByGlobal" = "该快捷键已被全局唤起快捷键占用。";
+"prefs.shortcuts.conflict.title" = "快捷键冲突";
+"prefs.shortcuts.conflict.message" = "%1$@ 当前已分配给「%2$@」，是否改绑至「%3$@」？";
+"prefs.shortcuts.conflict.replace" = "替换";
+"prefs.shortcuts.inputMonitoring.title" = "需要输入监控权限";
+"prefs.shortcuts.inputMonitoring.description" = "使用双击修饰键作为全局快捷键时，需要授予 Lokii「输入监控」权限。切回组合键后不会创建任何全局监听。";
+"prefs.shortcuts.inputMonitoring.action" = "前往授权";
 
 "prefs.section.language" = "语言";
 "prefs.language" = "语言";
@@ -154,6 +171,14 @@
 "prefs.privacy.folder.desktop" = "桌面";
 "prefs.privacy.folder.documents" = "文稿";
 "prefs.privacy.folder.downloads" = "下载";
+"prefs.privacy.inputMonitoring.section" = "输入监控";
+"prefs.privacy.inputMonitoring.badge.required" = "需要开启";
+"prefs.privacy.inputMonitoring.badge.optional" = "按需开启";
+"prefs.privacy.inputMonitoring.status.granted" = "输入监控权限已启用";
+"prefs.privacy.inputMonitoring.status.granted.description" = "已授权 Lokii 响应双击修饰键全局快捷键；使用普通组合键时不会开启任何全局监听。";
+"prefs.privacy.inputMonitoring.status.missing" = "尚未启用输入监控权限";
+"prefs.privacy.inputMonitoring.status.required.description" = "当前全局快捷键为双击修饰键，需要授予「输入监控」权限后才能全局唤起 Lokii。";
+"prefs.privacy.inputMonitoring.status.optional.description" = "仅在「快捷键」中将全局唤起设为双击左/右 ⌘、⌥、⌃ 时需要此权限；使用普通组合键时不会请求也不会监听全局按键。";
 
 /* SearchWindow - search field */
 "search.placeholder" = "搜索文件...";
@@ -423,6 +448,9 @@
 "press_shortcut" = "按下快捷键组合…";
 "shortcut.clear" = "清除快捷键";
 "shortcut.modifierRequired" = "请搭配修饰键（⌘ / ⌥ / ⌃）使用";
+"shortcut.doubleTap.left" = "双击左 %@";
+"shortcut.doubleTap.right" = "双击右 %@";
+"shortcut.doubleTap.tapAgain" = "再按一次 %@ …";
 "keyboard_shortcut_used_by_menu_item" = "当前快捷键无法使用，因为它已被用作菜单项“%@”的快捷键。";
 "keyboard_shortcut_disallowed" = "Option键必须与Command键或Control键组合使用。";
 "ok" = "好";
@@ -460,6 +488,30 @@
 "filter.done" = "完成";
 "filter.button.tooltip" = "过滤条件 (⌥F)";
 "filter.button.tooltip.active" = "过滤条件: %d 项已激活 (⌥F)";
+"filter.button.tooltip.noShortcut" = "过滤条件";
+"filter.button.tooltip.active.noShortcut" = "过滤条件: %d 项已激活";
+"filter.button.tooltip.withShortcut" = "过滤条件 (%@)";
+"filter.button.tooltip.active.withShortcut" = "过滤条件: %1$d 项已激活 (%2$@)";
+
+/* Inline Syntax Completion */
+"syntax.completion.size.over1m" = "大于 1 MB";
+"syntax.completion.size.over10m" = "大于 10 MB";
+"syntax.completion.size.over100m" = "大于 100 MB";
+"syntax.completion.size.under1m" = "小于 1 MB";
+"syntax.completion.size.under10m" = "小于 10 MB";
+"syntax.completion.size.between1m10m" = "1 MB 至 10 MB";
+"syntax.completion.mtime.today" = "今天";
+"syntax.completion.mtime.yesterday" = "昨天";
+"syntax.completion.ext.pdf" = "PDF 文档";
+"syntax.completion.ext.md" = "Markdown 文档";
+"syntax.completion.ext.png" = "PNG 图片";
+"syntax.completion.ext.jpg" = "JPEG 图片";
+"syntax.completion.ext.swift" = "Swift 源码";
+"syntax.completion.ext.rs" = "Rust 源码";
+"syntax.completion.ext.json" = "JSON 数据";
+"syntax.completion.ext.zip" = "ZIP 压缩包";
+"syntax.completion.ext.mp4" = "MP4 视频";
+"syntax.completion.hint.accept" = "Tab";
 "prefs.cli" = "命令行工具";
 "prefs.cli.description" = "在 /usr/local/bin 安装 lokii 命令，供终端、Alfred、Raycast、快捷指令查询索引或唤起窗口。";
 "prefs.cli.install" = "安装";

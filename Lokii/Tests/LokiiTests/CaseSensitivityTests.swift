@@ -129,6 +129,11 @@ final class CaseSensitivityTests: XCTestCase {
         XCTAssertFalse(zhSrc.contains("⌥P"))
         XCTAssertFalse(enSrc.contains("⌥P"))
 
+        let suiteName = "CaseSensitivityTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let shortcutStore = SearchShortcutStore(defaults: defaults, notificationCenter: NotificationCenter())
+
         let lokiiWindow = LokiiWindow(
             contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
             styleMask: [.titled, .closable, .resizable],
@@ -137,7 +142,10 @@ final class CaseSensitivityTests: XCTestCase {
         )
         var stdOptionFCalled = false
         var stdCommandPCalled = false
-        lokiiWindow.onOptionF = { stdOptionFCalled = true }
+        lokiiWindow.searchShortcutStore = shortcutStore
+        lokiiWindow.onSearchShortcut = { action in
+            if action == .toggleFilterPanel { stdOptionFCalled = true }
+        }
         lokiiWindow.onCommandP = { stdCommandPCalled = true }
 
         let optPEvent = try XCTUnwrap(NSEvent.keyEvent(
@@ -157,7 +165,10 @@ final class CaseSensitivityTests: XCTestCase {
 
         let floatingPanel = FloatingSearchPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 58))
         var panelOptionFCalled = false
-        floatingPanel.onOptionF = { panelOptionFCalled = true }
+        floatingPanel.searchShortcutStore = shortcutStore
+        floatingPanel.onSearchShortcut = { action in
+            if action == .toggleFilterPanel { panelOptionFCalled = true }
+        }
         XCTAssertFalse(floatingPanel.performKeyEquivalent(with: optPEvent))
 
         let optFEvent = try XCTUnwrap(NSEvent.keyEvent(

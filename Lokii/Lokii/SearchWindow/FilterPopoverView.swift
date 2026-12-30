@@ -95,14 +95,9 @@ public struct FilterPopoverView: View {
         }
     }
 
-    public static let fileTypeItems: [FileTypeItem] = [
-        FileTypeItem(type: .code, symbolName: "chevron.left.forwardslash.chevron.right", key: "filter.type.code", defaultName: "代码"),
-        FileTypeItem(type: .document, symbolName: "doc.text", key: "filter.type.document", defaultName: "文档"),
-        FileTypeItem(type: .image, symbolName: "photo", key: "filter.type.image", defaultName: "图片"),
-        FileTypeItem(type: .media, symbolName: "play.rectangle", key: "filter.type.media", defaultName: "多媒体"),
-        FileTypeItem(type: .archive, symbolName: "archivebox", key: "filter.type.archive", defaultName: "压缩包"),
-        FileTypeItem(type: .folder, symbolName: "folder", key: "filter.type.folder", defaultName: "文件夹")
-    ]
+    public static let fileTypeItems: [FileTypeItem] = FilterState.concreteFileTypes.map { type in
+        FileTypeItem(type: type, symbolName: type.symbolName, key: type.titleKey, defaultName: type.titleKey)
+    }
 
     public init(
         state: Binding<FilterState>,

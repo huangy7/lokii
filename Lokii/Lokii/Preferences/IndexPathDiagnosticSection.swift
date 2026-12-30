@@ -417,7 +417,7 @@ struct IndexPathDiagnosticSection: View {
 
     private func locateMode(for status: FfiPathDiagnosisStatus, rule: String) -> IndexInputSheetMode? {
         switch status {
-        case .excludedByPathPrefix where SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.excludePaths, rule):
+        case .excludedByPathPrefix where VolumePath.containsSamePath(viewModel.indexDraft.excludePaths, rule):
             return .excludePath
         case .excludedByName where viewModel.indexDraft.excludePatterns.contains(rule):
             return .excludePattern

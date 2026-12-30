@@ -22,14 +22,17 @@ struct PreferencesView: View {
     private var sidebarItems: [SidebarItem] {
         [
             SidebarItem(id: "general", title: L("prefs.tab.general"), icon: "gearshape", iconColor: Color.gray),
+            SidebarItem(id: "shortcuts", title: L("prefs.tab.shortcuts"), icon: "command", iconColor: .indigo),
             SidebarItem(id: "index", title: L("prefs.tab.index"), icon: "internaldrive", iconColor: .blue, hasBadge: viewModel.isIndexDirty),
-            SidebarItem(id: "privacy", title: L("prefs.tab.privacy"), icon: "hand.raised.fill", iconColor: viewModel.hasFullDiskAccess ? .green : .orange),
+            SidebarItem(id: "privacy", title: L("prefs.tab.privacy"), icon: "hand.raised.fill", iconColor: viewModel.needsPrivacyAttention ? .orange : .green),
             SidebarItem(id: "about", title: L("prefs.tab.about"), icon: "info.circle", iconColor: .orange, hasBadge: updater.hasNewVersion)
         ]
     }
 
     private var currentPageTitle: String {
         switch viewModel.selectedTab {
+        case "shortcuts":
+            return L("prefs.tab.shortcuts")
         case "index":
             return L("prefs.tab.index")
         case "privacy":
@@ -57,12 +60,14 @@ struct PreferencesView: View {
         .frame(minWidth: 580, idealWidth: 620, minHeight: 480, idealHeight: 520)
         .onAppear {
             viewModel.updateFDAStatus()
+            viewModel.refreshInputMonitoringStatus()
             viewModel.refreshLaunchAtLoginStatus()
             viewModel.refreshCliStatus()
             viewModel.refreshCloudDrives()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             viewModel.updateFDAStatus()
+            viewModel.refreshInputMonitoringStatus()
             viewModel.refreshCliStatus()
             viewModel.refreshCloudDrives()
         }
@@ -71,6 +76,8 @@ struct PreferencesView: View {
     @ViewBuilder
     private var detailPane: some View {
         switch viewModel.selectedTab {
+        case "shortcuts":
+            PreferencesShortcutsPane(viewModel: viewModel)
         case "index":
             PreferencesIndexPane(viewModel: viewModel)
         case "privacy":

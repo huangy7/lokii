@@ -577,6 +577,12 @@ final class SearchSession {
 
     // MARK: - Execution
 
+    /// 取消尚未触发的防抖任务，但不作废当前已展示的结果集。
+    func cancelPendingDebounce() {
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+    }
+
     /// 作废全部在途检索与待触发的防抖任务；用于清空输入或切换到不需要检索结果的空态
     func invalidate() {
         pendingWorkItem?.cancel()
@@ -587,11 +593,13 @@ final class SearchSession {
 
     /// 发起一次检索。
     /// - `debounce` 为 true 时延迟一个防抖窗口，期间的新请求会取消本次请求。
+    /// - `debounceInterval` 允许按输入语义动态调整防抖延迟；`nil` 时采用默认 `Self.debounceInterval`。
     /// - `prepare` 在后台线程对响应做二次加工（排序、建树），可借助 `isCurrent` 提前放弃陈旧结果。
     /// - `deliver` 仅在该请求仍为最新代际时于主线程回调。
     func run<Payload>(
         _ request: Request,
         debounce: Bool = false,
+        debounceInterval: TimeInterval? = nil,
         trackHistory: Bool = true,
         prepare: @escaping (FfiSearchResponse, _ isCurrent: () -> Bool) -> Payload?,
         deliver: @escaping (Payload) -> Void
@@ -607,16 +615,24 @@ final class SearchSession {
             self?.execute(request, trackHistory: trackHistory, prepare: prepare, deliver: deliver)
         }
         pendingWorkItem = item
-        scheduler.mainAfter(Self.debounceInterval, item)
+        scheduler.mainAfter(debounceInterval ?? Self.debounceInterval, item)
     }
 
     func run(
         _ request: Request,
         debounce: Bool = false,
+        debounceInterval: TimeInterval? = nil,
         trackHistory: Bool = true,
         deliver: @escaping (FfiSearchResponse) -> Void
     ) {
-        run(request, debounce: debounce, trackHistory: trackHistory, prepare: { response, _ in response }, deliver: deliver)
+        run(
+            request,
+            debounce: debounce,
+            debounceInterval: debounceInterval,
+            trackHistory: trackHistory,
+            prepare: { response, _ in response },
+            deliver: deliver
+        )
     }
 
     private func execute<Payload>(

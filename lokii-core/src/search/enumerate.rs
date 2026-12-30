@@ -16,10 +16,7 @@ use crate::search::filter::CompiledRecordFilter;
 use crate::search::query::alias_index::localized_aliases_for;
 use crate::search::query::path_query;
 use crate::search::query::plan::{sort_key_for_entry, QueryPlan};
-use crate::search::{
-    search_shards, CaseSensitivity, QueryFilter, SearchMode, SearchRequest, SearchShard,
-    SearchSort,
-};
+use crate::search::{CaseSensitivity, QueryFilter, SearchMode, SearchShard, SearchSort};
 use crate::volume_manager::VolumeCoordinator;
 
 /// 显式 `--limit` 允许的独立 CLI 单页上限，与 GUI `config.index.max_results` 解耦。
@@ -566,25 +563,10 @@ fn compile_pure_filter_for_shard(
 
 fn run_existing_search_shards(
     shards: &[ShardHandle],
-    req: &EnumerateRequest,
-    effective_q: &str,
-    scope: Option<String>,
-    sort: SearchSort,
+    plan: &QueryPlan,
+    include_offline: bool,
     limit: usize,
 ) -> crate::search::SearchOutcome<crate::search::MultiSearchResult> {
-    let filter = QueryFilter {
-        scope_dir: scope,
-        ..Default::default()
-    };
-    let search_req = SearchRequest {
-        query: effective_q,
-        mode: req.mode,
-        filter,
-        case_sensitivity: req.case_sensitivity,
-        max_results: limit,
-        sort,
-        match_path: req.match_path,
-    };
     let guards: Vec<_> = shards.iter().map(|s| s.store.read()).collect();
     let search_shards_vec: Vec<SearchShard<'_>> = shards
         .iter()
@@ -597,7 +579,7 @@ fn run_existing_search_shards(
             is_offline: s.is_offline,
         })
         .collect();
-    search_shards(&search_shards_vec, &search_req, req.include_offline)
+    crate::search::search_shards_with_plan(&search_shards_vec, plan, limit, include_offline)
 }
 
 fn for_each_matching_zone_ordinal(
@@ -773,10 +755,8 @@ pub fn execute_page(shards: &[ShardHandle], req: &EnumerateRequest) -> PageOutco
         let outcome = loop {
             let outcome = run_existing_search_shards(
                 shards,
-                req,
-                &effective_q,
-                scope.clone(),
-                plan.effective_sort,
+                &plan,
+                req.include_offline,
                 probe_limit,
             );
             if effective_sort != QuerySort::Relevance
@@ -874,18 +854,11 @@ pub fn execute_page(shards: &[ShardHandle], req: &EnumerateRequest) -> PageOutco
     }
 
     // 路径 3：复杂查询分页（`cursor` 或 `PathAsc`），调用既有检索并立即放锁后再切片
-    let search_sort = if effective_sort == QuerySort::PathAsc {
-        SearchSort::Relevance
-    } else {
-        plan.effective_sort
-    };
     let scan_cap = COMPLEX_SCAN_CAP.max(req.limit.saturating_add(1));
     let outcome = run_existing_search_shards(
         shards,
-        req,
-        &effective_q,
-        scope,
-        search_sort,
+        &plan,
+        req.include_offline,
         scan_cap,
     );
     if let Some(err) = outcome.error {
@@ -982,10 +955,8 @@ pub fn execute_count(shards: &[ShardHandle], req: &EnumerateRequest) -> CountOut
     // 复杂文本/正则/模糊/并集计数复用既有检索引擎并受保护上限约束
     let outcome = run_existing_search_shards(
         shards,
-        req,
-        &effective_q,
-        scope,
-        plan.effective_sort,
+        &plan,
+        req.include_offline,
         COMPLEX_SCAN_CAP,
     );
     if let Some(err) = outcome.error {
@@ -1195,15 +1166,10 @@ pub fn execute_stream(
     let probe_cap = cap
         .map(|c| c.saturating_add(1))
         .unwrap_or(usize::MAX);
-    let search_sort = effective_sort
-        .and_then(QuerySort::to_search_sort)
-        .unwrap_or(plan.effective_sort);
     let outcome = run_existing_search_shards(
         shards,
-        req,
-        &effective_q,
-        scope,
-        search_sort,
+        &plan,
+        req.include_offline,
         probe_cap,
     );
     if let Some(err) = outcome.error {
@@ -1650,12 +1616,17 @@ mod tests {
                     };
                     let count = execute_count(&shards, &count_req);
                     let page = execute_page(&shards, &count_req);
+                    let (ref_plan, _) = build_plan_for_shards(
+                        &shards,
+                        q,
+                        &count_req,
+                        QuerySort::SizeDesc,
+                        scope.map(str::to_string),
+                    );
                     let ref_outcome = run_existing_search_shards(
                         &shards,
-                        &count_req,
-                        q,
-                        scope.map(str::to_string),
-                        SearchSort::SizeDesc,
+                        &ref_plan,
+                        include_offline,
                         500,
                     );
                     let expected_paths: HashSet<String> = ref_outcome

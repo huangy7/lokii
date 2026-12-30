@@ -106,7 +106,7 @@ struct PreferencesIndexPane: View {
                         } else {
                             ForEach(viewModel.regularIndexPaths, id: \.self) { path in
                                 let exactStatus = viewModel.exactSavedVolumeStatus(for: path)
-                                let pierced = SettingsPathStatusResolver.piercedExcludePath(
+                                let pierced = VolumePath.piercedExcludePath(
                                     for: path,
                                     excludePaths: viewModel.indexDraft.excludePaths
                                 )
@@ -126,7 +126,7 @@ struct PreferencesIndexPane: View {
                                     onClearCache: exactStatus.map { status in
                                         { activeVolumeAlert = .clearCache(path: status.volumeId) }
                                     },
-                                    conflict: SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.excludePaths, path)
+                                    conflict: VolumePath.containsSamePath(viewModel.indexDraft.excludePaths, path)
                                         ? (L("prefs.index.pathConflict.badge"), L("prefs.index.indexPaths.alsoExcluded")) : nil,
                                     piercedRule: pierced.map { rule in
                                         (
@@ -145,8 +145,8 @@ struct PreferencesIndexPane: View {
                             Menu {
                                 Button {
                                     chooseDirectories { normalized in
-                                        let normalizedKey = SettingsPathStatusResolver.normalizePath(normalized).lowercased()
-                                        if !viewModel.indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == normalizedKey }) {
+                                        let normalizedKey = VolumePath.normalize(normalized).lowercased()
+                                        if !viewModel.indexDraft.indexPaths.contains(where: { VolumePath.normalize($0).lowercased() == normalizedKey }) {
                                             viewModel.indexDraft.indexPaths.append(normalized)
                                         }
                                     }
@@ -314,7 +314,7 @@ struct PreferencesIndexPane: View {
                                     path: path,
                                     availabilityState: viewModel.availabilityState(for: path),
                                     showVolumeMetrics: false,
-                                    conflict: SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.indexPaths, path)
+                                    conflict: VolumePath.containsSamePath(viewModel.indexDraft.indexPaths, path)
                                         ? (L("prefs.index.pathConflict.badge"), L("prefs.index.excludePaths.alsoIndexed")) : nil,
                                     isHighlighted: isRuleHighlighted(viewModel.highlightedRule, target: path),
                                     onRemove: {
@@ -358,8 +358,8 @@ struct PreferencesIndexPane: View {
                             Menu {
                                 Button {
                                     chooseDirectories { normalized in
-                                        let normalizedKey = SettingsPathStatusResolver.normalizePath(normalized).lowercased()
-                                        if !viewModel.indexDraft.excludePaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == normalizedKey }) {
+                                        let normalizedKey = VolumePath.normalize(normalized).lowercased()
+                                        if !viewModel.indexDraft.excludePaths.contains(where: { VolumePath.normalize($0).lowercased() == normalizedKey }) {
                                             viewModel.indexDraft.excludePaths.append(normalized)
                                         }
                                     }
@@ -524,9 +524,9 @@ struct PreferencesIndexPane: View {
                 isConflicting: { value in
                     switch mode {
                     case .indexPath:
-                        return SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.excludePaths, value)
+                        return VolumePath.containsSamePath(viewModel.indexDraft.excludePaths, value)
                     case .excludePath:
-                        return SettingsPathStatusResolver.containsSamePath(viewModel.indexDraft.indexPaths, value)
+                        return VolumePath.containsSamePath(viewModel.indexDraft.indexPaths, value)
                     case .excludePattern, .excludeGlob:
                         return false
                     }
@@ -534,13 +534,13 @@ struct PreferencesIndexPane: View {
             ) { value in
                 switch mode {
                 case .indexPath:
-                    let key = SettingsPathStatusResolver.normalizePath(value).lowercased()
-                    if !viewModel.indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
+                    let key = VolumePath.normalize(value).lowercased()
+                    if !viewModel.indexDraft.indexPaths.contains(where: { VolumePath.normalize($0).lowercased() == key }) {
                         viewModel.indexDraft.indexPaths.append(value)
                     }
                 case .excludePath:
-                    let key = SettingsPathStatusResolver.normalizePath(value).lowercased()
-                    if !viewModel.indexDraft.excludePaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
+                    let key = VolumePath.normalize(value).lowercased()
+                    if !viewModel.indexDraft.excludePaths.contains(where: { VolumePath.normalize($0).lowercased() == key }) {
                         viewModel.indexDraft.excludePaths.append(value)
                     }
                 case .excludePattern:
@@ -556,9 +556,9 @@ struct PreferencesIndexPane: View {
         }
         .onChange(of: viewModel.volumeStatuses) { statuses in
             guard case .reconnect(let volume) = activeVolumeAlert else { return }
-            let targetKey = SettingsPathStatusResolver.normalizePath(volume.configuredPath).lowercased()
+            let targetKey = VolumePath.normalize(volume.configuredPath).lowercased()
             let live = statuses.first {
-                SettingsPathStatusResolver.normalizePath($0.configuredPath).lowercased() == targetKey
+                VolumePath.normalize($0.configuredPath).lowercased() == targetKey
             }
             if let live, live.state != .offline && live.state != .missing {
                 activeVolumeAlert = nil
@@ -729,15 +729,15 @@ struct PreferencesIndexPane: View {
     // MARK: - Diagnostic Helpers & Directory Panel
     private func isRuleHighlighted(_ highlighted: String?, target: String) -> Bool {
         guard let highlighted, !highlighted.isEmpty else { return false }
-        return SettingsPathStatusResolver.normalizePath(highlighted)
-            .caseInsensitiveCompare(SettingsPathStatusResolver.normalizePath(target)) == .orderedSame
+        return VolumePath.normalize(highlighted)
+            .caseInsensitiveCompare(VolumePath.normalize(target)) == .orderedSame
     }
 
     private func locateExcludeRule(_ rule: String, mode: IndexInputSheetMode, scrollProxy: ScrollViewProxy) {
         let section: String
         switch mode {
         case .excludePath:
-            if SettingsPathStatusResolver.containsSamePath(viewModel.presetExcludePaths, rule) {
+            if VolumePath.containsSamePath(viewModel.presetExcludePaths, rule) {
                 isPresetsExpanded = true
             }
             section = "excludePathsSection"

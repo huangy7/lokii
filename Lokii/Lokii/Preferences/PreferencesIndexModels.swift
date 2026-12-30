@@ -20,18 +20,18 @@ enum SettingsPathAvailabilityState: Equatable {
         entryCount: UInt64,
         activePath: String?,
         isRemounted: Bool,
-        kind: String,
+        kind: VolumeKind,
         supportsPersistentJournal: Bool = true
     )
-    case volumeSyncing(kind: String, scannedCount: UInt64 = 0)
+    case volumeSyncing(kind: VolumeKind, scannedCount: UInt64 = 0)
     case volumeNeedsConfirmation(
         entryCount: UInt64,
         activePath: String?,
         isRemounted: Bool,
-        kind: String,
+        kind: VolumeKind,
         confirmReason: FfiVolumeConfirmReason?
     )
-    case volumeOffline(entryCount: UInt64, kind: String)
+    case volumeOffline(entryCount: UInt64, kind: VolumeKind)
     case volumeUncachedOffline
     case localAvailable
     case localChecking
@@ -40,45 +40,31 @@ enum SettingsPathAvailabilityState: Equatable {
 
 /// Pure status resolver mapping a path against cached volume statuses and background local probes.
 enum SettingsPathStatusResolver {
-    typealias VolumeStatusMatcher = VolumePath.VolumeStatusMatcher
-
-    static func normalizePath(_ path: String) -> String {
-        VolumePath.normalize(path)
-    }
-
-    static func containsSamePath(_ paths: [String], _ path: String) -> Bool {
-        VolumePath.containsSamePath(paths, path)
-    }
-
-    static func isUnderVolumesNamespace(_ path: String) -> Bool {
-        VolumePath.isUnderVolumesNamespace(path)
-    }
-
     static func resolve(
         path: String,
         volumeStatuses: [FfiVolumeStatus],
         localAvailabilityCache: [String: Bool]
     ) -> SettingsPathAvailabilityState {
-        let normalizedTarget = normalizePath(path)
+        let normalizedTarget = VolumePath.normalize(path)
 
-        if let matched = matchVolumeStatus(normalizedTarget: normalizedTarget, volumeStatuses: volumeStatuses) {
+        if let matched = VolumePath.matchVolumeStatus(normalizedTarget: normalizedTarget, volumeStatuses: volumeStatuses) {
             switch matched.state {
             case .online:
                 return .volumeOnline(
                     entryCount: matched.entryCount,
                     activePath: matched.activePath,
                     isRemounted: matched.isRemounted,
-                    kind: matched.kind,
+                    kind: matched.volumeKind,
                     supportsPersistentJournal: matched.supportsPersistentJournal
                 )
             case .syncing:
-                return .volumeSyncing(kind: matched.kind, scannedCount: matched.scannedCount)
+                return .volumeSyncing(kind: matched.volumeKind, scannedCount: matched.scannedCount)
             case .needsConfirmation:
                 return .volumeNeedsConfirmation(
                     entryCount: matched.entryCount,
                     activePath: matched.activePath,
                     isRemounted: matched.isRemounted,
-                    kind: matched.kind,
+                    kind: matched.volumeKind,
                     confirmReason: matched.confirmReason
                 )
             case .offline:
@@ -86,16 +72,16 @@ enum SettingsPathStatusResolver {
                 if matched.entryCount == 0 {
                     return .volumeUncachedOffline
                 }
-                return .volumeOffline(entryCount: matched.entryCount, kind: matched.kind)
+                return .volumeOffline(entryCount: matched.entryCount, kind: matched.volumeKind)
             case .missing:
                 if let activePath = matched.activePath, !activePath.isEmpty {
                     return .localMissing
                 }
-                return isUnderVolumesNamespace(normalizedTarget) ? .volumeUncachedOffline : .localMissing
+                return VolumePath.isUnderVolumesNamespace(normalizedTarget) ? .volumeUncachedOffline : .localMissing
             }
         }
 
-        if isUnderVolumesNamespace(normalizedTarget) {
+        if VolumePath.isUnderVolumesNamespace(normalizedTarget) {
             return .volumeUncachedOffline
         }
 
@@ -103,44 +89,6 @@ enum SettingsPathStatusResolver {
             return cached ? .localAvailable : .localMissing
         }
         return .localChecking
-    }
-
-    static func matchVolumeStatus(
-        forPath path: String,
-        in volumeStatuses: [FfiVolumeStatus]
-    ) -> FfiVolumeStatus? {
-        VolumePath.matchVolumeStatus(forPath: path, in: volumeStatuses)
-    }
-
-    static func matchVolumeStatus(
-        normalizedTarget: String,
-        volumeStatuses: [FfiVolumeStatus]
-    ) -> FfiVolumeStatus? {
-        VolumePath.matchVolumeStatus(normalizedTarget: normalizedTarget, volumeStatuses: volumeStatuses)
-    }
-
-    static func isPath(_ target: String, insideOrEqual root: String) -> Bool {
-        VolumePath.isPath(target, insideOrEqual: root)
-    }
-
-    static func isVolumeRootPath(_ path: String) -> Bool {
-        VolumePath.isVolumeRootPath(path)
-    }
-
-    static func piercedExcludePath(for path: String, excludePaths: [String]) -> String? {
-        VolumePath.piercedExcludePath(for: path, excludePaths: excludePaths)
-    }
-
-    static func isDiskImageVolume(
-        ancestorIOKitClasses: [String],
-        deviceModel: String?,
-        deviceProtocol: String?
-    ) -> Bool {
-        SystemVolumeDiscovery.isDiskImageVolume(
-            ancestorIOKitClasses: ancestorIOKitClasses,
-            deviceModel: deviceModel,
-            deviceProtocol: deviceProtocol
-        )
     }
 }
 
@@ -150,7 +98,7 @@ struct ManagedVolumeItem: Identifiable, Equatable {
     let configuredPath: String
     let activePath: String?
     let displayName: String
-    let kind: String
+    let kind: VolumeKind
     let isIndexed: Bool
     let isSavedIndexed: Bool
     let isMounted: Bool

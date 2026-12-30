@@ -452,12 +452,24 @@ pub struct FfiLargeFilesRequest {
     pub max_results: u32,
 }
 
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiLargeFileCategory {
+    Video,
+    Audio,
+    Image,
+    Document,
+    Archive,
+    Code,
+    Other,
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FfiLargeFileItem {
     pub path: String,
     pub name: String,
     pub parent: String,
     pub extension: String,
+    pub category: FfiLargeFileCategory,
     pub size: u64,
     pub modified: u64,
     pub created_at: u64,
@@ -856,6 +868,20 @@ impl From<FfiLargeFilesRequest> for crate::large_files::LargeFilesRequest {
     }
 }
 
+impl From<crate::search::filter::ConcreteFileCategory> for FfiLargeFileCategory {
+    fn from(cat: crate::search::filter::ConcreteFileCategory) -> Self {
+        match cat {
+            crate::search::filter::ConcreteFileCategory::Video => Self::Video,
+            crate::search::filter::ConcreteFileCategory::Audio => Self::Audio,
+            crate::search::filter::ConcreteFileCategory::Image => Self::Image,
+            crate::search::filter::ConcreteFileCategory::Document => Self::Document,
+            crate::search::filter::ConcreteFileCategory::Archive => Self::Archive,
+            crate::search::filter::ConcreteFileCategory::Code => Self::Code,
+            crate::search::filter::ConcreteFileCategory::Other => Self::Other,
+        }
+    }
+}
+
 impl From<crate::large_files::LargeFileItem> for FfiLargeFileItem {
     fn from(item: crate::large_files::LargeFileItem) -> Self {
         Self {
@@ -863,6 +889,7 @@ impl From<crate::large_files::LargeFileItem> for FfiLargeFileItem {
             name: item.name,
             parent: item.parent,
             extension: item.extension,
+            category: item.category.into(),
             size: item.size,
             modified: item.modified,
             created_at: item.created_at,

@@ -1016,25 +1016,10 @@ public protocol LokiiCoreProtocol: AnyObject, Sendable {
     func revealInFinder(path: String) throws  -> Bool
     
     /**
-     * Search across primary and mounted volume shards (including offline caches by default).
-     */
-    func search(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity)  -> FfiSearchResponse
-    
-    /**
-     * Search across primary and mounted volume shards with explicit control over offline caches.
-     */
-    func searchWithOptions(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool)  -> FfiSearchResponse
-    
-    /**
      * Search across primary and mounted volume shards using a structured request
      * (supports full-path matching, shard routing, directory scope, and pagination override).
      */
     func searchWithRequest(request: FfiSearchRequest)  -> FfiSearchResponse
-    
-    /**
-     * Search across primary and mounted volume shards with explicit offline cache control and server-side Top-K sort.
-     */
-    func searchWithSort(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool, sort: FfiSearchSort)  -> FfiSearchResponse
     
     /**
      * 为单个卷设置定时重扫方式（按卷路径）；立即生效，无需重建索引。
@@ -1430,33 +1415,6 @@ open func revealInFinder(path: String)throws  -> Bool  {
 }
     
     /**
-     * Search across primary and mounted volume shards (including offline caches by default).
-     */
-open func search(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity) -> FfiSearchResponse  {
-    return try!  FfiConverterTypeFfiSearchResponse_lift(try! rustCall() {
-    uniffi_lokii_core_fn_method_lokiicore_search(self.uniffiClonePointer(),
-        FfiConverterString.lower(query),
-        FfiConverterTypeFfiSearchMode_lower(mode),
-        FfiConverterTypeFfiCaseSensitivity_lower(caseSensitivity),$0
-    )
-})
-}
-    
-    /**
-     * Search across primary and mounted volume shards with explicit control over offline caches.
-     */
-open func searchWithOptions(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool) -> FfiSearchResponse  {
-    return try!  FfiConverterTypeFfiSearchResponse_lift(try! rustCall() {
-    uniffi_lokii_core_fn_method_lokiicore_search_with_options(self.uniffiClonePointer(),
-        FfiConverterString.lower(query),
-        FfiConverterTypeFfiSearchMode_lower(mode),
-        FfiConverterTypeFfiCaseSensitivity_lower(caseSensitivity),
-        FfiConverterBool.lower(includeOffline),$0
-    )
-})
-}
-    
-    /**
      * Search across primary and mounted volume shards using a structured request
      * (supports full-path matching, shard routing, directory scope, and pagination override).
      */
@@ -1464,21 +1422,6 @@ open func searchWithRequest(request: FfiSearchRequest) -> FfiSearchResponse  {
     return try!  FfiConverterTypeFfiSearchResponse_lift(try! rustCall() {
     uniffi_lokii_core_fn_method_lokiicore_search_with_request(self.uniffiClonePointer(),
         FfiConverterTypeFfiSearchRequest_lower(request),$0
-    )
-})
-}
-    
-    /**
-     * Search across primary and mounted volume shards with explicit offline cache control and server-side Top-K sort.
-     */
-open func searchWithSort(query: String, mode: FfiSearchMode, caseSensitivity: FfiCaseSensitivity, includeOffline: Bool, sort: FfiSearchSort) -> FfiSearchResponse  {
-    return try!  FfiConverterTypeFfiSearchResponse_lift(try! rustCall() {
-    uniffi_lokii_core_fn_method_lokiicore_search_with_sort(self.uniffiClonePointer(),
-        FfiConverterString.lower(query),
-        FfiConverterTypeFfiSearchMode_lower(mode),
-        FfiConverterTypeFfiCaseSensitivity_lower(caseSensitivity),
-        FfiConverterBool.lower(includeOffline),
-        FfiConverterTypeFfiSearchSort_lower(sort),$0
     )
 })
 }
@@ -2259,6 +2202,7 @@ public struct FfiLargeFileItem {
     public var name: String
     public var parent: String
     public var `extension`: String
+    public var category: FfiLargeFileCategory
     public var size: UInt64
     public var modified: UInt64
     public var createdAt: UInt64
@@ -2267,11 +2211,12 @@ public struct FfiLargeFileItem {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(path: String, name: String, parent: String, `extension`: String, size: UInt64, modified: UInt64, createdAt: UInt64, volumeId: String?, volumeName: String?) {
+    public init(path: String, name: String, parent: String, `extension`: String, category: FfiLargeFileCategory, size: UInt64, modified: UInt64, createdAt: UInt64, volumeId: String?, volumeName: String?) {
         self.path = path
         self.name = name
         self.parent = parent
         self.`extension` = `extension`
+        self.category = category
         self.size = size
         self.modified = modified
         self.createdAt = createdAt
@@ -2299,6 +2244,9 @@ extension FfiLargeFileItem: Equatable, Hashable {
         if lhs.`extension` != rhs.`extension` {
             return false
         }
+        if lhs.category != rhs.category {
+            return false
+        }
         if lhs.size != rhs.size {
             return false
         }
@@ -2322,6 +2270,7 @@ extension FfiLargeFileItem: Equatable, Hashable {
         hasher.combine(name)
         hasher.combine(parent)
         hasher.combine(`extension`)
+        hasher.combine(category)
         hasher.combine(size)
         hasher.combine(modified)
         hasher.combine(createdAt)
@@ -2343,6 +2292,7 @@ public struct FfiConverterTypeFfiLargeFileItem: FfiConverterRustBuffer {
                 name: FfiConverterString.read(from: &buf), 
                 parent: FfiConverterString.read(from: &buf), 
                 extension: FfiConverterString.read(from: &buf), 
+                category: FfiConverterTypeFfiLargeFileCategory.read(from: &buf), 
                 size: FfiConverterUInt64.read(from: &buf), 
                 modified: FfiConverterUInt64.read(from: &buf), 
                 createdAt: FfiConverterUInt64.read(from: &buf), 
@@ -2356,6 +2306,7 @@ public struct FfiConverterTypeFfiLargeFileItem: FfiConverterRustBuffer {
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterString.write(value.parent, into: &buf)
         FfiConverterString.write(value.`extension`, into: &buf)
+        FfiConverterTypeFfiLargeFileCategory.write(value.category, into: &buf)
         FfiConverterUInt64.write(value.size, into: &buf)
         FfiConverterUInt64.write(value.modified, into: &buf)
         FfiConverterUInt64.write(value.createdAt, into: &buf)
@@ -4376,6 +4327,111 @@ extension FfiFolderAccessStatus: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum FfiLargeFileCategory {
+    
+    case video
+    case audio
+    case image
+    case document
+    case archive
+    case code
+    case other
+}
+
+
+#if compiler(>=6)
+extension FfiLargeFileCategory: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLargeFileCategory: FfiConverterRustBuffer {
+    typealias SwiftType = FfiLargeFileCategory
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLargeFileCategory {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .video
+        
+        case 2: return .audio
+        
+        case 3: return .image
+        
+        case 4: return .document
+        
+        case 5: return .archive
+        
+        case 6: return .code
+        
+        case 7: return .other
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiLargeFileCategory, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .video:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .audio:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .image:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .document:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .archive:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .code:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .other:
+            writeInt(&buf, Int32(7))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFileCategory_lift(_ buf: RustBuffer) throws -> FfiLargeFileCategory {
+    return try FfiConverterTypeFfiLargeFileCategory.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLargeFileCategory_lower(_ value: FfiLargeFileCategory) -> RustBuffer {
+    return FfiConverterTypeFfiLargeFileCategory.lower(value)
+}
+
+
+extension FfiLargeFileCategory: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum FfiManualUpdateReason {
     
     case networkShare
@@ -6243,16 +6299,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_lokii_core_checksum_method_lokiicore_reveal_in_finder() != 33522) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_lokii_core_checksum_method_lokiicore_search() != 29187) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_lokii_core_checksum_method_lokiicore_search_with_options() != 35406) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_lokii_core_checksum_method_lokiicore_search_with_request() != 6128) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_lokii_core_checksum_method_lokiicore_search_with_sort() != 49413) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_lokii_core_checksum_method_lokiicore_set_volume_rescan() != 61481) {

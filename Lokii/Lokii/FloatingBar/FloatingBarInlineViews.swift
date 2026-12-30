@@ -272,14 +272,7 @@ final class FloatingInlineFilterBarView: NSView {
         SizePreset(titleKey: "floatingBar.filter.sizeUnder1MB", minBytes: nil, maxBytes: 1_000_000),
     ]
 
-    private static let typeTitleKeys: [(type: FfiFileType, titleKey: String)] = [
-        (.code, "filter.type.code"),
-        (.document, "filter.type.document"),
-        (.image, "filter.type.image"),
-        (.media, "filter.type.media"),
-        (.archive, "filter.type.archive"),
-        (.folder, "filter.type.folder"),
-    ]
+    private static let typeEntries: [FfiFileType] = FilterState.concreteFileTypes
 
     private(set) var state = FilterState()
     var onStateChanged: ((FilterState) -> Void)?
@@ -366,8 +359,8 @@ final class FloatingInlineFilterBarView: NSView {
 
     func refreshLocalization() {
         allButton.title = L("filter.all")
-        for (index, item) in Self.typeTitleKeys.enumerated() where index < typeButtons.count {
-            typeButtons[index].button.title = L(item.titleKey)
+        for (index, type) in Self.typeEntries.enumerated() where index < typeButtons.count {
+            typeButtons[index].button.title = L(type.titleKey)
         }
         sizeMenuButton.title = Self.sizeButtonTitle(for: state)
     }
@@ -388,14 +381,14 @@ final class FloatingInlineFilterBarView: NSView {
         allButton.action = #selector(allButtonClicked)
         chipsStack.addArrangedSubview(allButton)
 
-        for (index, item) in Self.typeTitleKeys.enumerated() {
+        for (index, type) in Self.typeEntries.enumerated() {
             let button = FloatingGlassPillButton()
             button.tag = index
             button.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
             button.target = self
             button.action = #selector(typeButtonClicked(_:))
             chipsStack.addArrangedSubview(button)
-            typeButtons.append((item.type, button))
+            typeButtons.append((type, button))
         }
 
         sizeMenuButton.translatesAutoresizingMaskIntoConstraints = false

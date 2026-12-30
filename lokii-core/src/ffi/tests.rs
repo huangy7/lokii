@@ -2096,3 +2096,58 @@ fn test_search_with_request_scope_dir_limit_and_has_more() {
 
     assert!(analyze_query("in:Desktop report".to_string(), FfiSearchMode::Auto).has_inline_scope);
 }
+
+#[test]
+fn typed_ffi_config_update_preview_and_diagnose_roundtrip() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let ws_root = ws.path().canonicalize().unwrap();
+    let docs_dir = ws_root.join("docs");
+    let proj_dir = ws_root.join("projects");
+    let build_dir = proj_dir.join("build");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::create_dir_all(&build_dir).unwrap();
+
+    let mut base = AppConfig::default();
+    base.index.index_paths = vec![docs_dir.to_string_lossy().into_owned()];
+    base.index.exclude_paths = Vec::new();
+    let mounts = vec![crate::volumes::MountedFsInfo {
+        mount_point: "/".to_string(),
+        fstype: "apfs".to_string(),
+        from_name: "/dev/disk3s1s1".to_string(),
+        is_local: true,
+        uuid: Some("SYS-UUID".to_string()),
+        total_bytes: 1_000_000,
+        volume_name: "Macintosh HD".to_string(),
+    }];
+    let core = LokiiCore::for_test(
+        cache_dir.path().to_path_buf(),
+        base,
+        Arc::new(move || mounts.clone()),
+    );
+
+    let mut edit = core.get_config();
+    edit.index.index_paths.push(proj_dir.to_string_lossy().into_owned());
+    edit.index.exclude_paths = vec![build_dir.to_string_lossy().into_owned()];
+    edit.index.max_results = 321;
+
+    let preview = core.preview_scope_action(edit.clone());
+    assert_eq!(preview, FfiPrimaryScopeAction::IncrementalUpdate);
+
+    let diagnosis = core.diagnose_path_with(
+        build_dir.join("out.o").to_string_lossy().into_owned(),
+        edit.clone(),
+    );
+    assert_eq!(diagnosis.status, FfiPathDiagnosisStatus::ExcludedByPathPrefix);
+
+    assert!(core.update_config(edit));
+    let saved = core.get_config();
+    assert_eq!(saved.index.max_results, 321);
+    assert_eq!(
+        saved.index.index_paths,
+        vec![
+            docs_dir.to_string_lossy().into_owned(),
+            proj_dir.to_string_lossy().into_owned(),
+        ]
+    );
+}

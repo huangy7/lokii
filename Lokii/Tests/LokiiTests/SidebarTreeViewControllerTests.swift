@@ -80,11 +80,11 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         XCTAssertEqual(localItem.count, 412_300)
         XCTAssertEqual(localItem.location, .localOnly)
         XCTAssertTrue(localItem.children.isEmpty)
-        XCTAssertEqual(snapshot.localRoots, [SettingsPathStatusResolver.normalizePath("~")])
+        XCTAssertEqual(snapshot.localRoots, [VolumePath.normalize("~")])
     }
 
     func testSnapshotMultipleLocalRootsExcludesVolumeRootsAndSortsChildren() {
-        let homeDocs = SettingsPathStatusResolver.normalizePath("~/Documents")
+        let homeDocs = VolumePath.normalize("~/Documents")
         let stats = FfiIndexStats(totalCount: 1000, primaryCount: 600, isReady: true)
         let home2 = TestFixture.volumeStatus(
             volumeId: "vol-home2",
@@ -247,7 +247,7 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         controller.directoryDelegate = delegate
         controller.navigationDelegate = delegate
 
-        let docsPath = SettingsPathStatusResolver.normalizePath("~/Documents")
+        let docsPath = VolumePath.normalize("~/Documents")
         let offlineVol = TestFixture.volumeStatus(
             volumeId: "vol-offline",
             configuredPath: "/Volumes/Backup",
@@ -459,7 +459,7 @@ final class SidebarTreeViewControllerTests: XCTestCase {
         let controller = SidebarTreeViewController()
         _ = controller.view
 
-        let docsPath = SettingsPathStatusResolver.normalizePath("~/Documents")
+        let docsPath = VolumePath.normalize("~/Documents")
         let offlineVol = TestFixture.volumeStatus(
             volumeId: "vol-off",
             configuredPath: "/Volumes/Off",
@@ -776,7 +776,7 @@ final class SidebarTreeViewControllerTests: XCTestCase {
             window.contentViewController = nil
         }
 
-        let docsPath = SettingsPathStatusResolver.normalizePath("~/Documents")
+        let docsPath = VolumePath.normalize("~/Documents")
         let snapshot = SidebarLocationsSnapshot.build(
             stats: FfiIndexStats(totalCount: 500, primaryCount: 500, isReady: true),
             localIndexPaths: [docsPath, "/opt/work"],

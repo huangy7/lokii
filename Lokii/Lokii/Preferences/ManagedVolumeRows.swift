@@ -67,7 +67,7 @@ struct ManagedVolumeRow: View {
     @State private var isCustomRescanSheetPresented = false
 
     private var iconName: String {
-        VolumeKind.symbolName(forRawKind: item.kind)
+        item.kind.symbolName
     }
 
     private var iconColor: Color {
@@ -81,7 +81,7 @@ struct ManagedVolumeRow: View {
     }
 
     private var kindTooltip: String {
-        VolumeKind.localizedTitle(forRawKind: item.kind)
+        item.kind.localizedTitle
     }
 
     var body: some View {
@@ -158,13 +158,13 @@ struct ManagedVolumeRow: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .fixedSize()
-                    if status.kind == "local_external" && !status.supportsPersistentJournal {
+                    if status.volumeKind == .localExternal && !status.supportsPersistentJournal {
                         Image(systemName: "info.circle")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
                             .help(L("prefs.volume.nonPersistentJournalHint"))
                     }
-                    if status.kind == "network" && status.networkLiveWatchState == .active {
+                    if status.volumeKind == .network && status.networkLiveWatchState == .active {
                         Image(systemName: "dot.radiowaves.left.and.right")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
@@ -307,7 +307,7 @@ struct ManagedVolumeRow: View {
     /// 「默认」在行内不写明间隔，悬停提示补上它当前实际对应的全局设置。
     private func updateModeHelp(_ mode: FfiVolumeUpdateMode, current: VolumeRescanChoice) -> String {
         let reasonHelp: String
-        if item.status?.kind == "network",
+        if item.status?.volumeKind == .network,
            let liveState = item.status?.networkLiveWatchState,
            liveState != .disabled {
             switch liveState {
@@ -359,7 +359,7 @@ struct ManagedVolumeRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
             case .offline, .missing:
-                let canReconnect = status.kind == "network"
+                let canReconnect = status.volumeKind == .network
                     && VolumeReconnectService.parseMountURL(status.mountUrl) != nil
                 HStack(spacing: 8) {
                     if isReconnecting {

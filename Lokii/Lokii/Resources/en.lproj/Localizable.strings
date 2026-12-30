@@ -31,6 +31,7 @@
 
 /* PreferencesWindowController - toolbar */
 "prefs.tab.general" = "General";
+"prefs.tab.shortcuts" = "Shortcuts";
 "prefs.tab.index" = "Index";
 "prefs.tab.privacy" = "Privacy";
 
@@ -74,7 +75,23 @@
 "prefs.maxResults.description" = "Higher values show more matches, but the default is usually enough.";
 
 "prefs.globalShortcut" = "Global shortcut";
-"prefs.globalShortcut.description" = "Use this shortcut to open or hide Lokii even when another app is active.";
+"prefs.globalShortcut.description" = "Supports key combinations, or double-tapping Left/Right ⌘, ⌥, or ⌃ to toggle Lokii.";
+
+/* PreferencesWindowController - Shortcuts */
+"prefs.shortcuts.section.global" = "Global Summon";
+"prefs.shortcuts.section.searchFilter" = "Search Window Filters";
+"prefs.shortcuts.toggleFilterPanel" = "Toggle Filter Panel";
+"prefs.shortcuts.toggleFilterPanel.description" = "Toggle the file type, size, and modified date filter panel while searching.";
+"prefs.shortcuts.fileTypes.footer" = "Press a shortcut to exclusively select that file type; press it again to clear. Use the filter panel for multi-select. Bare ⌥ + letter (e.g. ⌥C, ⌥M) is supported.";
+"prefs.shortcuts.resetDefaults" = "Reset Defaults";
+"prefs.shortcuts.reserved" = "This shortcut is reserved for a core search window action.";
+"prefs.shortcuts.usedByGlobal" = "This shortcut is already used as the global summon shortcut.";
+"prefs.shortcuts.conflict.title" = "Shortcut Conflict";
+"prefs.shortcuts.conflict.message" = "%1$@ is currently assigned to “%2$@”. Reassign it to “%3$@”?";
+"prefs.shortcuts.conflict.replace" = "Replace";
+"prefs.shortcuts.inputMonitoring.title" = "Input Monitoring Permission Required";
+"prefs.shortcuts.inputMonitoring.description" = "Double-tapping a modifier key globally requires Input Monitoring permission. Switching back to a normal key combination disables all global event monitoring.";
+"prefs.shortcuts.inputMonitoring.action" = "Grant Access";
 
 "prefs.section.language" = "Language";
 "prefs.language" = "Language";
@@ -154,6 +171,14 @@
 "prefs.privacy.folder.desktop" = "Desktop";
 "prefs.privacy.folder.documents" = "Documents";
 "prefs.privacy.folder.downloads" = "Downloads";
+"prefs.privacy.inputMonitoring.section" = "Input Monitoring";
+"prefs.privacy.inputMonitoring.badge.required" = "Required";
+"prefs.privacy.inputMonitoring.badge.optional" = "Optional";
+"prefs.privacy.inputMonitoring.status.granted" = "Input Monitoring is enabled";
+"prefs.privacy.inputMonitoring.status.granted.description" = "Lokii is authorized to listen for double-tap modifier global shortcuts. No global event tap is created while using a standard key combination.";
+"prefs.privacy.inputMonitoring.status.missing" = "Input Monitoring is not enabled yet";
+"prefs.privacy.inputMonitoring.status.required.description" = "Your current global shortcut uses a double-tap modifier key and requires Input Monitoring permission to summon Lokii globally.";
+"prefs.privacy.inputMonitoring.status.optional.description" = "Only needed when the global summon shortcut is set to double-tapping Left/Right ⌘, ⌥, or ⌃. Standard key combinations never request or listen to global keystrokes.";
 
 /* SearchWindow - search field */
 "search.placeholder" = "Search files...";
@@ -423,6 +448,9 @@
 "press_shortcut" = "Press shortcut keys…";
 "shortcut.clear" = "Clear shortcut";
 "shortcut.modifierRequired" = "Must include a modifier key (⌘ / ⌥ / ⌃)";
+"shortcut.doubleTap.left" = "Double Left %@";
+"shortcut.doubleTap.right" = "Double Right %@";
+"shortcut.doubleTap.tapAgain" = "Tap %@ again…";
 "keyboard_shortcut_used_by_menu_item" = "This keyboard shortcut cannot be used as it’s already used by the “%@” menu item.";
 "keyboard_shortcut_disallowed" = "Option modifier must be combined with Command or Control.";
 "ok" = "OK";
@@ -460,6 +488,30 @@
 "filter.done" = "Done";
 "filter.button.tooltip" = "Filters (⌥F)";
 "filter.button.tooltip.active" = "Filters: %d active (⌥F)";
+"filter.button.tooltip.noShortcut" = "Filters";
+"filter.button.tooltip.active.noShortcut" = "Filters: %d active";
+"filter.button.tooltip.withShortcut" = "Filters (%@)";
+"filter.button.tooltip.active.withShortcut" = "Filters: %1$d active (%2$@)";
+
+/* Inline Syntax Completion */
+"syntax.completion.size.over1m" = "Over 1 MB";
+"syntax.completion.size.over10m" = "Over 10 MB";
+"syntax.completion.size.over100m" = "Over 100 MB";
+"syntax.completion.size.under1m" = "Under 1 MB";
+"syntax.completion.size.under10m" = "Under 10 MB";
+"syntax.completion.size.between1m10m" = "1 MB to 10 MB";
+"syntax.completion.mtime.today" = "Today";
+"syntax.completion.mtime.yesterday" = "Yesterday";
+"syntax.completion.ext.pdf" = "PDF document";
+"syntax.completion.ext.md" = "Markdown document";
+"syntax.completion.ext.png" = "PNG image";
+"syntax.completion.ext.jpg" = "JPEG image";
+"syntax.completion.ext.swift" = "Swift source";
+"syntax.completion.ext.rs" = "Rust source";
+"syntax.completion.ext.json" = "JSON data";
+"syntax.completion.ext.zip" = "ZIP archive";
+"syntax.completion.ext.mp4" = "MP4 video";
+"syntax.completion.hint.accept" = "Tab";
 "prefs.cli" = "Command Line Tool";
 "prefs.cli.description" = "Install the lokii command in /usr/local/bin so Terminal, Alfred, Raycast and Shortcuts can query the index or open Lokii.";
 "prefs.cli.install" = "Install";

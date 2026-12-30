@@ -1,5 +1,46 @@
 import Cocoa
 
+// MARK: - 文件类型规范元数据
+
+extension FfiFileType {
+    /// 内联 `type:` 语法使用的规范短词元；`.all` 表示无类型约束。
+    public var queryToken: String? {
+        switch self {
+        case .all: return nil
+        case .code: return "code"
+        case .document: return "doc"
+        case .image: return "img"
+        case .media: return "media"
+        case .archive: return "archive"
+        case .folder: return "folder"
+        }
+    }
+
+    public var titleKey: String {
+        switch self {
+        case .all: return "filter.all"
+        case .code: return "filter.type.code"
+        case .document: return "filter.type.document"
+        case .image: return "filter.type.image"
+        case .media: return "filter.type.media"
+        case .archive: return "filter.type.archive"
+        case .folder: return "filter.type.folder"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .all: return "doc"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .document: return "doc.text"
+        case .image: return "photo"
+        case .media: return "play.rectangle"
+        case .archive: return "archivebox"
+        case .folder: return "folder"
+        }
+    }
+}
+
 // MARK: - 过滤状态与检索语法协调数据结构
 
 /// 过滤浮层中的修改时间预设档位，对应内联 `mtime:` 语法词元。
@@ -209,22 +250,7 @@ public final class FilterQuerySyncCoordinator {
 
     /// 将 FfiFileType 映射为规范内联分类缩写
     public static func category(forType type: FfiFileType) -> String? {
-        switch type {
-        case .all:
-            return nil
-        case .code:
-            return "code"
-        case .document:
-            return "doc"
-        case .image:
-            return "img"
-        case .media:
-            return "media"
-        case .archive:
-            return "archive"
-        case .folder:
-            return "folder"
-        }
+        type.queryToken
     }
 
     /// 解析十进制容量单位并换算为标准字节数；单位表由核心唯一维护

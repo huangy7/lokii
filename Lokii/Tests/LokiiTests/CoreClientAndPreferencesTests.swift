@@ -208,4 +208,22 @@ final class CoreClientAndPreferencesTests: XCTestCase {
             XCTAssertFalse(vmSource.contains(mirroredProperty), "PreferencesViewModel 不应保留镜像字段 \(mirroredProperty)")
         }
     }
+
+    func testSearchEngineCachesConfigSnapshotAndRefreshesOnUpdate() {
+        let core = InMemoryCoreAdapter()
+        let engine = SearchEngine.makeInMemoryForTesting(core: core)
+
+        XCTAssertEqual(core.getConfigCallCount, 0)
+        let first = engine.getConfig()
+        let second = engine.getConfig()
+        XCTAssertEqual(first?.index.maxResults, second?.index.maxResults)
+        XCTAssertEqual(core.getConfigCallCount, 1)
+
+        var updated = try! XCTUnwrap(first)
+        updated.index.maxResults = 777
+        XCTAssertTrue(engine.updateConfig(updated))
+        XCTAssertEqual(core.getConfigCallCount, 2)
+        XCTAssertEqual(engine.getConfig()?.index.maxResults, 777)
+        XCTAssertEqual(core.getConfigCallCount, 2)
+    }
 }

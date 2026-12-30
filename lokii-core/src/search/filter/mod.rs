@@ -46,6 +46,76 @@ pub(crate) fn ext_matches_folded(ext: &str, target_folded: &str) -> bool {
     }
 }
 
+/// 规范视频扩展名判定（输入须为小写；`.ts` 专属 `FileType::Code`，避免跨类别重叠）。
+#[inline]
+pub fn is_video_extension_lower(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv" | "wmv"
+    )
+}
+
+/// 规范音频扩展名判定（输入须为小写）。
+#[inline]
+pub fn is_audio_extension_lower(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "aiff" | "wma"
+    )
+}
+
+/// 互斥具体文件分类，供大文件分析等统计视图与检索过滤共享同一扩展名白名单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcreteFileCategory {
+    Video,
+    Audio,
+    Image,
+    Document,
+    Archive,
+    Code,
+    Other,
+}
+
+impl ConcreteFileCategory {
+    /// 按已小写化的扩展名归类。
+    #[inline]
+    pub fn from_extension_lower(ext_lower: &str) -> Self {
+        if is_video_extension_lower(ext_lower) {
+            Self::Video
+        } else if is_audio_extension_lower(ext_lower) {
+            Self::Audio
+        } else if FileType::Image.matches(false, ext_lower) {
+            Self::Image
+        } else if FileType::Document.matches(false, ext_lower) {
+            Self::Document
+        } else if FileType::Archive.matches(false, ext_lower) {
+            Self::Archive
+        } else if FileType::Code.matches(false, ext_lower) {
+            Self::Code
+        } else {
+            Self::Other
+        }
+    }
+
+    /// 按原始扩展名归类（≤16 字节大写 ASCII 走栈上零分配快路径）。
+    #[inline]
+    pub fn from_extension(ext: &str) -> Self {
+        if !ext.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Self::from_extension_lower(ext);
+        }
+        if ext.len() <= 16 {
+            let mut stack = [0u8; 16];
+            for (dst, src) in stack.iter_mut().zip(ext.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&stack[..ext.len()]) {
+                return Self::from_extension_lower(lower);
+            }
+        }
+        Self::from_extension_lower(&ext.to_ascii_lowercase())
+    }
+}
+
 /// 文件分类枚举，用于在检索结果中按文件类型快速过滤。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileType {
@@ -125,10 +195,7 @@ impl FileType {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "heic" | "heif"
                     | "tiff" | "bmp" | "ico" | "psd" | "ai" | "raw"
             ),
-            Self::Media => matches!(
-                ext,
-                "mp4" | "mov" | "mkv" | "avi" | "webm" | "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg"
-            ),
+            Self::Media => is_video_extension_lower(ext) || is_audio_extension_lower(ext),
             Self::Archive => matches!(
                 ext,
                 "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" | "zst" | "dmg" | "iso" | "pkg"

@@ -114,17 +114,10 @@ final class ToolkitWindowController: NSWindowController, NSWindowDelegate {
 
     /// 收起归属工具箱窗口的快速查看面板，供窗口关闭及应用退出时调用。
     func cancelActiveOperations() {
-        if QLPreviewPanel.sharedPreviewPanelExists() {
-            let panel = QLPreviewPanel.shared()
-            // 仅在面板归属工具箱窗口或工具箱快速预览宿主时收起，避免误伤搜索主窗口预览
-            let belongsToToolkitWindow = window.map {
-                (panel?.currentController as? NSView)?.window === $0
-            } ?? false
-            if panel?.isVisible == true,
-               panel?.currentController is QuickLookResponderView || belongsToToolkitWindow {
-                panel?.orderOut(nil)
-            }
-        }
+        QuickLookOwnership.dismissIfOwned(
+            byWindow: window,
+            matchesController: { $0 is QuickLookResponderView }
+        )
     }
 
     func windowWillClose(_ notification: Notification) {

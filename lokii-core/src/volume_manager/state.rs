@@ -496,14 +496,6 @@ pub(in crate::volume_manager) struct CacheSave {
     pub(in crate::volume_manager) then: AfterSave,
 }
 
-pub(in crate::volume_manager) struct ShardSnapshot {
-    pub(in crate::volume_manager) store: IndexStore,
-    pub(in crate::volume_manager) configured_path: String,
-    pub(in crate::volume_manager) active_configured_path: String,
-    pub(in crate::volume_manager) display_name: String,
-    pub(in crate::volume_manager) is_offline: bool,
-}
-
 pub(in crate::volume_manager) struct PruneJob {
     pub(in crate::volume_manager) volume_id: String,
     pub(in crate::volume_manager) generation: u64,
