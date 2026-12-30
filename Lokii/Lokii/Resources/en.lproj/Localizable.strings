@@ -154,31 +154,34 @@
 "prefs.action.remove" = "Remove";
 
 /* PreferencesWindowController - Privacy */
+"prefs.privacy.fileAccess.section" = "File Access";
 "prefs.privacy.fullDiskAccess" = "Full Disk Access";
 "prefs.privacy.badge.granted" = "Granted";
 "prefs.privacy.badge.missing" = "Recommended";
-"prefs.privacy.status.granted" = "Full Disk Access is enabled";
-"prefs.privacy.status.granted.description" = "Lokii can now cover protected locations such as Desktop, Documents, and Downloads.";
-"prefs.privacy.status.missing" = "Full Disk Access is not enabled yet";
-"prefs.privacy.status.missing.description" = "Without this permission, Lokii cannot fully index protected locations such as Desktop, Documents, and Downloads.";
+"prefs.privacy.status.granted.description" = "Covers Desktop, Documents, Downloads, and protected system locations.";
+"prefs.privacy.status.missing.description" = "Enable to index Desktop, Documents, Downloads, and other protected folders.";
+"prefs.privacy.status.missingWithFolders.description" = "Common folders granted; enable to also cover media libraries and system folders.";
 "prefs.privacy.openSettings" = "Open System Settings";
-"prefs.privacy.viewGuide" = "View Step-by-Step Guide";
-"prefs.privacy.rebuildHint" = "If you just granted access, it is a good idea to rebuild the index once from the main window.";
-"prefs.privacy.folders.sectionTitle" = "Individual Folder Access";
+"prefs.privacy.openSettingsShort" = "Settings";
+"prefs.privacy.viewGuide" = "Setup Guide";
+"prefs.privacy.rebuildHint" = "After granting access, rebuild the index once from the main window.";
+"prefs.privacy.folders.disclosureTitle" = "Grant Individual Folders Instead";
+"prefs.privacy.folders.summary" = "Desktop, Documents, Downloads";
+"prefs.privacy.folders.grantedCount" = "%d/%d Granted";
 "prefs.privacy.folders.request" = "Request Access";
 "prefs.privacy.folders.denied" = "Denied";
-"prefs.privacy.folders.footer" = "Granting individual folders lets Lokii index them without Full Disk Access. Cloud drives (such as iCloud Drive) can be enabled under Index → Local Cloud Drives. System and media library folders still require Full Disk Access.";
+"prefs.privacy.folders.manageInSettings" = "Files & Folders";
+"prefs.privacy.folders.footer" = "Enable cloud drives in Index; other folders:";
 "prefs.privacy.folder.desktop" = "Desktop";
 "prefs.privacy.folder.documents" = "Documents";
 "prefs.privacy.folder.downloads" = "Downloads";
+"prefs.privacy.shortcuts.section" = "Shortcut Access";
 "prefs.privacy.inputMonitoring.section" = "Input Monitoring";
 "prefs.privacy.inputMonitoring.badge.required" = "Required";
 "prefs.privacy.inputMonitoring.badge.optional" = "Optional";
-"prefs.privacy.inputMonitoring.status.granted" = "Input Monitoring is enabled";
-"prefs.privacy.inputMonitoring.status.granted.description" = "Lokii is authorized to listen for double-tap modifier global shortcuts. No global event tap is created while using a standard key combination.";
-"prefs.privacy.inputMonitoring.status.missing" = "Input Monitoring is not enabled yet";
-"prefs.privacy.inputMonitoring.status.required.description" = "Your current global shortcut uses a double-tap modifier key and requires Input Monitoring permission to summon Lokii globally.";
-"prefs.privacy.inputMonitoring.status.optional.description" = "Only needed when the global summon shortcut is set to double-tapping Left/Right ⌘, ⌥, or ⌃. Standard key combinations never request or listen to global keystrokes.";
+"prefs.privacy.inputMonitoring.status.granted.description" = "Enabled for double-tap modifier shortcuts. Standard shortcuts never monitor globally.";
+"prefs.privacy.inputMonitoring.status.required.description" = "Your double-tap global shortcut requires Input Monitoring to summon Lokii.";
+"prefs.privacy.inputMonitoring.status.optional.compact" = "Only needed for double-tap ⌘/⌥/⌃ shortcuts; standard shortcuts never listen.";
 
 /* SearchWindow - search field */
 "search.placeholder" = "Search files...";
@@ -375,6 +378,7 @@
 "fda.windowTitle" = "Add Lokii to Full Disk Access";
 "fda.title" = "Add Lokii to Full Disk Access";
 "fda.description" = "Open System Settings and drag the icon on the left into the list.";
+"fda.description.manualAdd" = "Open System Settings > Full Disk Access, click '+', then pick or drag the icon.";
 "fda.drag.badge" = "Draggable";
 "fda.showInFinder" = "Show Lokii in Finder";
 "fda.dontShowAgain" = "Don't show again";

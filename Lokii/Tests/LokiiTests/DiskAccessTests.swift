@@ -170,4 +170,67 @@ final class DiskAccessTests: XCTestCase {
             inputMonitoringStatus: .requiredMissing
         ))
     }
+
+    func testPrivacyPaneAutoExpandIndividualFoldersPolicy() {
+        XCTAssertFalse(PreferencesPrivacyPane.shouldAutoExpandIndividualFolders(entries: []))
+
+        let untouched = [
+            FfiFolderAccessEntry(kind: .desktop, path: "\(home)/Desktop", status: .notDetermined),
+            FfiFolderAccessEntry(kind: .documents, path: "\(home)/Documents", status: .notDetermined),
+            FfiFolderAccessEntry(kind: .downloads, path: "\(home)/Downloads", status: .notDetermined),
+        ]
+        XCTAssertFalse(PreferencesPrivacyPane.shouldAutoExpandIndividualFolders(entries: untouched))
+
+        let withGrant = [
+            FfiFolderAccessEntry(kind: .desktop, path: "\(home)/Desktop", status: .notDetermined),
+            FfiFolderAccessEntry(kind: .documents, path: "\(home)/Documents", status: .granted),
+            FfiFolderAccessEntry(kind: .downloads, path: "\(home)/Downloads", status: .notDetermined),
+        ]
+        XCTAssertTrue(PreferencesPrivacyPane.shouldAutoExpandIndividualFolders(entries: withGrant))
+
+        let withDenied = [
+            FfiFolderAccessEntry(kind: .desktop, path: "\(home)/Desktop", status: .denied),
+            FfiFolderAccessEntry(kind: .documents, path: "\(home)/Documents", status: .notDetermined),
+            FfiFolderAccessEntry(kind: .downloads, path: "\(home)/Downloads", status: .notDetermined),
+        ]
+        XCTAssertTrue(PreferencesPrivacyPane.shouldAutoExpandIndividualFolders(entries: withDenied))
+
+        let allGranted = [
+            FfiFolderAccessEntry(kind: .desktop, path: "\(home)/Desktop", status: .granted),
+            FfiFolderAccessEntry(kind: .documents, path: "\(home)/Documents", status: .granted),
+            FfiFolderAccessEntry(kind: .downloads, path: "\(home)/Downloads", status: .granted),
+        ]
+        XCTAssertFalse(PreferencesPrivacyPane.allIndividualFoldersGranted(entries: []))
+        XCTAssertFalse(PreferencesPrivacyPane.allIndividualFoldersGranted(entries: untouched))
+        XCTAssertFalse(PreferencesPrivacyPane.allIndividualFoldersGranted(entries: withGrant))
+        XCTAssertFalse(PreferencesPrivacyPane.allIndividualFoldersGranted(entries: withDenied))
+        XCTAssertTrue(PreferencesPrivacyPane.allIndividualFoldersGranted(entries: allGranted))
+    }
+
+    func testPrivacyPaneInputMonitoringPollingPolicyAndLocalizationKeys() throws {
+        XCTAssertTrue(PreferencesPrivacyPane.shouldPollInputMonitoring(for: .requiredMissing))
+        XCTAssertFalse(PreferencesPrivacyPane.shouldPollInputMonitoring(for: .optionalMissing))
+        XCTAssertFalse(PreferencesPrivacyPane.shouldPollInputMonitoring(for: .granted))
+
+        let requiredKeys = [
+            "prefs.privacy.fileAccess.section",
+            "prefs.privacy.shortcuts.section",
+            "prefs.privacy.status.missingWithFolders.description",
+            "prefs.privacy.openSettingsShort",
+            "prefs.privacy.folders.disclosureTitle",
+            "prefs.privacy.folders.summary",
+            "prefs.privacy.folders.grantedCount",
+            "prefs.privacy.folders.manageInSettings",
+            "prefs.privacy.inputMonitoring.status.optional.compact",
+        ]
+        for localePath in [
+            "Lokii/Lokii/Resources/zh-Hans.lproj/Localizable.strings",
+            "Lokii/Lokii/Resources/en.lproj/Localizable.strings",
+        ] {
+            let content = try TestFixture.readRepoFile(localePath)
+            for key in requiredKeys {
+                XCTAssertTrue(content.contains("\"\(key)\""), "\(localePath) 缺少 \(key)")
+            }
+        }
+    }
 }

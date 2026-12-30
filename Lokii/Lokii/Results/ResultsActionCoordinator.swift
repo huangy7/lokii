@@ -62,10 +62,9 @@ final class ResultsActionCoordinator: NSObject, NSMenuItemValidation {
         let errorMessage: String?
     }
 
-    static let automationPrivacySettingsURLs = [
-        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Automation",
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
-    ]
+    static var automationPrivacySettingsURLs: [String] {
+        SystemPrivacySettings.Pane.automation.candidateURLStrings
+    }
 
     private static var isPresentingAutomationAlert = false
 
@@ -86,12 +85,7 @@ final class ResultsActionCoordinator: NSObject, NSMenuItemValidation {
     }
 
     static func openAutomationPrivacySettings() {
-        for rawValue in automationPrivacySettingsURLs {
-            guard let url = URL(string: rawValue) else { continue }
-            if NSWorkspace.shared.open(url) {
-                return
-            }
-        }
+        SystemPrivacySettings.open(.automation)
     }
 
     static func presentAutomationPermissionAlert() {

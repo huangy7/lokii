@@ -154,31 +154,34 @@
 "prefs.action.remove" = "移除";
 
 /* PreferencesWindowController - Privacy */
+"prefs.privacy.fileAccess.section" = "文件访问";
 "prefs.privacy.fullDiskAccess" = "完全磁盘访问权限";
 "prefs.privacy.badge.granted" = "已授权";
 "prefs.privacy.badge.missing" = "建议开启";
-"prefs.privacy.status.granted" = "完全磁盘访问权限已启用";
-"prefs.privacy.status.granted.description" = "Lokii 现在可以覆盖桌面、文稿、下载等系统受保护目录。";
-"prefs.privacy.status.missing" = "尚未启用完全磁盘访问权限";
-"prefs.privacy.status.missing.description" = "未授权时，Lokii 无法完整索引桌面、文稿、下载等系统保护位置。";
+"prefs.privacy.status.granted.description" = "已覆盖桌面、文稿、下载及系统受保护目录。";
+"prefs.privacy.status.missing.description" = "授权后可完整索引桌面、文稿、下载及其他受保护目录。";
+"prefs.privacy.status.missingWithFolders.description" = "常用目录已授权；开启后可进一步覆盖媒体图库与系统受保护目录。";
 "prefs.privacy.openSettings" = "打开系统设置";
-"prefs.privacy.viewGuide" = "查看步骤";
-"prefs.privacy.rebuildHint" = "如果你刚刚完成授权，建议回到主窗口执行一次“重建索引”。";
-"prefs.privacy.folders.sectionTitle" = "单个文件夹权限";
+"prefs.privacy.openSettingsShort" = "去设置";
+"prefs.privacy.viewGuide" = "授权引导";
+"prefs.privacy.rebuildHint" = "刚开启授权时，可在主窗口执行一次「重建索引」。";
+"prefs.privacy.folders.disclosureTitle" = "仅授权单个文件夹";
+"prefs.privacy.folders.summary" = "桌面、文稿、下载";
+"prefs.privacy.folders.grantedCount" = "已授权 %d/%d";
 "prefs.privacy.folders.request" = "请求授权";
 "prefs.privacy.folders.denied" = "已拒绝";
-"prefs.privacy.folders.footer" = "单独授权后，无需开启完全磁盘访问权限即可索引对应文件夹。iCloud 云盘等可在「索引 → 本机云盘」中开启；系统目录与媒体图库仍需完全磁盘访问权限。";
+"prefs.privacy.folders.manageInSettings" = "文件与文件夹";
+"prefs.privacy.folders.footer" = "云盘请在「索引」页开启，其他目录：";
 "prefs.privacy.folder.desktop" = "桌面";
 "prefs.privacy.folder.documents" = "文稿";
 "prefs.privacy.folder.downloads" = "下载";
+"prefs.privacy.shortcuts.section" = "快捷键权限";
 "prefs.privacy.inputMonitoring.section" = "输入监控";
 "prefs.privacy.inputMonitoring.badge.required" = "需要开启";
 "prefs.privacy.inputMonitoring.badge.optional" = "按需开启";
-"prefs.privacy.inputMonitoring.status.granted" = "输入监控权限已启用";
-"prefs.privacy.inputMonitoring.status.granted.description" = "已授权 Lokii 响应双击修饰键全局快捷键；使用普通组合键时不会开启任何全局监听。";
-"prefs.privacy.inputMonitoring.status.missing" = "尚未启用输入监控权限";
-"prefs.privacy.inputMonitoring.status.required.description" = "当前全局快捷键为双击修饰键，需要授予「输入监控」权限后才能全局唤起 Lokii。";
-"prefs.privacy.inputMonitoring.status.optional.description" = "仅在「快捷键」中将全局唤起设为双击左/右 ⌘、⌥、⌃ 时需要此权限；使用普通组合键时不会请求也不会监听全局按键。";
+"prefs.privacy.inputMonitoring.status.granted.description" = "已授权双击修饰键唤起，普通快捷键不会开启全局监听。";
+"prefs.privacy.inputMonitoring.status.required.description" = "当前快捷键为双击修饰键，需开启输入监控才能全局唤起。";
+"prefs.privacy.inputMonitoring.status.optional.compact" = "仅使用双击 ⌘、⌥、⌃ 唤起时需要，普通快捷键不会监听。";
 
 /* SearchWindow - search field */
 "search.placeholder" = "搜索文件...";
@@ -375,6 +378,7 @@
 "fda.windowTitle" = "将 Lokii 添加到完全磁盘访问权限";
 "fda.title" = "将 Lokii 添加到完全磁盘访问权限";
 "fda.description" = "打开系统设置，将左侧图标拖入列表中即可完成授权。";
+"fda.description.manualAdd" = "打开系统设置进入「完全磁盘访问权限」，点「+」后选择或拖入左侧图标。";
 "fda.drag.badge" = "可拖拽";
 "fda.showInFinder" = "在访达中显示 Lokii";
 "fda.dontShowAgain" = "不再提示";

@@ -99,3 +99,11 @@ _Avoid_: hardcoded `⌥F` branches in window subclasses.
 **SurfaceVisibilityController**:
 The shared visibility lifecycle module under `App/SurfaceVisibilityController.swift` (paired with `QuickLookOwnership`) managing fade-animation generation tokens, reduce-motion gating, programmatic frame guards, attached-sheet teardown, idle buffer trimming, and ownership-verified `QLPreviewPanel` dismissal across both `SearchSurface` windows and Toolkit.
 _Avoid_: duplicated `hideAnimationToken` / `idleTrimWorkItem` state machines or unguarded `QLPreviewPanel.shared().orderOut(nil)` calls.
+
+**SystemPrivacySettings**:
+The unified module under `Core/SystemPrivacySettings.swift` owning all macOS System Settings privacy deep-link anchors (`fullDiskAccess`, `filesAndFolders`, `automation`, `inputMonitoring`) and their legacy fallback URLs behind an injectable `openURL` seam.
+_Avoid_: scattered `x-apple.systempreferences` literals across `FDAGuideWindowController`, `ResultsActionCoordinator`, and `DoubleTapModifierMonitor`.
+
+**FDAGuideEnvironment**:
+The injectable environment value under `Components/FDAGuideWindowController.swift` isolating `UserDefaults`, `.app` bundle resolution, Finder reveal, and System Settings opening so `FDAGuideWindowController` and `FDAGuideView` never reach into global singletons directly and stay deterministically testable.
+_Avoid_: reading `Bundle.main`, `UserDefaults.standard`, or `NSWorkspace.shared` inside `FDAGuideView`.
