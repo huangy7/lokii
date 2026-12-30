@@ -97,12 +97,20 @@ final class SingleInstanceGuard {
         return .ioError(lockErr)
     }
 
+    /// 判断已有实例存活时是否应激活既有实例；携带静默后台启动参数时保持幂等，不主动唤醒已有窗口。
+    static func shouldActivateExistingInstance(
+        arguments: [String],
+        backgroundFlag: String = LokiiApplication.backgroundFlag
+    ) -> Bool {
+        !arguments.dropFirst().contains(backgroundFlag)
+    }
+
     static func acquireOrActivateExistingAndExit() {
         switch tryAcquire(at: defaultLockPath) {
         case .acquired(let guardHandle):
             activeGuard = guardHandle
         case .alreadyHeld(let holderPid):
-            if !CommandLine.arguments.contains(LokiiApplication.backgroundFlag) {
+            if shouldActivateExistingInstance(arguments: CommandLine.arguments) {
                 activateExistingInstance(holderPid: holderPid)
             }
             Darwin.exit(0)

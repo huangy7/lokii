@@ -63,12 +63,6 @@ brew install --cask huangy7/tap/lokii
 
 下载后打开 `.dmg` 镜像，将 `Lokii.app` 拖入 `Applications`（应用程序）目录即可。
 
-开启「登录时自动启动」后，Lokii 会在登录时静默启动。手动打开时仍会显示搜索窗口。自定义登录脚本可使用以下命令：
-
-```sh
-open -g -n -a Lokii --args --background
-```
-
 ## 核心功能
 
 | 功能 | 说明 |
@@ -141,6 +135,18 @@ lokii open --window floating --mode fuzzy "lokii"
 - `mode` / `case` / `match_path` / `sort`：可选检索模式（`auto|substring|wildcard|regex|fuzzy`）、大小写策略（`auto|sensitive|insensitive`）、完整路径匹配（`1|0`）与排序方式（如 `size_desc`）
 
 例如：`lokii://search?q=report&select=%2FUsers%2Fme%2Freport.pdf&window=standard`；`lokii search --alfred` 也会在每条结果的 `variables.lokii_url` 中附带该接力链接，在 Alfred Workflow 中配置 Open URL `{var:lokii_url}` 即可切换至标准窗口继续筛选或清理。
+
+### 后台静默启动（`--background`）
+
+在设置中开启「登录时自动启动」后，Lokii 会在登录 macOS 时默认在后台静默启动；平时手动打开应用仍会正常显示搜索窗口。
+
+如需在自定义启动脚本、自动化工作流或为 `lokii` CLI 预热后台索引服务时静默拉起，可传入 `--background`（其中 `-n` 可确保在 Lokii 已运行时重复调用也不会唤醒既有窗口）：
+
+```bash
+open -g -n -a Lokii --args --background
+```
+
+若使用 `launchd` LaunchAgent，可直接调用 `/Applications/Lokii.app/Contents/MacOS/Lokii --background`。请勿同时开启「登录时自动启动」与自定义登录脚本，以免并发拉起冲突。
 
 ## 为什么选择 Lokii？
 

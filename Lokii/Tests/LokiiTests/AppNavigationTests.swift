@@ -28,29 +28,6 @@ private final class MockAppNavigation: AppNavigation {
 }
 
 final class AppNavigationTests: XCTestCase {
-    func testBackgroundLaunchRequiresLoginEventOrExplicitFlag() {
-        func launchEvent(_ id: AEEventID, eventClass: AEEventClass = kCoreEventClass) -> NSAppleEventDescriptor {
-            NSAppleEventDescriptor(eventClass: eventClass, eventID: id, targetDescriptor: nil,
-                                   returnID: AEReturnID(kAutoGenerateReturnID),
-                                   transactionID: AETransactionID(kAnyTransactionID))
-        }
-
-        let manual = launchEvent(kAEOpenApplication)
-        let login = launchEvent(kAEOpenApplication)
-        let reopen = launchEvent(kAEReopenApplication)
-        let unrelated = launchEvent(kAEOpenApplication, eventClass: kAEInternetSuite)
-        for event in [login, reopen, unrelated] {
-            event.setParam(NSAppleEventDescriptor(enumCode: keyAELaunchedAsLogInItem), forKeyword: keyAEPropData)
-        }
-
-        XCTAssertTrue(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: login))
-        XCTAssertTrue(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii", "--background"], event: nil))
-        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: manual))
-        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: reopen))
-        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: unrelated))
-        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: nil))
-    }
-
     private func makeIsolatedEngine(
         core: InMemoryCoreAdapter = InMemoryCoreAdapter()
     ) -> (SearchEngine, UserDefaults, String) {
@@ -338,5 +315,195 @@ final class AppNavigationTests: XCTestCase {
         XCTAssertEqual(releaseCalls, 0)
         XCTAssertTrue(visibility.releaseIdleBuffersNow(isWindowVisible: false))
         XCTAssertEqual(releaseCalls, 1)
+    }
+}
+
+final class BackgroundLaunchTests: XCTestCase {
+    private final class FakeDelayScheduler {
+        private(set) var scheduledDelays: [TimeInterval] = []
+        private var entries: [(cancelled: Bool, work: () -> Void)] = []
+
+        var activeCount: Int {
+            entries.filter { !$0.cancelled }.count
+        }
+
+        func schedule(_ delay: TimeInterval, work: @escaping () -> Void) -> () -> Void {
+            scheduledDelays.append(delay)
+            let index = entries.count
+            entries.append((cancelled: false, work: work))
+            return { [weak self] in
+                self?.entries[index].cancelled = true
+            }
+        }
+
+        func fireNext() {
+            while let idx = entries.indices.first(where: { !entries[$0].cancelled }) {
+                let work = entries[idx].work
+                entries[idx].cancelled = true
+                work()
+                return
+            }
+        }
+    }
+
+    func testBackgroundLaunchRequiresLoginEventOrExplicitFlag() {
+        func launchEvent(_ id: AEEventID, eventClass: AEEventClass = kCoreEventClass) -> NSAppleEventDescriptor {
+            NSAppleEventDescriptor(eventClass: eventClass, eventID: id, targetDescriptor: nil,
+                                   returnID: AEReturnID(kAutoGenerateReturnID),
+                                   transactionID: AETransactionID(kAnyTransactionID))
+        }
+
+        let manual = launchEvent(kAEOpenApplication)
+        let login = launchEvent(kAEOpenApplication)
+        let reopen = launchEvent(kAEReopenApplication)
+        let unrelated = launchEvent(kAEOpenApplication, eventClass: kAEInternetSuite)
+        for event in [login, reopen, unrelated] {
+            event.setParam(NSAppleEventDescriptor(enumCode: keyAELaunchedAsLogInItem), forKeyword: keyAEPropData)
+        }
+
+        XCTAssertTrue(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: login))
+        XCTAssertTrue(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii", "--background"], event: nil))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["--background"], event: nil))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: manual))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: reopen))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: unrelated))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: nil))
+    }
+
+    func testBackgroundLaunchDefersUpdaterAndFDAPromptUntilFirstVisibleSearch() {
+        let scheduler = FakeDelayScheduler()
+        var isVisible = false
+        var promptCount = 0
+        var updaterCount = 0
+
+        let coordinator = DeferredBackgroundLaunchCoordinator(
+            launchedInBackground: true,
+            scheduleAfter: scheduler.schedule,
+            isSearchSurfaceVisible: { isVisible },
+            onPromptFDA: { promptCount += 1 },
+            onStartUpdater: { updaterCount += 1 }
+        )
+
+        XCTAssertFalse(coordinator.hasStartedUpdater)
+        XCTAssertTrue(coordinator.isAwaitingFirstSearch)
+        XCTAssertFalse(coordinator.shouldAllowFDAPrompt)
+        XCTAssertEqual(updaterCount, 0)
+        XCTAssertEqual(promptCount, 0)
+        XCTAssertEqual(scheduler.activeCount, 0)
+
+        isVisible = true
+        coordinator.searchSurfaceWillShow()
+        XCTAssertTrue(coordinator.hasStartedUpdater)
+        XCTAssertEqual(updaterCount, 1)
+        XCTAssertEqual(scheduler.scheduledDelays, [0.3])
+        XCTAssertEqual(scheduler.activeCount, 1)
+        XCTAssertFalse(coordinator.shouldAllowFDAPrompt)
+
+        scheduler.fireNext()
+        XCTAssertFalse(coordinator.isAwaitingFirstSearch)
+        XCTAssertTrue(coordinator.shouldAllowFDAPrompt)
+        XCTAssertEqual(promptCount, 1)
+
+        // 后续再次展示搜索视窗不再重复启动更新器或重复调度首次 FDA 检查
+        coordinator.searchSurfaceWillShow()
+        XCTAssertEqual(updaterCount, 1)
+        XCTAssertEqual(scheduler.scheduledDelays.count, 1)
+        XCTAssertEqual(promptCount, 1)
+    }
+
+    func testBackgroundLaunchQuickDismissCancelsDeferredFDACheckAndRetriesOnNextShow() {
+        let scheduler = FakeDelayScheduler()
+        var isVisible = false
+        var promptCount = 0
+        var updaterCount = 0
+
+        let coordinator = DeferredBackgroundLaunchCoordinator(
+            launchedInBackground: true,
+            scheduleAfter: scheduler.schedule,
+            isSearchSurfaceVisible: { isVisible },
+            onPromptFDA: { promptCount += 1 },
+            onStartUpdater: { updaterCount += 1 }
+        )
+
+        // 场景 A：0.3s 窗口期内快速关闭搜索窗，直接取消延迟检查
+        isVisible = true
+        coordinator.searchSurfaceWillShow()
+        XCTAssertEqual(scheduler.activeCount, 1)
+        isVisible = false
+        coordinator.searchSurfaceDidHide()
+        XCTAssertEqual(scheduler.activeCount, 0)
+        scheduler.fireNext()
+        XCTAssertEqual(promptCount, 0)
+        XCTAssertTrue(coordinator.isAwaitingFirstSearch)
+        XCTAssertFalse(coordinator.shouldAllowFDAPrompt)
+
+        // 场景 B：若延迟回调触发瞬间搜索窗已不可见，同样放弃弹窗并保留待首次搜索状态
+        isVisible = true
+        coordinator.searchSurfaceWillShow()
+        XCTAssertEqual(scheduler.activeCount, 1)
+        isVisible = false
+        scheduler.fireNext()
+        XCTAssertEqual(promptCount, 0)
+        XCTAssertTrue(coordinator.isAwaitingFirstSearch)
+        XCTAssertFalse(coordinator.shouldAllowFDAPrompt)
+        XCTAssertEqual(updaterCount, 1)
+
+        // 场景 C：下次打开并保持可见时正常完成 FDA 检查
+        isVisible = true
+        coordinator.searchSurfaceWillShow()
+        XCTAssertEqual(scheduler.activeCount, 1)
+        scheduler.fireNext()
+        XCTAssertEqual(promptCount, 1)
+        XCTAssertFalse(coordinator.isAwaitingFirstSearch)
+        XCTAssertTrue(coordinator.shouldAllowFDAPrompt)
+        XCTAssertEqual(updaterCount, 1)
+    }
+
+    func testBackgroundLaunchSecondaryWindowStartsUpdaterWithoutTriggeringFDAPrompt() {
+        let scheduler = FakeDelayScheduler()
+        var promptCount = 0
+        var updaterCount = 0
+
+        let coordinator = DeferredBackgroundLaunchCoordinator(
+            launchedInBackground: true,
+            scheduleAfter: scheduler.schedule,
+            isSearchSurfaceVisible: { false },
+            onPromptFDA: { promptCount += 1 },
+            onStartUpdater: { updaterCount += 1 }
+        )
+
+        coordinator.startUpdaterIfNeeded()
+        coordinator.startUpdaterIfNeeded()
+
+        XCTAssertTrue(coordinator.hasStartedUpdater)
+        XCTAssertEqual(updaterCount, 1)
+        XCTAssertFalse(coordinator.shouldAllowFDAPrompt)
+        XCTAssertEqual(scheduler.activeCount, 0)
+        XCTAssertEqual(promptCount, 0)
+    }
+
+    func testForegroundLaunchStartsUpdaterAndSchedulesFDAPromptImmediately() {
+        let scheduler = FakeDelayScheduler()
+        var promptCount = 0
+        var updaterCount = 0
+
+        let coordinator = DeferredBackgroundLaunchCoordinator(
+            launchedInBackground: false,
+            scheduleAfter: scheduler.schedule,
+            isSearchSurfaceVisible: { false },
+            onPromptFDA: { promptCount += 1 },
+            onStartUpdater: { updaterCount += 1 }
+        )
+
+        coordinator.startImmediatelyForForegroundLaunch()
+        XCTAssertTrue(coordinator.hasStartedUpdater)
+        XCTAssertEqual(updaterCount, 1)
+        XCTAssertTrue(coordinator.shouldAllowFDAPrompt)
+        XCTAssertEqual(scheduler.scheduledDelays, [0.3])
+        XCTAssertEqual(scheduler.activeCount, 1)
+
+        scheduler.fireNext()
+        XCTAssertEqual(promptCount, 1)
+        XCTAssertEqual(updaterCount, 1)
     }
 }
