@@ -339,4 +339,37 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(sizePicker.contains("useInlineStyle"))
         XCTAssertTrue(sizePicker.contains(".pickerStyle(.radioGroup)"))
     }
+
+    @MainActor
+    func testResultColumnsCapFixedColumnWidths() {
+        let controller = SearchResultsViewController()
+        _ = controller.view
+        controller.view.frame = NSRect(x: 0, y: 0, width: 1038, height: 622)
+        controller.view.layoutSubtreeIfNeeded()
+        let columns = controller.tableView.tableColumns
+        func col(_ id: NSUserInterfaceItemIdentifier) -> NSTableColumn? {
+            columns.first { $0.identifier == id }
+        }
+        let name = col(.columnName)
+        let path = col(.columnPath)
+        let size = col(.columnSize)
+        let modified = col(.columnModified)
+        let created = col(.columnCreated)
+        let ext = col(.columnExtension)
+        XCTAssertNotNil(name); XCTAssertNotNil(path); XCTAssertNotNil(size); XCTAssertNotNil(modified)
+        XCTAssertTrue(name?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertTrue(path?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertFalse(size?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertFalse(modified?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertLessThanOrEqual(size?.maxWidth ?? 999, 120)
+        XCTAssertLessThanOrEqual(ext?.maxWidth ?? 999, 120)
+        XCTAssertLessThanOrEqual(modified?.maxWidth ?? 999, 220)
+        XCTAssertLessThanOrEqual(created?.maxWidth ?? 999, 220)
+        XCTAssertLessThanOrEqual(size?.width ?? 999, 120)
+        XCTAssertLessThanOrEqual(modified?.width ?? 999, 220)
+        let visible = columns.filter { !$0.isHidden }
+        let totalWidth = visible.reduce(CGFloat(0)) { $0 + $1.width }
+        XCTAssertLessThanOrEqual(totalWidth, controller.tableView.bounds.width + 1.0, "可见列宽总和不得超过表格宽度，不能把末列挤出视口")
+        XCTAssertGreaterThanOrEqual(totalWidth, controller.tableView.bounds.width - 16.0, "可见列宽总和应基本铺满表格宽度")
+    }
 }

@@ -463,6 +463,15 @@ final class SearchResultsViewController: NSViewController {
         NotificationCenter.default.removeObserver(self)
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        // 首次布局后 autosave 可能恢复旧版过大列宽，这里按内容上限重新钳制固定列并重排弹性列。
+        _ = clampFixedColumnWidths()
+        if !tableView.tableColumns.isEmpty {
+            tableView.tile()
+        }
+    }
+
     override func loadView() {
         let containerView = NSView()
         containerView.wantsLayer = true

@@ -160,9 +160,58 @@ extension SearchResultsViewController {
         sizeCol.sortDescriptorPrototype = NSSortDescriptor(key: "size", ascending: false)
         tableView.addTableColumn(sizeCol)
 
+        configureColumnSizingPolicy()
         setupColumnHeaderMenu()
         applySavedColumnVisibility()
         updateColumnAlignments()
+    }
+
+    /// 仅名称与路径列吸收窗口多余宽度；大小、日期、扩展名使用内容对应的固定宽度并设上限，避免均分拉伸。
+    func configureColumnSizingPolicy() {
+        let dateMaxWidth = TableDensity.calculateDateMinWidth(for: currentFontSize) + 70
+        for col in tableView.tableColumns {
+            switch col.identifier {
+            case .columnName, .columnPath:
+                col.resizingMask = [.autoresizingMask, .userResizingMask]
+            case .columnModified, .columnCreated:
+                col.minWidth = TableDensity.calculateDateMinWidth(for: currentFontSize)
+                col.maxWidth = dateMaxWidth
+                col.resizingMask = [.userResizingMask]
+            case .columnExtension:
+                col.minWidth = 56
+                col.maxWidth = 120
+                col.resizingMask = [.userResizingMask]
+            case .columnSize:
+                col.minWidth = 50
+                col.maxWidth = 120
+                col.resizingMask = [.userResizingMask]
+            default:
+                break
+            }
+        }
+        clampFixedColumnWidths()
+    }
+
+    /// 把固定列宽钳制到内容上限内（覆盖旧版本 autosave 留下的过大列宽与手动拖拽越界），返回是否发生改动。
+    @discardableResult
+    func clampFixedColumnWidths() -> Bool {
+        let dateMaxWidth = TableDensity.calculateDateMinWidth(for: currentFontSize) + 70
+        var changed = false
+        for col in tableView.tableColumns {
+            let upper: CGFloat?
+            switch col.identifier {
+            case .columnModified, .columnCreated: upper = dateMaxWidth
+            case .columnExtension, .columnSize: upper = 120
+            default: upper = nil
+            }
+            guard let upper else { continue }
+            let clamped = min(max(col.width, col.minWidth), max(col.minWidth, upper))
+            if abs(col.width - clamped) > 0.5 {
+                col.width = clamped
+                changed = true
+            }
+        }
+        return changed
     }
 
     func setupColumnHeaderMenu() {
@@ -320,6 +369,7 @@ extension SearchResultsViewController {
                 col.isHidden = Self.defaultHiddenColumnIdentifiers.contains(def.id)
             }
         }
+        configureColumnSizingPolicy()
         var shouldNotifySortReset = false
         if let activeDescriptor = tableView.sortDescriptors.first,
            let activeSortKey = activeDescriptor.key,
@@ -373,12 +423,7 @@ extension SearchResultsViewController {
         currentIconSize = TableDensity.calculateIconSize(for: fontSize)
         tableView.rowHeight = TableDensity.calculateRowHeight(for: fontSize)
 
-        let dateMinWidth = TableDensity.calculateDateMinWidth(for: fontSize)
-        for id in [NSUserInterfaceItemIdentifier.columnModified, .columnCreated] {
-            if let dateCol = tableView.tableColumns.first(where: { $0.identifier == id }) {
-                dateCol.minWidth = dateMinWidth
-            }
-        }
+        configureColumnSizingPolicy()
         tableView.reloadData()
     }
 
