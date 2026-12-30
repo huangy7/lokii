@@ -368,6 +368,30 @@ final class PresentationControllerTests: XCTestCase {
         XCTAssertEqual(floating.log, ["present", "present", "dismiss"])
     }
 
+    func testBackgroundLaunchWaitsForReopen() {
+        store.currentMode = .standardWindow
+        let controller = makeController()
+        controller.presentInitial(background: true)
+        XCTAssertFalse(standard.isPresented)
+        XCTAssertEqual(activations, 0)
+
+        controller.reopen()
+        XCTAssertTrue(standard.isPresented)
+    }
+
+    func testBackgroundLaunchWaitsForHotkey() {
+        store.currentMode = .floatingBar
+        let controller = makeController()
+        controller.presentInitial(background: true)
+        XCTAssertTrue(standard.log.isEmpty)
+        XCTAssertTrue(floating.log.isEmpty)
+        XCTAssertEqual(activations, 0)
+
+        controller.toggle(source: .hotkey)
+        XCTAssertTrue(floating.isPresented)
+        XCTAssertEqual(activations, 1)
+    }
+
     func testSwitchModeReleasesInactiveSurfaceBuffers() {
         let controller = makeController()
         store.currentMode = .standardWindow

@@ -28,6 +28,29 @@ private final class MockAppNavigation: AppNavigation {
 }
 
 final class AppNavigationTests: XCTestCase {
+    func testBackgroundLaunchRequiresLoginEventOrExplicitFlag() {
+        func launchEvent(_ id: AEEventID, eventClass: AEEventClass = kCoreEventClass) -> NSAppleEventDescriptor {
+            NSAppleEventDescriptor(eventClass: eventClass, eventID: id, targetDescriptor: nil,
+                                   returnID: AEReturnID(kAutoGenerateReturnID),
+                                   transactionID: AETransactionID(kAnyTransactionID))
+        }
+
+        let manual = launchEvent(kAEOpenApplication)
+        let login = launchEvent(kAEOpenApplication)
+        let reopen = launchEvent(kAEReopenApplication)
+        let unrelated = launchEvent(kAEOpenApplication, eventClass: kAEInternetSuite)
+        for event in [login, reopen, unrelated] {
+            event.setParam(NSAppleEventDescriptor(enumCode: keyAELaunchedAsLogInItem), forKeyword: keyAEPropData)
+        }
+
+        XCTAssertTrue(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: login))
+        XCTAssertTrue(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii", "--background"], event: nil))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: manual))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: reopen))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: unrelated))
+        XCTAssertFalse(LokiiApplication.shouldLaunchInBackground(arguments: ["Lokii"], event: nil))
+    }
+
     private func makeIsolatedEngine(
         core: InMemoryCoreAdapter = InMemoryCoreAdapter()
     ) -> (SearchEngine, UserDefaults, String) {

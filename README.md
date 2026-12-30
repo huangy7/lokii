@@ -63,6 +63,12 @@ Download the prebuilt `.dmg` disk image for your Mac architecture from the [Rele
 
 Open the downloaded `.dmg` and drag `Lokii.app` into your `Applications` folder.
 
+**Launch at Login** starts Lokii without showing the search window. Opening Lokii manually still shows search. For a custom login script, use:
+
+```sh
+open -g -n -a Lokii --args --background
+```
+
 ## Features
 
 | Feature | Description |
