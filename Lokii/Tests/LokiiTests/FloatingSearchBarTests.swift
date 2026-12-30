@@ -72,7 +72,7 @@ final class FloatingSearchBarTests: XCTestCase {
     }
 
     func testFloatingSearchBarLayoutHeightCornerRadiusAndTopAnchoredResize() {
-        XCTAssertEqual(FloatingSearchBarLayout.expandedChromeHeight, 63)
+        XCTAssertEqual(FloatingSearchBarLayout.expandedChromeHeight, 73)
         XCTAssertEqual(FloatingSearchBarLayout.cornerRadius(for: .collapsed), 12)
         XCTAssertEqual(FloatingSearchBarLayout.cornerRadius(for: .results(count: 3)), 12)
         XCTAssertEqual(FloatingSearchBarLayout.cornerRadius(for: .message), 12)
@@ -81,19 +81,19 @@ final class FloatingSearchBarTests: XCTestCase {
             for: .collapsed,
             maxVisibleHeight: standardScreen.visibleFrame.height
         )
-        XCTAssertEqual(collapsedHeight, 48)
+        XCTAssertEqual(collapsedHeight, 58)
 
         let oneResultHeight = FloatingSearchBarLayout.targetHeight(
             for: .results(count: 1),
             maxVisibleHeight: standardScreen.visibleFrame.height
         )
-        XCTAssertEqual(oneResultHeight, 63 + 44)
+        XCTAssertEqual(oneResultHeight, 73 + 54)
 
         let fourResultHeight = FloatingSearchBarLayout.targetHeight(
             for: .results(count: 4),
             maxVisibleHeight: standardScreen.visibleFrame.height
         )
-        XCTAssertEqual(fourResultHeight, 63 + 4 * 44)
+        XCTAssertEqual(fourResultHeight, 73 + 4 * 54)
 
         let sevenResultHeight = FloatingSearchBarLayout.targetHeight(
             for: .results(count: 7),
@@ -103,27 +103,27 @@ final class FloatingSearchBarTests: XCTestCase {
             for: .results(count: 50),
             maxVisibleHeight: standardScreen.visibleFrame.height
         )
-        XCTAssertEqual(sevenResultHeight, 63 + 7 * 44)
+        XCTAssertEqual(sevenResultHeight, 73 + 7 * 54)
         XCTAssertEqual(fiftyResultHeight, sevenResultHeight)
 
         // 短屏幕应向下取整显示完整整数行，绝不在首屏露出半行
         XCTAssertEqual(
             FloatingSearchBarLayout.visibleRowCount(for: 20, maxVisibleHeight: narrowScreen.visibleFrame.height),
-            5
+            4
         )
         XCTAssertEqual(
             FloatingSearchBarLayout.targetHeight(for: .results(count: 20), maxVisibleHeight: narrowScreen.visibleFrame.height),
-            63 + 5 * 44
+            73 + 4 * 54
         )
 
         let messageHeight = FloatingSearchBarLayout.targetHeight(
             for: .message,
             maxVisibleHeight: standardScreen.visibleFrame.height
         )
-        XCTAssertEqual(messageHeight, 63 + 76)
+        XCTAssertEqual(messageHeight, 73 + 76)
 
         // 展开内联玻璃筛选条时的高度与整数行对齐（单细分隔线）
-        XCTAssertEqual(FloatingSearchBarLayout.expandedChromeHeight(filterBarExpanded: true), 99)
+        XCTAssertEqual(FloatingSearchBarLayout.expandedChromeHeight(filterBarExpanded: true), 111)
         XCTAssertEqual(FloatingSearchBarLayout.cornerRadius(for: .collapsed, filterBarExpanded: true), 12)
         XCTAssertEqual(
             FloatingSearchBarLayout.targetHeight(
@@ -131,7 +131,7 @@ final class FloatingSearchBarTests: XCTestCase {
                 maxVisibleHeight: standardScreen.visibleFrame.height,
                 filterBarExpanded: true
             ),
-            91
+            103
         )
         XCTAssertEqual(
             FloatingSearchBarLayout.targetHeight(
@@ -139,7 +139,7 @@ final class FloatingSearchBarTests: XCTestCase {
                 maxVisibleHeight: standardScreen.visibleFrame.height,
                 filterBarExpanded: true
             ),
-            99 + 44
+            111 + 54
         )
         XCTAssertEqual(
             FloatingSearchBarLayout.targetHeight(
@@ -147,7 +147,7 @@ final class FloatingSearchBarTests: XCTestCase {
                 maxVisibleHeight: standardScreen.visibleFrame.height,
                 filterBarExpanded: true
             ),
-            99 + 7 * 44
+            111 + 7 * 54
         )
         XCTAssertEqual(
             FloatingSearchBarLayout.visibleRowCount(
@@ -155,12 +155,12 @@ final class FloatingSearchBarTests: XCTestCase {
                 maxVisibleHeight: narrowScreen.visibleFrame.height,
                 filterBarExpanded: true
             ),
-            4
+            3
         )
 
         let initial = FloatingSearchBarLayout.initialFrame(on: standardScreen, state: .collapsed)
         XCTAssertEqual(initial.width, 580)
-        XCTAssertEqual(initial.height, 48)
+        XCTAssertEqual(initial.height, 58)
         XCTAssertEqual(initial.midX, standardScreen.visibleFrame.midX, accuracy: 1)
 
         let expanded = FloatingSearchBarLayout.resizedFrame(
@@ -172,7 +172,7 @@ final class FloatingSearchBarTests: XCTestCase {
         XCTAssertEqual(expanded.height, sevenResultHeight)
 
         // 贴近屏幕底部时应防止底边溢出可见区域
-        let nearBottom = NSRect(x: 200, y: 120, width: 580, height: 48)
+        let nearBottom = NSRect(x: 200, y: 120, width: 580, height: 58)
         let clampedBottom = FloatingSearchBarLayout.resizedFrame(
             preservingTopOf: nearBottom,
             newHeight: sevenResultHeight,
@@ -189,7 +189,7 @@ final class FloatingSearchBarTests: XCTestCase {
     }
 
     func testSnappedScrollOffsetYAlignsToRowBoundaries() {
-        let rowHeight: CGFloat = 44
+        let rowHeight: CGFloat = 54
         let viewportHeight = rowHeight * 7
 
         // 不足一页时不产生滚动偏移
@@ -217,7 +217,7 @@ final class FloatingSearchBarTests: XCTestCase {
                 contentHeight: rowHeight * 12,
                 viewportHeight: viewportHeight
             ),
-            44
+            54
         )
 
         // 底部边界钳制
@@ -247,7 +247,7 @@ final class FloatingSearchBarTests: XCTestCase {
         )
         XCTAssertEqual(rememberedCollapsed.minX, 180)
         XCTAssertEqual(rememberedCollapsed.maxY, 720)
-        XCTAssertEqual(rememberedCollapsed.height, 48)
+        XCTAssertEqual(rememberedCollapsed.height, 58)
 
         let rememberedExpanded = FloatingSearchBarLayout.resolveShowFrame(
             state: .results(count: 3),
@@ -910,11 +910,11 @@ final class FloatingSearchBarTests: XCTestCase {
         let primaryFont = attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
         let secondaryHitFont = attr.attribute(.font, at: 4, effectiveRange: nil) as? NSFont
         let secondaryTailFont = attr.attribute(.font, at: 7, effectiveRange: nil) as? NSFont
-        XCTAssertEqual(primaryFont?.pointSize, 13)
+        XCTAssertEqual(primaryFont?.pointSize, 14.5)
         XCTAssertTrue(primaryFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
-        XCTAssertEqual(secondaryHitFont?.pointSize, 11)
+        XCTAssertEqual(secondaryHitFont?.pointSize, 12.5)
         XCTAssertTrue(secondaryHitFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
-        XCTAssertEqual(secondaryTailFont?.pointSize, 11)
+        XCTAssertEqual(secondaryTailFont?.pointSize, 12.5)
         XCTAssertFalse(secondaryTailFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? true)
     }
 

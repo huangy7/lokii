@@ -507,7 +507,7 @@ final class FloatingSearchWindowController: NSWindowController {
         inputBarContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(inputBarContainer)
 
-        let iconConfig = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+        let iconConfig = NSImage.SymbolConfiguration(pointSize: 19, weight: .regular)
         searchIconButton.translatesAutoresizingMaskIntoConstraints = false
         searchIconButton.isBordered = false
         searchIconButton.focusRingType = .none
@@ -533,7 +533,7 @@ final class FloatingSearchWindowController: NSWindowController {
         searchField.isBezeled = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
-        searchField.font = .systemFont(ofSize: 17, weight: .regular)
+        searchField.font = .systemFont(ofSize: 20, weight: .regular)
         searchField.delegate = self
         searchField.sendsSearchStringImmediately = false
         searchField.sendsWholeSearchString = false
@@ -639,10 +639,10 @@ final class FloatingSearchWindowController: NSWindowController {
             inputBarContainer.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
             inputBarContainer.heightAnchor.constraint(equalToConstant: FloatingSearchBarLayout.inputBarHeight),
 
-            searchIconButton.leadingAnchor.constraint(equalTo: inputBarContainer.leadingAnchor, constant: 16),
+            searchIconButton.leadingAnchor.constraint(equalTo: inputBarContainer.leadingAnchor, constant: 18),
             searchIconButton.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
-            searchIconButton.widthAnchor.constraint(equalToConstant: 22),
-            searchIconButton.heightAnchor.constraint(equalToConstant: 22),
+            searchIconButton.widthAnchor.constraint(equalToConstant: 24),
+            searchIconButton.heightAnchor.constraint(equalToConstant: 24),
 
             indexingSpinner.centerXAnchor.constraint(equalTo: searchIconButton.centerXAnchor),
             indexingSpinner.centerYAnchor.constraint(equalTo: searchIconButton.centerYAnchor),
@@ -654,31 +654,31 @@ final class FloatingSearchWindowController: NSWindowController {
 
             searchFieldLeadingCollapsedConstraint,
             searchField.trailingAnchor.constraint(equalTo: controlsStack.leadingAnchor, constant: -8),
-            // 无边框 NSSearchField 的文字按顶部绘制；下移 4.5pt 让 17pt 文本光学居中于 48pt 输入栏
-            searchField.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor, constant: 4.5),
-            searchField.heightAnchor.constraint(equalToConstant: 28),
+            // 无边框 NSSearchField 的文字按顶部绘制；下移 3.5pt 让 20pt 文本光学居中于 58pt 输入栏
+            searchField.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor, constant: 3.5),
+            searchField.heightAnchor.constraint(equalToConstant: 30),
 
             controlsStack.trailingAnchor.constraint(equalTo: inputBarContainer.trailingAnchor, constant: -16),
             controlsStack.centerYAnchor.constraint(equalTo: inputBarContainer.centerYAnchor),
 
             clearButton.widthAnchor.constraint(equalToConstant: 20),
             clearButton.heightAnchor.constraint(equalToConstant: 20),
-            caseSensitivityButton.widthAnchor.constraint(equalToConstant: 24),
-            caseSensitivityButton.heightAnchor.constraint(equalToConstant: 20),
-            fuzzyModeButton.widthAnchor.constraint(equalToConstant: 24),
-            fuzzyModeButton.heightAnchor.constraint(equalToConstant: 20),
-            regexModeButton.widthAnchor.constraint(equalToConstant: 24),
-            regexModeButton.heightAnchor.constraint(equalToConstant: 20),
-            matchPathButton.widthAnchor.constraint(equalToConstant: 24),
-            matchPathButton.heightAnchor.constraint(equalToConstant: 20),
+            caseSensitivityButton.widthAnchor.constraint(equalToConstant: 28),
+            caseSensitivityButton.heightAnchor.constraint(equalToConstant: 22),
+            fuzzyModeButton.widthAnchor.constraint(equalToConstant: 28),
+            fuzzyModeButton.heightAnchor.constraint(equalToConstant: 22),
+            regexModeButton.widthAnchor.constraint(equalToConstant: 28),
+            regexModeButton.heightAnchor.constraint(equalToConstant: 22),
+            matchPathButton.widthAnchor.constraint(equalToConstant: 28),
+            matchPathButton.heightAnchor.constraint(equalToConstant: 22),
             modeDivider.widthAnchor.constraint(equalToConstant: 1),
             modeDivider.heightAnchor.constraint(equalToConstant: 16),
             filterButton.widthAnchor.constraint(equalToConstant: 32),
             filterButton.heightAnchor.constraint(equalToConstant: 22),
             expandWindowButton.widthAnchor.constraint(equalToConstant: 24),
             expandWindowButton.heightAnchor.constraint(equalToConstant: 22),
-            selectedPreviewIconButton.widthAnchor.constraint(equalToConstant: 20),
-            selectedPreviewIconButton.heightAnchor.constraint(equalToConstant: 20),
+            selectedPreviewIconButton.widthAnchor.constraint(equalToConstant: 24),
+            selectedPreviewIconButton.heightAnchor.constraint(equalToConstant: 24),
         ])
 
         inlineFilterBar.onStateChanged = { [weak self] newState in

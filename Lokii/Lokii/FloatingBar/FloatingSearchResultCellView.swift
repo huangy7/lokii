@@ -77,13 +77,13 @@ final class FloatingSearchResultCellView: NSTableCellView {
     private var textContainerTrailingToCell: NSLayoutConstraint?
     private var textContainerTrailingToBadge: NSLayoutConstraint?
 
-    private static let nameFont = SonomaStyle.body()
-    private static let nameBoldFont = SonomaStyle.body(.semibold)
-    private static let secondaryNameFont = SonomaStyle.small()
-    private static let secondaryNameBoldFont = SonomaStyle.small(.semibold)
-    private static let pathFont = SonomaStyle.small()
-    private static let pathBoldFont = SonomaStyle.small(.semibold)
-    private static let badgeFont = SonomaStyle.small(.medium)
+    private static let nameFont = NSFont.systemFont(ofSize: 14.5, weight: .regular)
+    private static let nameBoldFont = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
+    private static let secondaryNameFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+    private static let secondaryNameBoldFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+    private static let pathFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private static let pathBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let badgeFont = NSFont.systemFont(ofSize: 11, weight: .medium)
 
     private static let kindDescriptionCache: NSCache<NSString, NSString> = {
         let cache = NSCache<NSString, NSString>()
@@ -185,7 +185,7 @@ final class FloatingSearchResultCellView: NSTableCellView {
             let symbolName = volumeKind == "network"
                 ? "externaldrive.connected.to.line.below"
                 : "externaldrive"
-            let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+            let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
             volumeBadgeIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(config)
         } else {
@@ -329,19 +329,19 @@ final class FloatingSearchResultCellView: NSTableCellView {
         volumeBadgeView.addSubview(volumeBadgeLabel)
         addSubview(volumeBadgeView)
 
-        let trailingToCell = textContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
-        let trailingToBadge = textContainer.trailingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: -8)
+        let trailingToCell = textContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20)
+        let trailingToBadge = textContainer.trailingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: -10)
         trailingToBadge.isActive = false
         textContainerTrailingToCell = trailingToCell
         textContainerTrailingToBadge = trailingToBadge
 
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 24),
-            iconView.heightAnchor.constraint(equalToConstant: 24),
+            iconView.widthAnchor.constraint(equalToConstant: 32),
+            iconView.heightAnchor.constraint(equalToConstant: 32),
 
-            textContainer.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
+            textContainer.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
             trailingToCell,
             textContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
 
@@ -354,18 +354,18 @@ final class FloatingSearchResultCellView: NSTableCellView {
             pathLabel.trailingAnchor.constraint(equalTo: textContainer.trailingAnchor),
             pathLabel.bottomAnchor.constraint(equalTo: textContainer.bottomAnchor),
 
-            volumeBadgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            volumeBadgeView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
             volumeBadgeView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            volumeBadgeView.heightAnchor.constraint(equalToConstant: 18),
+            volumeBadgeView.heightAnchor.constraint(equalToConstant: 22),
             volumeBadgeView.widthAnchor.constraint(lessThanOrEqualToConstant: 165),
 
-            volumeBadgeIconView.leadingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: 5),
+            volumeBadgeIconView.leadingAnchor.constraint(equalTo: volumeBadgeView.leadingAnchor, constant: 7),
             volumeBadgeIconView.centerYAnchor.constraint(equalTo: volumeBadgeView.centerYAnchor),
-            volumeBadgeIconView.widthAnchor.constraint(equalToConstant: 11),
-            volumeBadgeIconView.heightAnchor.constraint(equalToConstant: 11),
+            volumeBadgeIconView.widthAnchor.constraint(equalToConstant: 12),
+            volumeBadgeIconView.heightAnchor.constraint(equalToConstant: 12),
 
-            volumeBadgeLabel.leadingAnchor.constraint(equalTo: volumeBadgeIconView.trailingAnchor, constant: 3),
-            volumeBadgeLabel.trailingAnchor.constraint(equalTo: volumeBadgeView.trailingAnchor, constant: -5),
+            volumeBadgeLabel.leadingAnchor.constraint(equalTo: volumeBadgeIconView.trailingAnchor, constant: 4),
+            volumeBadgeLabel.trailingAnchor.constraint(equalTo: volumeBadgeView.trailingAnchor, constant: -7),
             volumeBadgeLabel.centerYAnchor.constraint(equalTo: volumeBadgeView.centerYAnchor),
         ])
     }

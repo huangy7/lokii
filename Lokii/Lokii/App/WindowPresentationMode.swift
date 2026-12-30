@@ -100,13 +100,13 @@ final class FloatingBarPositionStore {
 /// 悬浮搜索条纯几何布局计算器：负责液态玻璃圆角形态、收折/展开高度、托盘下方停靠与顶部锚定边界钳制
 struct FloatingSearchBarLayout {
     static let defaultWidth: CGFloat = 580
-    static let inputBarHeight: CGFloat = 48
+    static let inputBarHeight: CGFloat = 58
     static let dividerHeight: CGFloat = 1
-    static let filterStripHeight: CGFloat = 36
+    static let filterStripHeight: CGFloat = 38
     static let filterOnlyBottomPadding: CGFloat = 6
     static let bodyTopPadding: CGFloat = 6
     static let bodyBottomPadding: CGFloat = 8
-    static let rowHeight: CGFloat = 44
+    static let rowHeight: CGFloat = 54
     static let maxVisibleRows: Int = 7
     static let emptyContentHeight: CGFloat = 76
     static let panelCornerRadius: CGFloat = SonomaStyle.Radius.panel

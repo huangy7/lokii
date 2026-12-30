@@ -71,7 +71,7 @@ final class SonomaConvergenceTests: XCTestCase {
         let small = FloatingGlassPillButton()
         small.title = "PDF"
         small.visualStyle = .inactive
-        XCTAssertEqual(small.intrinsicContentSize.height, 22)
+        XCTAssertEqual(small.intrinsicContentSize.height, 26)
 
         let prominent = FloatingGlassPillButton()
         prominent.title = "继续"
@@ -90,8 +90,8 @@ final class SonomaConvergenceTests: XCTestCase {
 
     func testFloatingResultCellUsesSonomaTypographyAndSelection() throws {
         let cell = FloatingSearchResultCellView()
-        XCTAssertEqual(cell.nameLabel.font?.pointSize, 13)
-        XCTAssertEqual(cell.pathLabel.font?.pointSize, 11)
+        XCTAssertEqual(cell.nameLabel.font?.pointSize, 14.5)
+        XCTAssertEqual(cell.pathLabel.font?.pointSize, 12)
 
         let src = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchResultCellView.swift")
         XCTAssertFalse(src.contains("NSColor.white"))

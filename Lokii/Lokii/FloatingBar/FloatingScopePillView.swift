@@ -6,7 +6,7 @@ import AppKit
 /// 完整路径与离线缓存状态保留于 `toolTip` 中。`.all` 与 `.localOnly` 文案始终按当前语言动态解析。
 final class FloatingScopePillView: NSView {
     static let maxWidth: CGFloat = 180
-    static let pillHeight: CGFloat = 22
+    static let pillHeight: CGFloat = 26
 
     var onClearScope: (() -> Void)?
 
@@ -73,7 +73,7 @@ final class FloatingScopePillView: NSView {
 
         let clearDesc = L("search.scopeBar.clear")
         clearButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: clearDesc)?
-            .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
         clearButton.toolTip = clearDesc
         clearButton.setAccessibilityLabel(clearDesc)
 
@@ -91,7 +91,7 @@ final class FloatingScopePillView: NSView {
 
         let content = Self.displayContent(for: scope, isOffline: isOffline)
         iconView.image = NSImage(systemSymbolName: content.symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         titleLabel.stringValue = content.title
         toolTip = content.toolTip
         setAccessibilityLabel(content.title)
@@ -135,7 +135,7 @@ final class FloatingScopePillView: NSView {
         iconView.setAccessibilityElement(false)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = SonomaStyle.callout(.medium)
+        titleLabel.font = SonomaStyle.body(.medium)
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.maximumNumberOfLines = 1
         titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -170,10 +170,10 @@ final class FloatingScopePillView: NSView {
             contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
             contentStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 12),
-            iconView.heightAnchor.constraint(equalToConstant: 12),
-            clearButton.widthAnchor.constraint(equalToConstant: 15),
-            clearButton.heightAnchor.constraint(equalToConstant: 15),
+            iconView.widthAnchor.constraint(equalToConstant: 13),
+            iconView.heightAnchor.constraint(equalToConstant: 13),
+            clearButton.widthAnchor.constraint(equalToConstant: 16),
+            clearButton.heightAnchor.constraint(equalToConstant: 16),
         ]
     }
 

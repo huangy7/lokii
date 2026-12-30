@@ -89,7 +89,7 @@ final class FloatingGlassPillButton: NSButton {
         let labelSize = textLabel.intrinsicContentSize
         let hPad: CGFloat = (visualStyle == .prominentAction) ? 14 : 8
         let chevronExtra: CGFloat = trailingChevron ? 11 : 0
-        let height: CGFloat = (visualStyle == .prominentAction) ? 28 : 22
+        let height: CGFloat = (visualStyle == .prominentAction) ? 28 : 26
         return NSSize(width: ceil(labelSize.width) + hPad * 2 + chevronExtra, height: height)
     }
 
@@ -111,7 +111,7 @@ final class FloatingGlassPillButton: NSButton {
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        textLabel.font = SonomaStyle.small(.medium)
+        textLabel.font = SonomaStyle.callout(.medium)
         textLabel.alignment = .center
         textLabel.lineBreakMode = .byTruncatingTail
         textLabel.isEditable = false
@@ -187,15 +187,15 @@ final class FloatingGlassPillButton: NSButton {
         case .inactive:
             fg = .secondaryLabelColor
             weight = .medium
-            fontSize = SonomaStyle.FontSize.small
+            fontSize = SonomaStyle.FontSize.callout
         case .neutralActive:
             fg = .labelColor
             weight = .medium
-            fontSize = SonomaStyle.FontSize.small
+            fontSize = SonomaStyle.FontSize.callout
         case .accentActive:
             fg = .controlAccentColor
             weight = .medium
-            fontSize = SonomaStyle.FontSize.small
+            fontSize = SonomaStyle.FontSize.callout
         case .prominentAction:
             fg = .alternateSelectedControlTextColor
             weight = .semibold
