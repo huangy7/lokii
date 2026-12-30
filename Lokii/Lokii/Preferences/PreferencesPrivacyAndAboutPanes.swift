@@ -6,73 +6,50 @@ struct PreferencesPrivacyPane: View {
     @ObservedObject var viewModel: PreferencesViewModel
     var onShowFDAGuide: () -> Void = { FDAGuideWindowController.show() }
 
+    @State private var isIndividualFoldersExpanded = false
+    @State private var hasUserToggledIndividualFolders = false
+
+    /// 仅当用户已针对桌面、文稿或下载中的任一目录做过授权或拒绝决定时默认展开单目录区，
+    /// 避免在尚未操作时占据半屏视觉空间、遮蔽下方的快捷键权限状态。
+    static func shouldAutoExpandIndividualFolders(entries: [FfiFolderAccessEntry]) -> Bool {
+        entries.contains { $0.status != .notDetermined }
+    }
+
+    static func allIndividualFoldersGranted(entries: [FfiFolderAccessEntry]) -> Bool {
+        !entries.isEmpty && entries.allSatisfy { $0.status == .granted }
+    }
+
+    /// 仅在已配置双击修饰键全局快捷键且尚未获输入监控授权时轮询系统权限变更，
+    /// 普通组合键无需每 2 秒后台唤醒探测。
+    static func shouldPollInputMonitoring(for status: InputMonitoringPrivacyStatus) -> Bool {
+        status == .requiredMissing
+    }
+
+    private var individualFoldersExpandedBinding: Binding<Bool> {
+        Binding(
+            get: { isIndividualFoldersExpanded },
+            set: { newValue in
+                hasUserToggledIndividualFolders = true
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isIndividualFoldersExpanded = newValue
+                }
+            }
+        )
+    }
+
     var body: some View {
         Form {
-            Section(L("prefs.privacy.fullDiskAccess")) {
-                LabeledContent {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(viewModel.hasFullDiskAccess ? Color.green : Color.orange)
-                            .frame(width: 8, height: 8)
-                        Text(viewModel.hasFullDiskAccess ? L("prefs.privacy.badge.granted") : L("prefs.privacy.badge.missing"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(viewModel.hasFullDiskAccess ? .green : .orange)
-                    }
-                } label: {
-                    SettingsRowLabel(
-                        viewModel.hasFullDiskAccess ? L("prefs.privacy.status.granted") : L("prefs.privacy.status.missing")
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(viewModel.hasFullDiskAccess ? L("prefs.privacy.status.granted.description") : L("prefs.privacy.status.missing.description"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if !viewModel.hasFullDiskAccess {
-                        HStack(spacing: 10) {
-                            Button(L("prefs.privacy.viewGuide")) {
-                                onShowFDAGuide()
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button(L("prefs.privacy.openSettings")) {
-                                FDAGuideWindowController.openSystemSettingsPage()
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    } else {
-                        Text(L("prefs.privacy.rebuildHint"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-
-            if !viewModel.hasFullDiskAccess {
-                Section {
-                    ForEach(viewModel.folderAccessEntries, id: \.kind) { entry in
-                        folderAccessRow(entry)
-                    }
-                } header: {
-                    Text(L("prefs.privacy.folders.sectionTitle"))
-                } footer: {
-                    Text(L("prefs.privacy.folders.footer"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            inputMonitoringSection
+            fileAccessSection
+            shortcutAccessSection
         }
         .formStyle(.grouped)
         .onAppear {
             viewModel.updateFDAStatus()
             viewModel.refreshInputMonitoringStatus()
+            syncIndividualFoldersExpansionIfNeeded()
+        }
+        .onChange(of: viewModel.folderAccessEntries) { _ in
+            syncIndividualFoldersExpansionIfNeeded()
         }
         .task(id: viewModel.hasFullDiskAccess) {
             // 用户常将系统设置并排打开切换开关而暂未切回 Lokii；仅在隐私页可见且未获完全磁盘访问权限时每 2 秒轮询一次刷新状态。
@@ -85,9 +62,9 @@ struct PreferencesPrivacyPane: View {
                 }
             }
         }
-        .task(id: viewModel.hasInputMonitoringAccess) {
-            // 用户并排打开系统设置切换输入监控开关时实时更新状态；已授权或离开隐私页后自动停止轮询。
-            guard !viewModel.hasInputMonitoringAccess else { return }
+        .task(id: Self.shouldPollInputMonitoring(for: viewModel.inputMonitoringStatus)) {
+            // 用户并排打开系统设置切换输入监控开关时实时更新状态；未启用双击快捷键或已授权后停止轮询。
+            guard Self.shouldPollInputMonitoring(for: viewModel.inputMonitoringStatus) else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { break }
@@ -96,96 +73,237 @@ struct PreferencesPrivacyPane: View {
         }
     }
 
-    private var inputMonitoringSection: some View {
-        let status = viewModel.inputMonitoringStatus
-        let badgeColor: Color
-        let badgeTitle: String
-        let statusTitle: String
-        let descriptionText: String
+    private func syncIndividualFoldersExpansionIfNeeded() {
+        guard !hasUserToggledIndividualFolders else { return }
+        isIndividualFoldersExpanded = Self.shouldAutoExpandIndividualFolders(entries: viewModel.folderAccessEntries)
+    }
 
-        switch status {
-        case .granted:
-            badgeColor = .green
-            badgeTitle = L("prefs.privacy.badge.granted")
-            statusTitle = L("prefs.privacy.inputMonitoring.status.granted")
-            descriptionText = L("prefs.privacy.inputMonitoring.status.granted.description")
-        case .requiredMissing:
-            badgeColor = .orange
-            badgeTitle = L("prefs.privacy.inputMonitoring.badge.required")
-            statusTitle = L("prefs.privacy.inputMonitoring.status.missing")
-            descriptionText = L("prefs.privacy.inputMonitoring.status.required.description")
-        case .optionalMissing:
-            badgeColor = .secondary
-            badgeTitle = L("prefs.privacy.inputMonitoring.badge.optional")
-            statusTitle = L("prefs.privacy.inputMonitoring.status.missing")
-            descriptionText = L("prefs.privacy.inputMonitoring.status.optional.description")
-        }
-
-        return Section(L("prefs.privacy.inputMonitoring.section")) {
-            LabeledContent {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(badgeColor)
-                        .frame(width: 8, height: 8)
-                    Text(badgeTitle)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(badgeColor)
+    private var fileAccessSection: some View {
+        Section(L("prefs.privacy.fileAccess.section")) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text(L("prefs.privacy.fullDiskAccess"))
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 8)
+                    statusBadge(
+                        color: viewModel.hasFullDiskAccess ? .green : .orange,
+                        title: viewModel.hasFullDiskAccess
+                            ? L("prefs.privacy.badge.granted")
+                            : L("prefs.privacy.badge.missing")
+                    )
                 }
-            } label: {
-                SettingsRowLabel(statusTitle)
-            }
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text(descriptionText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(fdaDescriptionText)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
-                switch status {
-                case .requiredMissing:
-                    HStack(spacing: 10) {
-                        Button(L("prefs.privacy.openSettings")) {
-                            InputMonitoringPermission.openSystemSettings()
+                if viewModel.hasFullDiskAccess {
+                    Text(L("prefs.privacy.rebuildHint"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(spacing: 8) {
+                        Button(L("prefs.privacy.viewGuide")) {
+                            onShowFDAGuide()
                         }
                         .buttonStyle(.bordered)
 
+                        Button(L("prefs.privacy.openSettings")) {
+                            SystemPrivacySettings.open(.fullDiskAccess)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.vertical, 4)
+
+            if !viewModel.hasFullDiskAccess {
+                DisclosureGroup(isExpanded: individualFoldersExpandedBinding) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(viewModel.folderAccessEntries.enumerated()), id: \.element.kind) { index, entry in
+                            if index > 0 {
+                                Divider().padding(.vertical, 6)
+                            }
+                            folderAccessRow(entry)
+                        }
+
+                        Divider().padding(.vertical, 8)
+
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(L("prefs.privacy.folders.footer"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Spacer(minLength: 8)
+
+                            Button {
+                                SystemPrivacySettings.open(.filesAndFolders)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(L("prefs.privacy.folders.manageInSettings"))
+                                    Image(systemName: "arrow.up.forward")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                }
+                                .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.link)
+                            .fixedSize()
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(L("prefs.privacy.folders.disclosureTitle"))
+                            .font(.system(size: 12.5, weight: .medium))
+                        Spacer(minLength: 8)
+                        folderDisclosureSummary
+                    }
+                }
+            }
+        }
+    }
+
+    private var fdaDescriptionText: String {
+        if viewModel.hasFullDiskAccess {
+            return L("prefs.privacy.status.granted.description")
+        }
+        if Self.allIndividualFoldersGranted(entries: viewModel.folderAccessEntries) {
+            return L("prefs.privacy.status.missingWithFolders.description")
+        }
+        return L("prefs.privacy.status.missing.description")
+    }
+
+    private var folderDisclosureSummary: some View {
+        let entries = viewModel.folderAccessEntries
+        let grantedCount = entries.filter { $0.status == .granted }.count
+        let hasDenied = entries.contains { $0.status == .denied }
+        let summaryText = grantedCount > 0
+            ? String(format: L("prefs.privacy.folders.grantedCount"), grantedCount, entries.count)
+            : L("prefs.privacy.folders.summary")
+        let summaryColor: Color = (grantedCount > 0 && !hasDenied) ? .green : .secondary
+        return Text(summaryText)
+            .font(.system(size: 11))
+            .foregroundStyle(summaryColor)
+    }
+
+    @ViewBuilder
+    private var shortcutAccessSection: some View {
+        Section(L("prefs.privacy.shortcuts.section")) {
+            switch viewModel.inputMonitoringStatus {
+            case .optionalMissing:
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L("prefs.privacy.inputMonitoring.section"))
+                            .font(.system(size: 13, weight: .medium))
+                        Text(L("prefs.privacy.inputMonitoring.status.optional.compact"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    statusBadge(
+                        color: .secondary.opacity(0.65),
+                        title: L("prefs.privacy.inputMonitoring.badge.optional"),
+                        textColor: .secondary,
+                        dotSize: 7
+                    )
+                }
+                .padding(.vertical, 3)
+
+            case .granted:
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L("prefs.privacy.inputMonitoring.section"))
+                            .font(.system(size: 13, weight: .medium))
+                        Text(L("prefs.privacy.inputMonitoring.status.granted.description"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    statusBadge(color: .green, title: L("prefs.privacy.badge.granted"))
+                }
+                .padding(.vertical, 3)
+
+            case .requiredMissing:
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text(L("prefs.privacy.inputMonitoring.section"))
+                            .font(.system(size: 13, weight: .medium))
+                        Spacer(minLength: 8)
+                        statusBadge(color: .orange, title: L("prefs.privacy.inputMonitoring.badge.required"))
+                    }
+
+                    Text(L("prefs.privacy.inputMonitoring.status.required.description"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
                         Button(L("prefs.shortcuts.inputMonitoring.action")) {
                             viewModel.requestInputMonitoringAccess()
                         }
                         .buttonStyle(.borderedProminent)
+
+                        Button(L("prefs.privacy.openSettings")) {
+                            SystemPrivacySettings.open(.inputMonitoring)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                case .optionalMissing:
-                    Button(L("prefs.privacy.openSettings")) {
-                        InputMonitoringPermission.openSystemSettings()
-                    }
-                    .buttonStyle(.bordered)
-                case .granted:
-                    EmptyView()
+                    .padding(.top, 2)
                 }
+                .padding(.vertical, 4)
             }
-            .padding(.vertical, 4)
+        }
+    }
+
+    private func statusBadge(
+        color: Color,
+        title: String,
+        textColor: Color? = nil,
+        dotSize: CGFloat = 7.5
+    ) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: dotSize, height: dotSize)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(textColor ?? color)
         }
     }
 
     @ViewBuilder
     private func folderAccessRow(_ entry: FfiFolderAccessEntry) -> some View {
         let isRequesting = viewModel.requestingFolders.contains(entry.kind)
-        LabeledContent {
+        HStack(spacing: 10) {
+            Image(systemName: folderSymbol(entry.kind))
+                .foregroundStyle(.secondary)
+                .font(.system(size: 13))
+                .frame(width: 18)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(folderTitle(entry.kind))
+                    .font(.system(size: 12.5))
+                Text(folderDisplayPath(entry.kind))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
             switch entry.status {
             case .granted:
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 8, height: 8)
-                    Text(L("prefs.privacy.badge.granted"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.green)
-                }
+                statusBadge(color: .green, title: L("prefs.privacy.badge.granted"))
             case .notDetermined:
                 Button {
                     viewModel.requestFolderAccess(entry.kind)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         if isRequesting {
                             ProgressView()
                                 .controlSize(.mini)
@@ -198,36 +316,16 @@ struct PreferencesPrivacyPane: View {
                 .disabled(isRequesting)
             case .denied:
                 HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 8, height: 8)
-                        Text(L("prefs.privacy.folders.denied"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.orange)
-                    }
-                    Button(L("prefs.privacy.openSettings")) {
-                        FDAGuideWindowController.openFilesAndFoldersSettingsPage()
+                    statusBadge(color: .orange, title: L("prefs.privacy.folders.denied"))
+                    Button(L("prefs.privacy.openSettingsShort")) {
+                        SystemPrivacySettings.open(.filesAndFolders)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: folderSymbol(entry.kind))
-                    .foregroundStyle(.secondary)
-                    .font(.system(size: 14))
-                    .frame(width: 20)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(folderTitle(entry.kind))
-                        .font(.system(size: 13))
-                    Text(folderDisplayPath(entry.kind))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-            }
         }
+        .padding(.vertical, 2)
     }
 
     private func folderSymbol(_ kind: FfiProtectedFolderKind) -> String {

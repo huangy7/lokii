@@ -1,11 +1,79 @@
 import AppKit
 import SwiftUI
 
+/// 完全磁盘访问权限引导窗的系统版本形态：
+/// - `dragAndDrop`（macOS 13–26）：深链接可直达「完全磁盘访问权限」子页且列表支持直接拖放，引导拖入左侧图标；
+/// - `manualAdd`（macOS 27+）：系统将外部深链接停留在「隐私与安全」顶层并移除了列表直拖，
+///   引导进入「完全磁盘访问权限」后点击「+」，再从文件选择器选取或拖入左侧图标。
+enum FDAGuidePresentationStyle: Equatable {
+    case dragAndDrop
+    case manualAdd
+
+    static func resolve(osMajorVersion: Int) -> FDAGuidePresentationStyle {
+        osMajorVersion >= 27 ? .manualAdd : .dragAndDrop
+    }
+
+    static var current: FDAGuidePresentationStyle {
+        resolve(osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+    }
+
+    var descriptionKey: String {
+        switch self {
+        case .dragAndDrop:
+            return "fda.description"
+        case .manualAdd:
+            return "fda.description.manualAdd"
+        }
+    }
+}
+
+/// 隔离完全磁盘访问引导流程的外部系统依赖，避免视图与控制器直接访问全局单例并支持单测验证。
+struct FDAGuideEnvironment {
+    var defaults: UserDefaults = .standard
+    var bundleURLProvider: () -> URL = { Bundle.main.bundleURL }
+    var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    var openFDASettings: () -> Void = { SystemPrivacySettings.open(.fullDiskAccess) }
+
+    static let live = FDAGuideEnvironment()
+
+    static func resolveAppBundleURL(from url: URL) -> URL {
+        if url.pathExtension == "app" {
+            return url
+        }
+        var current = url
+        while current.path != "/" {
+            if current.pathExtension == "app" {
+                return current
+            }
+            current = current.deletingLastPathComponent()
+        }
+        return url
+    }
+
+    var resolvedAppURL: URL {
+        Self.resolveAppBundleURL(from: bundleURLProvider())
+    }
+
+    var isPromptDismissed: Bool {
+        defaults.bool(forKey: FDAGuideWindowController.promptDismissedKey)
+    }
+
+    func setPromptDismissed(_ dismissed: Bool) {
+        if dismissed {
+            defaults.set(true, forKey: FDAGuideWindowController.promptDismissedKey)
+        } else {
+            defaults.removeObject(forKey: FDAGuideWindowController.promptDismissedKey)
+        }
+    }
+}
+
 final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
-    /// 权限引导窗口内容区固定尺寸；控制器与 SwiftUI 视图共用同一常量避免安全区缩放错位
+    /// 权限引导窗口固定内容区尺寸，保留紧凑比例与拖拽徽章布局。
     static let contentSize = NSSize(width: 410, height: 178)
 
     static var current: FDAGuideWindowController?
+    let presentationStyle: FDAGuidePresentationStyle
+    private let environment: FDAGuideEnvironment
 
     /// “不再提示”标记的持久化键；引导窗、视图与应用代理共用同一份定义，避免字面量拼写漂移
     static let promptDismissedKey = "FDAPromptDismissed"
@@ -17,12 +85,12 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
 
     /// 用户是否已勾选“不再提示”
     static var isPromptDismissed: Bool {
-        UserDefaults.standard.bool(forKey: promptDismissedKey)
+        FDAGuideEnvironment.live.isPromptDismissed
     }
 
     /// 清除“不再提示”标记，使权限引导在下次权限受限时重新可见
     static func clearPromptDismissed() {
-        UserDefaults.standard.removeObject(forKey: promptDismissedKey)
+        FDAGuideEnvironment.live.setPromptDismissed(false)
     }
 
     static func show() {
@@ -42,9 +110,16 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
         current = nil
     }
 
-    init() {
+    init(
+        presentationStyle: FDAGuidePresentationStyle = .current,
+        environment: FDAGuideEnvironment = .live
+    ) {
+        self.presentationStyle = presentationStyle
+        self.environment = environment
+
+        let targetSize = Self.contentSize
         let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: Self.contentSize),
+            contentRect: NSRect(origin: .zero, size: targetSize),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -66,9 +141,16 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
 
-        let topInset = max(32, ceil(Self.contentSize.height - window.contentLayoutRect.maxY))
+        let topInset = max(32, ceil(targetSize.height - window.contentLayoutRect.maxY))
+        let appURL = environment.resolvedAppURL
         let guideView = FDAGuideView(
             topInset: topInset,
+            presentationStyle: presentationStyle,
+            appURL: appURL,
+            initialDontShowAgain: environment.isPromptDismissed,
+            onRevealInFinder: { [weak self] in
+                self?.handleRevealInFinder()
+            },
             onLater: { [weak self] dontShowAgain in
                 self?.handleDismiss(dontShowAgain: dontShowAgain)
             },
@@ -80,7 +162,7 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
         // 禁用 NSHostingView 自动按安全区扩展窗口固有尺寸，避免 .fullSizeContentView 下窗口高度叠加标题栏高度导致底部多出空白
         hostingView.sizingOptions = []
         window.contentView = hostingView
-        window.setContentSize(Self.contentSize)
+        window.setContentSize(targetSize)
     }
 
     required init?(coder: NSCoder) {
@@ -95,47 +177,29 @@ final class FDAGuideWindowController: NSWindowController, NSWindowDelegate {
         MemoryReclaimer.reclaimProcessMemory()
     }
 
-    private func handleDismiss(dontShowAgain: Bool) {
-        updateDismissedState(dontShowAgain: dontShowAgain)
+    func handleRevealInFinder() {
+        environment.revealInFinder(environment.resolvedAppURL)
+    }
+
+    func handleDismiss(dontShowAgain: Bool) {
+        environment.setPromptDismissed(dontShowAgain)
         window?.close()
         if Self.current === self {
             Self.current = nil
         }
     }
 
-    private func handleOpenSettings(dontShowAgain: Bool) {
-        updateDismissedState(dontShowAgain: dontShowAgain)
-        Self.openSystemSettingsPage()
-        // Window stays open and floating so user can drag the icon into System Settings!
-    }
-
-    private func updateDismissedState(dontShowAgain: Bool) {
-        if dontShowAgain {
-            UserDefaults.standard.set(true, forKey: Self.promptDismissedKey)
-        } else {
-            Self.clearPromptDismissed()
-        }
+    func handleOpenSettings(dontShowAgain: Bool) {
+        environment.setPromptDismissed(dontShowAgain)
+        environment.openFDASettings()
+        // 保持浮窗置顶驻留，方便用户直接将图标拖入系统设置或「+」文件选择器
     }
 
     static func openSystemSettingsPage() {
-        openPrivacySettings(anchor: "Privacy_AllFiles")
+        SystemPrivacySettings.open(.fullDiskAccess)
     }
 
     static func openFilesAndFoldersSettingsPage() {
-        openPrivacySettings(anchor: "Privacy_FilesAndFolders")
-    }
-
-    static func openPrivacySettings(anchor: String) {
-        let urls = [
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(anchor)",
-            "x-apple.systempreferences:com.apple.preference.security?\(anchor)",
-        ]
-
-        for rawValue in urls {
-            guard let url = URL(string: rawValue) else { continue }
-            if NSWorkspace.shared.open(url) {
-                return
-            }
-        }
+        SystemPrivacySettings.open(.filesAndFolders)
     }
 }
