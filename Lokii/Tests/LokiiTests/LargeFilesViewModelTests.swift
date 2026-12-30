@@ -109,6 +109,7 @@ final class LargeFilesViewModelTests: XCTestCase {
         size: UInt64,
         modified: UInt64 = 1_700_000_000,
         extension ext: String = "bin",
+        category: FfiLargeFileCategory = .other,
         volumeId: String? = nil,
         volumeName: String? = nil
     ) -> FfiLargeFileItem {
@@ -119,6 +120,7 @@ final class LargeFilesViewModelTests: XCTestCase {
             name: name,
             parent: parent,
             extension: ext,
+            category: category,
             size: size,
             modified: modified,
             createdAt: 1_690_000_000,
@@ -288,10 +290,10 @@ final class LargeFilesViewModelTests: XCTestCase {
     @MainActor
     func testFilterSortSelectionAndTrashRemovalDecrementBreakdownAccurately() {
         let engine = MockLargeFilesEngine()
-        let video = makeItem(path: "/tmp/beta.mp4", size: 2_000, modified: 200, extension: "mp4")
-        let audio = makeItem(path: "/tmp/song.flac", size: 1_500, modified: 250, extension: "flac")
-        let archive = makeItem(path: "/tmp/alpha.dmg", size: 5_000, modified: 100, extension: "dmg")
-        let other = makeItem(path: "/sub/dump.hprof", size: 1_000, modified: 300, extension: "hprof")
+        let video = makeItem(path: "/tmp/beta.mp4", size: 2_000, modified: 200, extension: "mp4", category: .video)
+        let audio = makeItem(path: "/tmp/song.flac", size: 1_500, modified: 250, extension: "flac", category: .audio)
+        let archive = makeItem(path: "/tmp/alpha.dmg", size: 5_000, modified: 100, extension: "dmg", category: .archive)
+        let other = makeItem(path: "/sub/dump.hprof", size: 1_000, modified: 300, extension: "hprof", category: .other)
 
         engine.setQueryHandler { _ in
             FfiLargeFilesResponse(
@@ -383,9 +385,9 @@ final class LargeFilesViewModelTests: XCTestCase {
     @MainActor
     func testSelectionPersistsAcrossCategorySwitchesAndTrashesCrossCategoryItems() {
         let engine = MockLargeFilesEngine()
-        let iso = makeItem(path: "/tmp/centos.iso", size: 4_000, modified: 100, extension: "iso")
-        let dmg = makeItem(path: "/tmp/app.dmg", size: 3_000, modified: 120, extension: "dmg")
-        let swiftFile = makeItem(path: "/tmp/main.swift", size: 2_000, modified: 150, extension: "swift")
+        let iso = makeItem(path: "/tmp/centos.iso", size: 4_000, modified: 100, extension: "iso", category: .archive)
+        let dmg = makeItem(path: "/tmp/app.dmg", size: 3_000, modified: 120, extension: "dmg", category: .archive)
+        let swiftFile = makeItem(path: "/tmp/main.swift", size: 2_000, modified: 150, extension: "swift", category: .code)
         let allItems = [iso, dmg, swiftFile]
 
         engine.setQueryHandler { req in
@@ -477,8 +479,8 @@ final class LargeFilesViewModelTests: XCTestCase {
     @MainActor
     func testSelectionClearedOnLocationChangeAndPrunedOnMinSizeIncrease() {
         let engine = MockLargeFilesEngine()
-        let big = makeItem(path: "/tmp/big.iso", size: 2_000_000_000, extension: "iso")
-        let medium = makeItem(path: "/tmp/medium.iso", size: 200_000_000, extension: "iso")
+        let big = makeItem(path: "/tmp/big.iso", size: 2_000_000_000, extension: "iso", category: .archive)
+        let medium = makeItem(path: "/tmp/medium.iso", size: 200_000_000, extension: "iso", category: .archive)
 
         engine.setQueryHandler { req in
             let list = [big, medium].filter { $0.size >= req.minSizeBytes }
@@ -516,5 +518,34 @@ final class LargeFilesViewModelTests: XCTestCase {
         waitUntil { !vm.isLoading }
         XCTAssertTrue(vm.selectedPaths.isEmpty)
         XCTAssertEqual(vm.selectedCount, 0)
+    }
+
+    @MainActor
+    func testTsItemUsesBackendCodeCategoryInsteadOfVideo() {
+        let engine = MockLargeFilesEngine()
+        let tsFile = makeItem(path: "/tmp/app.ts", size: 4_096, extension: "ts", category: .code)
+        let videoFile = makeItem(path: "/tmp/clip.m4v", size: 8_192, extension: "m4v", category: .video)
+
+        engine.setQueryHandler { _ in
+            FfiLargeFilesResponse(
+                items: [videoFile, tsFile],
+                stats: self.makeStats(
+                    matchedFiles: 2,
+                    matchedBytes: 12_288,
+                    all: FfiLargeFilesCategoryStat(count: 2, bytes: 12_288),
+                    video: FfiLargeFilesCategoryStat(count: 1, bytes: 8_192),
+                    code: FfiLargeFilesCategoryStat(count: 1, bytes: 4_096)
+                ),
+                error: nil
+            )
+        }
+
+        let vm = LargeFilesViewModel(engine: engine)
+        vm.refresh()
+        waitUntil { !vm.isLoading && vm.items.count == 2 }
+
+        vm.removeTrashedPaths(Set([tsFile.path]))
+        XCTAssertEqual(vm.stats?.categories.code, FfiLargeFilesCategoryStat(count: 0, bytes: 0))
+        XCTAssertEqual(vm.stats?.categories.video, FfiLargeFilesCategoryStat(count: 1, bytes: 8_192))
     }
 }

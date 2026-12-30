@@ -45,10 +45,11 @@ struct LargeFilesPane: View {
         selectedVolumeIds: Set<String>,
         scopePath: String?
     ) -> Bool {
-        if let scopePath, !scopePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        return includePrimary || !selectedVolumeIds.isEmpty
+        LargeFilesViewModel.canQueryScope(
+            includePrimary: includePrimary,
+            selectedVolumeIds: selectedVolumeIds,
+            scopePath: scopePath
+        )
     }
 
     static func infoBadges(from stats: FfiLargeFilesStats) -> [InfoBadge] {
@@ -83,11 +84,7 @@ struct LargeFilesPane: View {
     }
 
     private var canQueryCurrentScope: Bool {
-        Self.canQueryScope(
-            includePrimary: viewModel.includePrimary,
-            selectedVolumeIds: viewModel.selectedVolumeIds,
-            scopePath: viewModel.scopePath
-        )
+        viewModel.canQueryCurrentScope
     }
 
     private var visibleRows: [LargeFileDisplayRow] {

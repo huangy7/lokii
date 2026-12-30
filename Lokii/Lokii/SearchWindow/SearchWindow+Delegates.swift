@@ -297,8 +297,13 @@ extension SearchWindow: SearchInputHost {
         didChangeQuery query: String,
         snapshot: QueryAnalysisSnapshot,
         wasEmpty: Bool,
-        isNowEmpty: Bool
+        isNowEmpty: Bool,
+        execution: SearchInputQueryExecution
     ) {
+        if execution == .holdCurrentResults {
+            session.cancelPendingDebounce()
+            return
+        }
         isLoadingMore = false
         if wasEmpty != isNowEmpty {
             refreshSidebarLocations()
@@ -311,7 +316,22 @@ extension SearchWindow: SearchInputHost {
             loadDefaultResults()
             return
         }
-        performSearch(query: query, debounce: true)
+        switch execution {
+        case .immediate:
+            performSearch(query: query, debounce: false)
+        case let .debounced(interval):
+            performSearch(query: query, debounce: true, debounceInterval: interval)
+        case .holdCurrentResults:
+            break
+        }
+    }
+
+    func searchInputDirectoryCompletionCandidates(_ input: SearchInputController) -> [SyntaxCompletionItem] {
+        let localPaths = engine.getConfig()?.index.indexPaths ?? []
+        return QuerySyntaxTypingAnalyzer.buildDirectoryCandidates(
+            localIndexPaths: localPaths,
+            volumeStatuses: engine.volumeStatuses
+        )
     }
 
     func searchInput(

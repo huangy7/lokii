@@ -66,10 +66,13 @@ struct PreferencesPrivacyPane: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+
+            inputMonitoringSection
         }
         .formStyle(.grouped)
         .onAppear {
             viewModel.updateFDAStatus()
+            viewModel.refreshInputMonitoringStatus()
         }
         .task(id: viewModel.hasFullDiskAccess) {
             // 用户常将系统设置并排打开切换开关而暂未切回 Lokii；仅在隐私页可见且未获完全磁盘访问权限时每 2 秒轮询一次刷新状态。
@@ -81,6 +84,86 @@ struct PreferencesPrivacyPane: View {
                     viewModel.updateFDAStatus()
                 }
             }
+        }
+        .task(id: viewModel.hasInputMonitoringAccess) {
+            // 用户并排打开系统设置切换输入监控开关时实时更新状态；已授权或离开隐私页后自动停止轮询。
+            guard !viewModel.hasInputMonitoringAccess else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { break }
+                viewModel.refreshInputMonitoringStatus()
+            }
+        }
+    }
+
+    private var inputMonitoringSection: some View {
+        let status = viewModel.inputMonitoringStatus
+        let badgeColor: Color
+        let badgeTitle: String
+        let statusTitle: String
+        let descriptionText: String
+
+        switch status {
+        case .granted:
+            badgeColor = .green
+            badgeTitle = L("prefs.privacy.badge.granted")
+            statusTitle = L("prefs.privacy.inputMonitoring.status.granted")
+            descriptionText = L("prefs.privacy.inputMonitoring.status.granted.description")
+        case .requiredMissing:
+            badgeColor = .orange
+            badgeTitle = L("prefs.privacy.inputMonitoring.badge.required")
+            statusTitle = L("prefs.privacy.inputMonitoring.status.missing")
+            descriptionText = L("prefs.privacy.inputMonitoring.status.required.description")
+        case .optionalMissing:
+            badgeColor = .secondary
+            badgeTitle = L("prefs.privacy.inputMonitoring.badge.optional")
+            statusTitle = L("prefs.privacy.inputMonitoring.status.missing")
+            descriptionText = L("prefs.privacy.inputMonitoring.status.optional.description")
+        }
+
+        return Section(L("prefs.privacy.inputMonitoring.section")) {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(badgeColor)
+                        .frame(width: 8, height: 8)
+                    Text(badgeTitle)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(badgeColor)
+                }
+            } label: {
+                SettingsRowLabel(statusTitle)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(descriptionText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                switch status {
+                case .requiredMissing:
+                    HStack(spacing: 10) {
+                        Button(L("prefs.privacy.openSettings")) {
+                            InputMonitoringPermission.openSystemSettings()
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button(L("prefs.shortcuts.inputMonitoring.action")) {
+                            viewModel.requestInputMonitoringAccess()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                case .optionalMissing:
+                    Button(L("prefs.privacy.openSettings")) {
+                        InputMonitoringPermission.openSystemSettings()
+                    }
+                    .buttonStyle(.bordered)
+                case .granted:
+                    EmptyView()
+                }
+            }
+            .padding(.vertical, 4)
         }
     }
 

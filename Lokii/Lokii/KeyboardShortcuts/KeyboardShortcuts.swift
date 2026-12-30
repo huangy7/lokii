@@ -50,6 +50,7 @@ public enum KeyboardShortcuts {
 			}
 
 			CarbonKeyboardShortcuts.updateEventHandler()
+			DoubleTapModifierMonitor.updateState(isEnabled: isEnabled, isMenuOpen: isMenuOpen)
 		}
 	}
 
@@ -80,6 +81,7 @@ public enum KeyboardShortcuts {
 			}
 
 			CarbonKeyboardShortcuts.updateEventHandler()
+			DoubleTapModifierMonitor.updateState(isEnabled: isEnabled, isMenuOpen: isMenuOpen)
 		}
 	}
 
@@ -88,11 +90,19 @@ public enum KeyboardShortcuts {
 			return
 		}
 
-		CarbonKeyboardShortcuts.register(
-			shortcut,
-			onKeyDown: handleOnKeyDown,
-			onKeyUp: handleOnKeyUp
-		)
+		if shortcut.isDoubleTapModifier {
+			DoubleTapModifierMonitor.register(
+				shortcut,
+				onKeyDown: handleOnKeyDown,
+				onKeyUp: handleOnKeyUp
+			)
+		} else {
+			CarbonKeyboardShortcuts.register(
+				shortcut,
+				onKeyDown: handleOnKeyDown,
+				onKeyUp: handleOnKeyUp
+			)
+		}
 
 		registeredShortcuts.insert(shortcut)
 	}
@@ -109,7 +119,11 @@ public enum KeyboardShortcuts {
 	}
 
 	private static func unregister(_ shortcut: Shortcut) {
-		CarbonKeyboardShortcuts.unregister(shortcut)
+		if shortcut.isDoubleTapModifier {
+			DoubleTapModifierMonitor.unregister(shortcut)
+		} else {
+			CarbonKeyboardShortcuts.unregister(shortcut)
+		}
 		registeredShortcuts.remove(shortcut)
 	}
 
@@ -137,9 +151,15 @@ public enum KeyboardShortcuts {
 
 	private static func unregisterAll() {
 		CarbonKeyboardShortcuts.unregisterAll()
+		DoubleTapModifierMonitor.unregisterAll()
 		registeredShortcuts.removeAll()
 
 		// TODO: Should remove user defaults too.
+	}
+
+	/// 当用户从系统设置授予输入监控权限返回后，按需启动已注册的双击修饰键监听。
+	public static func refreshDoubleTapMonitorIfNeeded() {
+		DoubleTapModifierMonitor.refreshTapIfNeeded()
 	}
 
 	static func initialize() {

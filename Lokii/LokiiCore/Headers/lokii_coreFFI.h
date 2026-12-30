@@ -507,24 +507,9 @@ int8_t uniffi_lokii_core_fn_method_lokiicore_rescan_volume(void*_Nonnull ptr, Ru
 int8_t uniffi_lokii_core_fn_method_lokiicore_reveal_in_finder(void*_Nonnull ptr, RustBuffer path, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH
-#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH
-RustBuffer uniffi_lokii_core_fn_method_lokiicore_search(void*_Nonnull ptr, RustBuffer query, RustBuffer mode, RustBuffer case_sensitivity, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH_WITH_OPTIONS
-#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH_WITH_OPTIONS
-RustBuffer uniffi_lokii_core_fn_method_lokiicore_search_with_options(void*_Nonnull ptr, RustBuffer query, RustBuffer mode, RustBuffer case_sensitivity, int8_t include_offline, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH_WITH_REQUEST
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH_WITH_REQUEST
 RustBuffer uniffi_lokii_core_fn_method_lokiicore_search_with_request(void*_Nonnull ptr, RustBuffer request, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH_WITH_SORT
-#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SEARCH_WITH_SORT
-RustBuffer uniffi_lokii_core_fn_method_lokiicore_search_with_sort(void*_Nonnull ptr, RustBuffer query, RustBuffer mode, RustBuffer case_sensitivity, int8_t include_offline, RustBuffer sort, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_FN_METHOD_LOKIICORE_SET_VOLUME_RESCAN
@@ -1170,27 +1155,9 @@ uint16_t uniffi_lokii_core_checksum_method_lokiicore_reveal_in_finder(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH
-#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH
-uint16_t uniffi_lokii_core_checksum_method_lokiicore_search(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH_WITH_OPTIONS
-#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH_WITH_OPTIONS
-uint16_t uniffi_lokii_core_checksum_method_lokiicore_search_with_options(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH_WITH_REQUEST
 #define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH_WITH_REQUEST
 uint16_t uniffi_lokii_core_checksum_method_lokiicore_search_with_request(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH_WITH_SORT
-#define UNIFFI_FFIDEF_UNIFFI_LOKII_CORE_CHECKSUM_METHOD_LOKIICORE_SEARCH_WITH_SORT
-uint16_t uniffi_lokii_core_checksum_method_lokiicore_search_with_sort(void
     
 );
 #endif

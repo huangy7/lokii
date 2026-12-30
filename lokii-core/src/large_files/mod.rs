@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::compact_index::split_path;
 use crate::indexer::IndexStore;
 use crate::path_utils::{normalize_lexical, path_starts_with_ci};
-use crate::search::filter::FileType;
+use crate::search::filter::{ConcreteFileCategory, FileType};
 use crate::volume_manager::{VolumeCoordinator, VolumeShardSnapshot};
 
 #[cfg(test)]
@@ -31,6 +31,7 @@ pub struct LargeFileItem {
     pub name: String,
     pub parent: String,
     pub extension: String,
+    pub category: ConcreteFileCategory,
     pub size: u64,
     pub modified: u64,
     pub created_at: u64,
@@ -123,17 +124,6 @@ impl PartialOrd for RankedLargeFile {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ConcreteCategory {
-    Video,
-    Audio,
-    Image,
-    Document,
-    Archive,
-    Code,
-    Other,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum CategoryFilter {
     Video,
     Audio,
@@ -149,30 +139,23 @@ fn parse_category_filter(category: Option<&str>) -> Result<Option<CategoryFilter
     let Some(raw) = category.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if raw.eq_ignore_ascii_case("all") {
-        Ok(None)
-    } else if raw.eq_ignore_ascii_case("video") {
+    if raw.eq_ignore_ascii_case("video") {
         Ok(Some(CategoryFilter::Video))
     } else if raw.eq_ignore_ascii_case("audio") {
         Ok(Some(CategoryFilter::Audio))
-    } else if raw.eq_ignore_ascii_case("media") {
-        Ok(Some(CategoryFilter::Media))
-    } else if raw.eq_ignore_ascii_case("img")
-        || raw.eq_ignore_ascii_case("image")
-        || raw.eq_ignore_ascii_case("pic")
-    {
-        Ok(Some(CategoryFilter::Image))
-    } else if raw.eq_ignore_ascii_case("doc") || raw.eq_ignore_ascii_case("document") {
-        Ok(Some(CategoryFilter::Document))
-    } else if raw.eq_ignore_ascii_case("archive") || raw.eq_ignore_ascii_case("zip") {
-        Ok(Some(CategoryFilter::Archive))
-    } else if raw.eq_ignore_ascii_case("code") || raw.eq_ignore_ascii_case("dev") {
-        Ok(Some(CategoryFilter::Code))
     } else if raw.eq_ignore_ascii_case("other") {
         Ok(Some(CategoryFilter::Other))
     } else {
-        // 包含 folder / dir 以及未知标识均视为非法文件分类。
-        Err(LargeFilesError::InvalidCategory(raw.to_string()))
+        match FileType::from_category(raw) {
+            Some(FileType::All) => Ok(None),
+            Some(FileType::Media) => Ok(Some(CategoryFilter::Media)),
+            Some(FileType::Image) => Ok(Some(CategoryFilter::Image)),
+            Some(FileType::Document) => Ok(Some(CategoryFilter::Document)),
+            Some(FileType::Archive) => Ok(Some(CategoryFilter::Archive)),
+            Some(FileType::Code) => Ok(Some(CategoryFilter::Code)),
+            // 包含 folder / dir 以及未知标识均视为非法文件分类。
+            Some(FileType::Folder) | None => Err(LargeFilesError::InvalidCategory(raw.to_string())),
+        }
     }
 }
 
@@ -204,58 +187,21 @@ fn normalize_parent_dir(raw_parent: &str) -> &str {
     }
 }
 
-fn classify_extension_lowercase(ext_lower: &str) -> ConcreteCategory {
-    if matches!(
-        ext_lower,
-        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv" | "wmv" | "ts"
-    ) {
-        ConcreteCategory::Video
-    } else if matches!(
-        ext_lower,
-        "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "aiff" | "wma"
-    ) {
-        ConcreteCategory::Audio
-    } else if FileType::Image.matches(false, ext_lower) {
-        ConcreteCategory::Image
-    } else if FileType::Document.matches(false, ext_lower) {
-        ConcreteCategory::Document
-    } else if FileType::Archive.matches(false, ext_lower) {
-        ConcreteCategory::Archive
-    } else if FileType::Code.matches(false, ext_lower) {
-        ConcreteCategory::Code
-    } else {
-        ConcreteCategory::Other
-    }
-}
-
-fn classify_extension(ext: &str) -> ConcreteCategory {
-    if !ext.bytes().any(|b| b.is_ascii_uppercase()) {
-        return classify_extension_lowercase(ext);
-    }
-    if ext.len() <= 16 {
-        let mut stack = [0u8; 16];
-        for (dst, src) in stack.iter_mut().zip(ext.bytes()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        if let Ok(lower) = std::str::from_utf8(&stack[..ext.len()]) {
-            return classify_extension_lowercase(lower);
-        }
-    }
-    classify_extension_lowercase(&ext.to_ascii_lowercase())
-}
-
-fn category_matches(matched: ConcreteCategory, filter: CategoryFilter) -> bool {
+fn category_matches(matched: ConcreteFileCategory, filter: CategoryFilter) -> bool {
     match filter {
-        CategoryFilter::Video => matched == ConcreteCategory::Video,
-        CategoryFilter::Audio => matched == ConcreteCategory::Audio,
+        CategoryFilter::Video => matched == ConcreteFileCategory::Video,
+        CategoryFilter::Audio => matched == ConcreteFileCategory::Audio,
         CategoryFilter::Media => {
-            matches!(matched, ConcreteCategory::Video | ConcreteCategory::Audio)
+            matches!(
+                matched,
+                ConcreteFileCategory::Video | ConcreteFileCategory::Audio
+            )
         }
-        CategoryFilter::Image => matched == ConcreteCategory::Image,
-        CategoryFilter::Document => matched == ConcreteCategory::Document,
-        CategoryFilter::Archive => matched == ConcreteCategory::Archive,
-        CategoryFilter::Code => matched == ConcreteCategory::Code,
-        CategoryFilter::Other => matched == ConcreteCategory::Other,
+        CategoryFilter::Image => matched == ConcreteFileCategory::Image,
+        CategoryFilter::Document => matched == ConcreteFileCategory::Document,
+        CategoryFilter::Archive => matched == ConcreteFileCategory::Archive,
+        CategoryFilter::Code => matched == ConcreteFileCategory::Code,
+        CategoryFilter::Other => matched == ConcreteFileCategory::Other,
     }
 }
 
@@ -266,18 +212,18 @@ fn add_category_stat(stat: &mut LargeFilesCategoryStat, bytes: u64) {
 
 fn record_category_stat(
     breakdown: &mut LargeFilesCategoryBreakdown,
-    cat: ConcreteCategory,
+    cat: ConcreteFileCategory,
     bytes: u64,
 ) {
     add_category_stat(&mut breakdown.all, bytes);
     match cat {
-        ConcreteCategory::Video => add_category_stat(&mut breakdown.video, bytes),
-        ConcreteCategory::Audio => add_category_stat(&mut breakdown.audio, bytes),
-        ConcreteCategory::Image => add_category_stat(&mut breakdown.image, bytes),
-        ConcreteCategory::Document => add_category_stat(&mut breakdown.document, bytes),
-        ConcreteCategory::Archive => add_category_stat(&mut breakdown.archive, bytes),
-        ConcreteCategory::Code => add_category_stat(&mut breakdown.code, bytes),
-        ConcreteCategory::Other => add_category_stat(&mut breakdown.other, bytes),
+        ConcreteFileCategory::Video => add_category_stat(&mut breakdown.video, bytes),
+        ConcreteFileCategory::Audio => add_category_stat(&mut breakdown.audio, bytes),
+        ConcreteFileCategory::Image => add_category_stat(&mut breakdown.image, bytes),
+        ConcreteFileCategory::Document => add_category_stat(&mut breakdown.document, bytes),
+        ConcreteFileCategory::Archive => add_category_stat(&mut breakdown.archive, bytes),
+        ConcreteFileCategory::Code => add_category_stat(&mut breakdown.code, bytes),
+        ConcreteFileCategory::Other => add_category_stat(&mut breakdown.other, bytes),
     }
 }
 
@@ -470,7 +416,7 @@ pub(crate) fn query_large_files_with_inputs(
                 }
             }
 
-            let matched_cat = classify_extension(view.extension);
+            let matched_cat = ConcreteFileCategory::from_extension(view.extension);
             record_category_stat(&mut stats.categories, matched_cat, view.size);
 
             if let Some(filter) = category_filter {
@@ -516,6 +462,7 @@ pub(crate) fn query_large_files_with_inputs(
                 name: view.name.to_string(),
                 parent: parent.to_string(),
                 extension: view.extension.to_string(),
+                category: matched_cat,
                 size: view.size,
                 modified: view.modified,
                 created_at: view.created_at,

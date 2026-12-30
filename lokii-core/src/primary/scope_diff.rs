@@ -54,20 +54,12 @@ pub fn normalize_lexical_path(raw: &str) -> String {
 }
 
 pub fn normalize_lexical_pathbuf(path: &Path) -> String {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::ParentDir => out.push(comp.as_os_str()),
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::Normal(seg) => out.push(seg),
-        }
+    if path.as_os_str().is_empty() {
+        return String::new();
     }
+    let out = crate::platform::path_utils::normalize_lexical(path);
     let s = out.to_string_lossy();
-    if s.is_empty() {
-        String::new()
-    } else if s == "/" {
+    if s == "/" {
         "/".to_string()
     } else {
         s.trim_end_matches('/').to_string()
@@ -846,6 +838,14 @@ pub fn diff_primary_scope_with_access(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_lexical_pathbuf_collapses_parent_segments_and_preserves_empty() {
+        assert_eq!(normalize_lexical_pathbuf(Path::new("/a/./b/../c/")), "/a/c");
+        assert_eq!(normalize_lexical_pathbuf(Path::new("/../x")), "/x");
+        assert_eq!(normalize_lexical_pathbuf(Path::new("/")), "/");
+        assert_eq!(normalize_lexical_pathbuf(Path::new("")), "");
+    }
 
     fn base_primary_snapshot() -> PrimaryScopeSnapshot {
         PrimaryScopeSnapshot {

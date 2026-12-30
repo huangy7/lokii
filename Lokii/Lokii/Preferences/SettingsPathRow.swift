@@ -64,10 +64,7 @@ struct SettingsPathRow: View {
              let .volumeSyncing(kind, _),
              let .volumeNeedsConfirmation(_, _, _, kind, _),
              let .volumeOffline(_, kind):
-            if kind == VolumeKind.network.rawValue || kind == VolumeKind.localExternal.rawValue {
-                return VolumeKind.symbolName(forRawKind: kind)
-            }
-            return icon
+            return kind.symbolName
         case .volumeUncachedOffline:
             return "externaldrive"
         case .localAvailable, .localChecking, .localMissing:
@@ -92,10 +89,7 @@ struct SettingsPathRow: View {
              let .volumeSyncing(kind, _),
              let .volumeNeedsConfirmation(_, _, _, kind, _),
              let .volumeOffline(_, kind):
-            if kind == VolumeKind.network.rawValue || kind == VolumeKind.localExternal.rawValue {
-                return VolumeKind.localizedTitle(forRawKind: kind)
-            }
-            return nil
+            return kind.localizedTitle
         case .volumeUncachedOffline, .localAvailable, .localChecking, .localMissing:
             return nil
         }
@@ -201,7 +195,7 @@ struct SettingsPathRow: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .fixedSize()
-                    if kind == "local_external" && !supportsPersistentJournal {
+                    if kind == .localExternal && !supportsPersistentJournal {
                         Image(systemName: "info.circle")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)

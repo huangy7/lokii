@@ -47,8 +47,13 @@ final class SearchWindow: NSWindowController {
     }
 
     let frameManager = WindowFrameManager()
+    let visibilityController = SurfaceVisibilityController {
+        SearchWindow.idleBufferTrimDelay
+    }
     /// 程序主动调整窗口几何期间置 true，阻断 `windowDidResize` / `windowDidMove` 将自动适配写回用户偏好
-    var isApplyingProgrammaticFrame = false
+    var isApplyingProgrammaticFrame: Bool {
+        visibilityController.isApplyingProgrammaticFrame
+    }
     /// 跨屏拖拽彻底松手静止后的安全溢出保护状态（仅当窗口宽高真实大于目标屏可见工作区时才温和收缩）
     var pendingScreenOverflowCheck = false
     var screenOverflowDebounceWorkItem: DispatchWorkItem?
@@ -82,10 +87,11 @@ final class SearchWindow: NSWindowController {
     /// 应用级跨窗口导航接缝，避免视窗直接强转 `AppDelegate` 或依赖全局窗口控制器单例。
     weak var navigation: AppNavigation?
     /// 淡出隐藏动画世代令牌：快速重新唤起时递增，取消尚未落地的旧淡出回调防止误收起。
-    var hideAnimationToken: UInt64 = 0
+    var hideAnimationToken: UInt64 { visibilityController.hideAnimationToken }
     /// 读取系统「减弱动态效果」无障碍设置；默认查询 NSWorkspace，单测可覆写以稳定覆盖动画与零动画路径。
-    var shouldReduceMotion: () -> Bool = {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    var shouldReduceMotion: () -> Bool {
+        get { visibilityController.shouldReduceMotion }
+        set { visibilityController.shouldReduceMotion = newValue }
     }
     /// 查询底层索引是否就绪；默认读取引擎统计，单测可覆写以覆盖卷状态变更触发的刷新路径。
     var isIndexReady: () -> Bool = { false }
@@ -93,9 +99,6 @@ final class SearchWindow: NSWindowController {
     static var idleBufferTrimDelay: TimeInterval = 300
     /// 窗口可见时对高频 `.totalChanged` 做的尾沿合并节流间隔。
     static var totalChangedCoalesceInterval: TimeInterval = 0.5
-    private var idleTrimWorkItem: DispatchWorkItem?
-    /// 缓存已配置的本地索引路径，避免每次侧边栏刷新都跨 UniFFI 反序列化完整配置。
-    var cachedLocalIndexPaths: [String]?
     private var lastRenderedTotalCount: UInt64?
     private var pendingDeferredTotalCount: UInt64?
     private var totalChangedCoalesceWorkItem: DispatchWorkItem?
@@ -204,6 +207,15 @@ final class SearchWindow: NSWindowController {
 
         super.init(window: window)
 
+        visibilityController.onReleaseIdleBuffers = { [weak self] in
+            guard let self, !self.splitViewController.rawResults.isEmpty else { return false }
+            self.splitViewController.applyResults(
+                [],
+                kind: .clear(scope: self.session.scope, deferTreeBuild: true)
+            )
+            self.didTrimResultsWhileHidden = true
+            return true
+        }
         searchInput.host = self
         filterPopoverController.attachFocusRestoreTarget(searchField)
 
@@ -222,8 +234,8 @@ final class SearchWindow: NSWindowController {
         window.onCommandF = { [weak self] in
             self?.focusSearchField()
         }
-        window.onOptionF = { [weak self] in
-            self?.searchInput.toggleFilterPresentation()
+        window.onSearchShortcut = { [weak self] action in
+            self?.searchInput.handleSearchShortcut(action)
         }
         window.onCommandP = { [weak self] in
             self?.togglePin()
@@ -347,8 +359,7 @@ final class SearchWindow: NSWindowController {
 
     deinit {
         volumeStatusCancellable?.cancel()
-        idleTrimWorkItem?.cancel()
-        idleTrimWorkItem = nil
+        visibilityController.cancelIdleTrim()
         totalChangedCoalesceWorkItem?.cancel()
         totalChangedCoalesceWorkItem = nil
         cancelPendingScreenOverflowCheck()
@@ -385,8 +396,7 @@ final class SearchWindow: NSWindowController {
     func showWindow(_ sender: Any?, focusBehavior: SearchFieldFocusBehavior) {
         guard let window = window else { return }
 
-        hideAnimationToken &+= 1
-        let showToken = hideAnimationToken
+        let showToken = visibilityController.beginShowToken()
         let upgradedToRegular = onWillShow?() ?? false
         let reduceMotion = shouldReduceMotion()
 
@@ -400,8 +410,6 @@ final class SearchWindow: NSWindowController {
             window.orderOut(nil)
         }
 
-        idleTrimWorkItem?.cancel()
-        idleTrimWorkItem = nil
         syncRecentSearchesUI()
         flushPendingTotalChangedIfNeeded()
 
@@ -456,7 +464,7 @@ final class SearchWindow: NSWindowController {
         // 在下一轮主线程 tick 做一次受令牌保护的补激活，避免搜索框无法直接键入。
         if upgradedToRegular {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.hideAnimationToken == showToken,
+                guard let self, self.visibilityController.isCurrentToken(showToken),
                       let window = self.window, window.isVisible, !NSApp.isActive else { return }
                 NSApp.activate(ignoringOtherApps: true)
                 window.makeKeyAndOrderFront(nil)
@@ -468,92 +476,28 @@ final class SearchWindow: NSWindowController {
             }
         }
 
-        if isFirstAppear && !reduceMotion {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.12
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                window.animator().alphaValue = 1.0
-            }
-        } else {
-            // 窗口可能正处于淡出收起动画中途（isVisible 仍为 true）；用零时长动画覆盖在途的透明度衰减，
-            // 防止旧淡出回调被令牌取消后窗口停留在全透明状态。
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0
-                window.animator().alphaValue = 1.0
-            }
-            window.alphaValue = 1.0
-        }
+        visibilityController.finishShowAnimation(window: window, isFirstAppear: isFirstAppear)
     }
 
     /// 统一窗口收起入口：成对关闭过滤浮层与快速查看面板，避免失焦隐藏或全局快捷键收起残留浮窗
     func hideWindow(animated: Bool = true, endReason: SearchSession.ViewingEndReason = .dismissed) {
         cancelPendingScreenOverflowCheck()
         searchInput.closeTransientPopovers()
-        if QLPreviewPanel.sharedPreviewPanelExists() {
-            let panel = QLPreviewPanel.shared()
-            // 仅在面板由搜索结果控制器或本窗口持有时收起，避免误关工具箱的快速查看面板
-            let ownsPanel = (panel?.currentController as AnyObject?) === searchResultsViewController
-                || (panel?.currentController as? NSView)?.window === self.window
-            if panel?.isVisible == true && ownsPanel {
-                panel?.orderOut(nil)
-            }
-        }
+        QuickLookOwnership.dismissIfOwned(byWindow: window, controller: searchResultsViewController)
         guard let window = window, window.isVisible else { return }
         // 收起期间仅更新持久化队列，不重建空态胶囊视图；下次 showWindow 时会统一同步 UI，保持淡出零卡顿。
         session.endViewing(reason: endReason)
-        if let sheet = window.attachedSheet {
-            window.endSheet(sheet, returnCode: .cancel)
-        }
-
-        hideAnimationToken &+= 1
-        let hideToken = hideAnimationToken
-
-        guard animated && !shouldReduceMotion() else {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0
-                window.animator().alphaValue = 1.0
-            }
-            window.orderOut(nil)
-            window.alphaValue = 1.0
-            onDidHide?()
-            scheduleIdleBufferTrim()
-            return
-        }
-
-        // Remove scale pop on close for cleaner exit
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            window.animator().alphaValue = 0.0
-        }, completionHandler: { [weak self] in
-            guard let self, self.hideAnimationToken == hideToken else { return }
-            self.window?.orderOut(nil)
-            self.window?.alphaValue = 1.0
-            self.onDidHide?()
-            self.scheduleIdleBufferTrim()
-        })
-    }
-
-    private func scheduleIdleBufferTrim() {
-        idleTrimWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.releaseIdleBuffers()
-        }
-        idleTrimWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleBufferTrimDelay, execute: work)
+        visibilityController.hide(
+            window: window,
+            animated: animated,
+            fadeOutDuration: 0.15,
+            onDidHide: onDidHide
+        )
     }
 
     /// 隐藏态空闲后释放结果数组，保留搜索框关键词与作用域以便下次唤起时无缝补搜。
     func releaseIdleBuffers() {
-        idleTrimWorkItem?.cancel()
-        idleTrimWorkItem = nil
-        guard window?.isVisible != true, !splitViewController.rawResults.isEmpty else { return }
-        splitViewController.applyResults(
-            [],
-            kind: .clear(scope: session.scope, deferTreeBuild: true)
-        )
-        didTrimResultsWhileHidden = true
-        MemoryReclaimer.reclaimProcessMemory()
+        visibilityController.releaseIdleBuffersNow(isWindowVisible: window?.isVisible == true)
     }
 
     @objc func hideWindowWithAnimation() {
@@ -895,10 +839,7 @@ final class SearchWindow: NSWindowController {
 
     func applyProgrammaticFrame(_ frame: NSRect, display: Bool, animate: Bool = false) {
         guard let window else { return }
-        isApplyingProgrammaticFrame = true
-        defer { isApplyingProgrammaticFrame = false }
-        let shouldAnimate = animate && !shouldReduceMotion()
-        window.setFrame(frame, display: display, animate: shouldAnimate)
+        visibilityController.applyProgrammaticFrame(frame, to: window, display: display, animate: animate)
     }
 
     func applyInitialWindowFrame() {
@@ -993,7 +934,6 @@ final class SearchWindow: NSWindowController {
 
     func reloadWindowBehavior() {
         let cfg = engine.getConfig()
-        cachedLocalIndexPaths = cfg?.index.indexPaths ?? []
         shouldRememberWindowPosition = cfg?.window.rememberPosition ?? false
         hideResultsWhenEmpty = cfg?.general.hideResultsWhenEmpty ?? true
         let newDefaultSort = cfg?.general.defaultSort ?? .relevance

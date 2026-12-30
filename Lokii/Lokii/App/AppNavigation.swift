@@ -3,6 +3,7 @@ import Foundation
 /// 偏好设置侧栏页签标识，供跨窗口导航与原子化打开接口共享，避免散落裸字符串。
 enum PreferencesTab: String, Equatable {
     case general
+    case shortcuts
     case index
     case privacy
     case about

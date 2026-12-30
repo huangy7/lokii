@@ -175,17 +175,8 @@ pub fn is_path_under_blocked_protected_folder(
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from)
         .or_else(dirs::home_dir);
-    let expanded = if let Some(ref home_dir) = home {
-        if path == "~" {
-            home_dir.clone()
-        } else if let Some(rest) = path.strip_prefix("~/") {
-            home_dir.join(rest)
-        } else {
-            std::path::PathBuf::from(&path)
-        }
-    } else {
-        std::path::PathBuf::from(&path)
-    };
+    let expanded = crate::platform::path_utils::expand_tilde_with(&path, home.clone())
+        .unwrap_or_else(|| std::path::PathBuf::from(&path));
     let active_protected = crate::permissions::active_protected_paths_with_home(
         has_fda,
         &granted_protected_dirs,

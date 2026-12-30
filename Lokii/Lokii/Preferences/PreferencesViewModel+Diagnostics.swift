@@ -88,9 +88,9 @@ extension PreferencesViewModel {
     }
 
     func addIndexPathIfMissing(_ rawPath: String) {
-        let key = SettingsPathStatusResolver.normalizePath(rawPath).lowercased()
+        let key = VolumePath.normalize(rawPath).lowercased()
         guard !key.isEmpty else { return }
-        if !indexDraft.indexPaths.contains(where: { SettingsPathStatusResolver.normalizePath($0).lowercased() == key }) {
+        if !indexDraft.indexPaths.contains(where: { VolumePath.normalize($0).lowercased() == key }) {
             indexDraft.indexPaths.append(rawPath)
         }
     }
@@ -104,8 +104,8 @@ extension PreferencesViewModel {
     }
 
     func removeExcludePath(_ path: String) {
-        let targetKey = SettingsPathStatusResolver.normalizePath(path).lowercased()
-        indexDraft.excludePaths.removeAll { SettingsPathStatusResolver.normalizePath($0).lowercased() == targetKey }
+        let targetKey = VolumePath.normalize(path).lowercased()
+        indexDraft.excludePaths.removeAll { VolumePath.normalize($0).lowercased() == targetKey }
     }
 
     func openPrivacyTab() {
@@ -135,7 +135,7 @@ extension PreferencesViewModel {
     static func isAppIndexConflicted(indexApps: Bool, excludePaths: [String]) -> Bool {
         guard indexApps else { return false }
         return appIndexRoots.contains { root in
-            SettingsPathStatusResolver.containsSamePath(excludePaths, root)
+            VolumePath.containsSamePath(excludePaths, root)
         }
     }
 

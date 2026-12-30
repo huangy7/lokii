@@ -49,6 +49,28 @@ extension PreferencesViewModel {
         )
     }
 
+    func refreshInputMonitoringStatus() {
+        let granted = InputMonitoringPermission.isGranted
+        let usesDoubleTap = KeyboardShortcuts.getShortcut(for: .toggleWindow)?.isDoubleTapModifier ?? false
+        if hasInputMonitoringAccess != granted {
+            hasInputMonitoringAccess = granted
+        }
+        if isDoubleTapGlobalShortcut != usesDoubleTap {
+            isDoubleTapGlobalShortcut = usesDoubleTap
+        }
+        if granted {
+            KeyboardShortcuts.refreshDoubleTapMonitorIfNeeded()
+        }
+    }
+
+    func requestInputMonitoringAccess() {
+        let granted = InputMonitoringPermission.requestAccess()
+        refreshInputMonitoringStatus()
+        if !granted && !hasInputMonitoringAccess {
+            InputMonitoringPermission.openSystemSettings()
+        }
+    }
+
     func updateFDAStatus() {
         permissionProbeGeneration &+= 1
         let generation = permissionProbeGeneration

@@ -1881,3 +1881,21 @@ fn analyze_query_for_ui_matches_tokenize_query_backslash_parity_quotes() {
         query.find("type:code").unwrap()
     );
 }
+
+#[test]
+fn canonical_file_category_taxonomy_has_no_ts_or_media_drift() {
+    assert_eq!(ConcreteFileCategory::from_extension("ts"), ConcreteFileCategory::Code);
+    assert_eq!(ConcreteFileCategory::from_extension("TS"), ConcreteFileCategory::Code);
+    assert!(FileType::Code.matches(false, "ts"));
+    assert!(!FileType::Media.matches(false, "ts"));
+    assert!(!is_video_extension_lower("ts"));
+
+    for ext in ["m4v", "flv", "wmv"] {
+        assert_eq!(ConcreteFileCategory::from_extension(ext), ConcreteFileCategory::Video);
+        assert!(FileType::Media.matches(false, ext));
+    }
+    for ext in ["aiff", "wma"] {
+        assert_eq!(ConcreteFileCategory::from_extension(ext), ConcreteFileCategory::Audio);
+        assert!(FileType::Media.matches(false, ext));
+    }
+}

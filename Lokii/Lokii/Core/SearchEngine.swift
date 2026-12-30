@@ -16,6 +16,7 @@ final class SearchEngine: @unchecked Sendable {
     private let volumeEventQueue = DispatchQueue(label: "com.lokii.volumeEvents", qos: .userInitiated)
     private let statusRefreshQueue = DispatchQueue(label: "com.lokii.engine.volumeStatus", qos: .userInitiated)
     private let statusLock = NSLock()
+    private var cachedConfig: LokiiConfig?
     private var cachedVolumeStatuses: [FfiVolumeStatus] = []
     /// 缓存是否存在离线或缺失卷槽位，所有卷均在线或未配置外部卷时可让 isPathOffline O(1) 零分配返回
     private var cachedHasOfflineStatus = false
@@ -130,6 +131,7 @@ final class SearchEngine: @unchecked Sendable {
             }
             core.startWatcher(eventHandler: watcherHandler)
             core.startConfigWatcher(eventHandler: initHandler)
+            _ = self?.refreshCachedConfig()
             self?.refreshVolumeStatusesSync()
         }
     }
@@ -139,7 +141,8 @@ final class SearchEngine: @unchecked Sendable {
         EngineEventHandler(
             source: source,
             onEvent: { [weak self] event in self?.indexStatus.send(event) },
-            onVolumeChanged: { [weak self] in self?.scheduleVolumeStatusesRefresh() }
+            onVolumeChanged: { [weak self] in self?.scheduleVolumeStatusesRefresh() },
+            onConfigReloaded: { [weak self] in _ = self?.refreshCachedConfig() }
         )
     }
 
@@ -516,7 +519,7 @@ final class SearchEngine: @unchecked Sendable {
         return OfflineVolumeDescriptor(
             displayName: status.resolvedDisplayName,
             configuredPath: status.configuredPath,
-            kind: status.kind,
+            kind: status.volumeKind,
             mountUrl: status.mountUrl
         )
     }
@@ -532,7 +535,7 @@ final class SearchEngine: @unchecked Sendable {
             }
             return L("search.offline.actionBlocked")
         }
-        if descriptor.kind == "network" {
+        if descriptor.kind == .network {
             return String(format: L("search.offline.reconnect.missingUrl"), descriptor.displayName)
         }
         return String(format: L("search.offline.reconnect.localPrompt"), descriptor.displayName)
@@ -576,13 +579,29 @@ final class SearchEngine: @unchecked Sendable {
 
     // MARK: - Config
 
+    /// 先在锁外读取 UniFFI 配置快照，再短暂加锁写入缓存，避免跨层锁反转。
+    private func refreshCachedConfig() -> LokiiConfig {
+        let fresh = LokiiConfig(core.getConfig())
+        statusLock.lock()
+        cachedConfig = fresh
+        statusLock.unlock()
+        return fresh
+    }
+
     func getConfig() -> LokiiConfig? {
-        LokiiConfig(core.getConfig())
+        statusLock.lock()
+        if let cached = cachedConfig {
+            statusLock.unlock()
+            return cached
+        }
+        statusLock.unlock()
+        return refreshCachedConfig()
     }
 
     func updateConfig(_ config: LokiiConfig) -> Bool {
         let success = core.updateConfig(config: config.ffi)
         if success {
+            _ = refreshCachedConfig()
             scheduleVolumeStatusesRefresh()
             deliverOnMain {
                 NotificationCenter.default.post(name: Self.configReloadedNotification, object: nil)
@@ -598,15 +617,18 @@ final class EngineEventHandler: EventHandler, @unchecked Sendable {
     let source: IndexEventSource
     private let onEvent: @Sendable (IndexEvent) -> Void
     private let volumeChangedCallback: (@Sendable () -> Void)?
+    private let configReloadedCallback: (@Sendable () -> Void)?
 
     init(
         source: IndexEventSource,
         onEvent: @escaping @Sendable (IndexEvent) -> Void,
-        onVolumeChanged: (@Sendable () -> Void)? = nil
+        onVolumeChanged: (@Sendable () -> Void)? = nil,
+        onConfigReloaded: (@Sendable () -> Void)? = nil
     ) {
         self.source = source
         self.onEvent = onEvent
         self.volumeChangedCallback = onVolumeChanged
+        self.configReloadedCallback = onConfigReloaded
     }
 
     private func deliver(_ event: IndexEvent) {
@@ -632,6 +654,7 @@ final class EngineEventHandler: EventHandler, @unchecked Sendable {
     }
 
     func onConfigReloaded() {
+        configReloadedCallback?()
         volumeChangedCallback?()
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: SearchEngine.configReloadedNotification, object: nil)

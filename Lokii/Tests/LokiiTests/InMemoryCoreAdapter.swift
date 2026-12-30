@@ -120,6 +120,11 @@ final class InMemoryCoreAdapter: CoreClient, @unchecked Sendable {
         self.largeFilesHandler = largeFilesHandler
     }
 
+    private var _getConfigCallCount = 0
+    var getConfigCallCount: Int {
+        lock.withLock { _getConfigCallCount }
+    }
+
     var config: FfiAppConfig {
         get { lock.withLock { _config } }
         set { lock.withLock { _config = newValue } }
@@ -310,7 +315,10 @@ final class InMemoryCoreAdapter: CoreClient, @unchecked Sendable {
     }
 
     func getConfig() -> FfiAppConfig {
-        lock.withLock { _config }
+        lock.withLock {
+            _getConfigCallCount += 1
+            return _config
+        }
     }
 
     func updateConfig(config: FfiAppConfig) -> Bool {

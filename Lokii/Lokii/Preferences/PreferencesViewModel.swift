@@ -3,6 +3,24 @@ import AppKit
 import Combine
 import ServiceManagement
 
+/// 输入监控（Input Monitoring）在隐私设置页中的状态推导。
+enum InputMonitoringPrivacyStatus: Equatable {
+    case granted
+    case requiredMissing
+    case optionalMissing
+
+    static func resolve(isGranted: Bool, usesDoubleTapShortcut: Bool) -> InputMonitoringPrivacyStatus {
+        if isGranted { return .granted }
+        return usesDoubleTapShortcut ? .requiredMissing : .optionalMissing
+    }
+
+    static func needsPrivacyAttention(
+        hasFullDiskAccess: Bool,
+        inputMonitoringStatus: InputMonitoringPrivacyStatus
+    ) -> Bool {
+        !hasFullDiskAccess || inputMonitoringStatus == .requiredMissing
+    }
+}
 
 // MARK: - Preferences ViewModel
 class PreferencesViewModel: ObservableObject {
@@ -237,10 +255,27 @@ class PreferencesViewModel: ObservableObject {
     }
 
     @Published var hasFullDiskAccess: Bool = false
+    @Published var hasInputMonitoringAccess: Bool = InputMonitoringPermission.isGranted
+    @Published var isDoubleTapGlobalShortcut: Bool = KeyboardShortcuts.getShortcut(for: .toggleWindow)?.isDoubleTapModifier ?? false
     @Published var folderAccessEntries: [FfiFolderAccessEntry] = []
     @Published var requestingFolders: Set<FfiProtectedFolderKind> = []
     @Published var selectedTab: String = "general"
     var permissionProbeGeneration: UInt64 = 0
+    var globalShortcutObserver: NSObjectProtocol?
+
+    var inputMonitoringStatus: InputMonitoringPrivacyStatus {
+        InputMonitoringPrivacyStatus.resolve(
+            isGranted: hasInputMonitoringAccess,
+            usesDoubleTapShortcut: isDoubleTapGlobalShortcut
+        )
+    }
+
+    var needsPrivacyAttention: Bool {
+        InputMonitoringPrivacyStatus.needsPrivacyAttention(
+            hasFullDiskAccess: hasFullDiskAccess,
+            inputMonitoringStatus: inputMonitoringStatus
+        )
+    }
     @Published var launchAtLogin: Bool = false {
         didSet {
             guard !isLoading, launchAtLogin != oldValue else { return }
@@ -316,6 +351,14 @@ class PreferencesViewModel: ObservableObject {
                 self.windowPresentationMode = latest
             }
         }
+        globalShortcutObserver = NotificationCenter.default.addObserver(
+            forName: .shortcutByNameDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard notification.userInfo?["name"] as? KeyboardShortcuts.Name == .toggleWindow else { return }
+            self?.refreshInputMonitoringStatus()
+        }
         let wsCenter = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -349,6 +392,9 @@ class PreferencesViewModel: ObservableObject {
         if let observer = windowPresentationModeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = globalShortcutObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         let wsCenter = NSWorkspace.shared.notificationCenter
         for observer in workspaceVolumeObservers {
             wsCenter.removeObserver(observer)
@@ -357,7 +403,7 @@ class PreferencesViewModel: ObservableObject {
 
     /// 供「索引路径」分组展示的目录列表：过滤掉已由「外置磁盘与网络卷」分组统一托管的整卷根路径，避免重复展示
     var nonVolumeIndexPaths: [String] {
-        indexDraft.indexPaths.filter { !SettingsPathStatusResolver.isVolumeRootPath($0) }
+        indexDraft.indexPaths.filter { !VolumePath.isVolumeRootPath($0) }
     }
 
     /// 供「索引路径」分组展示的常规目录列表：同时过滤掉已由「本机云盘」分组托管的云盘根路径
@@ -367,13 +413,13 @@ class PreferencesViewModel: ObservableObject {
 
     /// 供「本机云盘」分组展示的统一云盘清单（合并后台发现云盘与已配置云盘根路径）
     var managedCloudDrives: [ManagedCloudDriveItem] {
-        let indexedSet = Set(indexDraft.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
-        let savedIndexedSet = Set(savedIndex.indexPaths.map { SettingsPathStatusResolver.normalizePath($0).lowercased() })
+        let indexedSet = Set(indexDraft.indexPaths.map { VolumePath.normalize($0).lowercased() })
+        let savedIndexedSet = Set(savedIndex.indexPaths.map { VolumePath.normalize($0).lowercased() })
         var seenKeys: Set<String> = []
         var items: [ManagedCloudDriveItem] = []
 
         for entry in discoveredCloudDrives {
-            let key = SettingsPathStatusResolver.normalizePath(entry.path).lowercased()
+            let key = VolumePath.normalize(entry.path).lowercased()
             guard seenKeys.insert(key).inserted else { continue }
             items.append(ManagedCloudDriveItem(
                 id: key,
@@ -383,12 +429,12 @@ class PreferencesViewModel: ObservableObject {
                 isIndexed: indexedSet.contains(key),
                 isSavedIndexed: savedIndexedSet.contains(key),
                 isAvailableOnDisk: entry.existsOnDisk,
-                volumeStatus: SettingsPathStatusResolver.matchVolumeStatus(forPath: entry.path, in: volumeStatuses)
+                volumeStatus: VolumePath.matchVolumeStatus(forPath: entry.path, in: volumeStatuses)
             ))
         }
 
         for rawPath in (indexDraft.indexPaths + savedIndex.indexPaths) where CloudDriveDiscovery.isCloudDriveRootPath(rawPath) {
-            let normPath = SettingsPathStatusResolver.normalizePath(rawPath)
+            let normPath = VolumePath.normalize(rawPath)
             let key = normPath.lowercased()
             guard seenKeys.insert(key).inserted else { continue }
             let isIcloud = normPath.lowercased().hasSuffix("/com~apple~clouddocs")
@@ -401,7 +447,7 @@ class PreferencesViewModel: ObservableObject {
                 isIndexed: indexedSet.contains(key),
                 isSavedIndexed: savedIndexedSet.contains(key),
                 isAvailableOnDisk: localPathAvailability[normPath] ?? false,
-                volumeStatus: SettingsPathStatusResolver.matchVolumeStatus(forPath: rawPath, in: volumeStatuses)
+                volumeStatus: VolumePath.matchVolumeStatus(forPath: rawPath, in: volumeStatuses)
             ))
         }
 

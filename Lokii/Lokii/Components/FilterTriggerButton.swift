@@ -38,6 +38,7 @@ final class FilterTriggerButton: NSButton {
     private let iconView = NSImageView()
     private let countLabel = NSTextField(labelWithString: "")
     private var trackingAreaRef: NSTrackingArea?
+    private var shortcutObserver: NSObjectProtocol?
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: 38, height: 22)
@@ -46,11 +47,31 @@ final class FilterTriggerButton: NSButton {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setupContentViews()
+        shortcutObserver = NotificationCenter.default.addObserver(
+            forName: .lokiiSearchShortcutsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateTooltipAndAccessibility()
+        }
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         setupContentViews()
+        shortcutObserver = NotificationCenter.default.addObserver(
+            forName: .lokiiSearchShortcutsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateTooltipAndAccessibility()
+        }
+    }
+
+    deinit {
+        if let shortcutObserver {
+            NotificationCenter.default.removeObserver(shortcutObserver)
+        }
     }
 
     func apply(filterState: FilterState) {
@@ -61,17 +82,23 @@ final class FilterTriggerButton: NSButton {
     }
 
     func updateTooltipAndAccessibility() {
+        let shortcutText = MainActor.assumeIsolated {
+            SearchShortcutStore.shared.shortcut(for: .toggleFilterPanel)
+                .map { SearchShortcutStore.formattedSymbolString(for: $0) }
+        }
         let tooltip: String
         if activeCount > 0 {
-            let template = L("filter.button.tooltip.active")
-            tooltip = template == "filter.button.tooltip.active"
-                ? "\(L("filter.title")): \(activeCount) (⌥F)"
-                : String(format: template, activeCount)
+            if let shortcutText {
+                tooltip = String(format: L("filter.button.tooltip.active.withShortcut"), activeCount, shortcutText)
+            } else {
+                tooltip = String(format: L("filter.button.tooltip.active.noShortcut"), activeCount)
+            }
         } else {
-            let raw = L("filter.button.tooltip")
-            tooltip = raw == "filter.button.tooltip"
-                ? "\(L("filter.title")) (⌥F)"
-                : raw
+            if let shortcutText {
+                tooltip = String(format: L("filter.button.tooltip.withShortcut"), shortcutText)
+            } else {
+                tooltip = L("filter.button.tooltip.noShortcut")
+            }
         }
         toolTip = tooltip
         setAccessibilityLabel(tooltip)

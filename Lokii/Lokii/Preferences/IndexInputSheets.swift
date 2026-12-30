@@ -168,7 +168,7 @@ struct PreferencesTextInputSheet: View {
         }
 
         if mode.validatesDirectoryExistence && unconfirmedMissingPath != value {
-            let expanded = SettingsPathStatusResolver.normalizePath(value)
+            let expanded = VolumePath.normalize(value)
             if isPathOffline(expanded) {
                 unconfirmedMissingPath = value
                 return

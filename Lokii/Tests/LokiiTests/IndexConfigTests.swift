@@ -145,7 +145,7 @@ final class IndexConfigTests: XCTestCase {
         )
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/Volumes/NAS", volumeStatuses: [offlineNas], localAvailabilityCache: [:]),
-            .volumeOffline(entryCount: 4200, kind: "network")
+            .volumeOffline(entryCount: 4200, kind: .network)
         )
 
         let missingLocal = "/tmp/nonexistent_lokii_dir"
@@ -196,15 +196,15 @@ final class IndexConfigTests: XCTestCase {
         )
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/Volumes/Media", volumeStatuses: [remountedVol], localAvailabilityCache: [:]),
-            .volumeOnline(entryCount: 980, activePath: "/Volumes/Media-1", isRemounted: true, kind: "local_external", supportsPersistentJournal: true)
+            .volumeOnline(entryCount: 980, activePath: "/Volumes/Media-1", isRemounted: true, kind: .localExternal, supportsPersistentJournal: true)
         )
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/Volumes/Media-1", volumeStatuses: [remountedVol], localAvailabilityCache: [:]),
-            .volumeOnline(entryCount: 980, activePath: "/Volumes/Media-1", isRemounted: true, kind: "local_external", supportsPersistentJournal: true)
+            .volumeOnline(entryCount: 980, activePath: "/Volumes/Media-1", isRemounted: true, kind: .localExternal, supportsPersistentJournal: true)
         )
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/Volumes/Work", volumeStatuses: [syncingVol], localAvailabilityCache: [:]),
-            .volumeSyncing(kind: "local_external", scannedCount: 450)
+            .volumeSyncing(kind: .localExternal, scannedCount: 450)
         )
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/Volumes/Archive", volumeStatuses: [confirmVol], localAvailabilityCache: [:]),
@@ -212,7 +212,7 @@ final class IndexConfigTests: XCTestCase {
                 entryCount: 2500,
                 activePath: "/Volumes/Archive-1",
                 isRemounted: true,
-                kind: "local_external",
+                kind: .localExternal,
                 confirmReason: .filterWidened
             )
         )
@@ -225,20 +225,20 @@ final class IndexConfigTests: XCTestCase {
 
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/Volumes/Disk2/file.txt", volumeStatuses: allVols, localAvailabilityCache: [:]),
-            .volumeOnline(entryCount: 120, activePath: "/Volumes/Disk2", isRemounted: false, kind: "local_external")
+            .volumeOnline(entryCount: 120, activePath: "/Volumes/Disk2", isRemounted: false, kind: .localExternal)
         )
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/volumes/disk/sub/deep.log", volumeStatuses: allVols, localAvailabilityCache: [:]),
-            .volumeOnline(entryCount: 10, activePath: "/Volumes/Disk/Sub", isRemounted: false, kind: "local_external")
+            .volumeOnline(entryCount: 10, activePath: "/Volumes/Disk/Sub", isRemounted: false, kind: .localExternal)
         )
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: "/volumes/disk/other/doc.txt", volumeStatuses: allVols, localAvailabilityCache: [:]),
-            .volumeOffline(entryCount: 50, kind: "local_external")
+            .volumeOffline(entryCount: 50, kind: .localExternal)
         )
         let expandedHomeTarget = ("~/ExternalLink/item" as NSString).expandingTildeInPath
         XCTAssertEqual(
             SettingsPathStatusResolver.resolve(path: expandedHomeTarget, volumeStatuses: allVols, localAvailabilityCache: [:]),
-            .volumeOffline(entryCount: 5, kind: "local_external")
+            .volumeOffline(entryCount: 5, kind: .localExternal)
         )
 
         let uncachedOfflineSlot = TestFixture.volumeStatus(
@@ -271,14 +271,14 @@ final class IndexConfigTests: XCTestCase {
             SettingsPathStatusResolver.resolve(path: "/Volumes/NAS/MissingSub", volumeStatuses: [mountedMissingSubpathSlot], localAvailabilityCache: [:]),
             .localMissing
         )
-        XCTAssertTrue(SettingsPathStatusResolver.isUnderVolumesNamespace("/Volumes/ExtDrive/Sub"))
-        XCTAssertFalse(SettingsPathStatusResolver.isUnderVolumesNamespace("/Volumes"))
+        XCTAssertTrue(VolumePath.isUnderVolumesNamespace("/Volumes/ExtDrive/Sub"))
+        XCTAssertFalse(VolumePath.isUnderVolumesNamespace("/Volumes"))
 
         let conflictHome = NSHomeDirectory()
-        XCTAssertTrue(SettingsPathStatusResolver.containsSamePath(["~/Library/"], conflictHome + "/library"))
-        XCTAssertFalse(SettingsPathStatusResolver.containsSamePath(["~/Library"], "~/Library/xxx"))
-        XCTAssertFalse(SettingsPathStatusResolver.containsSamePath(["~/Library/xxx"], "~/Library"))
-        XCTAssertFalse(SettingsPathStatusResolver.containsSamePath(["~/Library", "/opt"], "~/LibraryX"))
+        XCTAssertTrue(VolumePath.containsSamePath(["~/Library/"], conflictHome + "/library"))
+        XCTAssertFalse(VolumePath.containsSamePath(["~/Library"], "~/Library/xxx"))
+        XCTAssertFalse(VolumePath.containsSamePath(["~/Library/xxx"], "~/Library"))
+        XCTAssertFalse(VolumePath.containsSamePath(["~/Library", "/opt"], "~/LibraryX"))
 
         var updatedStatus = disk2Slot
         updatedStatus.entryCount += 1
@@ -319,7 +319,7 @@ final class IndexConfigTests: XCTestCase {
         liveActive.networkLiveWatchState = .active
         XCTAssertFalse(liveActive.hasSameLifecycle(as: liveListening))
 
-        let batchMatcher = SettingsPathStatusResolver.VolumeStatusMatcher(volumeStatuses: allVols)
+        let batchMatcher = VolumePath.VolumeStatusMatcher(volumeStatuses: allVols)
         XCTAssertEqual(batchMatcher.match(path: "/Volumes/Disk2/file.txt")?.displayName, "Disk2")
         XCTAssertEqual(batchMatcher.match(path: "/volumes/disk/sub/deep.log")?.displayName, "DiskSub")
         XCTAssertEqual(batchMatcher.match(path: expandedHomeTarget)?.displayName, "HomeMount")
@@ -802,63 +802,63 @@ final class IndexConfigTests: XCTestCase {
     func testDiskImageDetection() {
 
         XCTAssertTrue(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: ["AppleDiskImageDevice", "AppleDiskImagesController"],
                 deviceModel: "Disk Image",
                 deviceProtocol: "Virtual Interface"
             )
         )
         XCTAssertTrue(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: ["AppleAPFSVolume", "AppleAPFSContainer", "AppleAPFSMedia", "AppleDiskImageDevice", "AppleDiskImagesController"],
                 deviceModel: "Disk Image",
                 deviceProtocol: "Disk Image"
             )
         )
         XCTAssertTrue(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: ["IOHDIXHDDriveOutKernel", "IOHDIXController"],
                 deviceModel: nil,
                 deviceProtocol: nil
             )
         )
         XCTAssertFalse(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: ["IOSCSIPeripheralDeviceNub", "IOUSBMassStorageInterfaceNub", "IOUSBHostDevice"],
                 deviceModel: "SanDisk Ultra",
                 deviceProtocol: "USB"
             )
         )
         XCTAssertFalse(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: ["AppleAPFSVolume", "AppleAPFSContainer", "IOUSBMassStorageDriver", "AppleUSBXHCI"],
                 deviceModel: "Disk Image",
                 deviceProtocol: "Virtual Interface"
             )
         )
         XCTAssertFalse(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: ["AppleAPFSVolume", "AppleAPFSContainer", "IONVMeController", "IOThunderboltSwitch"],
                 deviceModel: "Samsung SSD 980 PRO",
                 deviceProtocol: "PCI-Express"
             )
         )
         XCTAssertFalse(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: ["AppleSDXCBlockStorageDevice"],
                 deviceModel: "SD Card Reader",
                 deviceProtocol: "Secure Digital"
             )
         )
         XCTAssertTrue(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: [],
                 deviceModel: "Disk Image",
                 deviceProtocol: "Virtual Interface"
             )
         )
         XCTAssertFalse(
-            SettingsPathStatusResolver.isDiskImageVolume(
+            SystemVolumeDiscovery.isDiskImageVolume(
                 ancestorIOKitClasses: [],
                 deviceModel: "External SSD",
                 deviceProtocol: "Virtual Interface"
@@ -1130,14 +1130,14 @@ final class IndexConfigTests: XCTestCase {
         // 穿透检测纯函数
         let excludes = ["~/Library", "~/Library/CloudStorage", "/opt"]
         XCTAssertEqual(
-            SettingsPathStatusResolver.piercedExcludePath(
+            VolumePath.piercedExcludePath(
                 for: "~/Library/CloudStorage/SynologyDrive-NAS",
                 excludePaths: excludes
             ),
             "~/Library/CloudStorage"
         )
-        XCTAssertNil(SettingsPathStatusResolver.piercedExcludePath(for: "~/Library", excludePaths: excludes))
-        XCTAssertNil(SettingsPathStatusResolver.piercedExcludePath(for: "~/LibraryX/Docs", excludePaths: excludes))
+        XCTAssertNil(VolumePath.piercedExcludePath(for: "~/Library", excludePaths: excludes))
+        XCTAssertNil(VolumePath.piercedExcludePath(for: "~/LibraryX/Docs", excludePaths: excludes))
     }
 
     func testDiagnosticInputCloudDriveToggleAndFfiDiagnosis() throws {

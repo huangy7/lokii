@@ -92,9 +92,29 @@ extension FloatingSearchWindowController: SearchInputHost {
         didChangeQuery query: String,
         snapshot: QueryAnalysisSnapshot,
         wasEmpty: Bool,
-        isNowEmpty: Bool
+        isNowEmpty: Bool,
+        execution: SearchInputQueryExecution
     ) {
-        evaluateQueryAndSearch(query: query)
+        switch execution {
+        case .holdCurrentResults:
+            session.cancelPendingDebounce()
+        case .immediate:
+            performSearch(query: query, debounce: false)
+        case let .debounced(interval):
+            if isNowEmpty {
+                evaluateQueryAndSearch(query: query)
+            } else {
+                performSearch(query: query, debounce: true, debounceInterval: interval)
+            }
+        }
+    }
+
+    func searchInputDirectoryCompletionCandidates(_ input: SearchInputController) -> [SyntaxCompletionItem] {
+        let localPaths = engine.getConfig()?.index.indexPaths ?? []
+        return QuerySyntaxTypingAnalyzer.buildDirectoryCandidates(
+            localIndexPaths: localPaths,
+            volumeStatuses: engine.volumeStatuses
+        )
     }
 
     func searchInput(

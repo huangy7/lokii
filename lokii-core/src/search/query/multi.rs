@@ -157,6 +157,21 @@ pub fn search_shards(
     SearchOutcome::from_parts(search_shards_parts(shards, request.clone(), include_offline))
 }
 
+/// 复用已构建的 `QueryPlan` 执行多片检索，避免上层枚举或分页路径重复解析查询。
+pub(crate) fn search_shards_with_plan(
+    shards: &[SearchShard<'_>],
+    plan: &QueryPlan,
+    max_results: usize,
+    include_offline: bool,
+) -> SearchOutcome<MultiSearchResult> {
+    SearchOutcome::from_parts(search_shards_with_plan_parts(
+        shards,
+        plan,
+        max_results,
+        include_offline,
+    ))
+}
+
 pub(super) fn search_shards_parts(
     shards: &[SearchShard<'_>],
     request: SearchRequest<'_>,
@@ -189,6 +204,28 @@ pub(super) fn search_shards_parts(
                 .any(|shard| shard.index.extension_id(ext).is_some())
         },
     );
+    search_shards_with_plan_on_active(&active_shards, shards, &plan, max_results)
+}
+
+pub(super) fn search_shards_with_plan_parts(
+    shards: &[SearchShard<'_>],
+    plan: &QueryPlan,
+    max_results: usize,
+    include_offline: bool,
+) -> (Vec<MultiSearchResult>, bool, Option<String>, SearchMode) {
+    let active_shards: Vec<_> = shards
+        .iter()
+        .filter(|s| include_offline || !s.is_offline)
+        .collect();
+    search_shards_with_plan_on_active(&active_shards, shards, plan, max_results)
+}
+
+fn search_shards_with_plan_on_active(
+    active_shards: &[&SearchShard<'_>],
+    shards: &[SearchShard<'_>],
+    plan: &QueryPlan,
+    max_results: usize,
+) -> (Vec<MultiSearchResult>, bool, Option<String>, SearchMode) {
     let effective_sort = plan.effective_sort;
     let is_case_sensitive = plan.is_case_sensitive;
     let effective_mode = plan.effective_mode;
@@ -200,9 +237,9 @@ pub(super) fn search_shards_parts(
         return (Vec::new(), is_case_sensitive, error, effective_mode);
     }
 
-    let per_shard = run_parallel_map(&active_shards, |shard| {
+    let per_shard = run_parallel_map(active_shards, |shard| {
         let (results, shard_cs, error) =
-            execute_plan_on_shard(shard.index, &plan, max_results, Some((shard, shards)), false);
+            execute_plan_on_shard(shard.index, plan, max_results, Some((shard, shards)), false);
         (wrap_shard_results(results, shard), shard_cs, error)
     });
     let is_case_sensitive = per_shard.iter().any(|p| p.1);
@@ -226,10 +263,10 @@ pub(super) fn search_shards_parts(
             .iter()
             .map(|res| res.result.entry.path.clone())
             .collect();
-        let mut candidates: Vec<_> = run_parallel_map(&active_shards, |shard| {
+        let mut candidates: Vec<_> = run_parallel_map(active_shards, |shard| {
             execute_fuzzy_jump_on_shard(
                 shard.index,
-                &plan,
+                plan,
                 remaining,
                 Some((shard, shards)),
                 &seen,

@@ -6,14 +6,16 @@ extension KeyboardShortcuts {
 		typealias NSViewType = RecorderCocoa
 
 		let name: Name
+		let allowsDoubleTapModifier: Bool
 		let onChange: ((_ shortcut: Shortcut?) -> Void)?
 
 		func makeNSView(context: Context) -> NSViewType {
-			.init(for: name, onChange: onChange)
+			.init(for: name, allowsDoubleTapModifier: allowsDoubleTapModifier, onChange: onChange)
 		}
 
 		func updateNSView(_ nsView: NSViewType, context: Context) {
 			nsView.shortcutName = name
+			nsView.allowsDoubleTapModifier = allowsDoubleTapModifier
 		}
 	}
 
@@ -43,17 +45,20 @@ extension KeyboardShortcuts {
 	*/
 	public struct Recorder<Label: View>: View { // swiftlint:disable:this type_name
 		private let name: Name
+		private let allowsDoubleTapModifier: Bool
 		private let onChange: ((Shortcut?) -> Void)?
 		private let hasLabel: Bool
 		private let label: Label
 
 		init(
 			for name: Name,
+			allowsDoubleTapModifier: Bool = false,
 			onChange: ((Shortcut?) -> Void)? = nil,
 			hasLabel: Bool,
 			@ViewBuilder label: () -> Label
 		) {
 			self.name = name
+			self.allowsDoubleTapModifier = allowsDoubleTapModifier
 			self.onChange = onChange
 			self.hasLabel = hasLabel
 			self.label = label()
@@ -65,6 +70,7 @@ extension KeyboardShortcuts {
 					LabeledContent {
 						_Recorder(
 							name: name,
+							allowsDoubleTapModifier: allowsDoubleTapModifier,
 							onChange: onChange
 						)
 					} label: {
@@ -73,6 +79,7 @@ extension KeyboardShortcuts {
 				} else {
 					_Recorder(
 						name: name,
+						allowsDoubleTapModifier: allowsDoubleTapModifier,
 						onChange: onChange
 					)
 						.formLabel {
@@ -82,6 +89,7 @@ extension KeyboardShortcuts {
 			} else {
 				_Recorder(
 					name: name,
+					allowsDoubleTapModifier: allowsDoubleTapModifier,
 					onChange: onChange
 				)
 			}
@@ -96,10 +104,12 @@ extension KeyboardShortcuts.Recorder<EmptyView> {
 	*/
 	public init(
 		for name: KeyboardShortcuts.Name,
+		allowsDoubleTapModifier: Bool = false,
 		onChange: ((KeyboardShortcuts.Shortcut?) -> Void)? = nil
 	) {
 		self.init(
 			for: name,
+			allowsDoubleTapModifier: allowsDoubleTapModifier,
 			onChange: onChange,
 			hasLabel: false
 		) {}
@@ -115,10 +125,12 @@ extension KeyboardShortcuts.Recorder<Text> {
 	public init(
 		_ title: LocalizedStringKey,
 		name: KeyboardShortcuts.Name,
+		allowsDoubleTapModifier: Bool = false,
 		onChange: ((KeyboardShortcuts.Shortcut?) -> Void)? = nil
 	) {
 		self.init(
 			for: name,
+			allowsDoubleTapModifier: allowsDoubleTapModifier,
 			onChange: onChange,
 			hasLabel: true
 		) {
@@ -137,10 +149,12 @@ extension KeyboardShortcuts.Recorder<Text> {
 	public init(
 		_ title: String,
 		name: KeyboardShortcuts.Name,
+		allowsDoubleTapModifier: Bool = false,
 		onChange: ((KeyboardShortcuts.Shortcut?) -> Void)? = nil
 	) {
 		self.init(
 			for: name,
+			allowsDoubleTapModifier: allowsDoubleTapModifier,
 			onChange: onChange,
 			hasLabel: true
 		) {
@@ -157,11 +171,13 @@ extension KeyboardShortcuts.Recorder {
 	*/
 	public init(
 		for name: KeyboardShortcuts.Name,
+		allowsDoubleTapModifier: Bool = false,
 		onChange: ((KeyboardShortcuts.Shortcut?) -> Void)? = nil,
 		@ViewBuilder label: () -> Label
 	) {
 		self.init(
 			for: name,
+			allowsDoubleTapModifier: allowsDoubleTapModifier,
 			onChange: onChange,
 			hasLabel: true,
 			label: label

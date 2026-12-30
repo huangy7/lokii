@@ -78,7 +78,7 @@ final class VolumeReconnectTests: XCTestCase {
         let descriptor = OfflineVolumeDescriptor(
             displayName: "SynologyNAS",
             configuredPath: "/Volumes/SynologyNAS",
-            kind: "network",
+            kind: .network,
             mountUrl: "smb://bob@nas.local/Share"
         )
 
@@ -133,7 +133,7 @@ final class VolumeReconnectTests: XCTestCase {
         let descriptor = OfflineVolumeDescriptor(
             displayName: "SynologyNAS",
             configuredPath: "/Volumes/SynologyNAS",
-            kind: "network",
+            kind: .network,
             mountUrl: "smb://bob@nas.local/Share"
         )
 
@@ -164,7 +164,7 @@ final class VolumeReconnectTests: XCTestCase {
         let descriptor = OfflineVolumeDescriptor(
             displayName: "OfficeNAS",
             configuredPath: "/Volumes/OfficeNAS",
-            kind: "network",
+            kind: .network,
             mountUrl: "smb://nas.local/Office"
         )
 
@@ -251,7 +251,7 @@ final class VolumeReconnectTests: XCTestCase {
         let localDesc = OfflineVolumeDescriptor(
             displayName: "BackupHDD",
             configuredPath: "/Volumes/BackupHDD",
-            kind: "local_external",
+            kind: .localExternal,
             mountUrl: nil
         )
         XCTAssertEqual(
@@ -261,7 +261,7 @@ final class VolumeReconnectTests: XCTestCase {
         let missingUrlDesc = OfflineVolumeDescriptor(
             displayName: "OldNAS",
             configuredPath: "/Volumes/OldNAS",
-            kind: "network",
+            kind: .network,
             mountUrl: nil
         )
         XCTAssertEqual(
@@ -362,7 +362,7 @@ final class VolumeReconnectTests: XCTestCase {
             configuredPath: "/Volumes/SynologyNAS",
             activePath: nil,
             displayName: "SynologyNAS",
-            kind: "network",
+            kind: .network,
             isIndexed: true,
             isSavedIndexed: true,
             isMounted: false,
@@ -401,7 +401,7 @@ final class VolumeReconnectTests: XCTestCase {
             configuredPath: "/Volumes/LokiiMockSSD",
             activePath: nil,
             displayName: "LokiiMockSSD",
-            kind: "local_external",
+            kind: .localExternal,
             isIndexed: true,
             isSavedIndexed: true,
             isMounted: false,
@@ -434,7 +434,7 @@ final class VolumeReconnectTests: XCTestCase {
         let descriptor = OfflineVolumeDescriptor(
             displayName: "SynologyNAS",
             configuredPath: "/Volumes/SynologyNAS",
-            kind: "network",
+            kind: .network,
             mountUrl: "smb://bob@nas.local/Share"
         )
         let expectedId = "/volumes/synologynas"
@@ -515,7 +515,7 @@ final class VolumeReconnectTests: XCTestCase {
             configuredPath: "/Volumes/SynologyNAS",
             activePath: nil,
             displayName: "SynologyNAS",
-            kind: "network",
+            kind: .network,
             isIndexed: true,
             isSavedIndexed: true,
             isMounted: false,

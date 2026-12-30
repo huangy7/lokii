@@ -16,8 +16,9 @@ pub use disjunction::{
     DisjunctionQuery, OrClause,
 };
 pub use filter::{
-    is_dotfile_query, parse_query_filter, parse_query_structured, CompiledRecordFilter, FileType,
-    ModifiedFilter, ParsedQuery, QueryFilter, QueryToken, SizeFilter,
+    is_audio_extension_lower, is_dotfile_query, is_video_extension_lower, parse_query_filter,
+    parse_query_structured, CompiledRecordFilter, ConcreteFileCategory, FileType, ModifiedFilter,
+    ParsedQuery, QueryFilter, QueryToken, SizeFilter,
 };
 pub use regex_sugar::{is_regex_metachar, parse_regex_sugar, RegexSugar};
 pub use substring::search_disjunction;
@@ -52,6 +53,7 @@ pub use enumerate::{
     StreamBatch, StreamSummary, CLI_MAX_PAGE_LIMIT, DEFAULT_STREAM_MAX_RESULTS, STREAM_BATCH_SIZE,
 };
 pub use multi::{dispatch_multi, dispatch_multi_with_sort, search_shards};
+pub(crate) use multi::search_shards_with_plan;
 pub use plan::{detect_mode, extract_content_terms_for_smart_case, has_effective_uppercase, preview_query_flags, resolve_case_sensitive, AdvancedSearchResult, CaseSensitivity, MultiSearchResult, QueryPreview, SearchMode, SearchShard, SearchSort};
 pub(crate) use plan::{
     cmp_advanced_by_sort, cmp_multi_by_sort,

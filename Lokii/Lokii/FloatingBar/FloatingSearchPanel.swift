@@ -12,7 +12,8 @@ protocol FloatingSearchPreviewPanelHandling: AnyObject {
 final class FloatingSearchPanel: NSPanel {
     var onEscape: (() -> Void)?
     var onCommandShiftM: (() -> Void)?
-    var onOptionF: (() -> Void)?
+    var onSearchShortcut: ((SearchShortcutAction) -> Void)?
+    var searchShortcutStore: SearchShortcutStore = .shared
     var onCommandF: (() -> Void)?
     var onCommandReturn: (() -> Void)?
     var onCommandShiftC: (() -> Void)?
@@ -50,7 +51,12 @@ final class FloatingSearchPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if SearchInputShortcuts.interceptFilterToggleKeyDown(event, in: self, onOptionF: onOptionF) {
+        if SearchInputShortcuts.interceptSearchShortcutKeyDown(
+            event,
+            in: self,
+            store: searchShortcutStore,
+            onAction: onSearchShortcut
+        ) {
             return
         }
         super.sendEvent(event)
@@ -64,8 +70,12 @@ final class FloatingSearchPanel: NSPanel {
             onCommandShiftM?()
             return true
         }
-        if SearchInputShortcuts.matchesOptionLetter(event, letter: "f", keyCode: 3) {
-            onOptionF?()
+        if SearchInputShortcuts.interceptSearchShortcutKeyDown(
+            event,
+            in: self,
+            store: searchShortcutStore,
+            onAction: onSearchShortcut
+        ) {
             return true
         }
         if flags == .command && key == "f" {

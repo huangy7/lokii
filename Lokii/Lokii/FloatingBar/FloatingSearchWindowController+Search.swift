@@ -69,9 +69,9 @@ extension FloatingSearchWindowController {
         performSearch(query: query, debounce: true)
     }
 
-    func performSearch(query: String, debounce: Bool = false) {
+    func performSearch(query: String, debounce: Bool = false, debounceInterval: TimeInterval? = nil) {
         needsSearchRefreshOnShow = false
-        session.run(session.request(for: query), debounce: debounce) { [weak self] response in
+        session.run(session.request(for: query), debounce: debounce, debounceInterval: debounceInterval) { [weak self] response in
             guard let self else { return }
             let preferredSelectionPath = self.session.consumePendingSelectionPath()
             self.results = response.results
@@ -450,8 +450,7 @@ extension FloatingSearchWindowController {
     }
 
     func toggleQuickLook() {
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
+        if QuickLookOwnership.dismissIfOwned(byWindow: window, controller: self) {
             return
         }
         guard let item = currentSelectedResult else { return }
@@ -506,11 +505,13 @@ extension FloatingSearchWindowController {
     }
 
     func handleEscape() {
+        if searchInput.closeSyntaxCompletionIfShown() {
+            return
+        }
         if searchInput.closeRecentSearchDropdownIfShown() {
             return
         }
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
+        if QuickLookOwnership.dismissIfOwned(byWindow: window, controller: self) {
             return
         }
         if searchInput.closeFilterPresentationIfShown() {

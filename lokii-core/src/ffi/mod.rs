@@ -536,55 +536,6 @@ impl LokiiCore {
         }
     }
 
-    /// Search across primary and mounted volume shards (including offline caches by default).
-    pub fn search(
-        &self,
-        query: String,
-        mode: FfiSearchMode,
-        case_sensitivity: FfiCaseSensitivity,
-    ) -> FfiSearchResponse {
-        self.search_with_options(query, mode, case_sensitivity, true)
-    }
-
-    /// Search across primary and mounted volume shards with explicit control over offline caches.
-    pub fn search_with_options(
-        &self,
-        query: String,
-        mode: FfiSearchMode,
-        case_sensitivity: FfiCaseSensitivity,
-        include_offline: bool,
-    ) -> FfiSearchResponse {
-        self.search_with_sort(
-            query,
-            mode,
-            case_sensitivity,
-            include_offline,
-            FfiSearchSort::Relevance,
-        )
-    }
-
-    /// Search across primary and mounted volume shards with explicit offline cache control and server-side Top-K sort.
-    pub fn search_with_sort(
-        &self,
-        query: String,
-        mode: FfiSearchMode,
-        case_sensitivity: FfiCaseSensitivity,
-        include_offline: bool,
-        sort: FfiSearchSort,
-    ) -> FfiSearchResponse {
-        self.search_with_request(FfiSearchRequest {
-            query,
-            mode,
-            case_sensitivity,
-            include_offline,
-            sort,
-            match_path: false,
-            location: FfiSearchLocation::All,
-            scope_dir: None,
-            limit_override: None,
-        })
-    }
-
     /// Search across primary and mounted volume shards using a structured request
     /// (supports full-path matching, shard routing, directory scope, and pagination override).
     pub fn search_with_request(&self, request: FfiSearchRequest) -> FfiSearchResponse {
@@ -890,4 +841,54 @@ fn notify_index_config_changed(
 ) {
     mark_and_wake_watcher(watcher);
     volumes.on_config_updated(new_config);
+}
+
+#[cfg(test)]
+impl LokiiCore {
+    /// 供 Rust 测试保留的简写入口，已从 UniFFI 导出面移除（Swift 统一走 `search_with_request`）。
+    pub fn search(
+        &self,
+        query: String,
+        mode: FfiSearchMode,
+        case_sensitivity: FfiCaseSensitivity,
+    ) -> FfiSearchResponse {
+        self.search_with_options(query, mode, case_sensitivity, true)
+    }
+
+    pub fn search_with_options(
+        &self,
+        query: String,
+        mode: FfiSearchMode,
+        case_sensitivity: FfiCaseSensitivity,
+        include_offline: bool,
+    ) -> FfiSearchResponse {
+        self.search_with_sort(
+            query,
+            mode,
+            case_sensitivity,
+            include_offline,
+            FfiSearchSort::Relevance,
+        )
+    }
+
+    pub fn search_with_sort(
+        &self,
+        query: String,
+        mode: FfiSearchMode,
+        case_sensitivity: FfiCaseSensitivity,
+        include_offline: bool,
+        sort: FfiSearchSort,
+    ) -> FfiSearchResponse {
+        self.search_with_request(FfiSearchRequest {
+            query,
+            mode,
+            case_sensitivity,
+            include_offline,
+            sort,
+            match_path: false,
+            location: FfiSearchLocation::All,
+            scope_dir: None,
+            limit_override: None,
+        })
+    }
 }

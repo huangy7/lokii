@@ -56,6 +56,7 @@ final class SearchInputTests: XCTestCase {
         var recentSearchDropdownHorizontalInset: CGFloat = 0
 
         var changedQueries: [(query: String, wasEmpty: Bool, isNowEmpty: Bool, hasInlineScope: Bool)] = []
+        var changedExecutions: [SearchInputQueryExecution] = []
         var committedQueries: [(query: String, source: SearchInputCommitSource)] = []
         var modeChangedQueries: [String] = []
         var returnSubmissions: [Bool] = []
@@ -71,9 +72,11 @@ final class SearchInputTests: XCTestCase {
             didChangeQuery query: String,
             snapshot: QueryAnalysisSnapshot,
             wasEmpty: Bool,
-            isNowEmpty: Bool
+            isNowEmpty: Bool,
+            execution: SearchInputQueryExecution
         ) {
             changedQueries.append((query, wasEmpty, isNowEmpty, snapshot.hasInlineScope))
+            changedExecutions.append(execution)
         }
 
         func searchInput(
@@ -452,8 +455,12 @@ final class SearchInputTests: XCTestCase {
             isARepeat: true,
             keyCode: 3
         ))
-        XCTAssertTrue(SearchInputShortcuts.interceptFilterToggleKeyDown(firstOptF, in: window) { optionFCount += 1 })
-        XCTAssertTrue(SearchInputShortcuts.interceptFilterToggleKeyDown(repeatOptF, in: window) { optionFCount += 1 })
+        XCTAssertTrue(SearchInputShortcuts.interceptSearchShortcutKeyDown(firstOptF, in: window, store: SearchShortcutStore(defaults: defaults, notificationCenter: NotificationCenter())) { action in
+            if action == .toggleFilterPanel { optionFCount += 1 }
+        })
+        XCTAssertTrue(SearchInputShortcuts.interceptSearchShortcutKeyDown(repeatOptF, in: window, store: SearchShortcutStore(defaults: defaults, notificationCenter: NotificationCenter())) { action in
+            if action == .toggleFilterPanel { optionFCount += 1 }
+        })
         XCTAssertEqual(optionFCount, 1)
     }
 

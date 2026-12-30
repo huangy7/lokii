@@ -38,17 +38,22 @@ final class FloatingSearchWindowController: NSWindowController {
     var indexStatusCancellable: AnyCancellable?
     var expansionState: FloatingSearchBarLayout.ExpansionState = .collapsed
 
+    let visibilityController = SurfaceVisibilityController {
+        FloatingSearchWindowController.idleBufferTrimDelay
+    }
     var shouldRememberWindowPosition = false
-    var isApplyingProgrammaticFrame = false
+    var isApplyingProgrammaticFrame: Bool {
+        visibilityController.isApplyingProgrammaticFrame
+    }
 
-    var hideAnimationToken: UInt64 = 0
+    var hideAnimationToken: UInt64 { visibilityController.hideAnimationToken }
     /// 读取系统「减弱动态效果」无障碍设置；默认查询 NSWorkspace，单测可覆写以稳定覆盖动画与零动画路径。
-    var shouldReduceMotion: () -> Bool = {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    var shouldReduceMotion: () -> Bool {
+        get { visibilityController.shouldReduceMotion }
+        set { visibilityController.shouldReduceMotion = newValue }
     }
     /// 悬浮条隐藏空闲超过阈值后清空结果缓冲，重新唤起时按需补搜。
     static var idleBufferTrimDelay: TimeInterval = 300
-    private var idleTrimWorkItem: DispatchWorkItem?
     var temporaryStatusWorkItem: DispatchWorkItem?
     var isLiveScrolling = false
     var isSnappingScroll = false
@@ -119,6 +124,13 @@ final class FloatingSearchWindowController: NSWindowController {
         let panel = FloatingSearchPanel(contentRect: initialRect)
         super.init(window: panel)
 
+        visibilityController.onReleaseIdleBuffers = { [weak self] in
+            guard let self, !self.results.isEmpty else { return false }
+            self.results = []
+            self.tableView.reloadData()
+            self.needsSearchRefreshOnShow = !self.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return true
+        }
         inlineFilterBarAdapter.owner = self
         searchInput.host = self
 
@@ -126,8 +138,8 @@ final class FloatingSearchWindowController: NSWindowController {
         panel.previewPanelHandler = self
         panel.onEscape = { [weak self] in self?.handleEscape() }
         panel.onCommandShiftM = { [weak self] in self?.switchToStandardWindow() }
-        panel.onOptionF = { [weak self] in
-            self?.searchInput.toggleFilterPresentation()
+        panel.onSearchShortcut = { [weak self] action in
+            self?.searchInput.handleSearchShortcut(action)
         }
         panel.onCommandF = { [weak self] in self?.focusSearchField() }
         panel.onCommandReturn = { [weak self] in self?.revealSelectedAndDismiss() }
@@ -158,7 +170,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     deinit {
         session.invalidate()
-        idleTrimWorkItem?.cancel()
+        visibilityController.cancelIdleTrim()
         temporaryStatusWorkItem?.cancel()
         scrollSnapWorkItem?.cancel()
         volumeStatusCancellable?.cancel()
@@ -174,8 +186,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     func showWindow(anchorRect: NSRect?, focusBehavior: SearchFieldFocusBehavior = .selectAll) {
         guard let panel = window as? FloatingSearchPanel else { return }
-        hideAnimationToken &+= 1
-        let showToken = hideAnimationToken
+        let showToken = visibilityController.beginShowToken()
         let droppedToAccessory = onWillShow?(panel) ?? false
         let isFirstAppear = !panel.isVisible
         let reduceMotion = shouldReduceMotion()
@@ -206,8 +217,6 @@ final class FloatingSearchWindowController: NSWindowController {
         }
 
         super.showWindow(nil)
-        idleTrimWorkItem?.cancel()
-        idleTrimWorkItem = nil
         if searchInput.syncMatchPathFromStoreIfNeeded() {
             needsSearchRefreshOnShow = true
         }
@@ -228,7 +237,7 @@ final class FloatingSearchWindowController: NSWindowController {
             // 从 `.regular` 回落至 `.accessory` 时系统可能异步短暂失活当前应用；
             // 补做两次轻量前推以确保悬浮搜索条稳固保持聚焦与可输入态。
             let restoreFocusIfNeeded: () -> Void = { [weak self] in
-                guard let self, self.hideAnimationToken == showToken,
+                guard let self, self.visibilityController.isCurrentToken(showToken),
                       let panel = self.window, panel.isVisible,
                       (!NSApp.isActive || !panel.isKeyWindow) else { return }
                 NSApp.activate(ignoringOtherApps: true)
@@ -239,80 +248,30 @@ final class FloatingSearchWindowController: NSWindowController {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: restoreFocusIfNeeded)
         }
 
-        if isFirstAppear && !reduceMotion {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.12
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1.0
-            }, completionHandler: { [weak self] in
+        visibilityController.finishShowAnimation(
+            window: panel,
+            isFirstAppear: isFirstAppear,
+            onComplete: { [weak self] in
                 self?.window?.invalidateShadow()
-            })
-        } else {
-            // 窗口可能正处于淡出收起动画中途（isVisible 仍为 true）；用零时长动画覆盖在途的透明度衰减，
-            // 防止旧淡出回调被令牌取消后悬浮条停留在透明态。
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0
-                panel.animator().alphaValue = 1.0
             }
-            panel.alphaValue = 1.0
-        }
+        )
     }
 
     func hideWindow(animated: Bool = false, endReason: SearchSession.ViewingEndReason = .dismissed) {
         searchInput.closeTransientPopovers()
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
-        }
+        QuickLookOwnership.dismissIfOwned(byWindow: window, controller: self)
         guard let panel = window, panel.isVisible else { return }
         session.endViewing(reason: endReason)
         onWillHide?()
-        if let sheet = panel.attachedSheet {
-            panel.endSheet(sheet, returnCode: .cancel)
-        }
-
-        hideAnimationToken &+= 1
-        let token = hideAnimationToken
-
-        guard animated && !shouldReduceMotion() else {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0
-                panel.animator().alphaValue = 1.0
-            }
-            panel.orderOut(nil)
-            panel.alphaValue = 1.0
-            scheduleIdleBufferTrim()
-            return
-        }
-
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.10
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 0.0
-        }, completionHandler: { [weak self] in
-            guard let self, self.hideAnimationToken == token else { return }
-            self.window?.orderOut(nil)
-            self.window?.alphaValue = 1.0
-            self.scheduleIdleBufferTrim()
-        })
-    }
-
-    private func scheduleIdleBufferTrim() {
-        idleTrimWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.releaseIdleBuffers()
-        }
-        idleTrimWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleBufferTrimDelay, execute: work)
+        visibilityController.hide(
+            window: panel,
+            animated: animated,
+            fadeOutDuration: 0.10
+        )
     }
 
     func releaseIdleBuffers() {
-        idleTrimWorkItem?.cancel()
-        idleTrimWorkItem = nil
-        guard window?.isVisible != true, !results.isEmpty else { return }
-        results = []
-        tableView.reloadData()
-        needsSearchRefreshOnShow = !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        MemoryReclaimer.reclaimProcessMemory()
+        visibilityController.releaseIdleBuffersNow(isWindowVisible: window?.isVisible == true)
     }
 
     /// 清除已记忆的悬浮搜索条坐标，若当前可见则平滑复位至屏幕中上位置
@@ -332,10 +291,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     func applyProgrammaticFrame(_ frame: NSRect, display: Bool, animate: Bool) {
         guard let panel = window else { return }
-        isApplyingProgrammaticFrame = true
-        defer { isApplyingProgrammaticFrame = false }
-        let shouldAnimate = animate && !shouldReduceMotion()
-        panel.setFrame(frame, display: display, animate: shouldAnimate)
+        visibilityController.applyProgrammaticFrame(frame, to: panel, display: display, animate: animate)
     }
 
     func reloadWindowBehavior() {
@@ -345,10 +301,8 @@ final class FloatingSearchWindowController: NSWindowController {
     /// 用完即走收起：归档有效历史检索词，清空输入框与结果并重置回 58pt 单行收折态
     func dismissAfterAction() {
         recordCurrentSearchQueryIfNeeded()
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
-        }
-        hideAnimationToken &+= 1
+        QuickLookOwnership.dismissIfOwned(byWindow: window, controller: self)
+        visibilityController.invalidateAnimationsAndCancelIdleTrim()
         if window?.isVisible == true {
             onWillHide?()
         }
@@ -421,9 +375,7 @@ final class FloatingSearchWindowController: NSWindowController {
 
     @objc func switchToStandardWindow() {
         let state = currentHandoffState()
-        if QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible {
-            QLPreviewPanel.shared().orderOut(nil)
-        }
+        QuickLookOwnership.dismissIfOwned(byWindow: window, controller: self)
         onRequestSwitchToStandardWindow?(state)
     }
 

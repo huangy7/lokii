@@ -178,6 +178,44 @@ fn query_filters_by_category_preserves_byte_breakdown_and_rejects_folder() {
 }
 
 #[test]
+fn ts_extension_is_classified_as_code_and_item_category_matches_stats() {
+    let primary = IndexStore::new();
+    primary.replace(vec![
+        make_entry("index.ts", "/tmp/src", "ts", false, 4096),
+        make_entry("clip.m4v", "/tmp/vid", "m4v", false, 8192),
+        make_entry("song.wma", "/tmp/aud", "wma", false, 2048),
+    ]);
+    let report = query_large_files_with_inputs(
+        &primary,
+        &[],
+        &LargeFilesRequest {
+            include_primary: true,
+            volume_ids: vec![],
+            scope_path: None,
+            min_size_bytes: 1024,
+            category: None,
+            max_results: 10,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.stats.categories.code, LargeFilesCategoryStat { count: 1, bytes: 4096 });
+    assert_eq!(report.stats.categories.video, LargeFilesCategoryStat { count: 1, bytes: 8192 });
+    assert_eq!(report.stats.categories.audio, LargeFilesCategoryStat { count: 1, bytes: 2048 });
+    assert_eq!(
+        report.items.iter().find(|i| i.name == "index.ts").unwrap().category,
+        ConcreteFileCategory::Code
+    );
+    assert_eq!(
+        report.items.iter().find(|i| i.name == "clip.m4v").unwrap().category,
+        ConcreteFileCategory::Video
+    );
+    assert_eq!(
+        report.items.iter().find(|i| i.name == "song.wma").unwrap().category,
+        ConcreteFileCategory::Audio
+    );
+}
+
+#[test]
 fn query_rejects_offline_scope_and_guards_sibling_path_boundary() {
     let primary = IndexStore::new();
     primary.replace(vec![
