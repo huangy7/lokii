@@ -29,6 +29,38 @@ final class FloatingBarReduceTransparencyBackingView: NSView {
     }
 }
 
+/// 悬浮条 1px 语义发丝内描边：贴着连续圆角绘制，只描一圈，不参与命中测试。
+final class FloatingBarHairlineBorderView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func updateLayer() {
+        super.updateLayer()
+        guard let layer else { return }
+        let scale = max(1, window?.backingScaleFactor ?? 2)
+        layer.cornerCurve = .continuous
+        layer.cornerRadius = SonomaStyle.Radius.panel
+        layer.borderWidth = 1 / scale
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
+}
+
 /// 悬浮搜索条专属列表视图：支持无遮挡空格快速查看、首次点击即选中与无直角框右键菜单弹出
 final class FloatingResultsTableView: NSTableView {
     var onQuickLookSpace: (() -> Void)?

@@ -68,7 +68,7 @@ extension SearchWindow: NSToolbarDelegate {
 
         case .resetWindowSize:
             let button = NSButton()
-            button.image = NSImage(systemSymbolName: "textformat.size", accessibilityDescription: L("window.viewOptions"))
+            button.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: L("window.viewOptions"))
             button.bezelStyle = .toolbar
             button.isBordered = true
             button.toolTip = L("window.viewOptions")
@@ -289,7 +289,7 @@ final class FilterTriggerButton: NSButton {
     private var trackingAreaRef: NSTrackingArea?
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: 32, height: 22)
+        NSSize(width: 32, height: 24)
     }
 
     override init(frame frameRect: NSRect) {
@@ -310,7 +310,7 @@ final class FilterTriggerButton: NSButton {
         contentStack.spacing = 3
 
         iconView.imageScaling = .scaleNone
-        countLabel.font = SonomaStyle.monospacedDigit(11, weight: .medium)
+        countLabel.font = SonomaStyle.monospacedDigit(12, weight: .medium)
         countLabel.isEditable = false
         countLabel.isSelectable = false
         countLabel.isBezeled = false
@@ -361,7 +361,7 @@ final class FilterTriggerButton: NSButton {
     private func updateContentAppearance() {
         let isActive = activeCount > 0
         let fgColor: NSColor = isActive ? .controlAccentColor : (isHovered ? .labelColor : .secondaryLabelColor)
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         iconView.image = NSImage(systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: nil)?
             .withSymbolConfiguration(symbolConfig)
         iconView.contentTintColor = fgColor
@@ -377,7 +377,7 @@ final class FilterTriggerButton: NSButton {
 
         // 仅自绘轻量级悬停或激活态圆角微胶囊底衬，图标与计数由原生子视图渲染
         let pillRect = bounds.insetBy(dx: 1, dy: 1)
-        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: SonomaStyle.Radius.control, yRadius: SonomaStyle.Radius.control)
+        let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: SonomaStyle.Radius.button, yRadius: SonomaStyle.Radius.button)
 
         if isActive {
             SonomaStyle.accentSoftFill.setFill()

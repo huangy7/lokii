@@ -48,11 +48,11 @@ final class SonomaConvergenceTests: XCTestCase {
 
     func testInlinePillAndFilterTriggerUseSonomaPaletteWithoutPulse() throws {
         let pill = InlinePillButton()
-        XCTAssertEqual(pill.intrinsicContentSize, NSSize(width: 26, height: 20))
+        XCTAssertEqual(pill.intrinsicContentSize, NSSize(width: 28, height: 22))
         XCTAssertFalse(pill.acceptsFirstResponder)
 
         let trigger = FilterTriggerButton()
-        XCTAssertEqual(trigger.intrinsicContentSize, NSSize(width: 32, height: 22))
+        XCTAssertEqual(trigger.intrinsicContentSize, NSSize(width: 32, height: 24))
         XCTAssertFalse(trigger.acceptsFirstResponder)
         XCTAssertFalse(trigger.canBecomeKeyView)
 
@@ -60,11 +60,11 @@ final class SonomaConvergenceTests: XCTestCase {
         XCTAssertFalse(src.contains("func pulse()"))
         XCTAssertFalse(src.contains("NSColor.white"))
         XCTAssertTrue(src.contains("alternateSelectedControlTextColor"))
-        XCTAssertTrue(src.contains("SonomaStyle.Radius.control"))
+        XCTAssertTrue(src.contains("SonomaStyle.Radius.button"))
 
         let toolbarSrc = try TestFixture.readRepoFile("Lokii/Lokii/SearchWindow/SearchWindowToolbar.swift")
         XCTAssertFalse(toolbarSrc.contains("xRadius: 6"))
-        XCTAssertTrue(toolbarSrc.contains("SonomaStyle.Radius.control"))
+        XCTAssertTrue(toolbarSrc.contains("SonomaStyle.Radius.button"))
     }
 
     func testFloatingFilterPillsUseSonomaControlGeometry() throws {
@@ -85,7 +85,7 @@ final class SonomaConvergenceTests: XCTestCase {
 
         let scopeSrc = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingScopePillView.swift")
         XCTAssertFalse(scopeSrc.contains("withAlphaComponent(0.20)"))
-        XCTAssertTrue(scopeSrc.contains("SonomaStyle.Radius.control"))
+        XCTAssertTrue(scopeSrc.contains("SonomaStyle.Radius.button"))
     }
 
     func testFloatingResultCellUsesSonomaTypographyAndSelection() throws {

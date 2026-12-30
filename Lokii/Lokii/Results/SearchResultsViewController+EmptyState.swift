@@ -457,7 +457,7 @@ extension SearchResultsViewController {
         emptyStateContainer.translatesAutoresizingMaskIntoConstraints = false
         emptyStateContainer.orientation = .vertical
         emptyStateContainer.alignment = .centerX
-        emptyStateContainer.spacing = 8
+        emptyStateContainer.spacing = 10
         emptyStateScrollView.documentContainer.addSubview(emptyStateContainer)
 
         emptyTitleLabel.font = .systemFont(ofSize: SonomaStyle.FontSize.emptyTitle, weight: .semibold)
@@ -532,7 +532,7 @@ extension SearchResultsViewController {
         emptySyntaxSection.spacing = 8
 
         emptySyntaxSectionTitle.translatesAutoresizingMaskIntoConstraints = false
-        emptySyntaxSectionTitle.font = SonomaStyle.small(.medium)
+        emptySyntaxSectionTitle.font = SonomaStyle.small(.semibold)
         emptySyntaxSectionTitle.textColor = .secondaryLabelColor
 
         emptySyntaxGrid.translatesAutoresizingMaskIntoConstraints = false
@@ -576,7 +576,7 @@ extension SearchResultsViewController {
         emptyRecentHeaderRow.spacing = 8
 
         emptyRecentTitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyRecentTitleLabel.font = SonomaStyle.small(.medium)
+        emptyRecentTitleLabel.font = SonomaStyle.small(.semibold)
         emptyRecentTitleLabel.textColor = .secondaryLabelColor
 
         let spacer = NSView()
@@ -616,7 +616,7 @@ extension SearchResultsViewController {
         emptyVolumesHeaderRow.spacing = 8
 
         emptyVolumesTitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyVolumesTitleLabel.font = SonomaStyle.small(.medium)
+        emptyVolumesTitleLabel.font = SonomaStyle.small(.semibold)
         emptyVolumesTitleLabel.textColor = .secondaryLabelColor
 
         let volumesSpacer = NSView()
@@ -723,13 +723,13 @@ extension SearchResultsViewController {
             element.translatesAutoresizingMaskIntoConstraints = false
             emptyStateContainer.addArrangedSubview(element)
         }
-        emptyStateContainer.setCustomSpacing(8, after: emptyIconBadge)
+        emptyStateContainer.setCustomSpacing(10, after: emptyIconBadge)
         emptyStateContainer.setCustomSpacing(4, after: emptyTitleLabel)
-        emptyStateContainer.setCustomSpacing(14, after: emptySubtitleLabel)
+        emptyStateContainer.setCustomSpacing(16, after: emptySubtitleLabel)
         emptyStateContainer.setCustomSpacing(14, after: emptyScopedButtonsRow)
         emptyStateContainer.setCustomSpacing(14, after: emptyRuleRow)
-        emptyStateContainer.setCustomSpacing(12, after: emptySyntaxSection)
-        emptyStateContainer.setCustomSpacing(12, after: emptyRecentSection)
+        emptyStateContainer.setCustomSpacing(16, after: emptySyntaxSection)
+        emptyStateContainer.setCustomSpacing(16, after: emptyRecentSection)
         emptyStateContainer.setCustomSpacing(12, after: emptyNoMatchScopeRow)
 
         let preferredWidth = emptyStateContainer.widthAnchor.constraint(equalToConstant: 560)

@@ -741,7 +741,7 @@ final class SearchWindow: NSWindowController {
         filterButton.isBordered = false
         filterButton.focusRingType = .none
         filterButton.imagePosition = .imageLeading
-        filterButton.font = .systemFont(ofSize: 11, weight: .semibold)
+        filterButton.font = SonomaStyle.callout(.medium)
         filterButton.target = self
         filterButton.action = #selector(filterButtonClicked(_:))
         filterButton.setContentHuggingPriority(.required, for: .horizontal)
@@ -767,27 +767,27 @@ final class SearchWindow: NSWindowController {
             caseSensitivityButton.trailingAnchor.constraint(equalTo: fuzzyModeButton.leadingAnchor, constant: -4),
             caseSensitivityButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             caseSensitivityButton.widthAnchor.constraint(equalToConstant: 28),
-            caseSensitivityButton.heightAnchor.constraint(equalToConstant: 20),
+            caseSensitivityButton.heightAnchor.constraint(equalToConstant: 22),
 
             fuzzyModeButton.trailingAnchor.constraint(equalTo: regexModeButton.leadingAnchor, constant: -4),
             fuzzyModeButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             fuzzyModeButton.widthAnchor.constraint(equalToConstant: 28),
-            fuzzyModeButton.heightAnchor.constraint(equalToConstant: 20),
+            fuzzyModeButton.heightAnchor.constraint(equalToConstant: 22),
 
             regexModeButton.trailingAnchor.constraint(equalTo: matchPathButton.leadingAnchor, constant: -4),
             regexModeButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             regexModeButton.widthAnchor.constraint(equalToConstant: 28),
-            regexModeButton.heightAnchor.constraint(equalToConstant: 20),
+            regexModeButton.heightAnchor.constraint(equalToConstant: 22),
 
             matchPathButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -8),
             matchPathButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             matchPathButton.widthAnchor.constraint(equalToConstant: 28),
-            matchPathButton.heightAnchor.constraint(equalToConstant: 20),
+            matchPathButton.heightAnchor.constraint(equalToConstant: 22),
 
             filterButton.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor, constant: -4),
             filterButton.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
             filterButton.widthAnchor.constraint(equalToConstant: 32),
-            filterButton.heightAnchor.constraint(equalToConstant: 22),
+            filterButton.heightAnchor.constraint(equalToConstant: 24),
         ])
 
         filterPopoverController.configure(

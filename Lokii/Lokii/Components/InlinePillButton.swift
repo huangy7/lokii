@@ -60,7 +60,7 @@ class InlinePillButton: NSButton {
     var buttonText: String { "" }
 
     /// 胶囊内文本字型。
-    var labelFont: NSFont { SonomaStyle.small(.medium) }
+    var labelFont: NSFont { SonomaStyle.callout(.medium) }
 
     /// 禁用态斜杠是否反转方向（供 `/` 字形按钮绘制交叉 `\`）。
     var slashReversed: Bool { false }
@@ -70,7 +70,7 @@ class InlinePillButton: NSButton {
     override var needsPanelToBecomeKey: Bool { false }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: 26, height: 20)
+        NSSize(width: 28, height: 22)
     }
 
     override var isHighlighted: Bool {
@@ -221,7 +221,7 @@ class InlinePillButton: NSButton {
         let (bgColor, _) = resolvedColors()
         if bgColor != .clear {
             let pillRect = bounds.insetBy(dx: 1, dy: 1)
-            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: SonomaStyle.Radius.control, yRadius: SonomaStyle.Radius.control)
+            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: SonomaStyle.Radius.button, yRadius: SonomaStyle.Radius.button)
             bgColor.setFill()
             pillPath.fill()
         }

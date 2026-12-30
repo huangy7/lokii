@@ -146,14 +146,14 @@ final class SyntaxTipCardView: NSButton {
         translatesAutoresizingMaskIntoConstraints = false
         syntaxLabel.translatesAutoresizingMaskIntoConstraints = false
         syntaxLabel.stringValue = syntaxExample
-        syntaxLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        syntaxLabel.font = .monospacedSystemFont(ofSize: 12.5, weight: .medium)
         syntaxLabel.textColor = .labelColor
         syntaxLabel.lineBreakMode = .byTruncatingTail
         syntaxLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         syntaxLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         descriptionLabel.translatesAutoresizingMaskIntoConstraints = false
-        descriptionLabel.font = SonomaStyle.small()
+        descriptionLabel.font = SonomaStyle.callout()
         descriptionLabel.textColor = .secondaryLabelColor
         descriptionLabel.alignment = .right
         descriptionLabel.lineBreakMode = .byTruncatingTail
@@ -163,11 +163,11 @@ final class SyntaxTipCardView: NSButton {
         addSubview(descriptionLabel)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 38),
-            syntaxLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            heightAnchor.constraint(equalToConstant: 40),
+            syntaxLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             syntaxLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             descriptionLabel.leadingAnchor.constraint(greaterThanOrEqualTo: syntaxLabel.trailingAnchor, constant: 10),
-            descriptionLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            descriptionLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             descriptionLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -931,7 +931,7 @@ final class IdleVolumeChipView: NSButton {
         } else {
             statusWidth = 0
         }
-        return NSSize(width: 10 + indicatorWidth + 5 + 12 + 5 + nameWidth + statusWidth + 10, height: 26)
+        return NSSize(width: 10 + indicatorWidth + 5 + 12 + 5 + nameWidth + statusWidth + 10, height: 28)
     }
 }
 

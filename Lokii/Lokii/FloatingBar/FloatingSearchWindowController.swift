@@ -59,6 +59,7 @@ final class FloatingSearchWindowController: NSWindowController {
     let glassHostView = NSView()
     let contentContainer = NSView()
     let reduceTransparencyBackingView = FloatingBarReduceTransparencyBackingView()
+    let panelBorderView = FloatingBarHairlineBorderView()
     var fallbackEffectView: NSVisualEffectView?
 
     let inputBarContainer = NSView()
@@ -75,7 +76,6 @@ final class FloatingSearchWindowController: NSWindowController {
     let fuzzyModeButton = FuzzyModeButton()
     let regexModeButton = RegexModeButton()
     let matchPathButton = MatchPathButton()
-    let modeDivider = NSBox()
     let filterButton = FilterTriggerButton()
     let expandWindowButton = NSButton()
     let filterCoordinator = FilterQuerySyncCoordinator()
@@ -480,6 +480,10 @@ final class FloatingSearchWindowController: NSWindowController {
         glassHostView.addSubview(visualView)
         fallbackEffectView = visualView
 
+        panelBorderView.frame = glassHostView.bounds
+        panelBorderView.autoresizingMask = [.width, .height]
+        glassHostView.addSubview(panelBorderView)
+
         visualView.addSubview(contentContainer)
 
         NSLayoutConstraint.activate([
@@ -507,7 +511,7 @@ final class FloatingSearchWindowController: NSWindowController {
         inputBarContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(inputBarContainer)
 
-        let iconConfig = NSImage.SymbolConfiguration(pointSize: 19, weight: .regular)
+        let iconConfig = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
         searchIconButton.translatesAutoresizingMaskIntoConstraints = false
         searchIconButton.isBordered = false
         searchIconButton.focusRingType = .none
@@ -580,18 +584,13 @@ final class FloatingSearchWindowController: NSWindowController {
         matchPathButton.target = self
         matchPathButton.action = #selector(matchPathButtonClicked)
 
-        modeDivider.translatesAutoresizingMaskIntoConstraints = false
-        modeDivider.boxType = .custom
-        modeDivider.borderWidth = 0
-        modeDivider.fillColor = .separatorColor
-
         filterButton.translatesAutoresizingMaskIntoConstraints = false
         filterButton.isBordered = false
         filterButton.focusRingType = .none
         filterButton.target = self
         filterButton.action = #selector(filterButtonClicked)
 
-        let expandConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        let expandConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         expandWindowButton.translatesAutoresizingMaskIntoConstraints = false
         expandWindowButton.isBordered = false
         expandWindowButton.focusRingType = .none
@@ -607,7 +606,6 @@ final class FloatingSearchWindowController: NSWindowController {
             fuzzyModeButton,
             regexModeButton,
             matchPathButton,
-            modeDivider,
             filterButton,
             expandWindowButton,
             selectedPreviewIconButton,
@@ -615,7 +613,7 @@ final class FloatingSearchWindowController: NSWindowController {
         controlsStack.translatesAutoresizingMaskIntoConstraints = false
         controlsStack.orientation = .horizontal
         controlsStack.alignment = .centerY
-        controlsStack.spacing = 3
+        controlsStack.spacing = 4
         controlsStack.setHuggingPriority(.required, for: .horizontal)
 
         inputBarContainer.addSubview(searchIconButton)
@@ -671,12 +669,10 @@ final class FloatingSearchWindowController: NSWindowController {
             regexModeButton.heightAnchor.constraint(equalToConstant: 22),
             matchPathButton.widthAnchor.constraint(equalToConstant: 28),
             matchPathButton.heightAnchor.constraint(equalToConstant: 22),
-            modeDivider.widthAnchor.constraint(equalToConstant: 1),
-            modeDivider.heightAnchor.constraint(equalToConstant: 16),
             filterButton.widthAnchor.constraint(equalToConstant: 32),
-            filterButton.heightAnchor.constraint(equalToConstant: 22),
+            filterButton.heightAnchor.constraint(equalToConstant: 24),
             expandWindowButton.widthAnchor.constraint(equalToConstant: 24),
-            expandWindowButton.heightAnchor.constraint(equalToConstant: 22),
+            expandWindowButton.heightAnchor.constraint(equalToConstant: 24),
             selectedPreviewIconButton.widthAnchor.constraint(equalToConstant: 24),
             selectedPreviewIconButton.heightAnchor.constraint(equalToConstant: 24),
         ])

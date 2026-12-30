@@ -114,8 +114,8 @@ final class FloatingScopePillView: NSView {
         guard pillRect.width > 0, pillRect.height > 0 else { return }
         let path = NSBezierPath(
             roundedRect: pillRect,
-            xRadius: SonomaStyle.Radius.control,
-            yRadius: SonomaStyle.Radius.control
+            xRadius: SonomaStyle.Radius.button,
+            yRadius: SonomaStyle.Radius.button
         )
         let fillColor: NSColor = isOffline ? SonomaStyle.hoverFill : SonomaStyle.accentSoftFill
         fillColor.setFill()

@@ -210,9 +210,7 @@ final class FloatingGlassPillButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         let pillRect = bounds.insetBy(dx: 0.5, dy: 0.5)
         guard pillRect.width > 0, pillRect.height > 0 else { return }
-        let radius: CGFloat = visualStyle == .prominentAction
-            ? SonomaStyle.Radius.button
-            : SonomaStyle.Radius.control
+        let radius: CGFloat = SonomaStyle.Radius.button
         let path = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
 
         let fillColor: NSColor?
