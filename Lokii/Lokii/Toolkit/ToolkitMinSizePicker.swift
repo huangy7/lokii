@@ -45,68 +45,26 @@ struct ToolkitMinSizePicker: View {
     @Binding var minSizeBytes: UInt64
     let isDisabled: Bool
     var prefixLabel: String? = nil
-    var useInlineStyle: Bool = false
 
     @State private var isPopoverPresented = false
-    @State private var isHovered = false
     @State private var customSizeText = ""
     @State private var customUnit: ToolkitSizeUnit = .gb
     @State private var showInvalidHint = false
     @State private var localizationRevision = 0
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let _ = localizationRevision
 
-        Group {
-            if useInlineStyle {
-                Button {
-                    isPopoverPresented.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        if let prefixLabel, !prefixLabel.isEmpty {
-                            Text(prefixLabel)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
-                        }
-
-                        Text(LargeFilesViewModel.formattedThresholdLabel(bytes: minSizeBytes))
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isHovered ? Color(nsColor: .quaternaryLabelColor) : .clear)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { isHovered = $0 }
-            } else {
-                Button {
-                    isPopoverPresented.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(LargeFilesViewModel.formattedThresholdLabel(bytes: minSizeBytes))
-                            .font(.system(size: 12).monospacedDigit())
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 3)
-                }
-                .buttonStyle(.bordered)
+        Button {
+            isPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Text(LargeFilesViewModel.formattedThresholdLabel(bytes: minSizeBytes))
+                    .font(.system(size: 13).monospacedDigit())
+                    .lineLimit(1)
             }
         }
+        .buttonStyle(.bordered)
         .disabled(isDisabled)
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             popoverContent
@@ -118,39 +76,23 @@ struct ToolkitMinSizePicker: View {
 
     private var popoverContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            VStack(spacing: 2) {
+            Picker("", selection: Binding<UInt64>(
+                get: { minSizeBytes },
+                set: { newValue in
+                    minSizeBytes = newValue
+                    customSizeText = ""
+                    showInvalidHint = false
+                    isPopoverPresented = false
+                }
+            )) {
                 ForEach(ToolkitMinSizePreset.allCases) { preset in
-                    let isSelected = minSizeBytes == preset.rawValue
-                    Button {
-                        minSizeBytes = preset.rawValue
-                        customSizeText = ""
-                        showInvalidHint = false
-                        isPopoverPresented = false
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .opacity(isSelected ? 1 : 0)
-                                .frame(width: 12)
-
-                            Text(presetTitle(preset))
-                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular).monospacedDigit())
-                                .foregroundStyle(.primary)
-
-                            Spacer()
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    Text(presetTitle(preset)).tag(preset.rawValue)
                 }
             }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            .font(.system(size: 13))
+            .padding(.leading, 2)
 
             Divider()
 

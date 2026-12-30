@@ -203,7 +203,7 @@ struct LargeFileCategoryRow: View {
                     bottomColor: category.iconGradientColors.bottom,
                     size: 24,
                     iconSize: 12,
-                    cornerRadius: 6.5,
+                    cornerRadius: CGFloat(SonomaStyle.Radius.button),
                     isDimmed: isEmpty && !isSelected
                 )
 

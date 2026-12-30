@@ -277,8 +277,8 @@ struct IndexPathDiagnosticSection: View {
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
-                                    .background(Color.primary.opacity(0.06))
-                                    .clipShape(Capsule())
+                                    .background(Color(nsColor: .quaternaryLabelColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.control), style: .continuous))
                                 }
                                 .buttonStyle(.plain)
                                 .help(L("prefs.diagnostic.locateRule"))
@@ -307,8 +307,8 @@ struct IndexPathDiagnosticSection: View {
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
-                                    .background(Color.primary.opacity(0.06))
-                                    .clipShape(Capsule())
+                                    .background(Color(nsColor: .quaternaryLabelColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.control), style: .continuous))
                                 }
                                 .buttonStyle(.plain)
                                 .help(L("prefs.diagnostic.locateRule"))
@@ -329,7 +329,7 @@ struct IndexPathDiagnosticSection: View {
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(Color.accentColor.opacity(0.10))
-                                    .clipShape(Capsule())
+                                    .clipShape(RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.control), style: .continuous))
                             }
                         }
                     }

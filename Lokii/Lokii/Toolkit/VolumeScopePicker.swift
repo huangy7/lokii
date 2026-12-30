@@ -12,12 +12,9 @@ struct VolumeScopePicker: View {
     let isDisabled: Bool
     var hostWindowProvider: @MainActor () -> NSWindow? = { nil }
     var prefixLabel: String? = nil
-    var useInlineStyle: Bool = false
 
     @State private var isPopoverPresented = false
-    @State private var isHovered = false
     @State private var localizationRevision = 0
-    @Environment(\.colorScheme) private var colorScheme
 
     /// 生成供工具栏按钮展示的当前范围摘要文案。
     static func summaryText(
@@ -70,74 +67,21 @@ struct VolumeScopePicker: View {
     var body: some View {
         let _ = localizationRevision
 
-        Group {
-            if useInlineStyle {
-                Button {
-                    isPopoverPresented.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: scopePath != nil ? "folder.badge.gearshape" : "externaldrive")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(scopePath != nil ? Color.accentColor : .secondary)
-
-                        if let prefixLabel, !prefixLabel.isEmpty {
-                            Text(prefixLabel)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
-                        }
-
-                        if scopePath != nil {
-                            Text(summaryLabel)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: 180, alignment: .leading)
-                        } else {
-                            Text(summaryLabel)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isHovered ? Color(nsColor: .quaternaryLabelColor) : .clear)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { isHovered = $0 }
-            } else {
-                Button {
-                    isPopoverPresented.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: scopePath != nil ? "folder.badge.gearshape" : "externaldrive")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(scopePath != nil ? Color.accentColor : .secondary)
-                        Text(summaryLabel)
-                            .font(.system(size: 12))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 3)
-                    .frame(maxWidth: 170, alignment: .leading)
-                }
-                .buttonStyle(.bordered)
+        Button {
+            isPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: scopePath != nil ? "folder.badge.gearshape" : "externaldrive")
+                    .font(.system(size: 13))
+                    .foregroundStyle(scopePath != nil ? Color.accentColor : .secondary)
+                Text(summaryLabel)
+                    .font(.system(size: 13))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 180, alignment: .leading)
             }
         }
+        .buttonStyle(.bordered)
         .disabled(isDisabled)
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             popoverContent
@@ -156,7 +100,7 @@ struct VolumeScopePicker: View {
                         .foregroundStyle(.secondary)
 
                     Text(scopePath)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: 11))
                         .foregroundStyle(.primary)
                         .lineLimit(3)
                         .truncationMode(.middle)

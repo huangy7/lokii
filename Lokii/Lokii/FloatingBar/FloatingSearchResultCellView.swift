@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 /// 悬浮搜索条高饱和胶囊行选区视图：使用系统强调色圆角胶囊呈现选中项，并与玻璃容器边缘保持 10pt 内缩
 final class FloatingGlassRowView: NSTableRowView {
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
-        isSelected && isEmphasized ? .emphasized : .normal
+        isSelected ? .emphasized : .normal
     }
 
     override var isSelected: Bool {
@@ -25,7 +25,7 @@ final class FloatingGlassRowView: NSTableRowView {
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
         if let cell = subview as? FloatingSearchResultCellView {
-            cell.setRowSelection(selected: isSelected, emphasized: isSelected && isEmphasized)
+            cell.setRowSelection(selected: isSelected, emphasized: isSelected)
         }
     }
 
@@ -40,9 +40,7 @@ final class FloatingGlassRowView: NSTableRowView {
             xRadius: SonomaStyle.Radius.button,
             yRadius: SonomaStyle.Radius.button
         )
-        let fillColor: NSColor = isEmphasized
-            ? .selectedContentBackgroundColor
-            : .unemphasizedSelectedContentBackgroundColor
+        let fillColor: NSColor = .selectedContentBackgroundColor
         fillColor.setFill()
         path.fill()
     }
@@ -50,7 +48,7 @@ final class FloatingGlassRowView: NSTableRowView {
     private func propagateSelectionState() {
         for subview in subviews {
             if let cell = subview as? FloatingSearchResultCellView {
-                cell.setRowSelection(selected: isSelected, emphasized: isSelected && isEmphasized)
+                cell.setRowSelection(selected: isSelected, emphasized: isSelected)
             }
         }
     }

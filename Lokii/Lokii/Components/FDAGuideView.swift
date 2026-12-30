@@ -194,8 +194,8 @@ struct FDAGuideView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
-                        Capsule()
-                            .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.35))
+                        RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.control), style: .continuous)
+                            .fill(Color(nsColor: .quaternaryLabelColor))
                     )
                 }
                 .contentShape(Rectangle())
@@ -300,21 +300,15 @@ struct FDAGuideView: View {
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.panel), style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.accentColor, Color(nsColor: .systemIndigo)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(Color.accentColor)
                         .frame(width: size, height: size)
                         .overlay(
                             RoundedRectangle(cornerRadius: CGFloat(SonomaStyle.Radius.panel), style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
                         )
 
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 24, weight: .bold))
+                        .font(.system(size: 24, weight: .semibold))
                         .foregroundColor(.white)
                 }
             }

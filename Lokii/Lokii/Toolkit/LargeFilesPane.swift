@@ -34,7 +34,8 @@ struct LargeFilesPane: View {
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy/M/d HH:mm"
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
         return formatter
     }()
 
@@ -276,15 +277,13 @@ struct LargeFilesPane: View {
                     onClearScopePath: { viewModel.scopePath = nil },
                     isDisabled: controlsLocked,
                     hostWindowProvider: hostWindowProvider,
-                    prefixLabel: L("toolkit.largeFiles.filterLocationPrefix"),
-                    useInlineStyle: false
+                    prefixLabel: L("toolkit.largeFiles.filterLocationPrefix")
                 )
 
                 ToolkitMinSizePicker(
                     minSizeBytes: $viewModel.minSizeBytes,
                     isDisabled: controlsLocked,
-                    prefixLabel: L("toolkit.largeFiles.filterMinSizePrefix"),
-                    useInlineStyle: false
+                    prefixLabel: L("toolkit.largeFiles.filterMinSizePrefix")
                 )
 
                 if !badges.isEmpty {
@@ -344,7 +343,7 @@ struct LargeFilesPane: View {
                     viewModel.toggleSelectAllDisplayed()
                 } label: {
                     Image(systemName: headerSymbol)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(allSelected || partialSelected ? Color.accentColor : .secondary)
                         .frame(width: 18, height: 18)
                         .contentShape(Rectangle())

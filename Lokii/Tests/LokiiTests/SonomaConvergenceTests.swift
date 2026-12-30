@@ -96,7 +96,7 @@ final class SonomaConvergenceTests: XCTestCase {
         let src = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingSearchResultCellView.swift")
         XCTAssertFalse(src.contains("NSColor.white"))
         XCTAssertTrue(src.contains("alternateSelectedControlTextColor"))
-        XCTAssertTrue(src.contains("unemphasizedSelectedContentBackgroundColor"))
+        XCTAssertTrue(src.contains("selectedContentBackgroundColor"))
         XCTAssertTrue(src.contains("insetBy(dx: 8, dy: 1)"))
         XCTAssertTrue(src.contains("SonomaStyle.Radius.button"))
     }
@@ -312,5 +312,31 @@ final class SonomaConvergenceTests: XCTestCase {
             XCTAssertFalse(src.contains("bestMatch(from:"), "\(file) 仍手算深浅外观")
             XCTAssertFalse(src.contains("colorScheme == .dark"), "\(file) 仍手算深浅外观")
         }
+    }
+
+    func testRemainingResidualStylesAreConverged() throws {
+        let inlineFloat = try TestFixture.readRepoFile("Lokii/Lokii/FloatingBar/FloatingBarInlineViews.swift")
+        XCTAssertFalse(inlineFloat.contains("size: 13.5"))
+
+        let support = try TestFixture.readRepoFile("Lokii/Lokii/Toolkit/LargeFilesSupportingViews.swift")
+        XCTAssertFalse(support.contains("cornerRadius: 6.5"))
+
+        let pane = try TestFixture.readRepoFile("Lokii/Lokii/Toolkit/LargeFilesPane.swift")
+        XCTAssertFalse(pane.contains("yyyy/M/d HH:mm"))
+        XCTAssertTrue(pane.contains("dateStyle = .medium"))
+        XCTAssertFalse(pane.contains("useInlineStyle"))
+
+        let diag = try TestFixture.readRepoFile("Lokii/Lokii/Preferences/IndexPathDiagnosticSection.swift")
+        XCTAssertFalse(diag.contains("Capsule()"))
+
+        let fda = try TestFixture.readRepoFile("Lokii/Lokii/Components/FDAGuideView.swift")
+        XCTAssertFalse(fda.contains("LinearGradient"))
+        XCTAssertFalse(fda.contains("Capsule()"))
+
+        let volPicker = try TestFixture.readRepoFile("Lokii/Lokii/Toolkit/VolumeScopePicker.swift")
+        XCTAssertFalse(volPicker.contains("useInlineStyle"))
+        let sizePicker = try TestFixture.readRepoFile("Lokii/Lokii/Toolkit/ToolkitMinSizePicker.swift")
+        XCTAssertFalse(sizePicker.contains("useInlineStyle"))
+        XCTAssertTrue(sizePicker.contains(".pickerStyle(.radioGroup)"))
     }
 }
