@@ -63,12 +63,6 @@ Download the prebuilt `.dmg` disk image for your Mac architecture from the [Rele
 
 Open the downloaded `.dmg` and drag `Lokii.app` into your `Applications` folder.
 
-**Launch at Login** starts Lokii without showing the search window. Opening Lokii manually still shows search. For a custom login script, use:
-
-```sh
-open -g -n -a Lokii --args --background
-```
-
 ## Features
 
 | Feature | Description |
@@ -141,6 +135,18 @@ External launchers and Shortcuts can hand off search context directly into Lokii
 - `mode` / `case` / `match_path` / `sort`: Optional search mode (`auto|substring|wildcard|regex|fuzzy`), case sensitivity (`auto|sensitive|insensitive`), full-path matching (`1|0`), and sort order (e.g. `size_desc`)
 
 For example: `lokii://search?q=report&select=%2FUsers%2Fme%2Freport.pdf&window=standard`. `lokii search --alfred` also attaches this link in each item's `variables.lokii_url` so an Alfred Open URL `{var:lokii_url}` action can jump straight to the standard window.
+
+### Background Startup (`--background`)
+
+Enabling **Launch at Login** in Settings starts Lokii silently in the background when you sign in, while manual launches still open search.
+
+For custom startup scripts or keeping the index service warm for the `lokii` CLI without showing the search window, pass `--background` (`-n` keeps repeated invocations silent when Lokii is already running):
+
+```bash
+open -g -n -a Lokii --args --background
+```
+
+`launchd` LaunchAgents can invoke `/Applications/Lokii.app/Contents/MacOS/Lokii --background` directly. Avoid enabling both Launch at Login and a custom login script simultaneously.
 
 ## Why Lokii?
 

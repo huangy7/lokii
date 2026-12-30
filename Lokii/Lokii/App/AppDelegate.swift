@@ -31,6 +31,82 @@ final class StatusItemVisibilityController<Item: AnyObject> {
     }
 }
 
+/// 协调后台静默启动后的延迟初始化，将更新器激活与权限引导推迟到首次呈现搜索视窗之后。
+final class DeferredBackgroundLaunchCoordinator {
+    typealias DelayScheduler = (_ delay: TimeInterval, _ work: @escaping () -> Void) -> () -> Void
+
+    private static let defaultDelayScheduler: DelayScheduler = { delay, work in
+        let item = DispatchWorkItem(block: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        return { item.cancel() }
+    }
+
+    private let delay: TimeInterval
+    private let scheduleAfter: DelayScheduler
+    private let isSearchSurfaceVisible: () -> Bool
+    private let onPromptFDA: () -> Void
+    private let onStartUpdater: () -> Void
+
+    private(set) var isAwaitingFirstSearch: Bool
+    private(set) var hasStartedUpdater = false
+    private var cancelPendingFDACheck: (() -> Void)?
+
+    init(
+        launchedInBackground: Bool,
+        delay: TimeInterval = 0.3,
+        scheduleAfter: @escaping DelayScheduler = DeferredBackgroundLaunchCoordinator.defaultDelayScheduler,
+        isSearchSurfaceVisible: @escaping () -> Bool,
+        onPromptFDA: @escaping () -> Void,
+        onStartUpdater: @escaping () -> Void
+    ) {
+        self.delay = delay
+        self.scheduleAfter = scheduleAfter
+        self.isSearchSurfaceVisible = isSearchSurfaceVisible
+        self.onPromptFDA = onPromptFDA
+        self.onStartUpdater = onStartUpdater
+        self.isAwaitingFirstSearch = launchedInBackground
+    }
+
+    var shouldAllowFDAPrompt: Bool {
+        !isAwaitingFirstSearch
+    }
+
+    func startImmediatelyForForegroundLaunch() {
+        startUpdaterIfNeeded()
+        scheduleFDACheck(requireVisibleSearchSurface: false)
+    }
+
+    func searchSurfaceWillShow() {
+        startUpdaterIfNeeded()
+        guard isAwaitingFirstSearch else { return }
+        scheduleFDACheck(requireVisibleSearchSurface: true)
+    }
+
+    func searchSurfaceDidHide() {
+        cancelPendingFDACheck?()
+        cancelPendingFDACheck = nil
+    }
+
+    func startUpdaterIfNeeded() {
+        guard !hasStartedUpdater else { return }
+        hasStartedUpdater = true
+        onStartUpdater()
+    }
+
+    private func scheduleFDACheck(requireVisibleSearchSurface: Bool) {
+        cancelPendingFDACheck?()
+        cancelPendingFDACheck = scheduleAfter(delay) { [weak self] in
+            guard let self else { return }
+            self.cancelPendingFDACheck = nil
+            if requireVisibleSearchSurface && !self.isSearchSurfaceVisible() {
+                return
+            }
+            self.isAwaitingFirstSearch = false
+            self.onPromptFDA()
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindow: SearchWindow?
     private var floatingSearchWindow: FloatingSearchWindowController?
@@ -44,18 +120,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dockCoordinator: DockVisibilityCoordinator?
     private var rebuildMenuController: IndexRebuildMenuController?
     private var pendingDeepLink: LokiiDeepLink?
-    private var awaitingFirstSearch = false
+    private var launchCoordinator: DeferredBackgroundLaunchCoordinator?
 
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Read the launch event here, not the persistent login-item preference.
+        // 仅依据本次启动的 Apple Event 与命令行参数判定静默启动，避免受持久化的开机自启开关影响。
         let background = LokiiApplication.shouldLaunchInBackground(
             arguments: CommandLine.arguments, event: NSAppleEventManager.shared().currentAppleEvent
         )
-        awaitingFirstSearch = background
+        launchCoordinator = DeferredBackgroundLaunchCoordinator(
+            launchedInBackground: background,
+            isSearchSurfaceVisible: { [weak self] in
+                self?.mainWindow?.window?.isVisible == true
+                    || self?.floatingSearchWindow?.window?.isVisible == true
+            },
+            onPromptFDA: { [weak self] in
+                self?.checkAndPromptFDA()
+            },
+            onStartUpdater: {
+                MainActor.assumeIsolated {
+                    AppUpdater.shared.start()
+                }
+            }
+        )
         let config = engine.getConfig()
 
         // 在创建任何 UI 之前加载语言包
@@ -112,10 +202,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindow.rebuildMenuController = rebuildController
         self.mainWindow = mainWindow
         mainWindow.onWillShow = { [weak self] in
-            self?.resumeDeferredFDACheck()
+            self?.launchCoordinator?.searchSurfaceWillShow()
             return self?.dockCoordinator?.prepareForWindowPresentation() ?? false
         }
         mainWindow.onDidHide = { [weak self] in
+            self?.launchCoordinator?.searchSurfaceDidHide()
             self?.dockCoordinator?.schedulePolicySync()
         }
         mainWindow.onRequestSwitchToFloatingBar = { [weak self] state in
@@ -125,10 +216,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let floatingSearchWindow = FloatingSearchWindowController(engine: engine, navigation: self)
         self.floatingSearchWindow = floatingSearchWindow
         floatingSearchWindow.onWillShow = { [weak self] panel in
-            self?.resumeDeferredFDACheck()
+            self?.launchCoordinator?.searchSurfaceWillShow()
             return self?.dockCoordinator?.prepareForFloatingPresentation(for: panel) ?? false
         }
         floatingSearchWindow.onWillHide = { [weak self] in
+            self?.launchCoordinator?.searchSurfaceDidHide()
             self?.dockCoordinator?.cancelActiveWindowPreservation()
         }
         floatingSearchWindow.onRequestSwitchToStandardWindow = { [weak self] state in
@@ -155,12 +247,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if !background {
-            scheduleFDACheck()
+            launchCoordinator?.startImmediatelyForForegroundLaunch()
         }
-        AppUpdater.shared.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        launchCoordinator?.searchSurfaceDidHide()
         MainActor.assumeIsolated {
             toolkitController?.cancelActiveOperations()
         }
@@ -303,20 +395,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Full Disk Access
 
-    private func resumeDeferredFDACheck() {
-        guard awaitingFirstSearch else { return }
-        awaitingFirstSearch = false
-        scheduleFDACheck()
-    }
-
-    private func scheduleFDACheck() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.checkAndPromptFDA()
-        }
-    }
-
     func checkAndPromptFDA() {
-        guard !awaitingFirstSearch, !clearFDAPromptIfGranted() else { return }
+        guard launchCoordinator?.shouldAllowFDAPrompt ?? true, !clearFDAPromptIfGranted() else { return }
         guard !FDAGuideWindowController.isPromptDismissed else { return }
         // 若主窗口处于冷启动全屏建库遮罩状态，暂不弹出，待索引就绪遮罩收起后再弹出
         if mainWindow?.isOverlayVisible == true {
@@ -446,6 +526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showAboutPanel() {
+        launchCoordinator?.startUpdaterIfNeeded()
         dockCoordinator?.prepareForWindowPresentation()
         NSApp.activate(ignoringOtherApps: true)
         let options: [NSApplication.AboutPanelOptionKey: Any] = [
@@ -473,6 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     func openToolkit(section: ToolkitSection = .largeFiles, scopePath: String? = nil) {
+        launchCoordinator?.startUpdaterIfNeeded()
         dockCoordinator?.prepareForWindowPresentation()
         if toolkitController == nil {
             let controller = ToolkitWindowController(engine: engine, navigation: self)
@@ -493,6 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openPreferences(tab: PreferencesTab? = nil, diagnosticPath: String? = nil) {
+        launchCoordinator?.startUpdaterIfNeeded()
         dockCoordinator?.prepareForWindowPresentation()
         if preferencesController == nil {
             let controller = PreferencesWindowController(engine: engine, navigation: self)
@@ -550,8 +633,12 @@ extension AppDelegate: NSMenuDelegate {
 public enum LokiiApplication {
     static let backgroundFlag = "--background"
 
+    static func hasBackgroundFlag(in arguments: [String]) -> Bool {
+        arguments.dropFirst().contains(backgroundFlag)
+    }
+
     static func shouldLaunchInBackground(arguments: [String], event: NSAppleEventDescriptor?) -> Bool {
-        if arguments.contains(backgroundFlag) { return true }
+        if hasBackgroundFlag(in: arguments) { return true }
         guard let event, event.eventClass == kCoreEventClass, event.eventID == kAEOpenApplication else { return false }
         return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }

@@ -954,6 +954,19 @@ final class IndexConfigTests: XCTestCase {
             ),
             "/Users/tester/.config/lokii/lokii.lock"
         )
+
+        XCTAssertTrue(SingleInstanceGuard.shouldActivateExistingInstance(arguments: ["Lokii"]))
+        XCTAssertTrue(SingleInstanceGuard.shouldActivateExistingInstance(arguments: ["Lokii", "--other"]))
+        XCTAssertFalse(SingleInstanceGuard.shouldActivateExistingInstance(arguments: ["Lokii", "--background"]))
+        XCTAssertFalse(
+            SingleInstanceGuard.shouldActivateExistingInstance(
+                arguments: ["Lokii", "-NSDocumentRevisionsDebugMode", "--background"]
+            )
+        )
+        XCTAssertTrue(
+            SingleInstanceGuard.shouldActivateExistingInstance(arguments: ["--background"]),
+            "argv[0] 不应被当作 --background 启动参数解析"
+        )
     }
 
     func testStaticWiringInvariants() throws {
