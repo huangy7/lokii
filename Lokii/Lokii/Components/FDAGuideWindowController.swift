@@ -2,19 +2,32 @@ import AppKit
 import SwiftUI
 
 /// 完全磁盘访问权限引导窗的系统版本形态：
-/// - `dragAndDrop`（macOS 13–26）：深链接可直达「完全磁盘访问权限」子页且列表支持直接拖放，引导拖入左侧图标；
-/// - `manualAdd`（macOS 27+）：系统将外部深链接停留在「隐私与安全」顶层并移除了列表直拖，
+/// - `dragAndDrop`（macOS 13–27.2）：深链接可直达「完全磁盘访问权限」子页且列表支持直接拖放，引导拖入左侧图标；
+/// - `manualAdd`（macOS 27.3+）：系统将外部深链接停留在「隐私与安全」顶层并移除了列表直拖，
 ///   引导进入「完全磁盘访问权限」后点击「+」，再从文件选择器选取或拖入左侧图标。
 enum FDAGuidePresentationStyle: Equatable {
     case dragAndDrop
     case manualAdd
 
-    static func resolve(osMajorVersion: Int) -> FDAGuidePresentationStyle {
-        osMajorVersion >= 27 ? .manualAdd : .dragAndDrop
+    static let manualAddMinimumOSVersion = OperatingSystemVersion(
+        majorVersion: 27,
+        minorVersion: 3,
+        patchVersion: 0
+    )
+
+    static func resolve(osVersion: OperatingSystemVersion) -> FDAGuidePresentationStyle {
+        if osVersion.majorVersion > manualAddMinimumOSVersion.majorVersion {
+            return .manualAdd
+        }
+        if osVersion.majorVersion == manualAddMinimumOSVersion.majorVersion,
+           osVersion.minorVersion >= manualAddMinimumOSVersion.minorVersion {
+            return .manualAdd
+        }
+        return .dragAndDrop
     }
 
     static var current: FDAGuidePresentationStyle {
-        resolve(osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+        resolve(osVersion: ProcessInfo.processInfo.operatingSystemVersion)
     }
 
     var descriptionKey: String {
