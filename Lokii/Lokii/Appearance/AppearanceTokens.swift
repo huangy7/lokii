@@ -495,7 +495,47 @@ enum AppearanceTokens {
         }
 
         var comingSoonCardFill: Color {
-            Color.primary.opacity(isDark ? 0.06 : 0.035)
+            isDark
+                ? Color.white.opacity(0.048)
+                : Color(nsColor: .controlBackgroundColor)
+        }
+
+        var comingSoonCardBorder: Color {
+            isDark ? Color.white.opacity(0.095) : Color.black.opacity(0.075)
+        }
+
+        var comingSoonCardShadow: Color {
+            isDark ? Color.black.opacity(0.24) : Color.black.opacity(0.045)
+        }
+
+        var comingSoonPathChipFill: Color {
+            isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.035)
+        }
+
+        var comingSoonPathChipBorder: Color {
+            isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.065)
+        }
+
+        func comingSoonStatusFill(accent: Color) -> Color {
+            accent.opacity(isDark ? 0.18 : 0.10)
+        }
+
+        func comingSoonStatusBorder(accent: Color) -> Color {
+            accent.opacity(isDark ? 0.36 : 0.24)
+        }
+
+        func comingSoonHaloFill(accent: Color) -> Color {
+            accent.opacity(isDark ? 0.16 : 0.10)
+        }
+
+        func comingSoonHaloBorder(accent: Color) -> Color {
+            accent.opacity(isDark ? 0.28 : 0.18)
+        }
+
+        func sidebarComingSoonBadgeFill(isSelected: Bool) -> Color {
+            isSelected
+                ? Color.white.opacity(0.20)
+                : Color.primary.opacity(isDark ? 0.08 : 0.055)
         }
 
         var subtlePaneFill: Color {

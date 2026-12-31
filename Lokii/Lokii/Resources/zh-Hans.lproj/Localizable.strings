@@ -772,6 +772,14 @@
 "toolkit.section.largeFiles.subtitle" = "零磁盘读取，基于内存索引秒级定位占用空间最大的文件";
 "toolkit.section.uninstaller" = "应用卸载器";
 "toolkit.section.uninstaller.subtitle" = "该功能正在规划中，将识别应用程序及其关联容器、缓存与偏好文件。";
+"toolkit.comingSoon.statusBadge" = "规划中 · 即将推出";
+"toolkit.uninstaller.feature.remnants.title" = "深度残留识别";
+"toolkit.uninstaller.feature.remnants.description" = "自动关联主程序与容器、缓存、偏好设置及应用支持目录，避免手动翻找遗漏。";
+"toolkit.uninstaller.feature.index.title" = "内存索引秒级归集";
+"toolkit.uninstaller.feature.index.description" = "依托内存倒排索引即时核算每项残留占用，无需等待漫长的全盘重扫。";
+"toolkit.uninstaller.feature.safeTrash.title" = "废纸篓安全回收";
+"toolkit.uninstaller.feature.safeTrash.description" = "逐项明晰路径与体积并统一移入系统废纸篓，误删文件随时可还原。";
+"toolkit.uninstaller.coverageLabel" = "计划覆盖目录";
 
 "toolkit.scope.summary.scopedPath" = "范围：%@ (已限定)";
 "toolkit.scope.summary.primaryOnly" = "仅本机";
