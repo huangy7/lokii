@@ -29,12 +29,43 @@ final class FDAGuideTests: XCTestCase {
         return defaults
     }
 
-    func testPresentationStyleResolutionByOSMajorVersion() {
-        XCTAssertEqual(FDAGuidePresentationStyle.resolve(osMajorVersion: 13), .dragAndDrop)
-        XCTAssertEqual(FDAGuidePresentationStyle.resolve(osMajorVersion: 15), .dragAndDrop)
-        XCTAssertEqual(FDAGuidePresentationStyle.resolve(osMajorVersion: 26), .dragAndDrop)
-        XCTAssertEqual(FDAGuidePresentationStyle.resolve(osMajorVersion: 27), .manualAdd)
-        XCTAssertEqual(FDAGuidePresentationStyle.resolve(osMajorVersion: 28), .manualAdd)
+    func testPresentationStyleResolutionByOSVersion() {
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 13, minorVersion: 0, patchVersion: 0)),
+            .dragAndDrop
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)),
+            .dragAndDrop
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)),
+            .dragAndDrop
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)),
+            .dragAndDrop
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 2)),
+            .dragAndDrop
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)),
+            .manualAdd
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 1)),
+            .manualAdd
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 4, patchVersion: 0)),
+            .manualAdd
+        )
+        XCTAssertEqual(
+            FDAGuidePresentationStyle.resolve(osVersion: OperatingSystemVersion(majorVersion: 28, minorVersion: 0, patchVersion: 0)),
+            .manualAdd
+        )
 
         XCTAssertEqual(FDAGuidePresentationStyle.dragAndDrop.descriptionKey, "fda.description")
         XCTAssertEqual(FDAGuidePresentationStyle.manualAdd.descriptionKey, "fda.description.manualAdd")

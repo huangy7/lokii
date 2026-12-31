@@ -187,7 +187,7 @@ struct FDAGuideView: View {
         VStack(spacing: 0) {
             // Main Alert Lockup (Horizontal: Left Draggable Icon + Right Texts)
             HStack(alignment: .top, spacing: 18) {
-                // Left: Draggable App Icon Lockup (macOS 13–26 拖入列表，macOS 27+ 可拖入「+」文件选择器)
+                // Left: Draggable App Icon Lockup (macOS 13–27.2 拖入列表，macOS 27.3+ 可拖入「+」文件选择器)
                 VStack(spacing: 6) {
                     appIconBadge(size: 54)
 
