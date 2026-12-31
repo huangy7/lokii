@@ -269,7 +269,7 @@ final class FDAGuideTests: XCTestCase {
         window.orderFront(nil)
 
         controller.handleRevealInFinder()
-        XCTAssertEqual(revealedURLs, [URL(fileURLWithPath: "/Applications/Lokii.app")])
+        XCTAssertEqual(revealedURLs.map(\.path), ["/Applications/Lokii.app"])
 
         controller.handleOpenSettings(dontShowAgain: true)
         XCTAssertEqual(openSettingsCount, 1)
