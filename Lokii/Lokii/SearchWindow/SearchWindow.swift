@@ -80,6 +80,8 @@ final class SearchWindow: NSWindowController {
     let pinButton = NSButton()
     /// 窗口即将显示前的钩子（用于同步升格应用激活策略）；返回 true 表示本次刚从 `.accessory` 切至 `.regular`。
     var onWillShow: (() -> Bool)?
+    /// 窗口开始收起前的钩子（在 0.15 秒淡出动画启动前立即触发）。
+    var onWillHide: (() -> Void)?
     /// 窗口完成 `orderOut` 收起后的通知钩子，用于驱动动态程序坞图标策略重算。
     var onDidHide: (() -> Void)?
     /// 请求切换至悬浮搜索条形态时回调，并携带当前查询上下文。
@@ -491,6 +493,7 @@ final class SearchWindow: NSWindowController {
             window: window,
             animated: animated,
             fadeOutDuration: 0.15,
+            onWillHide: onWillHide,
             onDidHide: onDidHide
         )
     }

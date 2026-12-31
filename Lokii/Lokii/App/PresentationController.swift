@@ -105,6 +105,11 @@ final class PresentationController {
 
     var currentMode: WindowPresentationMode { modeStore.currentMode }
 
+    /// 当前是否有任一检索视窗仍在屏幕上（含淡出动画进行中）。
+    var hasVisibleSurface: Bool {
+        standard.isOnScreen || floating.isOnScreen
+    }
+
     private func surface(for mode: WindowPresentationMode) -> PresentationSurface {
         mode == .floatingBar ? floating : standard
     }

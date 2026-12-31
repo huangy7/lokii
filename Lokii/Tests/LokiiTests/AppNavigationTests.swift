@@ -430,7 +430,7 @@ final class BackgroundLaunchTests: XCTestCase {
         coordinator.searchSurfaceWillShow()
         XCTAssertEqual(scheduler.activeCount, 1)
         isVisible = false
-        coordinator.searchSurfaceDidHide()
+        coordinator.searchSurfaceWillHide()
         XCTAssertEqual(scheduler.activeCount, 0)
         scheduler.fireNext()
         XCTAssertEqual(promptCount, 0)
@@ -505,5 +505,83 @@ final class BackgroundLaunchTests: XCTestCase {
         scheduler.fireNext()
         XCTAssertEqual(promptCount, 1)
         XCTAssertEqual(updaterCount, 1)
+    }
+
+    func testLaunchOptionsParsesFlagsSkippingExecutableAndMatchesAppleEvents() {
+        XCTAssertFalse(LaunchOptions(arguments: ["Lokii"]).isDiskAccessProbe)
+        XCTAssertFalse(LaunchOptions(arguments: ["--check-disk-access"]).isDiskAccessProbe)
+        XCTAssertTrue(LaunchOptions(arguments: ["Lokii", "--check-disk-access"]).isDiskAccessProbe)
+
+        XCTAssertFalse(LaunchOptions(arguments: ["--background"]).hasBackgroundFlag)
+        XCTAssertTrue(LaunchOptions(arguments: ["--background"]).shouldActivateExistingInstance)
+        XCTAssertTrue(LaunchOptions(arguments: ["Lokii", "--background"]).hasBackgroundFlag)
+        XCTAssertFalse(LaunchOptions(arguments: ["Lokii", "--background"]).shouldActivateExistingInstance)
+
+        let login = NSAppleEventDescriptor(
+            eventClass: kCoreEventClass,
+            eventID: kAEOpenApplication,
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        login.setParam(NSAppleEventDescriptor(enumCode: keyAELaunchedAsLogInItem), forKeyword: keyAEPropData)
+        XCTAssertTrue(LaunchOptions(arguments: ["Lokii"]).shouldLaunchInBackground(event: login))
+        XCTAssertFalse(LaunchOptions(arguments: ["Lokii"]).shouldLaunchInBackground(event: nil))
+    }
+
+    func testForegroundQuickDismissCancelsInitialFDACheckAndRetriesOnNextShow() {
+        let scheduler = FakeDelayScheduler()
+        var isVisible = false
+        var promptCount = 0
+        var updaterCount = 0
+
+        let coordinator = DeferredBackgroundLaunchCoordinator(
+            launchedInBackground: false,
+            scheduleAfter: scheduler.schedule,
+            isSearchSurfaceVisible: { isVisible },
+            onPromptFDA: { promptCount += 1 },
+            onStartUpdater: { updaterCount += 1 }
+        )
+
+        coordinator.startImmediatelyForForegroundLaunch()
+        XCTAssertEqual(updaterCount, 1)
+        XCTAssertEqual(scheduler.activeCount, 1)
+        XCTAssertFalse(coordinator.hasCompletedInitialFDAPrompt)
+
+        // 0.3s 窗口期内快速关闭搜索窗应取消首次检查，并在下次展示时补检
+        coordinator.searchSurfaceWillHide()
+        XCTAssertEqual(scheduler.activeCount, 0)
+        scheduler.fireNext()
+        XCTAssertEqual(promptCount, 0)
+        XCTAssertFalse(coordinator.hasCompletedInitialFDAPrompt)
+
+        isVisible = true
+        coordinator.searchSurfaceWillShow()
+        XCTAssertEqual(scheduler.activeCount, 1)
+        scheduler.fireNext()
+        XCTAssertEqual(promptCount, 1)
+        XCTAssertTrue(coordinator.hasCompletedInitialFDAPrompt)
+
+        // 完成首次检查后再次打开不应重复调度
+        coordinator.searchSurfaceWillShow()
+        XCTAssertEqual(scheduler.scheduledDelays.count, 2)
+        XCTAssertEqual(promptCount, 1)
+    }
+
+    func testAppDelegateSecondaryWindowGateAndProbeFlagWiringInvariants() throws {
+        let source = try TestFixture.readRepoFile("Lokii/Lokii/App/AppDelegate.swift")
+        XCTAssertTrue(source.contains("private func prepareForSecondaryWindowPresentation()"))
+        XCTAssertTrue(source.contains("LaunchOptions().isDiskAccessProbe"))
+        XCTAssertFalse(source.contains("CommandLine.arguments.contains(\"--check-disk-access\")"))
+        XCTAssertFalse(source.contains("class DeferredBackgroundLaunchCoordinator"))
+        XCTAssertFalse(source.contains("class StatusItemVisibilityController"))
+
+        let fdaRange = try XCTUnwrap(source.range(of: "func showFDAGuide()"))
+        let fdaTail = source[fdaRange.lowerBound...].prefix(120)
+        XCTAssertTrue(fdaTail.contains("prepareForSecondaryWindowPresentation()"))
+
+        let updatesRange = try XCTUnwrap(source.range(of: "func checkForUpdates()"))
+        let updatesTail = source[updatesRange.lowerBound...].prefix(160)
+        XCTAssertTrue(updatesTail.contains("launchCoordinator?.startUpdaterIfNeeded()"))
     }
 }

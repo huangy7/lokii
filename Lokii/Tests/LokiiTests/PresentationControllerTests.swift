@@ -565,4 +565,19 @@ final class PresentationControllerTests: XCTestCase {
         XCTAssertEqual(standard.log.last, "prepareForTermination")
         XCTAssertEqual(floating.log.count, floatingLogBeforeTerm)
     }
+
+    func testHasVisibleSurfaceReflectsOnScreenSurfaces() {
+        let controller = makeController()
+        XCTAssertFalse(controller.hasVisibleSurface)
+
+        standard.isOnScreen = true
+        XCTAssertTrue(controller.hasVisibleSurface)
+
+        standard.isOnScreen = false
+        floating.isOnScreen = true
+        XCTAssertTrue(controller.hasVisibleSurface)
+
+        floating.isOnScreen = false
+        XCTAssertFalse(controller.hasVisibleSurface)
+    }
 }

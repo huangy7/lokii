@@ -262,11 +262,11 @@ final class FloatingSearchWindowController: NSWindowController {
         QuickLookOwnership.dismissIfOwned(byWindow: window, controller: self)
         guard let panel = window, panel.isVisible else { return }
         session.endViewing(reason: endReason)
-        onWillHide?()
         visibilityController.hide(
             window: panel,
             animated: animated,
-            fadeOutDuration: 0.10
+            fadeOutDuration: 0.10,
+            onWillHide: onWillHide
         )
     }
 

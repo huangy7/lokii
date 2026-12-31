@@ -416,6 +416,44 @@ final class DockVisibilityCoordinatorTests: XCTestCase {
         XCTAssertEqual(didHideCount, 0)
     }
 
+    func testSearchWindowOnWillHideFiresSynchronouslyBeforeFadeOutCompletes() throws {
+        _ = NSApplication.shared
+        let searchWindow = SearchWindow(engine: SearchEngine())
+        searchWindow.shouldReduceMotion = { false }
+        let window = try XCTUnwrap(searchWindow.window)
+        defer { window.orderOut(nil) }
+
+        var willHideCount = 0
+        var didHideCount = 0
+        searchWindow.onWillHide = {
+            willHideCount += 1
+        }
+        searchWindow.onDidHide = {
+            didHideCount += 1
+        }
+
+        searchWindow.showWindow(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(window.isVisible)
+
+        searchWindow.hideWindow(animated: true)
+        XCTAssertEqual(willHideCount, 1, "onWillHide 必须在淡出开始前同步触发，以便取消后台启动延迟检查")
+        XCTAssertEqual(didHideCount, 0)
+
+        // 中途重新唤起应取消旧淡出并抑制 onDidHide
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        searchWindow.showWindow(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(willHideCount, 1)
+        XCTAssertEqual(didHideCount, 0)
+
+        // 完整收起后 onWillHide 与 onDidHide 均触发
+        searchWindow.hideWindow(animated: true)
+        XCTAssertEqual(willHideCount, 2)
+        waitForCondition { !window.isVisible }
+        XCTAssertEqual(didHideCount, 1)
+    }
+
     private func waitForCondition(
         timeout: TimeInterval = 2.0,
         step: TimeInterval = 0.02,

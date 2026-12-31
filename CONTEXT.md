@@ -97,7 +97,7 @@ The persisted store and in-memory matcher under `SearchInput/SearchShortcutStore
 _Avoid_: hardcoded `⌥F` branches in window subclasses.
 
 **SurfaceVisibilityController**:
-The shared visibility lifecycle module under `App/SurfaceVisibilityController.swift` (paired with `QuickLookOwnership`) managing fade-animation generation tokens, reduce-motion gating, programmatic frame guards, attached-sheet teardown, idle buffer trimming, and ownership-verified `QLPreviewPanel` dismissal across both `SearchSurface` windows and Toolkit.
+The shared visibility lifecycle module under `App/SurfaceVisibilityController.swift` (paired with `QuickLookOwnership`) managing fade-animation generation tokens, reduce-motion gating, programmatic frame guards, attached-sheet teardown, idle buffer trimming, symmetric `onWillHide` / `onDidHide` callbacks, and ownership-verified `QLPreviewPanel` dismissal across both `SearchSurface` windows and Toolkit.
 _Avoid_: duplicated `hideAnimationToken` / `idleTrimWorkItem` state machines or unguarded `QLPreviewPanel.shared().orderOut(nil)` calls.
 
 **SystemPrivacySettings**:
@@ -107,3 +107,15 @@ _Avoid_: scattered `x-apple.systempreferences` literals across `FDAGuideWindowCo
 **FDAGuideEnvironment**:
 The injectable environment value under `Components/FDAGuideWindowController.swift` isolating `UserDefaults`, `.app` bundle resolution, Finder reveal, and System Settings opening so `FDAGuideWindowController` and `FDAGuideView` never reach into global singletons directly and stay deterministically testable.
 _Avoid_: reading `Bundle.main`, `UserDefaults.standard`, or `NSWorkspace.shared` inside `FDAGuideView`.
+
+**LaunchOptions**:
+The pure startup argument parser under `App/LaunchOptions.swift` centralizing `--background`, `--check-disk-access`, existing-instance activation, and login-item Apple Event detection across `LokiiApplication` and `SingleInstanceGuard` while skipping `argv[0]`.
+_Avoid_: duplicating raw `CommandLine.arguments` scans across startup call sites.
+
+**DeferredBackgroundLaunchCoordinator**:
+The standalone launch coordination module under `App/DeferredBackgroundLaunchCoordinator.swift` deferring updater startup until first user window presentation and guarding the initial 0.3s Full Disk Access check against fade-out or quick-dismiss races via `hasCompletedInitialFDAPrompt` and injectable `DelayScheduler`.
+_Avoid_: sprinkling updater startup flags manually inside `AppDelegate` handlers.
+
+**AppMenuCoordinator**:
+The dedicated menu module under `App/AppMenuCoordinator.swift` (absorbing `StatusItemVisibilityController` and localized menu helpers) owning the main menu bar, status bar icon visibility, tray menu construction, press-state hit geometry, and language refresh.
+_Avoid_: embedding menu construction or NSMenuDelegate handlers directly inside `AppDelegate.swift`.

@@ -100,9 +100,12 @@ final class SingleInstanceGuard {
     /// 判断已有实例存活时是否应激活既有实例；携带静默后台启动参数时保持幂等，不主动唤醒已有窗口。
     static func shouldActivateExistingInstance(
         arguments: [String],
-        backgroundFlag: String = LokiiApplication.backgroundFlag
+        backgroundFlag: String = LaunchOptions.backgroundFlag
     ) -> Bool {
-        !arguments.dropFirst().contains(backgroundFlag)
+        if backgroundFlag == LaunchOptions.backgroundFlag {
+            return LaunchOptions(arguments: arguments).shouldActivateExistingInstance
+        }
+        return !arguments.dropFirst().contains(backgroundFlag)
     }
 
     static func acquireOrActivateExistingAndExit() {
