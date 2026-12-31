@@ -772,6 +772,14 @@
 "toolkit.section.largeFiles.subtitle" = "Zero disk reads — surface the largest indexed files instantaneously";
 "toolkit.section.uninstaller" = "App Uninstaller";
 "toolkit.section.uninstaller.subtitle" = "Planned: inspect installed applications along with their containers, caches, and preference remnants.";
+"toolkit.comingSoon.statusBadge" = "Planned · Coming Soon";
+"toolkit.uninstaller.feature.remnants.title" = "Deep Remnant Detection";
+"toolkit.uninstaller.feature.remnants.description" = "Automatically maps app bundles to their containers, caches, preferences, and support files.";
+"toolkit.uninstaller.feature.index.title" = "Instant Index Aggregation";
+"toolkit.uninstaller.feature.index.description" = "Calculates remnant footprints instantaneously from the memory index without sluggish disk scans.";
+"toolkit.uninstaller.feature.safeTrash.title" = "Safe Trash Recovery";
+"toolkit.uninstaller.feature.safeTrash.description" = "Inspect every path and size transparently, then move items to Trash so anything stays recoverable.";
+"toolkit.uninstaller.coverageLabel" = "Planned Scan Scope";
 
 "toolkit.scope.summary.scopedPath" = "Scope: %@ (Scoped)";
 "toolkit.scope.summary.primaryOnly" = "Mac Only";
