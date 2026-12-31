@@ -2565,4 +2565,86 @@ final class SearchResultsViewControllerTests: XCTestCase {
         _ = (focusItem.target as? NSObject)?.perform(focusItem.action, with: focusItem)
         XCTAssertEqual(delegate.focusedDirectoryPaths, ["/Volumes/Home2/docs", "/Volumes/Home2/docs"])
     }
+
+    @MainActor
+    func testResultColumnsCapFixedColumnWidthsAndLetNamePathAbsorbExtraWidth() {
+        let controller = SearchResultsViewController()
+        _ = controller.view
+        controller.view.frame = NSRect(x: 0, y: 0, width: 1038, height: 622)
+        controller.view.layoutSubtreeIfNeeded()
+
+        let columns = controller.tableView.tableColumns
+        func col(_ id: NSUserInterfaceItemIdentifier) -> NSTableColumn? {
+            columns.first { $0.identifier == id }
+        }
+
+        let name = col(.columnName)
+        let path = col(.columnPath)
+        let size = col(.columnSize)
+        let modified = col(.columnModified)
+        let created = col(.columnCreated)
+        let ext = col(.columnExtension)
+
+        XCTAssertNotNil(name)
+        XCTAssertNotNil(path)
+        XCTAssertNotNil(size)
+        XCTAssertNotNil(modified)
+        XCTAssertTrue(name?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertTrue(path?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertFalse(size?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertFalse(ext?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertFalse(modified?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertFalse(created?.resizingMask.contains(.autoresizingMask) == true)
+        XCTAssertLessThanOrEqual(size?.maxWidth ?? 999, 120)
+        XCTAssertLessThanOrEqual(ext?.maxWidth ?? 999, 120)
+        let dateMax = TableDensity.calculateDateMinWidth(for: controller.currentFontSize) + 70
+        XCTAssertLessThanOrEqual(modified?.maxWidth ?? 999, dateMax)
+        XCTAssertLessThanOrEqual(created?.maxWidth ?? 999, dateMax)
+        XCTAssertLessThanOrEqual(size?.width ?? 999, 120)
+        XCTAssertLessThanOrEqual(modified?.width ?? 999, dateMax)
+
+        // 模拟历史 autosave 残留超宽固定列（临时放开 maxWidth 写入越界值），验证钳制后返回 true 且恢复至上限内
+        size?.maxWidth = 300
+        size?.width = 240
+        XCTAssertTrue(controller.clampFixedColumnWidths())
+        size?.maxWidth = 120
+        XCTAssertLessThanOrEqual(size?.width ?? 999, 120)
+
+        func assertColumnsFillViewport(line: UInt = #line) {
+            let visible = columns.filter { !$0.isHidden }
+            let totalWidth = visible.reduce(CGFloat(0)) { $0 + $1.width }
+            XCTAssertLessThanOrEqual(totalWidth, controller.tableView.bounds.width + 1.0, line: line)
+            XCTAssertGreaterThanOrEqual(totalWidth, controller.tableView.bounds.width - 16.0, line: line)
+        }
+
+        assertColumnsFillViewport()
+
+        // 恢复默认列后固定列应仍在上限内，且弹性列重新铺满视口（无右侧留白）
+        controller.resetColumnsToDefault()
+        XCTAssertLessThanOrEqual(size?.width ?? 999, 120)
+        XCTAssertLessThanOrEqual(modified?.width ?? 999, dateMax)
+        assertColumnsFillViewport()
+
+        // 隐藏/恢复显示大小列后弹性列同样应铺满视口
+        controller.setColumnHidden(true, for: .columnSize)
+        assertColumnsFillViewport()
+        controller.setColumnHidden(false, for: .columnSize)
+        assertColumnsFillViewport()
+    }
+
+    func testSearchTextTableCellViewAppliesSelectedForegroundColorWhenEmphasized() {
+        let cell = SearchTextTableCellView()
+        let field = NSTextField(labelWithString: "2026")
+        cell.addSubview(field)
+        cell.textField = field
+
+        cell.applyContent(string: "2026", font: .systemFont(ofSize: 13), color: .secondaryLabelColor, alignment: .right)
+        XCTAssertEqual(field.textColor, .secondaryLabelColor)
+
+        cell.backgroundStyle = .emphasized
+        XCTAssertEqual(field.textColor, AppearanceTokens.selectedForegroundColor())
+
+        cell.backgroundStyle = .normal
+        XCTAssertEqual(field.textColor, .secondaryLabelColor)
+    }
 }

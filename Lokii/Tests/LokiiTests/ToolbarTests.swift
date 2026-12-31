@@ -240,7 +240,7 @@ final class ToolbarTests: XCTestCase {
         XCTAssertTrue(swSource.contains("equalToConstant: 28"))
         XCTAssertFalse(swSource.contains("lessThanOrEqualToConstant"))
         XCTAssertFalse(swSource.contains(".flexibleSpace"))
-        XCTAssertTrue(swSource.contains("textformat.size"))
+        XCTAssertTrue(swSource.contains("ellipsis.circle"))
         XCTAssertTrue(swSource.contains("buildViewOptionsMenu"))
         XCTAssertTrue(swSource.contains("openPreferencesAction"))
         XCTAssertTrue(swSource.contains("toolbar.displayMode = .iconOnly"))

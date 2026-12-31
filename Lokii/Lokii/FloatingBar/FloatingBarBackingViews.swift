@@ -6,14 +6,6 @@ import UniformTypeIdentifiers
 
 /// 降低透明度无障碍模式下的不透明底衬视图，确保禁用半透明效果时文字对比度稳定可读
 final class FloatingBarReduceTransparencyBackingView: NSView {
-    var cornerRadius: CGFloat = FloatingSearchBarLayout.collapsedCornerRadius {
-        didSet {
-            if oldValue != cornerRadius {
-                needsDisplay = true
-            }
-        }
-    }
-
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -29,9 +21,6 @@ final class FloatingBarReduceTransparencyBackingView: NSView {
     override func updateLayer() {
         super.updateLayer()
         guard let layer else { return }
-        layer.cornerCurve = .continuous
-        layer.cornerRadius = cornerRadius
-        layer.masksToBounds = true
         withEffectiveDrawingAppearance { _ in
             if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
                 layer.backgroundColor = NSColor.windowBackgroundColor.cgColor
@@ -113,6 +102,62 @@ final class FloatingResultsTableView: NSTableView {
         }
         // 直接调用 NSMenu.popUpContextMenu，避免 NSTableView 原生右键流程在胶囊选区外叠加直角蓝色高亮框
         NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+}
+
+/// 按当前字体行高精确垂直居中文本绘制与字段编辑器的搜索框单元格，消除无边框模式下偏顶绘制导致的静态/聚焦跳动。
+final class VerticallyCenteredSearchFieldCell: NSSearchFieldCell {
+    override func searchTextRect(forBounds rect: NSRect) -> NSRect {
+        var textRect = super.searchTextRect(forBounds: rect)
+        let contentHeight = min(cellSize(forBounds: rect).height, rect.height)
+        let deltaY = floor((textRect.height - contentHeight) * 0.5)
+        if deltaY > 0 {
+            textRect.origin.y += deltaY
+            textRect.size.height = contentHeight
+        }
+        return textRect
+    }
+
+    override func edit(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        event: NSEvent?
+    ) {
+        super.edit(
+            withFrame: searchTextRect(forBounds: rect),
+            in: controlView,
+            editor: textObj,
+            delegate: delegate,
+            event: event
+        )
+    }
+
+    override func select(
+        withFrame rect: NSRect,
+        in controlView: NSView,
+        editor textObj: NSText,
+        delegate: Any?,
+        start selStart: Int,
+        length selLength: Int
+    ) {
+        super.select(
+            withFrame: searchTextRect(forBounds: rect),
+            in: controlView,
+            editor: textObj,
+            delegate: delegate,
+            start: selStart,
+            length: selLength
+        )
+    }
+}
+
+/// 自初始化起绑定 `VerticallyCenteredSearchFieldCell` 的无边框悬浮搜索输入框。
+final class VerticallyCenteredSearchField: NSSearchField {
+    override class var cellClass: AnyClass? {
+        get { VerticallyCenteredSearchFieldCell.self }
+        set {}
     }
 }
 

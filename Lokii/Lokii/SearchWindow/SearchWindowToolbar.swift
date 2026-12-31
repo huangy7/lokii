@@ -68,7 +68,7 @@ extension SearchWindow: NSToolbarDelegate {
 
         case .resetWindowSize:
             let button = NSButton()
-            button.image = NSImage(systemSymbolName: "textformat.size", accessibilityDescription: L("window.viewOptions"))
+            button.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: L("window.viewOptions"))
             button.bezelStyle = .toolbar
             button.isBordered = false
             button.toolTip = L("window.viewOptions")

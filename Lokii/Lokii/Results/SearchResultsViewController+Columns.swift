@@ -164,9 +164,74 @@ extension SearchResultsViewController {
         sizeCol.sortDescriptorPrototype = NSSortDescriptor(key: "size", ascending: false)
         tableView.addTableColumn(sizeCol)
 
+        configureColumnSizingPolicy()
         setupColumnHeaderMenu()
         applySavedColumnVisibility()
         updateColumnAlignments()
+    }
+
+    private func fixedColumnMaxWidth(for identifier: NSUserInterfaceItemIdentifier) -> CGFloat? {
+        switch identifier {
+        case .columnModified, .columnCreated:
+            return TableDensity.calculateDateMinWidth(for: currentFontSize) + 70
+        case .columnExtension, .columnSize:
+            return 120
+        default:
+            return nil
+        }
+    }
+
+    /// 仅名称与路径列吸收视口剩余宽度；日期、扩展名与大小列使用内容对应的固定上限，避免拉宽窗口时均分产生大块空白。
+    func configureColumnSizingPolicy() {
+        for col in tableView.tableColumns {
+            switch col.identifier {
+            case .columnName, .columnPath:
+                col.resizingMask = [.autoresizingMask, .userResizingMask]
+            case .columnModified, .columnCreated:
+                col.minWidth = TableDensity.calculateDateMinWidth(for: currentFontSize)
+                if let maxWidth = fixedColumnMaxWidth(for: col.identifier) {
+                    col.maxWidth = maxWidth
+                }
+                col.resizingMask = [.userResizingMask]
+            case .columnExtension:
+                col.minWidth = 56
+                if let maxWidth = fixedColumnMaxWidth(for: col.identifier) {
+                    col.maxWidth = maxWidth
+                }
+                col.resizingMask = [.userResizingMask]
+            case .columnSize:
+                col.minWidth = 50
+                if let maxWidth = fixedColumnMaxWidth(for: col.identifier) {
+                    col.maxWidth = maxWidth
+                }
+                col.resizingMask = [.userResizingMask]
+            default:
+                break
+            }
+        }
+        clampFixedColumnWidths()
+    }
+
+    /// 将固定列宽钳制在内容上限内（覆盖历史 autosave 留下的过大列宽与手动越界），返回是否发生改动。
+    @discardableResult
+    func clampFixedColumnWidths() -> Bool {
+        var changed = false
+        for col in tableView.tableColumns {
+            guard let upper = fixedColumnMaxWidth(for: col.identifier) else { continue }
+            let clamped = min(max(col.width, col.minWidth), max(col.minWidth, upper))
+            if abs(col.width - clamped) > 0.5 {
+                col.width = clamped
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /// 让弹性列（名称 / 路径）按当前视口宽度吸收剩余空间，避免重置列、显隐列或钳制固定列宽后右侧留白。
+    func refitColumnsToViewport() {
+        let viewportWidth = tableScrollView.contentSize.width
+        guard viewportWidth > 0, !tableView.tableColumns.isEmpty else { return }
+        tableView.sizeToFit()
     }
 
     func setupColumnHeaderMenu() {
@@ -309,6 +374,7 @@ extension SearchResultsViewController {
         }
         persistHiddenColumnIdentifiers()
         updateColumnAlignments()
+        refitColumnsToViewport()
         if shouldNotifySortReset {
             tableView.reloadData()
             splitDelegate?.searchResultsDidChangeServerSort(defaultServerSort)
@@ -331,6 +397,7 @@ extension SearchResultsViewController {
                 col.isHidden = Self.defaultHiddenColumnIdentifiers.contains(def.id)
             }
         }
+        configureColumnSizingPolicy()
         var shouldNotifySortReset = false
         if let activeDescriptor = tableView.sortDescriptors.first,
            let activeSortKey = activeDescriptor.key,
@@ -344,6 +411,7 @@ extension SearchResultsViewController {
             applyProgrammaticSort(appliedServerSort)
         }
         updateColumnAlignments()
+        refitColumnsToViewport()
         if shouldNotifySortReset {
             tableView.reloadData()
             splitDelegate?.searchResultsDidChangeServerSort(defaultServerSort)
@@ -425,12 +493,8 @@ extension SearchResultsViewController {
         setFontMetrics(fontSize: fontSize, iconSize: TableDensity.calculateIconSize(for: fontSize))
         tableView.rowHeight = TableDensity.calculateRowHeight(for: fontSize)
 
-        let dateMinWidth = TableDensity.calculateDateMinWidth(for: fontSize)
-        for id in [NSUserInterfaceItemIdentifier.columnModified, .columnCreated] {
-            if let dateCol = tableView.tableColumns.first(where: { $0.identifier == id }) {
-                dateCol.minWidth = dateMinWidth
-            }
-        }
+        configureColumnSizingPolicy()
+        refitColumnsToViewport()
         tableView.reloadData()
     }
 }

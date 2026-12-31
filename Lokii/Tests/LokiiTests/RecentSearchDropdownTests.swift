@@ -44,6 +44,7 @@ final class RecentSearchDropdownTests: XCTestCase {
     }
 
     func testNativeGlassHostsClickableHistoryRows() throws {
+        #if compiler(>=6.2)
         guard #available(macOS 26.0, *) else { return }
         let controller = RecentSearchDropdownController(animates: false)
         let (window, anchorView) = makeHostWindow()
@@ -67,6 +68,9 @@ final class RecentSearchDropdownTests: XCTestCase {
         let rowCenter = NSPoint(x: row.bounds.midX, y: row.bounds.midY)
         let hit = try XCTUnwrap(panelRoot.hitTest(row.convert(rowCenter, to: panelRoot.superview)))
         XCTAssertTrue(hit.isDescendant(of: row))
+        #else
+        return
+        #endif
     }
 
     func testDropdownOpensAboveAnchorAtBottomOfScreen() throws {

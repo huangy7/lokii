@@ -13,6 +13,7 @@ extension GlassSurfaceAdapter {
     func updateAppearance(tone: AppearanceTone) {}
 }
 
+#if compiler(>=6.2)
 @available(macOS 26.0, *)
 final class NativeLiquidGlassAdapter: GlassSurfaceAdapter {
     let glassView: NSGlassEffectView
@@ -40,6 +41,7 @@ final class NativeLiquidGlassAdapter: GlassSurfaceAdapter {
         glassView.tintColor = AppearanceTokens.nativeGlassTintColor(tone: tone)
     }
 }
+#endif
 
 final class VisualEffectGlassAdapter: GlassSurfaceAdapter {
     let visualEffectView: NSVisualEffectView
@@ -59,11 +61,6 @@ final class VisualEffectGlassAdapter: GlassSurfaceAdapter {
         view.material = material
         view.blendingMode = .behindWindow
         view.state = .active
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.clear.cgColor
-        view.layer?.cornerCurve = .continuous
-        view.layer?.cornerRadius = cornerRadius
-        view.layer?.masksToBounds = true
         self.visualEffectView = view
 
         if addsFallbackSpecularRim {
@@ -101,7 +98,6 @@ final class VisualEffectGlassAdapter: GlassSurfaceAdapter {
     }
 
     func setCornerRadius(_ radius: CGFloat) {
-        visualEffectView.layer?.cornerRadius = radius
         specularRimView?.cornerRadius = radius
     }
 }
@@ -132,25 +128,33 @@ final class GlassMaterialHostView: NSView {
     var usesNativeGlass: Bool { adapter.usesNativeGlass }
 
     init(frame: NSRect, configuration: Configuration) {
+        let resolvedAdapter: GlassSurfaceAdapter?
+        #if compiler(>=6.2)
         if !configuration.forceFallback, #available(macOS 26.0, *) {
-            self.adapter = NativeLiquidGlassAdapter(
+            resolvedAdapter = NativeLiquidGlassAdapter(
                 frame: NSRect(origin: .zero, size: frame.size),
                 cornerRadius: configuration.cornerRadius
             )
         } else {
-            self.adapter = VisualEffectGlassAdapter(
-                frame: NSRect(origin: .zero, size: frame.size),
-                cornerRadius: configuration.cornerRadius,
-                material: configuration.fallbackMaterial,
-                addsFallbackSpecularRim: configuration.addsFallbackSpecularRim
-            )
+            resolvedAdapter = nil
         }
+        #else
+        resolvedAdapter = nil
+        #endif
+        self.adapter = resolvedAdapter ?? VisualEffectGlassAdapter(
+            frame: NSRect(origin: .zero, size: frame.size),
+            cornerRadius: configuration.cornerRadius,
+            material: configuration.fallbackMaterial,
+            addsFallbackSpecularRim: configuration.addsFallbackSpecularRim
+        )
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
+        // 仅在最外层宿主视图执行一次连续圆角裁剪并开启抗锯齿，避免多层 masksToBounds 叠加造成毛玻璃边缘毛刺
         layer?.cornerCurve = .continuous
         layer?.cornerRadius = configuration.cornerRadius
         layer?.masksToBounds = true
+        layer?.allowsEdgeAntialiasing = true
         addSubview(adapter.surfaceView)
         adapter.updateAppearance(tone: appearanceTone)
     }

@@ -120,6 +120,7 @@ final class SearchResultsViewController: NSViewController {
     private var lastReportedPath: String?
     private var lastReportedOffline: Bool?
     private var hasAppliedResults = false
+    private var hasPerformedInitialColumnRefit = false
     private var currentVolumeBannerState: VolumeBannerState = .hidden
 
     static let hiddenColumnsDefaultsKey = "LokiiHiddenResultColumns"
@@ -153,6 +154,18 @@ final class SearchResultsViewController: NSViewController {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        // 仅在首次布局或钳制超限固定列宽后触发一次列宽自适应，避免常规缩放帧冗余重排
+        let clamped = clampFixedColumnWidths()
+        if tableScrollView.contentSize.width > 0,
+           !tableView.tableColumns.isEmpty,
+           clamped || !hasPerformedInitialColumnRefit {
+            hasPerformedInitialColumnRefit = true
+            refitColumnsToViewport()
+        }
     }
 
     // MARK: - Lifecycle

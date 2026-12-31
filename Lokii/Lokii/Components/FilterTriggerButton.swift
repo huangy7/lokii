@@ -10,6 +10,10 @@ final class FilterTriggerContentStack: NSStackView {
 /// 1. 锁定固定几何尺寸（由调用方约束控制，默认固有尺寸 38 x 22pt），彻底消除激活数字角标出现/消失时引发的工具栏重排与浮层定位漂移；
 /// 2. 自绘轻量级悬停与激活态圆角胶囊底衬，不产生冗余系统级双层套环。
 final class FilterTriggerButton: NSButton {
+    override var acceptsFirstResponder: Bool { false }
+    override var canBecomeKeyView: Bool { false }
+    override var needsPanelToBecomeKey: Bool { false }
+
     var activeCount: Int = 0 {
         didSet {
             if oldValue != activeCount {

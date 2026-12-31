@@ -135,13 +135,16 @@ final class AppearanceTokensTests: XCTestCase {
         XCTAssertNotNil(fallbackAdapter.specularRimView)
         XCTAssertEqual(fallbackHost.layer?.cornerCurve, .continuous)
         XCTAssertEqual(fallbackHost.layer?.masksToBounds, true)
+        XCTAssertEqual(fallbackHost.layer?.allowsEdgeAntialiasing, true)
+        XCTAssertNotEqual(fallbackAdapter.visualEffectView.layer?.masksToBounds, true)
         XCTAssertTrue(fallbackContent.isDescendant(of: fallbackAdapter.visualEffectView))
 
         fallbackHost.updateCornerRadius(14)
         XCTAssertEqual(fallbackHost.layer?.cornerRadius ?? -1, 14, accuracy: 0.001)
-        XCTAssertEqual(fallbackAdapter.visualEffectView.layer?.cornerRadius ?? -1, 14, accuracy: 0.001)
+        XCTAssertNotEqual(fallbackAdapter.visualEffectView.layer?.masksToBounds, true)
         XCTAssertEqual(fallbackAdapter.specularRimView?.cornerRadius ?? -1, 14, accuracy: 0.001)
 
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let nativeHost = GlassMaterialHostView(
                 frame: NSRect(x: 0, y: 0, width: 320, height: 60),
@@ -163,6 +166,7 @@ final class AppearanceTokensTests: XCTestCase {
             nativeHost.viewDidChangeEffectiveAppearance()
             XCTAssertNotNil(nativeAdapter.glassView.tintColor)
         }
+        #endif
     }
 
     func testInteractiveSurfaceCardButtonRefusesFocusAndPreservesCardSemantics() {
