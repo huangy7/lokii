@@ -139,6 +139,7 @@ final class SurfaceVisibilityController {
         window: NSWindow,
         animated: Bool,
         fadeOutDuration: TimeInterval,
+        onWillHide: (() -> Void)? = nil,
         onDidHide: (() -> Void)? = nil
     ) {
         if let sheet = window.attachedSheet {
@@ -147,6 +148,7 @@ final class SurfaceVisibilityController {
 
         hideAnimationToken &+= 1
         let hideToken = hideAnimationToken
+        onWillHide?()
 
         guard animated && !shouldReduceMotion() else {
             NSAnimationContext.runAnimationGroup { ctx in
