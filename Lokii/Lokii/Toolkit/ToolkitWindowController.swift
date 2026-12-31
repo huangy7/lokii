@@ -56,6 +56,8 @@ final class ToolkitWindowController: NSWindowController, NSWindowDelegate {
         let hostingController = NSHostingController(rootView: rootView)
         hostingController.sizingOptions = []
         window.contentViewController = hostingController
+        // SwiftUI 宿主挂载后可能覆盖窗口最小尺寸，挂载完成后再次锁定
+        window.minSize = Self.minimumSize
 
         window.setFrameAutosaveName("LokiiToolkitWindow")
         let restored = window.setFrameUsingName("LokiiToolkitWindow")

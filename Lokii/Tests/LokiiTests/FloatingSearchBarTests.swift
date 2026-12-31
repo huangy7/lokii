@@ -1370,4 +1370,51 @@ final class FloatingSearchBarTests: XCTestCase {
         controller.hideWindow(animated: false)
         XCTAssertTrue(session.history.entries.isEmpty)
     }
+
+    func testInlineButtonsRefuseFocus() {
+        _ = NSApplication.shared
+        let pill = FloatingGlassPillButton()
+        XCTAssertFalse(pill.acceptsFirstResponder)
+        XCTAssertFalse(pill.canBecomeKeyView)
+        XCTAssertFalse(pill.needsPanelToBecomeKey)
+        XCTAssertTrue(pill.refusesFirstResponder)
+
+        let filterTrigger = FilterTriggerButton()
+        XCTAssertFalse(filterTrigger.acceptsFirstResponder)
+        XCTAssertFalse(filterTrigger.canBecomeKeyView)
+        XCTAssertFalse(filterTrigger.needsPanelToBecomeKey)
+        XCTAssertTrue(filterTrigger.refusesFirstResponder)
+    }
+
+    func testFloatingSearchFieldCentersTextAndEditorVertically() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let field = VerticallyCenteredSearchField(frame: NSRect(x: 20, y: 35, width: 300, height: 30))
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.font = .systemFont(ofSize: 20, weight: .regular)
+        let cell = try XCTUnwrap(field.cell as? VerticallyCenteredSearchFieldCell)
+        cell.searchButtonCell = nil
+        cell.cancelButtonCell = nil
+        cell.isScrollable = true
+        cell.wraps = false
+        window.contentView?.addSubview(field)
+
+        let textRect = cell.searchTextRect(forBounds: field.bounds)
+        XCTAssertEqual(textRect.midY, field.bounds.midY, accuracy: 1.0)
+
+        window.makeFirstResponder(field)
+        let editor = try XCTUnwrap(field.currentEditor())
+        XCTAssertEqual(editor.frame.origin.y, textRect.origin.y, accuracy: 0.5)
+        XCTAssertEqual(editor.frame.size.height, textRect.size.height, accuracy: 0.5)
+    }
 }

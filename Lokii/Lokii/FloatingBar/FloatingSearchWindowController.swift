@@ -68,7 +68,7 @@ final class FloatingSearchWindowController: NSWindowController {
     let searchIconButton = NSButton()
     let indexingSpinner = NSProgressIndicator()
     let scopePillView = FloatingScopePillView()
-    let searchField = NSSearchField()
+    let searchField: NSSearchField = VerticallyCenteredSearchField()
     var searchFieldLeadingCollapsedConstraint: NSLayoutConstraint!
     var searchFieldLeadingWithPillConstraint: NSLayoutConstraint!
     let selectedPreviewIconButton = NSButton()
@@ -400,9 +400,6 @@ final class FloatingSearchWindowController: NSWindowController {
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.wantsLayer = true
         contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
-        contentContainer.layer?.cornerCurve = .continuous
-        contentContainer.layer?.cornerRadius = FloatingSearchBarLayout.collapsedCornerRadius
-        contentContainer.layer?.masksToBounds = true
 
         reduceTransparencyBackingView.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.addSubview(reduceTransparencyBackingView)
@@ -705,8 +702,6 @@ final class FloatingSearchWindowController: NSWindowController {
     func updateGlassCornerRadius(for state: FloatingSearchBarLayout.ExpansionState) {
         let radius = FloatingSearchBarLayout.cornerRadius(for: state, filterBarExpanded: isFilterBarExpanded)
         glassHostView?.updateCornerRadius(radius)
-        contentContainer.layer?.cornerRadius = radius
-        reduceTransparencyBackingView.cornerRadius = radius
     }
 
     func applyExpansionState(_ newState: FloatingSearchBarLayout.ExpansionState, animate: Bool) {

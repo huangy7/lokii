@@ -470,6 +470,32 @@ class SearchHighlightCellView: NSTableCellView {
     }
 }
 
+/// 纯文本列单元格：在强调选中态下显式切换为系统选中前景色，避免自定义语义色或透明色丢失反色对比度。
+final class SearchTextTableCellView: NSTableCellView {
+    private var normalColor: NSColor = .labelColor
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet {
+            guard oldValue != backgroundStyle else { return }
+            applyColor()
+        }
+    }
+
+    func applyContent(string: String, font: NSFont, color: NSColor, alignment: NSTextAlignment) {
+        normalColor = color
+        textField?.stringValue = string
+        textField?.font = font
+        textField?.alignment = alignment
+        applyColor()
+    }
+
+    private func applyColor() {
+        textField?.textColor = (backgroundStyle == .emphasized)
+            ? AppearanceTokens.selectedForegroundColor()
+            : normalColor
+    }
+}
+
 // MARK: - Search Name Table Cell View
 
 final class SearchNameTableCellView: SearchHighlightCellView {
