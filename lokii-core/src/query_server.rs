@@ -1001,4 +1001,76 @@ mod tests {
         assert_eq!(resp.results[0].name, "WeChat.app");
         assert_eq!(resp.display_names.get(&0).map(String::as_str), Some("微信"));
     }
+
+    #[test]
+    fn wire_contract_fixture_matches_rust_serialization() {
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../extensions/raycast/tests/fixtures/query-wire-contract.json");
+        let raw = std::fs::read_to_string(&fixture_path)
+            .expect("wire contract fixture should exist");
+        let contract: serde_json::Value =
+            serde_json::from_str(&raw).expect("wire contract fixture should be valid JSON");
+
+        let requests = contract["requests"]
+            .as_array()
+            .expect("requests should be an array");
+        assert!(!requests.is_empty());
+        for req_val in requests {
+            let parsed: Request =
+                serde_json::from_value(req_val.clone()).expect("request fixture valid");
+            let reserialized = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(reserialized["q"], req_val["q"]);
+            assert_eq!(reserialized["limit"], req_val["limit"]);
+            assert_eq!(reserialized["sort"], req_val["sort"]);
+            assert_eq!(reserialized["include_offline"], req_val["include_offline"]);
+        }
+
+        let responses = contract["responses"]
+            .as_object()
+            .expect("responses should be an object");
+
+        let paginated_val = &responses["paginated_with_offline_and_display_name"];
+        let paginated: Response = serde_json::from_value(paginated_val.clone())
+            .expect("paginated response fixture valid");
+        assert_eq!(paginated.results.len(), 3);
+        assert!(paginated.results[0].is_dir);
+        assert_eq!(paginated.results[0].created_at, 1798850000);
+        assert_eq!(paginated.offline_indices, vec![1]);
+        assert_eq!(paginated.display_names.get(&0).map(String::as_str), Some("微信"));
+        assert_eq!(paginated.effective_sort, Some(search::QuerySort::SizeDesc));
+        assert_eq!(paginated.has_more, Some(true));
+        assert_eq!(paginated.next_cursor.as_deref(), Some("cursor-token-2"));
+
+        let reserialized_paginated = serde_json::to_value(&paginated).unwrap();
+        assert_eq!(reserialized_paginated["results"][0]["isDir"], true);
+        assert_eq!(
+            reserialized_paginated["results"][0]["createdAt"],
+            1798850000
+        );
+        assert_eq!(reserialized_paginated["offline_indices"], serde_json::json!([1]));
+        assert_eq!(reserialized_paginated["display_names"]["0"], "微信");
+        assert_eq!(reserialized_paginated["effective_sort"], "size_desc");
+
+        let excluded: Response = serde_json::from_value(responses["excluded_hint"].clone())
+            .expect("excluded hint fixture valid");
+        assert!(excluded.results.is_empty());
+        assert_eq!(excluded.hint.as_deref(), Some("/System"));
+
+        let err_resp: Response = serde_json::from_value(responses["protocol_error"].clone())
+            .expect("protocol error fixture valid");
+        assert_eq!(err_resp.error.as_deref(), Some("invalid regex syntax"));
+
+        let supported = contract["deep_link_sorts"]["supported"]
+            .as_array()
+            .expect("deep_link_sorts.supported array");
+        for sort_val in supported {
+            let sort: search::QuerySort = serde_json::from_value(sort_val.clone()).unwrap();
+            let search_sort = sort.to_search_sort().expect("deep link sort maps to SearchSort");
+            assert_ne!(search_sort, search::SearchSort::Relevance);
+        }
+
+        let path_asc: search::QuerySort =
+            serde_json::from_value(serde_json::json!("path_asc")).unwrap();
+        assert_eq!(path_asc.to_search_sort(), None);
+    }
 }

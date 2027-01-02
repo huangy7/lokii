@@ -107,3 +107,30 @@ jobs:
             output/Lokii-x86_64.dmg
             output/Lokii-*-x86_64.zip
           if-no-files-found: error
+
+  raycast-extension:
+    name: Raycast 扩展（测试 / Lint / 构建）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extensions/raycast
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extensions/raycast/package-lock.json
+
+      - name: install dependencies
+        run: npm ci
+
+      - name: run tests
+        run: npm test
+
+      - name: lint extension
+        run: npm run lint
+
+      - name: build extension
+        run: npm run build

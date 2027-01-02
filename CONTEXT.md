@@ -119,3 +119,25 @@ _Avoid_: sprinkling updater startup flags manually inside `AppDelegate` handlers
 **AppMenuCoordinator**:
 The dedicated menu module under `App/AppMenuCoordinator.swift` (absorbing `StatusItemVisibilityController` and localized menu helpers) owning the main menu bar, status bar icon visibility, tray menu construction, press-state hit geometry, and language refresh.
 _Avoid_: embedding menu construction or NSMenuDelegate handlers directly inside `AppDelegate.swift`.
+
+## Raycast Extension
+
+**RaycastSearchSession**:
+The UI-agnostic search lifecycle state machine under `extensions/raycast/src/lib/search-session.ts` owning debounce, generation-tracked query and `loadMore` cancellation, cursor pagination, `effectiveSort` tracking, optimistic trash removal, and unavailable recovery via a single discriminated `SearchViewState` union.
+_Avoid_: multi-flag React hook state bags or launching Lokii directly from views.
+
+**LokiiGateway**:
+The minimal seam in `extensions/raycast/src/lib/search-session.ts` bridging `RaycastSearchSession` to the local query socket and app launcher; production injects `createUnixSocketLokiiAdapter()` while tests inject `InMemoryLokiiAdapter`.
+_Avoid_: calling `socket-client.ts` or `lokii-app.ts` directly from React hooks or views.
+
+**RecentSearchStore**:
+The stateful history module under `extensions/raycast/src/lib/recent-search-store.ts` owning authoritative recent search items and serialized persistence behind the `KeyValueStorage` seam (`createRaycastKeyValueStorage()` in production, in-memory `Map` in tests).
+_Avoid_: splitting pure array helpers from `LocalStorage` I/O and forcing UI callers to thread `recentSearches[]` across mutations.
+
+**ExtensionConfig**:
+The normalized Raycast preferences parser under `extensions/raycast/src/lib/config.ts` validating sort, window mode, and socket overrides against canonical `protocol.ts` options for all extension commands.
+_Avoid_: duplicated `isValidSort` or `resolveWindowMode` helpers across command files.
+
+**LokiiHandoff**:
+The deep-link module under `extensions/raycast/src/lib/lokii-handoff.ts` owning `lokii://search?...` URL encoding, quicklink descriptors, and guarded handoff execution behind the `HandoffEnvironment` seam.
+_Avoid_: constructing raw `lokii://` URLs or calling Raycast `open()` inconsistently across commands and actions.
